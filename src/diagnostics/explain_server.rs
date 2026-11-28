@@ -4,8 +4,8 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use swrite::{SWrite, swrite};
 use swallow_it::swallow;
+use swrite::{SWrite, swrite};
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -573,7 +573,9 @@ pub fn serve_explain(listener: &TcpListener, code: &str) -> std::io::Result<()> 
                                         swallow!(stream.shutdown(Shutdown::Both));
                                         return;
                                     }
-                                    swallow!(stream.set_write_timeout(Some(Duration::from_secs(1))));
+                                    swallow!(
+                                        stream.set_write_timeout(Some(Duration::from_secs(1)))
+                                    );
                                     swallow!(write_header_too_large(&mut stream));
                                     linger_after_half_close(&mut stream);
                                 });
@@ -2892,9 +2894,10 @@ fn serve_explain_persistent_impl(
                                 // request instead; the guard still drops on
                                 // unwind.
                                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    swallow!(
-                                        handle_persistent_connection(&mut stream, &served_thread)
-                                    );
+                                    swallow!(handle_persistent_connection(
+                                        &mut stream,
+                                        &served_thread
+                                    ));
                                 }))
                                 .is_err()
                                 {
@@ -3795,7 +3798,12 @@ fn serve_explain_persistent_epoll(
                 if !conn.overload {
                     normal_conns = normal_conns.saturating_sub(1);
                 }
-                swallow!(epoll_ctl_checked(epfd, libc::EPOLL_CTL_DEL, fd, std::ptr::null_mut()));
+                swallow!(epoll_ctl_checked(
+                    epfd,
+                    libc::EPOLL_CTL_DEL,
+                    fd,
+                    std::ptr::null_mut()
+                ));
                 swallow!(conn.stream.shutdown(Shutdown::Both));
             }
         }
@@ -4008,14 +4016,22 @@ fn read_request_line(
     if let Some(nl) = memchr::memchr(b'\n', prefix) {
         if nl >= MAX_REQUEST_LINE {
             *too_large = true;
-            swallow!(drain_after_request_line(stream, &prefix[nl + 1..], Duration::from_millis(100)));
+            swallow!(drain_after_request_line(
+                stream,
+                &prefix[nl + 1..],
+                Duration::from_millis(100)
+            ));
             return None;
         }
         let raw = &prefix[..nl];
         let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
         let Ok(line) = simdutf8::basic::from_utf8(raw) else {
             *malformed = true;
-            swallow!(drain_after_request_line(stream, &prefix[nl + 1..], Duration::from_millis(100)));
+            swallow!(drain_after_request_line(
+                stream,
+                &prefix[nl + 1..],
+                Duration::from_millis(100)
+            ));
             return None;
         };
         let mut leftover: SmallVec<[u8; 512]> = SmallVec::new();
@@ -4090,7 +4106,11 @@ fn read_request_line(
                 // the rest of the request unread (which would RST on close).
                 let Ok(line) = simdutf8::basic::from_utf8(&line[..]) else {
                     *malformed = true;
-                    swallow!(drain_after_request_line(stream, &leftover, Duration::from_millis(100)));
+                    swallow!(drain_after_request_line(
+                        stream,
+                        &leftover,
+                        Duration::from_millis(100)
+                    ));
                     return None;
                 };
                 return Some((line.into(), leftover));
@@ -4819,7 +4839,9 @@ fn not_found_page_cached(code: &str) -> std::sync::Arc<OwnedPage> {
         page: {
             let cell = std::sync::OnceLock::new();
             // Fresh OnceLock: set always succeeds; unreachable if the invariant breaks.
-            let _ = cell.set(window_page).unwrap_or_else(|_| unreachable!("OnceLock was just constructed"));
+            let _ = cell
+                .set(window_page)
+                .unwrap_or_else(|_| unreachable!("OnceLock was just constructed"));
             cell
         },
         referenced: std::sync::atomic::AtomicBool::new(true),

@@ -268,63 +268,69 @@ fn push_sanitized_flattened(out: &mut String, msg: &str) {
         *space_run = None;
         *emitted = true;
     };
-    // `peekable`, not `for`, because a space run is consumed here: a long
-    // interior run (`"a    b"`, tables, ASCII art) used to pay one `push` —
-    // with its capacity check — per space.  The run is all spaces, so it cannot
-    // touch the break state machine, and the differential flatten tests
-    // (`merged_render_matches_three_walk_pipeline`) pin the bytes.
-    let mut chars = msg.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
+    // A **byte cursor**, not a `Peekable<char_indices>`: the ASCII-run scan below finds the run end
+    // in 8-byte SWAR steps, and the old loop then walked back over that run one `peek()` + one
+    // `next()` per byte — the exact bytes the scan had just touched, now re-decoded singly.  With a
+    // cursor the run is `pos = end` (a store), and a `char` is decoded only at an *event*: a
+    // non-graphic byte, a break, a control, a bidi override, or a space run.  The state machine and
+    // the emitted bytes are unchanged — `merged_render_matches_three_walk_pipeline` and
+    // `fused_sanitize_flatten_matches_reference_bytes` pin them byte for byte.
+    //
+    // Invariant: `pos` is always a char boundary.  Every advance is either a whole `char_len_utf8`
+    // or a byte the SWAR scan certified as ASCII-graphic (`0x21..=0x7E`, single-byte by
+    // construction), and a space run is a run of `0x20` bytes.
+    let bytes = msg.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        // Printable ASCII that is not a space: extend the plain run without decoding anything.
+        // `is_ascii_graphic` is exactly `0x21..=0x7E`, which excludes space (handled as a run) and
+        // DEL (a control); a byte >= 0x80 fails it and falls through to the decode path, so the
+        // scan can never stop mid-character.
+        if bytes[pos].is_ascii_graphic() {
+            if run_start.is_none() {
+                run_start = Some(pos);
+            }
+            // `first_byte_outside_range` instead of a `position` closure: the short-circuiting
+            // `find` shape does not vectorize, while this walks 8 bytes per iteration with
+            // per-lane-exact SWAR masks (differentially pinned against this same predicate in
+            // `ascii.rs`).  This is the dominant per-message byte cost — a long ASCII sentence is
+            // one run.
+            let rest =
+                crate::diagnostics::ascii::first_byte_outside_range(&bytes[pos + 1..], 0x21, 0x7E);
+            pos = if rest == usize::MAX {
+                bytes.len()
+            } else {
+                pos + 1 + rest
+            };
+            continue;
+        }
+        let c = msg[pos..]
+            .chars()
+            .next()
+            .expect("pos is a char boundary and < len");
+        let next = pos + c.len_utf8();
         if !matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' | ' ')
             && !c.is_control()
             && !crate::diagnostics::is_bidi_override(c)
         {
+            // A non-graphic plain char (multi-byte text): part of the run, flushed by byte range.
             if run_start.is_none() {
-                run_start = Some(i);
+                run_start = Some(pos);
             }
-            // Extend the run by *bytes*, not by decoding one char per iteration:
-            // finding the run's end was the last per-byte cost left on the
-            // dominant path (a long ASCII sentence).  The scan is a tight,
-            // autovectorized `position` over the printable-ASCII set, and every
-            // byte it admits is single-byte, so the char iterator can be advanced
-            // by index.  A non-ASCII starter is left to the per-char path (its
-            // continuation bytes would make byte-index advancement land
-            // mid-character).
-            if c.is_ascii() {
-                let bytes = msg.as_bytes();
-                let mut end = i + 1;
-                // `first_byte_outside_range` instead of a `position` closure: the
-                // short-circuiting `find` shape does not vectorize, while this walks 8
-                // bytes per iteration with per-lane-exact SWAR masks (differentially
-                // pinned against this same predicate in `ascii.rs`).  This is the
-                // dominant per-message byte cost — a long ASCII sentence is one run.
-                let rest =
-                    crate::diagnostics::ascii::first_byte_outside_range(&bytes[end..], 0x21, 0x7E);
-                end += if rest == usize::MAX {
-                    bytes.len() - end
-                } else {
-                    rest
-                };
-                while let Some(&(j, _)) = chars.peek() {
-                    if j < end {
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-            }
+            pos = next;
             continue;
         }
         flush_run(
             out,
             msg,
-            i,
+            pos,
             &mut run_start,
             &mut pending_break,
             &mut space_run,
             &mut emitted,
         );
         if crate::diagnostics::is_bidi_override(c) {
+            pos = next;
             continue;
         }
         // U+2028 LINE SEPARATOR / U+2029 PARAGRAPH SEPARATOR are Zl/Zp, so
@@ -338,6 +344,7 @@ fn push_sanitized_flattened(out: &mut String, msg: &str) {
             if let Some(mark) = space_run.take() {
                 out.truncate(mark);
             }
+            pos = next;
             continue;
         }
         let c = if c.is_control() { '\u{FFFD}' } else { c };
@@ -345,6 +352,7 @@ fn push_sanitized_flattened(out: &mut String, msg: &str) {
             // Leading spaces of the segment a break precedes are absorbed; the
             // loop stays "pending" so a whole run collapses.
             if c == ' ' {
+                pos = next;
                 continue;
             }
             if emitted {
@@ -358,20 +366,20 @@ fn push_sanitized_flattened(out: &mut String, msg: &str) {
                 // non-space char or at the start of the buffer.
                 space_run = Some(out.len());
             }
-            // Consume the whole run and store it with one `push_str`.  `c` is
-            // one byte, so the run starts at `i` and each following space is one
-            // byte too.
-            let mut end = i + 1;
-            while let Some(&(j, ' ')) = chars.peek() {
-                chars.next();
-                end = j + 1;
+            // Consume the whole run and store it with one `push_str`.  A space is one byte, so the
+            // run is a byte scan — no decode, no capacity check per space.
+            let mut end = next;
+            while end < bytes.len() && bytes[end] == b' ' {
+                end += 1;
             }
-            out.push_str(&msg[i..end]);
+            out.push_str(&msg[pos..end]);
+            pos = end;
             continue;
         }
         space_run = None;
         emitted = true;
         out.push(c);
+        pos = next;
     }
     flush_run(
         out,
@@ -501,8 +509,20 @@ impl Renderer for ShortRenderer {
         // Every term saturates: this feeds `reserve`, so for an absurd diagnostic the
         // right answer is "huge", not a debug-build overflow panic (`json.rs::estimate_cap`
         // documents the same rule for the same reason).
-        let mut len = raw_msg
-            .len()
+        // `raw_msg.len()` is exact for a **clean** message (the flatten returns the input unchanged),
+        // but it is only a lower bound for a dirty one: a control byte grows to U+FFFD (3 bytes) and a
+        // space run collapses to one.  Rather than duplicating the flatten state machine as a counter
+        // — the drift hazard this file avoids — measure it by running the *same* function into a local
+        // buffer.  Dirty messages are rare, so this trades one extra pass on the rare path for a
+        // single exact allocation on the common one.
+        let msg_len = if needs_flatten_or_sanitize(raw_msg.as_bytes()) {
+            let mut measure = String::with_capacity(raw_msg.len());
+            push_sanitized_flattened(&mut measure, &raw_msg);
+            measure.len()
+        } else {
+            raw_msg.len()
+        };
+        let mut len = msg_len
             .saturating_add(2 /* ": " */)
             .saturating_add(1 /* "\n" */);
         match (linecol, span) {
@@ -1114,6 +1134,83 @@ mod tests {
             !out.contains(": 1:1"),
             "an empty name must not leave a leading colon: {out}"
         );
+    }
+
+    /// A file name that **flattens to empty** must take the omitted-name shape, not a stray colon.
+    ///
+    /// `with_file_name("\n")` is not the same input as `with_file_name("")`, but it reaches the same
+    /// `file.is_empty()` arm after flattening — that was emergent, not pinned: the empty-name tests
+    /// passed `""` directly and the flattening test always flattened to something non-empty.  Both
+    /// multi-byte separators are covered because they are the class the old `memchr3` oracle missed.
+    #[test]
+    fn a_file_name_that_flattens_to_empty_omits_the_name() {
+        for raw in ["\n", "\t", "\u{2028}", "\u{2029}"] {
+            let span = Span::new(FileId::DUMMY, 0, 1);
+            let mut diag = Diagnostic::error("boom")
+                .with_file_name(raw)
+                .with_source("x\n")
+                .with_span(span);
+            diag.set_file_name(raw);
+            let opts = DiagOpts::default();
+            let out = ShortRenderer::new().render(&diag, &ctx(&opts));
+            assert_eq!(
+                out, "1:1: error: boom\n",
+                "file name {raw:?} must flatten away entirely, got {out:?}"
+            );
+        }
+    }
+
+    /// A message that flattens to empty keeps the tag and the terminator, and nothing else.
+    ///
+    /// The flatten rule retracts a space run **only where a break follows** (the split/trim/join
+    /// reference), so a message that is nothing but breaks collapses to nothing while a message of
+    /// nothing but spaces keeps them.  That asymmetry is decided, not emergent — the second half of
+    /// this test pins it, because "trailing whitespace is trimmed" would predict the wrong answer.
+    #[test]
+    fn a_message_that_flattens_to_empty_keeps_only_the_tag() {
+        let opts = DiagOpts::default();
+        for raw in ["\n\t\n", "\u{2028}\u{2029}", "\n   \n"] {
+            let diag = Diagnostic::error(raw).with_code_str(ErrCode::E030);
+            let out = ShortRenderer::new().render(&diag, &ctx(&opts));
+            assert_eq!(
+                out, "error[E030]: \n",
+                "message {raw:?} must flatten to nothing but the tag, got {out:?}"
+            );
+        }
+        // Break-free space-only message: no break ever sets `pending_break`, so nothing retracts the
+        // run — the spaces are the message.
+        let diag = Diagnostic::error("   ").with_code_str(ErrCode::E030);
+        let out = ShortRenderer::new().render(&diag, &ctx(&opts));
+        assert_eq!(
+            out, "error[E030]:    \n",
+            "a break-free space run must be preserved, got {out:?}"
+        );
+    }
+
+    /// U+2028 / U+2029 in a **component** (`file`, unknown `code`) must not split the one-line contract.
+    ///
+    /// The message path has `push_sanitized_flattened`; these components go through
+    /// `flatten_component`, whose equivalence to that rule is what keeps a JS consumer from seeing two
+    /// lines.  The old `memchr3` oracle only knew `\n`/`\r`/`\t`, so the separator class in a
+    /// component was unpinned.
+    #[test]
+    fn component_separators_cannot_split_the_line() {
+        let opts = DiagOpts::default();
+        for raw in ["a\u{2028}b", "a\u{2029}b", "a\u{2028}\u{2029}b"] {
+            let diag = Diagnostic::error("boom")
+                .with_code(ErrCode::unknown(raw))
+                .with_file_name(raw);
+            let out = ShortRenderer::new().render(&diag, &ctx(&opts));
+            assert!(
+                !out.contains('\u{2028}') && !out.contains('\u{2029}'),
+                "a separator reached the output for {raw:?}: {out:?}"
+            );
+            assert_eq!(
+                out.matches('\n').count(),
+                1,
+                "the message must stay one physical line for {raw:?}: {out:?}"
+            );
+        }
     }
 
     #[test]

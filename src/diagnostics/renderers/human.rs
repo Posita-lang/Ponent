@@ -85,14 +85,18 @@ impl Renderer for HumanRenderer {
         // suggestions are message-and-diff only — no coordinates, so they stay
         // out.
         //
-        // Recorded, not adopted: a review proposed narrowing this disjunct to related spans in
-        // the *anchor* file (`Some(s.file) == diag.spans.first().map(|p| p.file)`) to skip the
-        // O(file) index for diagnostics whose related errors are all foreign.  Not done, for the
-        // reason the review itself gave — it defers to glyph internals ("verify first"), and
-        // this comment records glyph's contract as "every related error with a span becomes a
-        // synthetic label", with no anchor-file qualifier.  Trigger for reopening: a glyph test
-        // proving a foreign-file related error still renders (it resolves against its own
-        // excerpt) — then the narrowing is safe and the index build is skipped.
+        // **Adopted**, and the reason is a pin rather than an argument: a review proposed
+        // narrowing this disjunct to related spans in the *anchor* file so the O(file) index build is
+        // skipped when every related error is foreign, and deferred on "verify glyph internals
+        // first".  `glyph::tests::a_foreign_related_span_contributes_nothing_to_the_anchor_excerpt`
+        // is that verification, and it proves something stronger than the trigger assumed: the bytes
+        // are **identical** to the same related error with `span: None`, because glyph draws a
+        // related error's message as a numbered item but never maps its offset through the anchor
+        // buffer.  So only an anchor-file related span can make the index necessary.
+        //
+        // The unknown-anchor case stays conservative: with no primary span and no labels there is
+        // nothing to identify the excerpt's file with, and a related span could then be *in* that
+        // file — so the index is still built.
         // One `call_chain()` walk per diagnostic: the `needs_index` gate and the footer
         // below both need it, and every other accessor in this file is bound once for the
         // same reason ("the renderer's contract is one accessor call each").
@@ -103,10 +107,26 @@ impl Renderer for HumanRenderer {
         // call each" contract (which the `call_chain` binding above already follows).
         let primaries = diag.spans.primary_ref();
         let first_primary = primaries.first();
+        // Bound once: the `needs_index` gate and the anchor-file derivation both read it, and this
+        // file's contract is one accessor call per field.
+        let labels = diag.labels();
+        // The file the attached excerpt belongs to is not a field of `Diagnostic` (there is no
+        // `source_file: FileId`), so it is derived from the spans the diagnostic draws against that
+        // excerpt — the same model `short.rs` documents.
+        let anchor_file = first_primary
+            .map(|s| s.file)
+            .or_else(|| labels.first().map(|l| l.span.file));
+        let related_needs_index = match anchor_file {
+            None => diag.related_errors.iter().any(|r| r.span.is_some()),
+            Some(file) => diag
+                .related_errors
+                .iter()
+                .any(|r| r.span.is_some_and(|s| s.file == file)),
+        };
         let needs_index = first_primary.is_some()
-            || !diag.labels().is_empty()
+            || !labels.is_empty()
             || call_chain.is_some_and(|c| !c.is_empty())
-            || diag.related_errors.iter().any(|r| r.span.is_some());
+            || related_needs_index;
         let idx = if needs_index {
             diag.source().map(|s| cx.line_index(s))
         } else {
@@ -127,10 +147,14 @@ impl Renderer for HumanRenderer {
                     max_width: self.glyph.max_width(),
                     tab_width: self.glyph.tab_width(),
                     cx: Some(cx),
-                    // Anchors foreign-file span detection to the diagnostic's
-                    // own file, so a chain entry from another file is rendered as
-                    // its kind label instead of bogus coordinates.
-                    anchor: first_primary.map(|s| s.file),
+                    // Anchors foreign-file span detection to the file the **excerpt** belongs to,
+                    // so a chain entry from another file is rendered as its kind label instead of
+                    // bogus coordinates.  That file is `anchor_file`, which falls back to the first
+                    // label — `needs_index` is deliberately widened to build the index in exactly the
+                    // "labels but no primary span" shape, so anchoring to `first_primary` alone made
+                    // a same-file chain entry render with no coordinates even though the renderer
+                    // held a usable index for it.
+                    anchor: anchor_file,
                 },
                 out,
             );
@@ -152,11 +176,26 @@ impl Renderer for HumanRenderer {
     }
 
     fn render_summary_full(&self, errors: usize, warnings: usize, files: usize) -> String {
-        let mut s = self.glyph.render_summary_full(errors, warnings, files);
-        if !s.is_empty() {
-            s.push('\n');
-        }
+        let mut s = String::with_capacity(64);
+        self.render_summary_full_into(errors, warnings, files, &mut s);
         s
+    }
+
+    /// Write directly instead of building a `String` and copying it — the pattern `json.rs` and
+    /// `short.rs` already follow, and the reason [`Self::render_summary_full`] delegates here.
+    fn render_summary_full_into(
+        &self,
+        errors: usize,
+        warnings: usize,
+        files: usize,
+        out: &mut String,
+    ) {
+        let start = out.len();
+        self.glyph
+            .render_summary_full_into(errors, warnings, files, out);
+        if out.len() > start {
+            out.push('\n');
+        }
     }
 }
 

@@ -194,14 +194,20 @@ impl<W: Write> DiagnosticSink for W {
                     Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
                     Ok(n) => {
                         // A `Write` that reports more than it was handed would make
-                        // `advance_slices` empty `pending` and return success for
-                        // bytes nobody wrote.  std's own loops share the exposure;
-                        // this is the cheap tripwire (debug-only: the sum is not
-                        // worth paying per iteration in release).
-                        debug_assert!(
-                            n <= pending.iter().map(|s| s.len()).sum::<usize>(),
-                            "write_vectored over-reported {n} bytes"
-                        );
+                        // `advance_slices` empty `pending` and return `Ok(())` for bytes nobody
+                        // wrote — precisely the "silent partial write with no error" hazard this
+                        // module forbids.  The check used to be `debug_assert!`, so release
+                        // silently accepted it; `DiagnosticSink` is open to any third-party
+                        // `io::Write` through the blanket impl, and one over-reporting
+                        // `write_vectored` is all it takes.  Clamping instead of erroring would be
+                        // wrong: a consistently over-reporting sink with the same full `pending`
+                        // would spin forever.
+                        let handed: usize = pending.iter().map(|s| s.len()).sum();
+                        if n > handed {
+                            return Err(io::Error::other(format!(
+                                "write_vectored over-reported {n} bytes of a {handed}-byte iov"
+                            )));
+                        }
                         io::IoSlice::advance_slices(&mut pending, n);
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -233,8 +239,12 @@ impl StringSink {
     /// few-KB diagnostic instead of the 2–3 amortized doublings a fresh
     /// `String` pays.
     pub fn with_capacity(capacity: usize) -> Self {
+        // Clamped here like every other capacity entry point in this module
+        // (`string_with_capacity`, `clamp_io_capacity`, `clamp_capacity`): `String::with_capacity`
+        // **aborts** on capacity overflow, so this direct constructor was one fat-fingered
+        // `usize::MAX` away from killing the process for a buffer-size hint.
         StringSink {
-            buf: String::with_capacity(capacity),
+            buf: String::with_capacity(capacity.min(MAX_SINK_CAPACITY)),
         }
     }
 
@@ -1075,6 +1085,53 @@ pub struct BufferPool {
     /// so a *capturing* closure (the `slots` parameter) would not coerce — and a
     /// pool is constructed once per factory, not on a hot path.
     queue: crossbeam_queue::ArrayQueue<String>,
+    /// Retention policy: byte budget, oversize threshold and absolute ceiling.
+    policy: PoolPolicy,
+    /// Idle buffer capacity, so the budget can be enforced without walking the queue.  Approximate
+    /// under races (two recycles can transiently overshoot) — the same best-effort class as the
+    /// count bound, and strictly cheaper than a lock on the fast path.
+    retained_bytes: std::sync::atomic::AtomicUsize,
+    /// Whether the single oversize slot is occupied.
+    oversize: std::sync::atomic::AtomicBool,
+}
+
+/// Retention policy for a [`BufferPool`].
+///
+/// The sink factories keep their historical behaviour ([`PoolPolicy::sink`]: ceiling only), while the
+/// parallel emitter passes a byte budget and an oversize slot ([`PoolPolicy::emitter`]).  Both used to
+/// be separate pools with separate, hand-maintained arithmetic — the emitter's `StringPool` carried
+/// four fields (`bufs`, `retained`, `oversize`, `budget`) that had to stay in lockstep by hand.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolPolicy {
+    /// Bytes of *small* idle buffer capacity the pool may retain.
+    budget: usize,
+    /// Capacity above which a buffer is "oversize" and competes for the single oversize slot.  `0`
+    /// disables the distinction (the sink policy).
+    small_cap: usize,
+    /// Absolute cap: a larger buffer is never retained.
+    ceiling: usize,
+}
+
+impl PoolPolicy {
+    /// Ceiling-only policy: what the sink factories have always done.
+    #[must_use]
+    pub const fn sink() -> Self {
+        PoolPolicy {
+            budget: usize::MAX,
+            small_cap: 0,
+            ceiling: MAX_RECYCLED_CAPACITY,
+        }
+    }
+
+    /// Byte-budgeted policy with one oversize slot (the emitter's residency rules).
+    #[must_use]
+    pub const fn emitter(budget: usize, small_cap: usize, ceiling: usize) -> Self {
+        PoolPolicy {
+            budget,
+            small_cap,
+            ceiling,
+        }
+    }
 }
 
 impl BufferPool {
@@ -1089,8 +1146,17 @@ impl BufferPool {
     /// the same reason [`MIN_POOL_BUFFER`]'s doc needed a correction.
     #[must_use]
     pub fn new(slots: usize) -> Self {
+        Self::with_policy(slots, PoolPolicy::sink())
+    }
+
+    /// A pool with an explicit retention policy.
+    #[must_use]
+    pub fn with_policy(slots: usize, policy: PoolPolicy) -> Self {
         BufferPool {
             queue: crossbeam_queue::ArrayQueue::new(slots.max(1)),
+            policy,
+            retained_bytes: std::sync::atomic::AtomicUsize::new(0),
+            oversize: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1103,10 +1169,32 @@ impl BufferPool {
     /// assume they match.
     #[must_use]
     pub fn take(&self, capacity: usize) -> String {
-        let mut buf = self
-            .queue
-            .pop()
-            .unwrap_or_else(|| String::with_capacity(capacity));
+        let mut buf = match self.queue.pop() {
+            Some(buf) => {
+                // Release the byte budget this buffer was holding, and free the oversize slot when
+                // the buffer leaving *is* the oversize one.
+                //
+                // The two are **mutually exclusive**, mirroring `recycle`, which charges
+                // `retained_bytes` only for small buffers (an oversize buffer is deliberately outside
+                // the budget).  The unconditional `fetch_sub` this replaced underflowed the atomic the
+                // first time an oversize buffer was popped: atomics wrap silently, so `retained_bytes`
+                // became `u64::MAX` and every later small `recycle` computed `huge + cap > budget` and
+                // was *rejected* — the pool permanently stopped retaining small buffers, while
+                // `len()` (which counts the queue) looked healthy.  Silent, permanent, and reachable
+                // from production: one >`small_cap` render recycled into the oversize slot, popped by
+                // a worker in a later batch.
+                let cap = buf.capacity();
+                if self.policy.small_cap > 0 && cap > self.policy.small_cap {
+                    self.oversize
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.retained_bytes
+                        .fetch_sub(cap, std::sync::atomic::Ordering::Relaxed);
+                }
+                buf
+            }
+            None => String::with_capacity(capacity),
+        };
         // A recycled buffer is already empty; the clear keeps the invariant
         // independent of the recycle path.
         buf.clear();
@@ -1126,13 +1214,39 @@ impl BufferPool {
     /// The buffer is cleared first so a recycled buffer never carries one batch's
     /// bytes into the next.
     pub fn recycle(&self, mut buf: String) {
+        use std::sync::atomic::Ordering;
         buf.clear();
-        if buf.capacity() == 0 || buf.capacity() > MAX_RECYCLED_CAPACITY {
+        let cap = buf.capacity();
+        if cap == 0 || cap > self.policy.ceiling {
+            return;
+        }
+        let oversize = self.policy.small_cap > 0 && cap > self.policy.small_cap;
+        if oversize {
+            // One oversize slot, deliberately **outside** the byte budget: the budget sizes the
+            // small-buffer set, and charging a megabyte buffer against a 64 KiB budget would mean
+            // the slot could never be used (the documented bound is budget + ceiling).
+            if self.oversize.swap(true, Ordering::Relaxed) {
+                return;
+            }
+        } else if self
+            .retained_bytes
+            .fetch_add(cap, Ordering::Relaxed)
+            .saturating_add(cap)
+            > self.policy.budget
+        {
+            self.retained_bytes.fetch_sub(cap, Ordering::Relaxed);
             return;
         }
         // Fails (and drops `buf`) when the pool is full — the queue's capacity is
         // the count bound, so there is no separate length check to drift.
-        swallow_it::swallow!(self.queue.push(buf));
+        if self.queue.push(buf).is_err() {
+            // Roll the bookkeeping back, or a full pool silently drifts its budget to zero.
+            if oversize {
+                self.oversize.store(false, Ordering::Relaxed);
+            } else {
+                self.retained_bytes.fetch_sub(cap, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Number of idle buffers (for reuse assertions).
@@ -1438,6 +1552,74 @@ mod coalescing_probe_tests {
         assert_eq!(pool.len(), 0, "oversized buffers are dropped, not pooled");
         pool.recycle(String::with_capacity(MAX_RECYCLED_CAPACITY));
         assert_eq!(pool.len(), 1, "the bound itself is recyclable");
+    }
+
+    /// The emitter's residency policy — byte budget plus a single oversize slot — enforced by the
+    /// same lock-free pool the sink uses.
+    ///
+    /// This replaced a `Mutex<StringPool>` whose four fields (`bufs`, `retained`, `oversize`,
+    /// `budget`) were kept in lockstep by hand across two recycle sites.  The rules pinned here are
+    /// the ones that arithmetic encoded: the budget bounds *bytes* rather than count, the oversize
+    /// slot sits outside it (a megabyte buffer charged against a small budget could never be kept),
+    /// exactly one oversize buffer is resident, and taking a buffer frees both.
+    /// Popping the **oversize** buffer must not touch the small-buffer budget.
+    ///
+    /// `recycle` charges `retained_bytes` only for small buffers, so the old unconditional
+    /// `fetch_sub` in `take` underflowed the atomic (silently — atomics wrap) and every later small
+    /// recycle was rejected forever.  `len()` counts the queue, so nothing else noticed; this is the
+    /// only assertion that does.
+    #[test]
+    fn popping_the_oversize_buffer_does_not_corrupt_the_byte_budget() {
+        let pool = BufferPool::with_policy(8, PoolPolicy::emitter(8 * 1024, 4 * 1024, 1024 * 1024));
+        pool.recycle(String::with_capacity(4 * 1024));
+        pool.recycle(String::with_capacity(64 * 1024)); // oversize: outside the budget
+        // The queue is FIFO, so drain both and compare as a set: what matters is that the oversize
+        // buffer leaves the pool in this batch, which is what used to underflow the budget.
+        let mut popped = [pool.take(0).capacity(), pool.take(0).capacity()];
+        popped.sort_unstable();
+        assert_eq!(popped, [4 * 1024, 64 * 1024]);
+        // The small budget survives: a fresh small buffer must still be retained.
+        pool.recycle(String::with_capacity(4 * 1024));
+        assert_eq!(
+            pool.len(),
+            1,
+            "the small-buffer budget must survive an oversize pop"
+        );
+    }
+
+    #[test]
+    fn pooled_buffer_policy_enforces_budget_and_one_oversize_slot() {
+        let pool = BufferPool::with_policy(8, PoolPolicy::emitter(8 * 1024, 4 * 1024, 1024 * 1024));
+
+        pool.recycle(String::with_capacity(4 * 1024));
+        pool.recycle(String::with_capacity(4 * 1024));
+        assert_eq!(pool.len(), 2);
+        pool.recycle(String::with_capacity(4 * 1024));
+        assert_eq!(pool.len(), 2, "the byte budget, not a count, is the bound");
+
+        pool.recycle(String::with_capacity(64 * 1024));
+        assert_eq!(
+            pool.len(),
+            3,
+            "the oversize slot is outside the small-buffer budget"
+        );
+        pool.recycle(String::with_capacity(64 * 1024));
+        assert_eq!(pool.len(), 3, "exactly one oversize buffer is retained");
+
+        let mut saw_oversize = false;
+        for _ in 0..3 {
+            let buf = pool.take(0);
+            assert!(buf.is_empty(), "a recycled buffer is always empty");
+            saw_oversize |= buf.capacity() > 4 * 1024;
+        }
+        assert!(saw_oversize, "the oversize buffer was in the pool");
+        assert!(pool.is_empty());
+        pool.recycle(String::with_capacity(64 * 1024));
+        assert_eq!(
+            pool.len(),
+            1,
+            "taking the oversize buffer freed its slot for the next one"
+        );
     }
 
     /// The measurable claim behind pooling, made checkable without a counting

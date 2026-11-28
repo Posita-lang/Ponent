@@ -678,6 +678,45 @@ pub enum Lang {
     Zh = LANG_ZH,
 }
 
+/// Depth of in-flight diagnostic emissions in this process.
+///
+/// `Lang::set` must not run while a batch is being humanized/rendered: the diagnostics already
+/// humanized stay in the old language while the rest switch, producing one document with two
+/// languages.  A counter (not a flag) because `emit_batch_iter` nests a
+/// `humanize_slice_parallel` and the collector path nests an emit inside its audit.
+#[cfg(debug_assertions)]
+static EMIT_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(debug_assertions)]
+#[inline]
+fn emit_depth() -> usize {
+    EMIT_DEPTH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Arms the "no `Lang::set` during an emit" tripwire, and disarms on drop.
+///
+/// RAII rather than a manual store: every emit path has panic containment, and a `catch_unwind`
+/// that swallowed the unwind would otherwise leave the tripwire armed for the process lifetime,
+/// making the *next* legitimate `Lang::set` fail.
+#[cfg(debug_assertions)]
+pub(crate) struct EmitInFlight(());
+
+#[cfg(debug_assertions)]
+impl EmitInFlight {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        EMIT_DEPTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(())
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for EmitInFlight {
+    fn drop(&mut self) {
+        EMIT_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl Lang {
     pub fn current() -> Self {
         let cached = LANG.load(Ordering::Relaxed);
@@ -710,6 +749,17 @@ impl Lang {
     }
 
     pub fn set(lang: Lang) {
+        // A language switch *during* an emit would render one batch's diagnostics in two languages —
+        // strictly worse than the documented freeze window, where the whole batch shares whatever
+        // language was current when it started.  The hazard used to be prose in `collector.rs`; this
+        // makes it a loud debug failure instead of silent mixed output.  Debug-only: a release build
+        // must never abort over a rendering nicety.
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            emit_depth() == 0,
+            "Lang::set ran during an in-flight diagnostic emit: one batch would render in two \
+             languages (set the language before emitting, not between diagnostics)"
+        );
         LANG.store(lang as u8, Ordering::Relaxed);
     }
 
@@ -898,7 +948,13 @@ pub fn render_into_count(msg: &str, key: &'static str, n: u64, out: &mut String)
                 false,
                 "slug {msg:?} takes no arguments but was passed a numeric count"
             );
+            // Release keeps the count.  The debug assert above fires loudly; dropping `n` in
+            // release contradicted this function's own doc ("a fold marker whose entire
+            // information content is *how much was elided* must not lose it silently") and made
+            // the two fallbacks format the marker differently.  Same marker as the tail below.
             out.push_str(&cached);
+            use swrite::SWrite;
+            swrite::swrite!(out, " ({n})");
             return;
         }
         let lang_idx = Lang::current().index();

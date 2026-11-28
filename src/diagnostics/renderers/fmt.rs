@@ -125,21 +125,29 @@ pub fn push_hex64(out: &mut String, mut n: u64) {
 /// `push_str` loop the previous doc described and the code no longer contained:
 /// every `push_str` of a 64-byte literal re-checks capacity and copies, so wide
 /// indents on a table-heavy render paid `n / 64` capacity checks.
+/// Ceiling for a single indent fill.
+///
+/// One mebibyte is already ~10⁴× the widest real layout; permissive enough that no legitimate caller
+/// can observe the clamp, tight enough that a user-supplied width cannot make `reserve` abort.
+const MAX_PUSH_SPACES: usize = 1 << 20;
+
 #[inline]
 pub fn push_spaces(out: &mut String, n: usize) {
     if n == 0 {
         return;
     }
-    // `String::reserve` **aborts** on capacity overflow (`capacity_overflow`), it does not panic,
-    // so an absurd `n` from an unclamped `--width` would take the process down rather than produce
-    // a bad layout.  `sink.rs` clamps every capacity entry point against `MAX_SINK_CAPACITY` for
-    // this reason; the trust contract here is that `n` comes from clamped layout options
-    // (`DiagOpts::max_width` is `caps.width.max(1)` on the detected path), so the bound is a
-    // tripwire rather than a clamp — a caller that hands over a raw user width must clamp first.
+    // `String::reserve` **aborts** on capacity overflow (`capacity_overflow`) instead of panicking,
+    // so an absurd `n` used to kill the whole compiler over a *layout* argument.  Every other
+    // contract violation in these renderers degrades loudly but survivably (auto-closed JSON, the
+    // internal-error placeholder); aborting the process was the one place that rule inverted.
+    // Clamp in release — a cosmetically wrong indent beats a dead compiler — and keep the assert as
+    // a debug canary for the producer bug (`DiagOpts::clamp_layout` clamps the real path; this
+    // catches a future caller that hands over a raw user width).
     debug_assert!(
-        n <= 1 << 20,
+        n <= MAX_PUSH_SPACES,
         "push_spaces called with {n} spaces — a width was not clamped by its producer"
     );
+    let n = n.min(MAX_PUSH_SPACES);
     out.reserve(n);
     // One `memset` (libc's SIMD fill) instead of `n / 64` `push_str` calls, each
     // re-checking capacity and copying a 64-byte literal.  Indents are wide
@@ -221,7 +229,9 @@ pub const fn dec_digits(n: u64) -> usize {
         return 1;
     }
     let bits = 64 - n.leading_zeros() as usize;
-    // `<= 19` for every `u64`, so `POW10[t]` and `POW10[t + 1]` stay in range.
+    // `t <= 19` for every `u64` (`bits * 1233 >> 12` is the standard log10-from-bits bound), so
+    // `POW10[t]` stays in range.  (This line used to justify `POW10[t + 1]` too — an index the code
+    // never reads, which sent a reader auditing the wrong expression.)
     let t = ((bits * 1233) >> 12) as usize;
     let t = if n < POW10[t] { t - 1 } else { t };
     t + 1

@@ -70,13 +70,27 @@ use std::io;
 #[derive(Debug)]
 struct Prefetch<'a> {
     message: std::borrow::Cow<'a, str>,
+    /// `escaped_extra(message)`, computed once.  (The **file name**'s extra is deliberately not
+    /// cached here: the writer resolves it per span-shaped object through `name_for`, so a foreign
+    /// span needs a different answer, and a per-diagnostic quoted-name cache only wins at ≥3 objects
+    /// — the review's own "gate or skip" verdict.  The message is the largest string in the record and
+    /// appears once, which is where the duplicate scan actually cost.)
+    ///
+    /// `estimate_cap` already pays that SWAR scan to reserve the buffer, and `push_json_str` paid it
+    /// again to escape — one full pass over the message per diagnostic, the largest string in the
+    /// record.  The estimate is the natural place to keep it, since it is the only reader that has to
+    /// scan the whole message anyway.
+    message_esc: usize,
     primary: std::borrow::Cow<'a, [crate::ast::Span]>,
 }
 
 impl<'a> Prefetch<'a> {
     fn of(diag: &'a Diagnostic<'_>) -> Self {
+        let message = diag.display_message();
+        let message_esc = escaped_extra(message.as_bytes());
         Self {
-            message: diag.display_message(),
+            message,
+            message_esc,
             primary: diag.spans.primary_ref(),
         }
     }
@@ -281,6 +295,14 @@ impl JsonRenderer {
     /// keeps the precondition honest for a future vocabulary entry; the reserve
     /// is exact (`"` + body + `"`), so this is two pushes and one capacity check
     /// per field instead of a whole scan.
+    /// [`Self::push_json_str`] when the caller already knows `escaped_extra(s)`.
+    fn push_json_str_with_extra(out: &mut String, s: &str, extra: usize) {
+        out.reserve(s.len().saturating_add(extra).saturating_add(2));
+        out.push('"');
+        push_json_escaped_body(out, s, extra);
+        out.push('"');
+    }
+
     fn push_json_str_static(out: &mut String, s: &str) {
         debug_assert!(
             s.bytes()
@@ -317,197 +339,189 @@ impl JsonRenderer {
     /// are exactly the sections that made label/child-heavy diagnostics
     /// reallocate: `children` entries carry a message, styled parts, a span and
     /// a full label array each.
+    /// Bytes this diagnostic needs in the single output buffer, computed **exactly**.
+    ///
+    /// Every string term is `len + escaped_extra(..)` — the same measurement the writer's own
+    /// scanner makes, taken one pass earlier instead of guessed.  The former `len * 2` placeholders
+    /// were exact for quotes/backslashes but *half* the real cost for a C0 control (`\u00XX` is +5),
+    /// so a control-dense message/help/label/suggestion reallocated mid-render: the "may still grow
+    /// once" caveat, i.e. the single-allocation property only held for well-behaved inputs.  The
+    /// per-object file-name terms were the same defect twice over — they booked the raw length once
+    /// while the writer escapes it per span-shaped object, so a quote/C0-bearing 200-byte path
+    /// under-reserved by ~`fname` per label, related error, child span and additional span.
+    ///
+    /// Every term saturates: the result feeds `reserve`, so the correct semantic for an absurd
+    /// diagnostic is "huge", not a debug-build overflow panic.
+    ///
+    /// `capacity_is_exact_for_dirty_inputs` is the oracle — a random dirty corpus asserting
+    /// `len <= estimate && capacity == estimate` — so drift between this function and the writer
+    /// fails CI instead of silently reallocating.
+    /// The extra bytes `pretty` adds to the compact estimate.
+    ///
+    /// Per-element chrome: an indented key with its colon and space, an indented array element, and an
+    /// indented closing brace.  Counting the elements the diagnostic actually carries keeps this
+    /// proportional instead of a blanket multiplier, and it can only over-book (which costs bytes, not
+    /// correctness) because pretty output is allowed to be larger than the compact estimate.
+    fn pretty_overhead(diag: &Diagnostic<'_>) -> usize {
+        let elements = 8usize
+            .saturating_add(diag.labels().len())
+            .saturating_add(diag.suggestions().len())
+            .saturating_add(diag.related_errors.len())
+            .saturating_add(diag.children().len())
+            .saturating_add(diag.call_chain.as_ref().map_or(0, |c| c.entries().len()));
+        24usize.saturating_mul(elements).saturating_add(64)
+    }
+
     fn estimate_cap(diag: &Diagnostic<'_>, pf: &Prefetch<'_>) -> usize {
-        // Every term saturates: the result feeds `reserve`, so the correct
-        // semantic for an absurd diagnostic is "huge", not a debug-build overflow
-        // panic (`+`/`*` wrap in release and are a real fuzzing hazard in debug).
-        // The message is escaped, so its JSON form can exceed its text: a quote or
-        // backslash doubles, a C0 control expands sixfold (`\\u00XX`).  Sizing
-        // from the raw length guaranteed a realloc for exactly those "dirty"
-        // messages, which is the case this single-allocation design exists for.
-        // 2x covers the overwhelmingly common quoted/backslashed case; a
-        // control-heavy message may still grow once, which is cheaper than a
-        // full extra scan here (see `push_json_escaped_str`).
-        let message = &pf.message;
-        let mut cap = 192usize.saturating_add(message.len().saturating_mul(2));
-        let fname = diag.file_name().len();
-        cap = cap.saturating_add(fname.saturating_mul(2));
-        cap = cap.saturating_add(64);
-        // The top-level `span` object was the only span-shaped section without its own term: its
-        // `{start, end, line, column}` framing came out of the 64-byte slack and the 192-byte base,
-        // i.e. the single-allocation property leaned on undocumented headroom for the *primary*
-        // field of the most common diagnostic shape.  (Named digits are unbounded — a 10-digit line
-        // number plus a 10-digit column plus two 10-digit offsets is ~90 bytes before framing.)
+        // Escaped length of the file name: the writer emits it once at top level and once per
+        // span-shaped object, so it is escaped once here and reused.
+        let fname = esc(diag.file_name());
+        // Mirrors the writer's `name_for`: a span-shaped object emits `name_for(span.file)`, which for
+        // a **foreign** span is a different (possibly much longer) string.  Booking the anchor's name
+        // for every object under-reserved exactly the multi-file shape `human.rs` tests and this
+        // module had no fixture for.
+        let anchor_file = diag.spans.first().map(|s| s.file);
+        let anchor_name = anchor_file.and_then(|f| diag.file_name_for(f));
+        let fname_for = |file: crate::ast::FileId| -> usize {
+            let name = if Some(file) == anchor_file {
+                anchor_name
+            } else {
+                diag.file_name_for(file)
+            };
+            // A span whose file has no display name emits `"fileId": D` instead, which is shorter —
+            // but book a floor so the term is never zero.
+            name.map_or(16, esc)
+        };
+        // The message term and the top-level `file` term are separate: the comment used to sit on the
+        // message line and read as if it annotated that one.
+        let mut cap = 192usize
+            .saturating_add(esc(&pf.message))
+            .saturating_add(fname)
+            .saturating_add(64);
+        // The top-level `span` object (`{start, end, line, column}`) had no term of its own until
+        // the capacity pin caught it leaning on the 64-byte slack.
         if !pf.primary.is_empty() {
             cap = cap.saturating_add(96);
         }
-        // Every span-shaped object (`labels`, `additionalSpans`, `children`'
-        // labels, `suggestions[].span`) carries the file name, so the per-object
-        // constant was systematically short by exactly the path length — the
-        // section that "made label-heavy diagnostics reallocate" kept
-        // reallocating.  The name is added per object instead of once.
-        // The 96-byte average was an *assumption*: a label message goes through the
-        // same escaping as the main one, so a long one reallocated.  Folded per label
-        // now, like the replacement below.
+        // The fixed part of a label element is ~94 bytes at 1-digit coordinates — the width the
+        // original 96 was calibrated at — and ~130 at 10-digit offsets/coordinates, which a
+        // minified-bundle-scale source reaches (8 digits covers 100 MB).  Booking the wide case costs
+        // ~36 bytes per label and removes the reallocation the headline "one allocation" claim
+        // promised.  `wide` is deliberately the *upper* bound, not a digit computation: the estimator
+        // runs before the line index exists, so it cannot resolve line/column.
         let label_bytes: usize = diag
             .labels()
             .iter()
             .map(|l| {
-                96usize
-                    .saturating_add(fname)
-                    .saturating_add(l.message.len().saturating_mul(2))
+                130usize
+                    .saturating_add(fname_for(l.span.file))
+                    .saturating_add(esc(&l.message))
             })
             .fold(0usize, |a, b| a.saturating_add(b));
         cap = cap.saturating_add(label_bytes);
-        // A registered code contributes its registry `title` (prose, escaped, and
-        // uncounted): every diagnostic wearing a long-titled code reallocated once.
+        // A code contributes its **own escaped spelling** (`"code": "…"` plus the key and quotes),
+        // which used to be booked only through the registry `title` term — so an unregistered code
+        // (`with_code_str` accepts arbitrary untrusted strings by design) booked zero for a payload
+        // that can be hundreds of bytes.  A registered code also contributes its prose title.
+        cap = cap.saturating_add(diag.code().map_or(0, |c| esc(c.code()).saturating_add(12)));
         cap = cap.saturating_add(
             diag.code()
                 .and_then(|c| c.entry())
-                .map_or(0, |e| e.title.len().saturating_mul(2).saturating_add(32)),
+                .map_or(0, |e| esc(e.title).saturating_add(32)),
         );
-        // A suggestion's `replacement` is its largest field and was not counted
-        // at all: a code fix with a 200-byte replacement tripled the section.
-        cap = cap.saturating_add(
-            diag.suggestions()
-                .iter()
-                .map(|s| {
-                    // `replacement` was called "the largest field" on faith; the
-                    // message is emitted too, so both lengths are counted.
-                    s.replacement
-                        .as_ref()
-                        .map_or(96, |r| 96usize.saturating_add(r.len().saturating_mul(2)))
-                        .saturating_add(s.message.len().saturating_mul(2))
-                        // `span` is a full span-shaped object (`file` + four offsets): it is only
-                        // emitted when present, and it was not counted at all.
-                        .saturating_add(if s.span.is_some() {
-                            fname.saturating_add(64)
-                        } else {
-                            0
-                        })
-                })
-                .fold(0usize, |a, b| a.saturating_add(b)),
-        );
-        // A related error carries `code`, a `message` and a full span object.  The
-        // message length is folded in: a flat 160 per element was simultaneously too
-        // large (most messages are short, so the estimate over-reserved) and too small
-        // (an element quoting a whole line with a long file name blew past it).
-        let related_extra: usize = diag
+        let suggestion_bytes: usize = diag
+            .suggestions()
+            .iter()
+            .map(|s| {
+                s.replacement
+                    .as_deref()
+                    .map_or(96, |r| 96usize.saturating_add(esc(r)))
+                    .saturating_add(esc(&s.message))
+                    .saturating_add(s.span.map_or(0, |sp| {
+                        // A `{start,end,line,column,file}` object is ~60 B at 1-digit coordinates and
+                        // ~104 at 10-digit ones; see the label term above.
+                        fname_for(sp.file).saturating_add(104)
+                    }))
+            })
+            .fold(0usize, |a, b| a.saturating_add(b));
+        cap = cap.saturating_add(suggestion_bytes);
+        let related_bytes: usize = diag
             .related_errors
             .iter()
             .map(|r| {
-                let mut bytes = 96usize.saturating_add(r.message.len().saturating_mul(2));
-                // `code` is emitted as a `{code, title?}` object: the spelling is escaped and the
-                // registry title is prose.
+                let mut bytes = 96usize.saturating_add(esc(&r.message));
+                // `code` is a `{code, title?}` object: spelling escaped, registry title prose.
                 if let Some(code) = r.code.as_ref().filter(|c| !c.code().is_empty()) {
-                    bytes = bytes
-                        .saturating_add(code.code().len().saturating_mul(2))
-                        .saturating_add(16);
+                    bytes = bytes.saturating_add(esc(code.code())).saturating_add(16);
                 }
-                // A `label` is its own `{message, kind}` object, escaped like every other string.
+                // A `label` is its own `{message, kind}` object.
                 if let Some(label) = r.label.as_deref() {
-                    bytes = bytes
-                        .saturating_add(label.len().saturating_mul(2))
-                        .saturating_add(24);
+                    bytes = bytes.saturating_add(esc(label)).saturating_add(24);
                 }
-                // The span object carries the file name and four offsets' digits.  Omitted here
-                // until now, which is the same defect the `labels` term documents one screen up.
                 if r.span.is_some() {
                     bytes = bytes.saturating_add(fname).saturating_add(64);
                 }
                 bytes
             })
             .fold(0usize, |a, b| a.saturating_add(b));
-        cap = cap.saturating_add(related_extra);
-        // `help` is an *escaped* string like message/file/labels/children/suggestions, so it
-        // gets the same x2 scaling for quote/backslash/C0 expansion plus a fixed allowance.
-        // It was the only one of the six left at x1, which under-reserved quote-heavy help.
-        cap = cap.saturating_add(
-            diag.help()
-                .map_or(0, |h| h.len().saturating_mul(2).saturating_add(16)),
-        );
-        // Each child carries its own `message`, which the flat per-child constant covered
-        // only for a short clause.
-        let children_extra: usize = diag
-            .children()
-            .iter()
-            .map(|c| {
-                let bytes = 96usize.saturating_add(
-                    c.message
-                        .as_deref()
-                        .map_or(0, |m| m.len())
-                        .saturating_mul(2),
-                );
-                // A child with a span emits a span-shaped object (file + four offsets).
-                if c.span.is_some() {
-                    bytes.saturating_add(fname).saturating_add(64)
-                } else {
-                    bytes
-                }
-            })
-            .fold(0usize, |a, b| a.saturating_add(b));
-        cap = cap.saturating_add(children_extra);
-        // ...and each child carries its own `labels` array, which the per-child
-        // constant cannot cover.
-        // A child's `styledMessage` parts carry text the per-child constant cannot
-        // cover; `StyledString` is a `Vec<StringPart>` whose `content` is the text.
-        let child_styled: usize = diag
-            .children()
-            .iter()
-            .filter_map(|c| c.styled_message.as_ref())
-            .map(|styled| {
-                styled
-                    .0
-                    .iter()
-                    .map(|p| p.content.len().saturating_mul(2).saturating_add(24))
-                    .fold(0usize, |a, b| a.saturating_add(b))
-            })
-            .fold(0usize, |a, b| a.saturating_add(b));
-        cap = cap.saturating_add(child_styled);
-        // Per label, not per label *count*: a child label message is escaped exactly like a
-        // top-level one, so the flat `96 + fname` reallocated on the long ones.
-        let child_labels: usize = diag
-            .children()
-            .iter()
-            .flat_map(|c| c.labels.iter())
-            .map(|l| {
-                96usize
-                    .saturating_add(fname)
-                    .saturating_add(l.message.len().saturating_mul(2))
-            })
-            .fold(0usize, |a, b| a.saturating_add(b));
-        cap = cap.saturating_add(child_labels);
+        cap = cap.saturating_add(related_bytes);
+        cap = cap.saturating_add(diag.help().map_or(0, |h| esc(h).saturating_add(16)));
+        // **One** traversal of `children()` with three accumulators.  The per-child section
+        // constant, the `styledMessage` pieces and the children's own labels were three separate
+        // passes over the same vector: nothing about the three terms interleaves, so the fold is one
+        // loop instead of three (this module's own rule — the estimate must not be the only place
+        // that does redundant work on the path it is sizing).
+        let (children_extra, child_styled, child_labels) =
+            diag.children()
+                .iter()
+                .fold((0usize, 0usize, 0usize), |(base, styled, labels), c| {
+                    let mut base = base
+                        .saturating_add(96)
+                        .saturating_add(c.message.as_deref().map_or(0, esc));
+                    // A child with a span emits a span-shaped object (file + four offsets).
+                    if c.span.is_some() {
+                        base = base.saturating_add(fname).saturating_add(64);
+                    }
+                    let styled = match c.styled_message.as_ref() {
+                        None => styled,
+                        Some(parts) => parts.0.iter().fold(styled, |acc, p| {
+                            acc.saturating_add(esc(&p.content)).saturating_add(24)
+                        }),
+                    };
+                    let labels = c.labels.iter().fold(labels, |acc, l| {
+                        acc.saturating_add(96)
+                            .saturating_add(fname)
+                            .saturating_add(esc(&l.message))
+                    });
+                    (base, styled, labels)
+                });
+        cap = cap
+            .saturating_add(children_extra)
+            .saturating_add(child_styled)
+            .saturating_add(child_labels);
+        // `additionalSpans`: one span-shaped object per extra primary span.
         cap = cap.saturating_add(
             pf.primary
                 .len()
                 .saturating_sub(1)
                 .saturating_mul(96usize.saturating_add(fname)),
         );
-        cap.saturating_add(
-            diag.call_chain
-                .as_ref()
-                // Per-entry estimate, folded like `related_extra`/the label terms: a spanned entry
-                // emits a `file` field **and** a `location` object that carries the escaped file
-                // name again (`flat_location` reserves `2*file + 44`).  The comment used to cite
-                // that formula while the arithmetic added none of it — a 10-entry chain over a
-                // 200-byte path under-reserved by ~8 KB, i.e. exactly the chains this estimate
-                // exists for.
-                .map_or(0, |c| {
-                    c.entries()
-                        .iter()
-                        .map(|e| {
-                            let mut bytes =
-                                96usize.saturating_add(e.message.len().saturating_mul(2));
-                            if e.span.is_some() {
-                                bytes = bytes
-                                    .saturating_add(fname.saturating_mul(4))
-                                    .saturating_add(44);
-                            }
-                            bytes
-                        })
-                        .fold(0usize, |a, b| a.saturating_add(b))
-                }),
-        )
+        // Hold on: a spanned chain entry emits a `file` field **and** a `location` object that
+        // carries the escaped name again (`flat_location` reserves `2*file + 44`).
+        cap.saturating_add(diag.call_chain.as_ref().map_or(0, |c| {
+            c.entries()
+                .iter()
+                .map(|e| {
+                    let mut bytes = 96usize.saturating_add(esc(&e.message));
+                    if e.span.is_some() {
+                        bytes = bytes
+                            .saturating_add(fname.saturating_mul(2))
+                            .saturating_add(44);
+                    }
+                    bytes
+                })
+                .fold(0usize, |a, b| a.saturating_add(b))
+        }))
     }
 
     /// Stream one diagnostic object into `out`.
@@ -549,7 +563,15 @@ impl JsonRenderer {
         // One binding for the two materializing accessors, shared by the estimate below and the
         // writer's own uses of them (message field, additional spans, the anchor assertion).
         let pf = Prefetch::of(diag);
-        out.reserve(Self::estimate_cap(diag, &pf));
+        // Pretty mode indents every key and array element on top of a **compact-only** estimate
+        // (~7 B per key, ~6 B per element, ~5 B per close), so a label-heavy diagnostic grew past the
+        // reserve on every render.  The term is added here rather than inside `estimate_cap` because
+        // the compact oracles assert `capacity == estimate`; over-booking only costs bytes.
+        let mut cap = Self::estimate_cap(diag, &pf);
+        if self.pretty {
+            cap = cap.saturating_add(Self::pretty_overhead(diag));
+        }
+        out.reserve(cap);
         let mut obj = JsonContainer::object(out, &ind0, &ind, self.pretty);
 
         // Resolve the anchor source's line index once per diagnostic: the
@@ -628,7 +650,7 @@ impl JsonRenderer {
         // loudly in debug builds (with `""` message in release), not
         // silently emit a JSON document missing its data.  `spans` has no
         // assert and keeps direct access.
-        obj.string(&pf.message);
+        obj.string_with_extra(&pf.message, pf.message_esc);
 
         // An empty code counts as absent, matching `relatedErrors` below (and `short.rs`): emitting
         // `"code": ""` would contradict the header contract "code is absent, not null, when a
@@ -642,7 +664,9 @@ impl JsonRenderer {
                 obj.key("title");
                 obj.string(entry.title);
                 obj.key("category");
-                obj.string(entry.category.key());
+                // Fixed ASCII vocabulary, reachable only for *registered* codes — unlike the `code`
+                // field itself, which must stay scanned because unknown codes are untrusted.
+                obj.string_static(entry.category.key());
             } else {
                 // Stable schema: `title`/`category` are always present for a
                 // coded diagnostic; an unregistered code yields `null` rather
@@ -693,20 +717,12 @@ impl JsonRenderer {
                 arr.element();
                 let o = &mut *arr.out;
                 o.push('{');
-                // every additional span carries its owning file,
-                // mirroring `labels`/`relatedErrors`; a bare {start,end}
-                // cannot be placed by a machine consumer.
-                match name_for(sp.file) {
-                    Some(name) => {
-                        flat_key0(o, "file");
-                        Self::push_json_str(o, name);
-                    }
-                    None => {
-                        flat_key0(o, "fileId");
-                        super::fmt::push_u32(o, sp.file.as_u32());
-                    }
-                }
-                flat_key(o, "start");
+                // `start` is the first field of this object, so it takes the **no-separator**
+                // form `flat_key0`; reordering the block (file moved to last, matching the five
+                // sibling sections) left the first-field helper on a later field and the
+                // first field on the separator form — invalid JSON, caught by the kitchen-sink
+                // snapshot's validity assert rather than by a bytes diff.
+                flat_key0(o, "start");
                 super::fmt::push_u32(o, sp.start);
                 flat_key(o, "end");
                 super::fmt::push_u32(o, sp.end);
@@ -715,6 +731,22 @@ impl JsonRenderer {
                     super::fmt::push_uint(o, line);
                     flat_key(o, "column");
                     super::fmt::push_uint(o, col);
+                }
+                // Every additional span carries its owning file, mirroring
+                // `labels`/`relatedErrors`; a bare {start,end} cannot be placed by a machine
+                // consumer.  Emitted **last**, like those five siblings: JSON objects are
+                // unordered semantically, but the header contract promises these sections share
+                // one shape, and a consumer with a single `parse_span_object` should not meet two
+                // orderings.
+                match name_for(sp.file) {
+                    Some(name) => {
+                        flat_key(o, "file");
+                        Self::push_json_str(o, name);
+                    }
+                    None => {
+                        flat_key(o, "fileId");
+                        super::fmt::push_u32(o, sp.file.as_u32());
+                    }
                 }
                 o.push('}');
             }
@@ -1365,6 +1397,11 @@ impl<'a> JsonContainer<'a> {
         JsonRenderer::push_json_str(self.out, s);
     }
 
+    /// Value: a JSON string literal whose escaped extra the caller already computed.
+    fn string_with_extra(&mut self, s: &str, extra: usize) {
+        JsonRenderer::push_json_str_with_extra(self.out, s, extra);
+    }
+
     /// Value: a JSON string literal from a fixed vocabulary word (see
     /// [`JsonRenderer::push_json_str_static`]) — no escape scan.
     fn string_static(&mut self, s: &str) {
@@ -1659,6 +1696,17 @@ fn needs_json_escape(s: &str) -> bool {
 /// classes: structural (`"`, `\` → 2 bytes, +1), the named C0 escapes (`\n`, `\r`, `\t`
 /// → 2 bytes, +1, the one class the first sketch of this helper got wrong by charging
 /// the full `\u00XX` width), and every other C0 byte (`\u00XX` → 6 bytes, +5).
+/// Exact JSON body size of `s` once escaped.
+///
+/// `escaped_extra` is the writer's own scanner (same function, same pinned per-lane masks), so this
+/// is the measurement the write pass will make — taken one pass earlier so `estimate_cap` can be
+/// exact instead of multiplying by a constant.  Quotes/backslashes cost +1, a C0 control +5, which
+/// is why a `len * 2` placeholder under-reserved every control-dense string.
+#[inline]
+fn esc(s: &str) -> usize {
+    s.len().saturating_add(escaped_extra(s.as_bytes()))
+}
+
 fn escaped_extra(bytes: &[u8]) -> usize {
     const NEWLINE: u64 = 0x0A0A_0A0A_0A0A_0A0A;
     const CR: u64 = 0x0D0D_0D0D_0D0D_0D0D;
@@ -2059,9 +2107,59 @@ mod tests {
         huge.related_errors.clear();
         huge.call_chain = None;
         huge.suggestions = Default::default();
+        // The `huge` fixture clears labels/related/chain/suggestions, so it only ever validated the
+        // *top-level* span object at large magnitudes: the per-element constants were calibrated at
+        // 1-digit coordinates and structurally avoided the shapes that overflow.  This case keeps
+        // labels, a span-shaped suggestion and a long **unregistered** code at 10-digit offsets —
+        // exactly the three under-booked shapes (wide coordinates, untrusted code spelling, and the
+        // 94→130-byte label element they inflate).
+        let mut wide = diag.clone();
+        let wide_start = 4_000_000_000u32;
+        let wide_span = Span::new(FileId::DUMMY, wide_start, wide_start + 2);
+        wide.spans = crate::diagnostics::MultiSpan::new(wide_span);
+        wide.labels.clear();
+        wide.labels
+            .push(crate::diagnostics::Label::new(wide_span, long));
+        wide.labels
+            .push(crate::diagnostics::Label::new(wide_span, "second"));
+        wide.labels
+            .push(crate::diagnostics::Label::new(wide_span, "third"));
+        // Unregistered: `with_code_str` accepts arbitrary untrusted strings by design, and the
+        // estimator used to book only the registry `title`.
+        wide.code = Some(ErrCode::unknown(
+            "Xjunk_code_long_enough_that_the_booking_matters_0123456789",
+        ));
+        // A **foreign** file: every span-shaped object emits `name_for(span.file)`, and that name is
+        // longer than the anchor's — the shape `human.rs` tests and this oracle had no fixture for.
+        let foreign_id = FileId::from_raw(9);
+        let foreign_name = "vendor/generated/deeply/nested/some_very_long_generated_module_name.ps";
+        let foreign_span = Span::new(foreign_id, 3, 4);
+        let mut foreign =
+            diag.clone()
+                .with_foreign_source(foreign_id, foreign_name, "fn gen() { let x = 1; }\n");
+        foreign.labels.clear();
+        foreign
+            .labels
+            .push(crate::diagnostics::Label::new(foreign_span, long));
+        foreign
+            .labels
+            .push(crate::diagnostics::Label::new(foreign_span, "second"));
+        // A styled child message: its parts are `esc + 34` each plus array/key chrome, and the old
+        // booking gave it `esc + 24` with no chrome.
+        let styled = crate::diagnostics::StyledString::new(vec![
+            crate::diagnostics::StringPart {
+                content: "part one ".into(),
+                style: crate::diagnostics::StringPartStyle::Normal,
+            },
+            crate::diagnostics::StringPart {
+                content: "part two".into(),
+                style: crate::diagnostics::StringPartStyle::Highlighted,
+            },
+        ]);
+        let mut foreign = foreign.with_highlighted_note(styled);
         // Compact output only: the indentation `pretty` adds is not part of the estimate, so a pretty
         // render legitimately grows once (and asserting equality there would pin the wrong thing).
-        for diag in [&diag, &huge] {
+        for diag in [&diag, &huge, &wide, &foreign] {
             let estimate = {
                 let pf = super::prefetch_for_test(diag);
                 super::JsonRenderer::estimate_cap(diag, &pf)
@@ -2094,6 +2192,112 @@ mod tests {
                 "level 2 reallocated: rendered {} of {estimate} reserved bytes",
                 lvl2.len()
             );
+        }
+    }
+
+    /// The single-allocation guarantee must hold for **dirty** input, not just a clean fixture.
+    ///
+    /// Every earlier capacity pin used clean ASCII, so the estimator's former `len * 2` placeholders
+    /// looked exact: a C0 control expands sixfold (`\u00XX`) and an escaped path is booked once per
+    /// span-shaped object, and neither class appears without escapes.  This is the oracle the exact
+    /// estimator was built against — a deterministic random corpus over every escaped field,
+    /// asserting the composed render both stays inside the estimate and never grows it.  A future
+    /// writer/estimate drift fails here instead of silently reallocating.
+    #[test]
+    fn capacity_is_exact_for_dirty_inputs() {
+        use crate::diagnostics::chain::{CallChain, ChainEntry, ChainEntryKind};
+        // Reaches every escape class (quote, backslash, C0, DEL) plus the multi-byte separators and
+        // the `:`/`/` that make a path look like a location string.
+        const ALPHABET: &[char] = &[
+            'a', 'Z', '"', '\\', '\n', '\r', '\t', '\u{1}', '\u{1f}', '\u{7f}', ':', '/',
+            '\u{2028}', '\u{00e9}', '\u{4e16}',
+        ];
+        fn dirty(state: &mut u64, max: usize) -> String {
+            let mut next = || {
+                *state ^= *state << 13;
+                *state ^= *state >> 7;
+                *state ^= *state << 17;
+                *state
+            };
+            let len = (next() as usize) % (max + 1);
+            let mut out = String::with_capacity(len * 2);
+            for _ in 0..len {
+                out.push(ALPHABET[(next() as usize) % ALPHABET.len()]);
+            }
+            out
+        }
+        fn assert_exact<const LVL: usize>(
+            diag: &Diagnostic<'_>,
+            cx: &crate::diagnostics::render::RenderCtx<'_>,
+            round: usize,
+        ) {
+            let estimate = {
+                let pf = super::prefetch_for_test(diag);
+                super::JsonRenderer::estimate_cap(diag, &pf)
+            };
+            let mut out = String::new();
+            super::JsonRenderer::new(false).write_diagnostic::<LVL>(diag, cx, &mut out);
+            assert!(
+                out.len() <= estimate,
+                "round {round}: level {LVL} rendered {} bytes past the {estimate}-byte estimate",
+                out.len()
+            );
+            assert_eq!(
+                out.capacity(),
+                estimate,
+                "round {round}: level {LVL} reallocated ({} bytes into {estimate})",
+                out.len()
+            );
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+                "{out}"
+            );
+        }
+
+        let span = Span::new(FileId::DUMMY, 1, 3);
+        let opts = crate::diagnostics::DiagOpts::default();
+        let cx = crate::diagnostics::render::RenderCtx::new(&opts, None);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..200usize {
+            let mut chain = CallChain::new();
+            for _ in 0..(round % 4) {
+                chain.push(ChainEntry::new(
+                    ChainEntryKind::Call,
+                    Some(span),
+                    dirty(&mut state, 24),
+                ));
+            }
+            let mut diag = Diagnostic::error(dirty(&mut state, 40))
+                .with_code_str(ErrCode::E030)
+                .with_file_name(dirty(&mut state, 40))
+                .with_source("fn main() {}\n")
+                .with_span(span)
+                .with_label(span, dirty(&mut state, 24))
+                .with_help(dirty(&mut state, 24))
+                .with_suggestions(vec![crate::diagnostics::Suggestion {
+                    message: dirty(&mut state, 16).into(),
+                    applicability: crate::diagnostics::Applicability::MachineApplicable,
+                    style: crate::diagnostics::SuggestionStyle::ShowCode,
+                    span: Some(span),
+                    replacement: Some(dirty(&mut state, 24).into()),
+                }])
+                .with_related(crate::diagnostics::RelatedError {
+                    code: Some(ErrCode::new("E030")),
+                    message: dirty(&mut state, 24).into(),
+                    span: Some(span),
+                    label: Some(dirty(&mut state, 16).into()),
+                })
+                .with_call_chain(chain);
+            diag.children_mut().push(
+                crate::diagnostics::Subdiag::new(
+                    crate::diagnostics::DiagnosticLevel::Note,
+                    dirty(&mut state, 24),
+                )
+                .with_label(span, dirty(&mut state, 16)),
+            );
+            diag.children_mut()[0].span = Some(span);
+            assert_exact::<0>(&diag, &cx, round);
+            assert_exact::<2>(&diag, &cx, round);
         }
     }
 

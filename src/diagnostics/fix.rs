@@ -9,7 +9,7 @@
 //! Application is a single **forward** pass into a fresh buffer: each edit's
 //! span offsets still refer to the original source, so a later edit never sees
 //! an earlier replacement and no reverse-order dance is needed.  The
-//! `start >= last` guard in `apply_slice_count` (the body shared by every
+//! `start >= last` guard in `apply_slice_count_into` (the body shared by every
 //! public `apply` entry point) therefore holds by construction; it exists as a
 //! **corrupted-set backstop**, not as a policy — no public path can mix files
 //! into one buffer (`edits` is private and `apply_for_file*` filters by
@@ -19,22 +19,43 @@
 //! re-running the check) belongs in the CLI; this is the library layer that
 //! makes the write-back trivial.
 //!
+//! # Non-goals
+//!
+//! **Incremental resolution.**  [`FixSet::collect`] is a batch operation: it sorts, dedups and
+//! resolves the whole diagnostic set in `O(n log n)`.  An incremental API (insert or remove one
+//! diagnostic, maintain the per-file resolution) needs a *dynamic* maximum-weight independent set per
+//! file, which is a genuinely different algorithmic project — worth it only when an interactive
+//! consumer (a fix-all loop keyed by an editor diff) actually exists.  The batch contract is
+//! deliberate: a driver that re-collects per keystroke re-pays the sort, so it should collect once per
+//! **check** and reuse the set across files, which is the shape
+//! [`FixSet::apply_for_file_counted_into`] is built for.
+//!
+//! **Cross-file resolution.**  Conflicts are resolved per file (`resolve_overlaps` groups by
+//! `FileId`), and two files' edits cannot conflict by construction — their byte offsets are in
+//! different buffers — so a global pass would add work and no correctness.
+//!
 //! # Example
 //!
 //! ```ignore
 //! use ponent::diagnostics::{FixHints, FixSet};
 //!
 //! let set = FixSet::collect(&diags, FixHints::Auto);
-//! for (file, path) in files {
-//!     // Per-file application: `apply(source)` is only correct for a single-file
-//!     // set (otherwise the first file's edits are all that land).
-//!     let fixed = set.apply_for_file(source, file);   // Cow: borrows when empty
-//!     std::fs::write(path, fixed.as_bytes())?;
+//! // One buffer for the whole run: `apply_for_file_counted_into` clears it on entry and leaves it
+//! // empty when this file has nothing to apply, so a clean file costs no allocation and no copy.
+//! let mut buf = String::new();
+//! for (file, source, path) in files {
+//!     // `source` is *this* file's text: the spans of a batch are per-file offsets, so a loop that
+//!     // reused one source for every file would splice one file's edits into another.
+//!     let applied = set.apply_for_file_counted_into(source, file, &mut buf);
+//!     if applied == 0 {
+//!         continue;                      // nothing changed: `buf` is empty
+//!     }
+//!     std::fs::write(path, buf.as_bytes())?;
 //! }
 //! ```
 
 use crate::ast::{FileId, Span};
-use crate::diagnostics::{Applicability, Diagnostic, SuggestionStyle};
+use crate::diagnostics::{Applicability, Diagnostic, Suggestion, SuggestionStyle};
 use std::borrow::Cow;
 
 /// Which suggestion applicability levels a fix pass accepts.
@@ -173,12 +194,77 @@ const _: fn() = || {
 struct ResolveScratch {
     // `u32`, not `usize`/`u64`: weights are ≤ 4 per edit (`w[i] ≤ 4i`) and
     // `p[i] < n`, so both saturate far beyond any batch a compiler can emit.  The
-    // DP's working set is these three arrays, so 9 bytes/element instead of 17 is
-    // a ~1.9× cache-density win on exactly the loop that touches them randomly.
+    // DP's working set is `p` and `w` (8 bytes per cell instead of 16 at `usize`), and `idx` stays
+    // `u32` because it holds indices — an earlier version of this comment claimed "9 bytes/element
+    // instead of 17", which does not parse: `idx` is not per-element and the pair is 8, not 9.
     p: Vec<u32>,
     w: Vec<u32>,
+    /// `applicability_weight` of the current group's edits, computed once per group.
+    ///
+    /// The greedy equality check, the DP fill, the backtrack and the debug oracle each read the
+    /// weight of an edit, and the four call sites re-ran the same `match` chain — the most-executed
+    /// code in this function.  One sequential pass over the group pays for itself even though the
+    /// `match` compiles to a jump table, because the DP touches the same slot three times.
+    /// `u8` because a weight is ≤ 4.
+    weights: Vec<u8>,
     /// Backtrack result (indices, ascending) — reused across groups.
     idx: Vec<u32>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Forces the per-file resolver onto one path or the other, so a differential test can compare
+    /// them on a batch small enough to assert about.  Production reads only the gate.
+    static PARALLEL_RESOLVE_FORCE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+
+    /// How many `collect` calls found the candidate batch **already** in `(file, end, start)` order,
+    /// i.e. skipped the comparison sort.
+    ///
+    /// The sort's doc says the `is_sorted_by_key` pre-check is the right guard, but nothing recorded
+    /// whether it ever hits: if emitter order is near-sorted in practice, the interesting follow-up is
+    /// whether the emitter can be nudged to emit `(file, end)`-sorted and make the pre-check the common
+    /// path.  Thread-local so the counter is exact under `cargo test`'s parallel runner.
+    static SORT_PRESORTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a suggestion becomes a fix edit under `hints` — the **single** definition shared by
+/// [`FixSet::collect`]'s exact-reservation pre-pass and its fill loop.
+///
+/// Two homes for this predicate is the drift hazard this file already fixed elsewhere: the fill
+/// loop's explicit `match` on [`SuggestionStyle`] is the compile-error canary for a newly added
+/// style, while a `matches!` pre-pass would silently disagree — an over-reserve, i.e. a lie about
+/// "exact".  Keeping both walks on one function keeps the canary single-homed.
+#[inline]
+fn suggestion_is_eligible(sug: &Suggestion, hints: FixHints) -> bool {
+    // Explicit list, not `matches!`: a new style is a compile error here instead of a silent
+    // `--fix` policy change.
+    match sug.style {
+        SuggestionStyle::HideCodeAlways | SuggestionStyle::CompletelyHidden => return false,
+        SuggestionStyle::ShowAlways
+        | SuggestionStyle::ShowCode
+        | SuggestionStyle::HideCodeInline => {}
+    }
+    if !hints.accepts(sug.applicability) {
+        return false;
+    }
+    // A text-only suggestion has no span to rewrite, and a reversed span is malformed; rejecting
+    // both here is what makes the reservation exact (it used to count them).
+    let Some(span) = sug.span.as_ref() else {
+        return false;
+    };
+    if span.start_as_usize() > span.end_as_usize() {
+        return false;
+    }
+    let Some(replacement) = sug.replacement.as_deref() else {
+        return false;
+    };
+    // An empty insertion changes nothing.  Collecting it consumed a DP node *and* counted as an
+    // applied fix, so the driver's "N fixes" overstated the rewrite; a no-op is not a fix.
+    if span.start_as_usize() == span.end_as_usize() && replacement.is_empty() {
+        return false;
+    }
+    true
 }
 
 impl<'src> FixSet<'src> {
@@ -215,7 +301,12 @@ impl<'src> FixSet<'src> {
     pub fn collect(diags: &[Diagnostic<'src>], hints: FixHints) -> Self {
         // Boundary assert rather than prose alone: both predicates are visible in-crate, and one
         // bool read per diagnostic is nothing against the walk below.
-        debug_assert!(
+        // A plain `assert!`, not `debug_assert!`.  In release a non-humanized diagnostic yields an
+        // empty `suggestions()` slice, so `--fix` would *succeed with zero rewrites* — a result
+        // indistinguishable from a clean file — and the user would believe the file needs no change.
+        // The same reasoning the multi-file guard in `apply_single_file` gives for being loud, and the
+        // cost is one bool read per diagnostic against the walk below.
+        assert!(
             diags.iter().all(|d| d.is_humanized() || d.kind().is_none()),
             "FixSet::collect requires humanized diagnostics — run `DiagCtxt::humanize_pending` first"
         );
@@ -229,25 +320,13 @@ impl<'src> FixSet<'src> {
         // suggestions are hidden (common for `Review`/`Auto` filtering) was
         // reserving for all of them.  One O(suggestions) walk buys an exact
         // reservation; the growth chain it avoids is 4→8→16→…
+        // Exact, not approximate: one predicate (`suggestion_is_eligible`) is the reservation's
+        // definition *and* the fill loop's, so the two cannot disagree about a span-less, reversed,
+        // hidden, applicability-rejected or no-op suggestion.
         let eligible = diags
             .iter()
             .flat_map(|d| d.suggestions())
-            .filter(|sug| {
-                // Exact, not approximate: the fill loop additionally requires a span and a
-                // replacement (a text-only suggestion never becomes an edit), so counting
-                // it here over-reserved — and this comment claims exactness.
-                sug.span.is_some()
-                    // The fill loop also rejects a reversed span (`start > end`), so counting one
-                    // here made the "exact reservation" claim false and turned the reservation into
-                    // an over-reserve.
-                    && sug.span.as_ref().is_some_and(|sp| sp.start <= sp.end)
-                    && sug.replacement.is_some()
-                    && !matches!(
-                        sug.style,
-                        SuggestionStyle::HideCodeAlways | SuggestionStyle::CompletelyHidden
-                    )
-                    && hints.accepts(sug.applicability)
-            })
+            .filter(|sug| suggestion_is_eligible(sug, hints))
             .count();
         // Provably empty: the fill loop's predicate is a subset of this one, so no second walk over
         // every suggestion is needed (`Auto` hints over all-`Unspecified` suggestions is the
@@ -258,30 +337,15 @@ impl<'src> FixSet<'src> {
         let mut candidates: Vec<FixEdit<'src>> = Vec::with_capacity(eligible);
         for diag in diags {
             for sug in diag.suggestions() {
-                match sug.style {
-                    // Invisible to the user: applying one would rewrite the
-                    // source in a way the output never mentioned.
-                    SuggestionStyle::HideCodeAlways | SuggestionStyle::CompletelyHidden => continue,
-                    // Every other style is user-visible (the message and/or the
-                    // code), so it participates.  Listing them explicitly keeps
-                    // a newly added style a compile error *here* instead of a
-                    // silent `--fix` policy change.
-                    SuggestionStyle::ShowAlways
-                    | SuggestionStyle::ShowCode
-                    | SuggestionStyle::HideCodeInline => {}
-                }
-                if !hints.accepts(sug.applicability) {
+                // One gate for style visibility, applicability, span/replacement presence, span
+                // ordering and the no-op insertion — the same predicate the reservation above
+                // counted with.
+                if !suggestion_is_eligible(sug, hints) {
                     continue;
                 }
                 let (Some(span), Some(replacement)) = (&sug.span, &sug.replacement) else {
                     continue;
                 };
-                // Reject reversed spans at the gate so `len()`, the overlap
-                // cursor below and `apply_filtered` all agree on one edit
-                // universe (zero-width spans stay legal: they are insertions).
-                if span.start_as_usize() > span.end_as_usize() {
-                    continue;
-                }
                 candidates.push(FixEdit {
                     span: *span,
                     // A pointer copy for a borrowed replacement; the common
@@ -300,9 +364,13 @@ impl<'src> FixSet<'src> {
         // Zero-length dedup adjacency survives because a zero-length edit keys on
         // `(file, p, p)` — equal keys are still adjacent (the dedup compares the
         // full key, not just `end`).
-        if !candidates
-            .is_sorted_by_key(|e| (e.span.file, e.span.end_as_usize(), e.span.start_as_usize()))
-        {
+        let presorted = candidates
+            .is_sorted_by_key(|e| (e.span.file, e.span.end_as_usize(), e.span.start_as_usize()));
+        #[cfg(test)]
+        if presorted {
+            SORT_PRESORTED.with(|c| c.set(c.get() + 1));
+        }
+        if !presorted {
             candidates
                 .sort_by_key(|e| (e.span.file, e.span.end_as_usize(), e.span.start_as_usize()));
         }
@@ -421,6 +489,85 @@ impl<'src> FixSet<'src> {
             }
         }
 
+        // File groups are **contiguous** (the batch is sorted by `(file, end, start)`), so the work
+        // splits on file boundaries with no analysis.  The ranges are computed once and feed both the
+        // parallel branch (which copies each group into a per-worker buffer) and the serial one (which
+        // moves edits out of `deduped`, so it keeps its own loop).
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut lo = 0usize;
+            for i in 1..=deduped.len() {
+                if i == deduped.len() || deduped[i].span.file != deduped[lo].span.file {
+                    if i > lo {
+                        ranges.push((lo, i));
+                        lo = i;
+                    }
+                }
+            }
+        }
+        // Per-file resolution is independent and `resolve_file` is deterministic, so the only thing
+        // that has to be preserved is the **concatenation order** — ranges are chunked in file order
+        // and their outputs concatenated in chunk order, so the result is byte-identical to serial.
+        // Gate on both axes: the spawn cost needs several files, and each group must be big enough that
+        // its DP dominates the per-group copy this branch needs.
+        const PARALLEL_RESOLVE_MIN_GROUPS: usize = 8;
+        const PARALLEL_RESOLVE_MIN_EDITS: usize = 4096;
+        let parallelism = crate::diagnostics::host_parallelism();
+        let parallel = {
+            #[cfg(test)]
+            match PARALLEL_RESOLVE_FORCE.with(|f| f.get()) {
+                Some(forced) => forced,
+                None => {
+                    parallelism > 1
+                        && ranges.len() >= PARALLEL_RESOLVE_MIN_GROUPS
+                        && deduped.len() >= PARALLEL_RESOLVE_MIN_EDITS
+                }
+            }
+            #[cfg(not(test))]
+            {
+                parallelism > 1
+                    && ranges.len() >= PARALLEL_RESOLVE_MIN_GROUPS
+                    && deduped.len() >= PARALLEL_RESOLVE_MIN_EDITS
+            }
+        };
+        if parallel {
+            // A shared borrow of the batch: the `move` closures would otherwise take `deduped` by
+            // value on the first spawn (it is not `Copy`), stranding it for the serial path below.
+            let edits: &[FixEdit<'src>] = &deduped;
+            let per = ranges.len().div_ceil(parallelism.min(ranges.len()));
+            let chunk_count = ranges.len().div_ceil(per);
+            let mut slots: Vec<Option<Vec<FixEdit<'src>>>> =
+                (0..chunk_count).map(|_| None).collect();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(chunk_count);
+                for (slot, chunk) in slots.chunks_mut(1).zip(ranges.chunks(per)) {
+                    handles.push(scope.spawn(move || {
+                        let mut out: Vec<FixEdit<'src>> = Vec::new();
+                        let mut scratch = ResolveScratch::default();
+                        let mut group: Vec<FixEdit<'src>> = Vec::new();
+                        for &(lo, hi) in chunk {
+                            group.clear();
+                            group.extend_from_slice(&edits[lo..hi]);
+                            Self::resolve_group(&mut group, &mut out, &mut scratch);
+                        }
+                        slot[0] = Some(out);
+                    }));
+                }
+                for handle in handles {
+                    // `resolve_*` only reads and writes its own buffers, so a panic here is a real
+                    // bug and is re-raised rather than becoming a silently missing chunk.
+                    if let Err(payload) = handle.join() {
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+            });
+            let mut out: Vec<FixEdit<'src>> = Vec::with_capacity(deduped.len());
+            for piece in slots.into_iter().flatten() {
+                out.extend(piece);
+            }
+            return out;
+        }
+
         let mut result: Vec<FixEdit<'src>> = Vec::with_capacity(deduped.len());
         let mut scratch = ResolveScratch::default();
         let mut group: Vec<FixEdit<'src>> = Vec::new();
@@ -431,14 +578,17 @@ impl<'src> FixSet<'src> {
                 continue;
             }
             if !group.is_empty() {
-                Self::resolve_group(std::mem::take(&mut group), &mut result, &mut scratch);
+                Self::resolve_group(&mut group, &mut result, &mut scratch);
             }
             last_file = Some(edit.span.file);
             group.push(edit);
         }
         if !group.is_empty() {
-            // The shell (and its capacity) is dropped with the function here.
-            Self::resolve_group(group, &mut result, &mut scratch);
+            // One buffer serves **every** file: `resolve_group` drains it, so its capacity survives
+            // the whole batch.  (`mem::take` here left a capacity-0 shell behind and re-ran the
+            // 4→8→16 growth chain once per file — the amortization the comments claimed and the code
+            // did not do.)
+            Self::resolve_group(&mut group, &mut result, &mut scratch);
         }
         result
     }
@@ -452,7 +602,7 @@ impl<'src> FixSet<'src> {
     /// *exactly* what the DP returns — so `append` is not an approximation, it is the DP's answer
     /// without the search.
     fn resolve_group(
-        group: Vec<FixEdit<'src>>,
+        group: &mut Vec<FixEdit<'src>>,
         result: &mut Vec<FixEdit<'src>>,
         scratch: &mut ResolveScratch,
     ) {
@@ -460,7 +610,7 @@ impl<'src> FixSet<'src> {
         let disjoint = {
             let mut prev_end: Option<usize> = None;
             let mut ok = true;
-            for e in &group {
+            for e in group.iter() {
                 if let Some(end) = prev_end
                     && end > e.span.start_as_usize()
                 {
@@ -472,12 +622,17 @@ impl<'src> FixSet<'src> {
             ok
         };
         if disjoint {
-            // `group` is empty again afterwards, so its capacity survives for the next file.
-            let mut group = group;
-            result.append(&mut group);
+            // `append` drains the source, so the allocation stays in `group` for the next file.
+            result.append(group);
         } else {
-            swallow_it::swallow!(Self::resolve_file(group, result, scratch));
+            Self::resolve_file(group, result, scratch);
         }
+        // Both branches must leave the shell reusable; a non-empty group would silently carry one
+        // file's edit into the next file's resolution.
+        debug_assert!(
+            group.is_empty(),
+            "the group buffer must be drained before the next file"
+        );
         Self::debug_assert_disjoint(&result[start..]);
     }
 
@@ -490,41 +645,47 @@ impl<'src> FixSet<'src> {
         for pair in edits.windows(2) {
             debug_assert!(
                 pair[0].span.end_as_usize() <= pair[1].span.start_as_usize(),
-                "resolve_file must emit pairwise-disjoint edits in source order, got {:?} then {:?}",
+                "the resolver must emit pairwise-disjoint edits in source order, got {:?} then {:?}",
                 pair[0].span,
                 pair[1].span
             );
         }
     }
 
-    /// Resolve one file's candidate group into `out`, **returning the group's
-    /// allocation** for reuse.
+    /// Resolve one file's candidate group into `out`, **draining `group` in place**.
     ///
-    /// `mem::take` at the call site leaves a capacity-0 shell behind, so a batch
-    /// spanning k files re-ran the 4→8→16 growth chain k times.  Draining instead
-    /// of consuming (`drain(..)`) lets the shell — now with its original
-    /// capacity — be assigned back, so the buffer is amortized across files the
-    /// same way `ResolveScratch` already amortizes the DP arrays.
+    /// `&mut Vec` rather than by value: the caller owns one buffer for the whole batch, and
+    /// `drain(..)` leaves its allocation intact for the next file — the amortization
+    /// [`ResolveScratch`] already provides for the DP arrays.  (By value the buffer was moved in and
+    /// returned, and the fill loop's `swallow!` hop dropped the returned value, so the "reuse" never
+    /// happened.)
     fn resolve_file(
-        mut group: Vec<FixEdit<'src>>,
+        group: &mut Vec<FixEdit<'src>>,
         out: &mut Vec<FixEdit<'src>>,
         scratch: &mut ResolveScratch,
-    ) -> Vec<FixEdit<'src>> {
+    ) {
         // No sort here: `collect` already sorted by `(file, end, start)`, which
         // within one file group is exactly the `(end, start)` order the DP needs.
         let n = group.len();
         if n == 0 {
-            return group;
+            return;
         }
+        // Same reuse discipline as `p`/`w`: grow+fill when short, otherwise truncate and overwrite.
+        if scratch.weights.len() < n {
+            scratch.weights.resize(n, 0);
+        } else {
+            scratch.weights.truncate(n);
+        }
+        for (slot, edit) in scratch.weights.iter_mut().zip(group.iter()) {
+            *slot = applicability_weight(edit.applicability) as u8;
+        }
+        let weights = &scratch.weights;
         // Equal weights make weighted interval scheduling collapse to the
         // classic end-ordered greedy: the strict `include > exclude` tie rule
         // keeps the end-earliest edit at each step.  Zero-length edits still
         // compose at boundaries because `start >= last_end` is inclusive.
-        let first_weight = applicability_weight(group[0].applicability);
-        if group
-            .iter()
-            .all(|e| applicability_weight(e.applicability) == first_weight)
-        {
+        let first_weight = weights[0];
+        if weights.iter().all(|&w| w == first_weight) {
             let mut last_end = 0usize;
             for edit in group.drain(..) {
                 if edit.span.start_as_usize() >= last_end {
@@ -532,7 +693,7 @@ impl<'src> FixSet<'src> {
                     out.push(edit);
                 }
             }
-            return group;
+            return;
         }
         // `p[i]`/`w[i]` are `u32`/`u32` (and `scratch.idx` carries the backtrack in `u32`); the
         // bound is structural (`n` is a diagnostic batch size), and those arrays are the DP's
@@ -546,6 +707,11 @@ impl<'src> FixSet<'src> {
             n <= u32::MAX as usize / 4,
             "fix batch too large for the 4n weight bound"
         );
+        // Release builds do not test this and do not need to: `n` is one conflict group for **one
+        // file**, i.e. a single file's fix batch, so `n > u32::MAX / 4` is unreachable by
+        // construction, not merely unlikely.  Said here (not only in the `debug_assert!` above, which
+        // is compiled out) because the `w[i] = weight + w[p[i-1]]` adds below would otherwise wrap
+        // silently to a wrong optimum.
         // p[i] = number of earlier edits compatible with i.
         //
         // The backtrack collects *indices* rather than moving edits out of an
@@ -567,6 +733,10 @@ impl<'src> FixSet<'src> {
                 earlier.span.end_as_usize() <= edit.span.start_as_usize()
             }) as u32;
         }
+        // Do **not** "optimize" this into a single two-pointer sweep.  That would need `p` to be
+        // monotone along the `(end, start)` order, and it is not: ends are non-decreasing but starts
+        // are not (a later edit can start earlier), so the count of compatible predecessors can go
+        // down again.  `partition_point` per element — `O(n log n)` total — is the correct tool.
         // W[i] = best weight over the first i edits.  On equal weight we
         // exclude the current edit; because `group` is end-sorted, this
         // retains the edit that ends first, then starts first.
@@ -583,7 +753,7 @@ impl<'src> FixSet<'src> {
         for i in 1..=n {
             // The DP arrays are `u32` (see `ResolveScratch`); a weight is ≤ 4 by
             // construction, so narrowing here is exact.
-            let weight = applicability_weight(group[i - 1].applicability);
+            let weight = u32::from(weights[i - 1]);
             let include = weight + w[p[i - 1] as usize];
             let exclude = w[i - 1];
             w[i] = if include > exclude { include } else { exclude };
@@ -611,7 +781,7 @@ impl<'src> FixSet<'src> {
         // load-bearing" hazard that came with it).
         let mut i = n;
         while i > 0 {
-            let include = applicability_weight(group[i - 1].applicability) + w[p[i - 1] as usize];
+            let include = u32::from(weights[i - 1]) + w[p[i - 1] as usize];
             if include > w[i - 1] {
                 scratch.idx.push((i - 1) as u32);
                 i = p[i - 1] as usize;
@@ -645,7 +815,6 @@ impl<'src> FixSet<'src> {
                 w[n], selected_weight
             );
         }
-        group
     }
 
     /// Whether there is nothing to apply.
@@ -659,7 +828,11 @@ impl<'src> FixSet<'src> {
     }
 
     /// Iterate over the retained edits in source order.
-    pub fn iter(&self) -> impl Iterator<Item = &FixEdit<'src>> + '_ {
+    ///
+    /// The concrete `slice::Iter`, not `impl Iterator`: an RPIT would expose only the bounded traits,
+    /// so callers could not use `.len()` or `.rev()` — the exact inconvenience
+    /// [`Self::as_slice`] exists to remove.  Zero cost, nameable bounds.
+    pub fn iter(&self) -> std::slice::Iter<'_, FixEdit<'src>> {
         self.edits.iter()
     }
 
@@ -760,8 +933,35 @@ impl<'src> FixSet<'src> {
         file: FileId,
     ) -> (Cow<'s, str>, usize) {
         let lo = self.edits.partition_point(|e| e.span.file < file);
-        let hi = self.edits.partition_point(|e| e.span.file <= file);
+        // Bounded by `lo`: file groups are contiguous by construction, so the upper search never
+        // needs to look below the lower bound.
+        let hi = lo + self.edits[lo..].partition_point(|e| e.span.file <= file);
         self.apply_slice_count(source, &self.edits[lo..hi])
+    }
+
+    /// [`Self::apply_for_file_counted`] writing into a caller-owned buffer.
+    ///
+    /// The documented driver — collect once, apply per file — paid one fresh `String` allocation plus
+    /// a full copy **per fixed file**, and the buffer is write-only (it goes straight to the
+    /// write-back).  With this entry point one buffer serves the whole batch: `out` is cleared on
+    /// entry, holds the rewritten text only when this file actually spliced, and keeps its capacity
+    /// across files.
+    ///
+    /// Returns the number of edits that **changed** the file: an edit whose replacement is
+    /// byte-identical to the text it replaces is not counted, and `out` is left empty when the count
+    /// is 0.
+    pub fn apply_for_file_counted_into(
+        &self,
+        source: &str,
+        file: FileId,
+        out: &mut String,
+    ) -> usize {
+        let lo = self.edits.partition_point(|e| e.span.file < file);
+        // Bounded by `lo`: file groups are contiguous by construction, so the upper search never
+        // needs to look below the lower bound.
+        let hi = lo + self.edits[lo..].partition_point(|e| e.span.file <= file);
+        self.apply_slice_count_into(source, &self.edits[lo..hi], out)
+            .1
     }
 
     /// The single-file forward pass over an already-selected contiguous range.
@@ -771,13 +971,34 @@ impl<'src> FixSet<'src> {
         source: &'s str,
         edits: &[FixEdit<'src>],
     ) -> (Cow<'s, str>, usize) {
+        let mut buf = String::new();
+        let (spliced, applied) = self.apply_slice_count_into(source, edits, &mut buf);
+        if spliced {
+            (Cow::Owned(buf), applied)
+        } else {
+            (Cow::Borrowed(source), applied)
+        }
+    }
+
+    /// The forward pass, writing into a caller-owned buffer.
+    ///
+    /// `out` is cleared on entry and left empty when nothing spliced, so the caller keeps the
+    /// borrow-when-clean contract without having to inspect the count.  Returns
+    /// `(spliced, applied)`.
+    fn apply_slice_count_into(
+        &self,
+        source: &str,
+        edits: &[FixEdit<'src>],
+        out: &mut String,
+    ) -> (bool, usize) {
+        out.clear();
         let mut applied = 0usize;
         // `apply_for_file_counted` calls this with an empty slice for every file that has
         // no fixes, and the prepass below used to run an O(source) `is_ascii` scan for
         // zero edits — the documented "collect once, apply per file" driver paid that for
         // most files.
         if edits.is_empty() {
-            return (Cow::Borrowed(source), 0);
+            return (false, 0);
         }
         // Two passes: an O(n) excess pre-pass sizes the single allocation, and
         // the write pass is the authoritative "did anything apply" test (so the
@@ -824,7 +1045,7 @@ impl<'src> FixSet<'src> {
             })
             .sum();
         let excess: usize = delta.max(0) as usize;
-        let mut out: Option<String> = None;
+        let mut spliced = false;
         let mut last = 0usize;
         for edit in edits {
             // `collect` sorts edits by `(file, start, end)` and drops
@@ -858,35 +1079,45 @@ impl<'src> FixSet<'src> {
             if start < last {
                 continue;
             }
-            let buf = out.get_or_insert_with(|| {
-                // The buffer holds `source.len() - Σ|replaced| + Σ|replacement|`;
-                // a rewrite-heavy batch outgrows `source.len()` and reallocs
-                // mid-pass, copying everything already written.
-                String::with_capacity(source.len().saturating_add(excess))
-            });
-            buf.push_str(&source[last..start]);
-            buf.push_str(&edit.replacement);
+            // An identity rewrite ("abc" -> "abc") would splice identical bytes and still increment
+            // `applied`, which is the driver's "N fixes applied" — a no-op is not an applied fix.
+            // One memcmp per candidate edit, and the region is about to be copied anyway.
+            if &source[start..end] == edit.replacement.as_ref() {
+                continue;
+            }
+            if !spliced {
+                // Reserved on the **first** splice only, so a file whose edits all filter out never
+                // touches the buffer at all — and the caller can therefore treat "empty" as "borrow
+                // the source".  The buffer holds `source.len() - Σ|replaced| + Σ|replacement|`; a
+                // rewrite-heavy batch outgrows `source.len()` and would otherwise realloc mid-pass,
+                // copying everything already written.
+                out.reserve(source.len().saturating_add(excess));
+                spliced = true;
+            }
+            out.push_str(&source[last..start]);
+            out.push_str(&edit.replacement);
             last = end;
             applied += 1;
         }
-        let rewritten = match out {
-            Some(mut buf) => {
-                buf.push_str(&source[last..]);
-                Cow::Owned(buf)
-            }
-            None => Cow::Borrowed(source),
-        };
-        (rewritten, applied)
+        if spliced {
+            out.push_str(&source[last..]);
+        }
+        (spliced, applied)
     }
 }
 
 /// Convenience: collect fixes from a batch and apply them to `source`,
 /// returning `(rewritten_source, edit_count)`.
 ///
-/// `source` is assumed to belong to the file of the set's first edit; only
-/// that file's edits are applied and counted, so a batch that spans files can
-/// never splice a foreign offset into this buffer.  Prefer
-/// [`apply_fixes_for_file`] when the `FileId` is known.
+/// **Panics on a multi-file batch** — in every profile.  This function routes through
+/// [`FixSet::apply_single_file`], whose guard is a plain `assert!`: a per-file loop over a batch that
+/// spans files used to splice the *first* file's edits into every other buffer by raw byte offset,
+/// and the failure is invisible in the output.
+///
+/// Use [`apply_fixes_for_file`] (explicit `FileId`) or, better, collect once and call
+/// [`FixSet::apply_for_file_counted`] per file.  `apply_fixes_panics_on_a_multi_file_batch` pins this
+/// contract.
+#[must_use = "apply_fixes returns the rewritten source; write it out or the fix is lost"]
 pub fn apply_fixes<'src, 's>(
     diags: &[Diagnostic<'src>],
     source: &'s str,
@@ -901,6 +1132,7 @@ pub fn apply_fixes<'src, 's>(
 /// A driver writing several files should instead collect **once** and call
 /// [`FixSet::apply_for_file_counted`] per file — this function re-collects on
 /// every call, so using it in a per-file loop is O(files × diagnostics).
+#[must_use = "apply_fixes_for_file returns the rewritten source and count"]
 pub fn apply_fixes_for_file<'src, 's>(
     diags: &[Diagnostic<'src>],
     source: &'s str,
@@ -985,75 +1217,81 @@ mod tests {
     /// composes), and two insertions at one point mutually exclusive.
     #[test]
     fn collect_is_a_maximum_weight_independent_set() {
-        let mut seed: u64 = 0x5eed_f1ab_cdef_0011;
-        let mut next = || {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            seed >> 33
-        };
-        for _ in 0..300 {
-            // `n <= 9`, offsets `< 16`: the closed-point interactions (a point at
-            // an interval boundary vs. strictly inside it) need offset room to
-            // occur; at `n <= 6`, offsets `< 10` the fuzzer mostly generated
-            // non-interacting intervals.  300 cases still run in milliseconds.
-            let n = 2 + (next() % 8) as usize; // 2..=9
-            let mut spans: Vec<(u32, u32)> = Vec::with_capacity(n);
-            let mut diags: Vec<Diagnostic<'static>> = Vec::with_capacity(n);
-            for _ in 0..n {
-                let start = (next() % 16) as u32;
-                let len = (next() % 4) as u32; // 0 => a zero-length insertion
-                let app = match next() % 3 {
-                    0 => Applicability::MachineApplicable,
-                    1 => Applicability::MaybeIncorrect,
-                    _ => Applicability::HasPlaceholders,
-                };
-                spans.push((start, start + len));
-                diags.push(diag_with_fix(
-                    Span::new(FileId::DUMMY, start, start + len),
-                    "R",
-                    app,
-                ));
-            }
-            let weights: Vec<u32> = diags
-                .iter()
-                .map(|d| {
-                    let app = d.suggestions()[0].applicability;
-                    applicability_weight(app)
-                })
-                .collect();
-
-            let conflicts = |a: (u32, u32), b: (u32, u32)| -> bool {
-                let (sa, ea) = a;
-                let (sb, eb) = b;
-                match (sa == ea, sb == eb) {
-                    // Two insertions: only the same point collides (they dedup).
-                    (true, true) => sa == sb,
-                    // A point only conflicts with an interval's interior.
-                    (true, false) => sb < sa && sa < eb,
-                    (false, true) => sa < sb && sb < ea,
-                    (false, false) => sa < eb && sb < ea,
-                }
+        for seed0 in [
+            0x5eed_f1ab_cdef_0011,
+            0x5eed_f1ab_cdef_0011 ^ 0x9e37_79b9_7f4a_7c15,
+            0x5eed_f1ab_cdef_0011 ^ 0x2545_f491_4f6c_dd1d,
+        ] {
+            let mut seed: u64 = seed0;
+            let mut next = || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                seed >> 33
             };
-
-            let set = FixSet::collect(&diags, FixHints::All);
-            let got: u32 = set
-                .iter()
-                .map(|e| applicability_weight(e.applicability))
-                .sum();
-            let mut want = 0u32;
-            for mask in 0u32..(1 << n) {
-                let chosen: Vec<usize> = (0..n).filter(|i| mask >> i & 1 == 1).collect();
-                let disjoint = chosen.iter().enumerate().all(|(k, &i)| {
-                    chosen[k + 1..]
-                        .iter()
-                        .all(|&j| !conflicts(spans[i], spans[j]))
-                });
-                if disjoint {
-                    want = want.max(chosen.iter().map(|&i| weights[i]).sum());
+            for _ in 0..300 {
+                // `n <= 9`, offsets `< 16`: the closed-point interactions (a point at
+                // an interval boundary vs. strictly inside it) need offset room to
+                // occur; at `n <= 6`, offsets `< 10` the fuzzer mostly generated
+                // non-interacting intervals.  300 cases still run in milliseconds.
+                let n = 2 + (next() % 8) as usize; // 2..=9
+                let mut spans: Vec<(u32, u32)> = Vec::with_capacity(n);
+                let mut diags: Vec<Diagnostic<'static>> = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let start = (next() % 16) as u32;
+                    let len = (next() % 4) as u32; // 0 => a zero-length insertion
+                    let app = match next() % 3 {
+                        0 => Applicability::MachineApplicable,
+                        1 => Applicability::MaybeIncorrect,
+                        _ => Applicability::HasPlaceholders,
+                    };
+                    spans.push((start, start + len));
+                    diags.push(diag_with_fix(
+                        Span::new(FileId::DUMMY, start, start + len),
+                        "R",
+                        app,
+                    ));
                 }
+                let weights: Vec<u32> = diags
+                    .iter()
+                    .map(|d| {
+                        let app = d.suggestions()[0].applicability;
+                        applicability_weight(app)
+                    })
+                    .collect();
+
+                let conflicts = |a: (u32, u32), b: (u32, u32)| -> bool {
+                    let (sa, ea) = a;
+                    let (sb, eb) = b;
+                    match (sa == ea, sb == eb) {
+                        // Two insertions: only the same point collides (they dedup).
+                        (true, true) => sa == sb,
+                        // A point only conflicts with an interval's interior.
+                        (true, false) => sb < sa && sa < eb,
+                        (false, true) => sa < sb && sb < ea,
+                        (false, false) => sa < eb && sb < ea,
+                    }
+                };
+
+                let set = FixSet::collect(&diags, FixHints::All);
+                let got: u32 = set
+                    .iter()
+                    .map(|e| applicability_weight(e.applicability))
+                    .sum();
+                let mut want = 0u32;
+                for mask in 0u32..(1 << n) {
+                    let chosen: Vec<usize> = (0..n).filter(|i| mask >> i & 1 == 1).collect();
+                    let disjoint = chosen.iter().enumerate().all(|(k, &i)| {
+                        chosen[k + 1..]
+                            .iter()
+                            .all(|&j| !conflicts(spans[i], spans[j]))
+                    });
+                    if disjoint {
+                        want = want.max(chosen.iter().map(|&i| weights[i]).sum());
+                    }
+                }
+                assert_eq!(got, want, "not maximum-weight for spans {spans:?}");
             }
-            assert_eq!(got, want, "not maximum-weight for spans {spans:?}");
         }
     }
 
@@ -1067,54 +1305,90 @@ mod tests {
     /// composes with it), so it gets its own corpus rather than riding on the DP's.
     #[test]
     fn equal_weight_batches_take_the_greedy_path_optimally() {
-        let mut seed: u64 = 0x9e11_0347_5eed_0007;
-        let mut next = || {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            seed >> 33
-        };
-        let conflicts = |a: (u32, u32), b: (u32, u32)| -> bool {
-            let (sa, ea) = a;
-            let (sb, eb) = b;
-            match (sa == ea, sb == eb) {
-                (true, true) => sa == sb,
-                (true, false) => sb < sa && sa < eb,
-                (false, true) => sa < sb && sb < ea,
-                (false, false) => sa < eb && sb < ea,
-            }
-        };
-        for _ in 0..300 {
-            // Same shape as the weighted fuzzer: `n <= 9`, offsets `< 16`, so boundary
-            // and strictly-interior points both occur.
-            let n = 2 + (next() % 8) as usize;
-            let mut spans: Vec<(u32, u32)> = Vec::with_capacity(n);
-            let mut diags: Vec<Diagnostic<'static>> = Vec::with_capacity(n);
-            for _ in 0..n {
-                let start = (next() % 16) as u32;
-                let len = (next() % 4) as u32; // 0 => a zero-length insertion
-                spans.push((start, start + len));
-                // One tier for every edit => identical weights => the greedy branch.
-                diags.push(diag_with_fix(
-                    Span::new(FileId::DUMMY, start, start + len),
-                    "R",
-                    Applicability::MachineApplicable,
-                ));
-            }
-            let got = FixSet::collect(&diags, FixHints::Auto).len();
-            let mut want = 0usize;
-            for mask in 0u32..(1 << n) {
-                let chosen: Vec<usize> = (0..n).filter(|i| mask >> i & 1 == 1).collect();
-                let disjoint = chosen.iter().enumerate().all(|(k, &i)| {
-                    chosen[k + 1..]
-                        .iter()
-                        .all(|&j| !conflicts(spans[i], spans[j]))
-                });
-                if disjoint {
-                    want = want.max(chosen.len());
+        // Several seeds **and** several uniform tiers.  The oracle is weight-based, so a tier only
+        // has to be uniform across the batch to reach the greedy branch — and the two tiers a
+        // non-compiler producer emits (`Unspecified`, `HasPlaceholders`) were never covered, which
+        // left the greedy fork untested for the producers most likely to hand it edits.
+        let cases = [
+            (
+                0x9e11_0347_5eed_0007u64,
+                Applicability::MachineApplicable,
+                FixHints::Auto,
+            ),
+            (
+                0x9e11_0347_5eed_0008,
+                Applicability::MachineApplicable,
+                FixHints::Review,
+            ),
+            (
+                0x9e11_0347_5eed_0009,
+                Applicability::MaybeIncorrect,
+                FixHints::Review,
+            ),
+            (
+                0x9e11_0347_5eed_000a,
+                Applicability::Unspecified,
+                FixHints::All,
+            ),
+            (
+                0x9e11_0347_5eed_000b,
+                Applicability::HasPlaceholders,
+                FixHints::All,
+            ),
+        ];
+        for (seed0, tier, hints) in cases {
+            let mut seed: u64 = seed0;
+            let mut next = || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                seed >> 33
+            };
+            let conflicts = |a: (u32, u32), b: (u32, u32)| -> bool {
+                let (sa, ea) = a;
+                let (sb, eb) = b;
+                match (sa == ea, sb == eb) {
+                    (true, true) => sa == sb,
+                    (true, false) => sb < sa && sa < eb,
+                    (false, true) => sa < sb && sb < ea,
+                    (false, false) => sa < eb && sb < ea,
                 }
+            };
+            for _ in 0..300 {
+                // Same shape as the weighted fuzzer: `n <= 9`, offsets `< 16`, so boundary
+                // and strictly-interior points both occur.
+                let n = 2 + (next() % 8) as usize;
+                let mut spans: Vec<(u32, u32)> = Vec::with_capacity(n);
+                let mut diags: Vec<Diagnostic<'static>> = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let start = (next() % 16) as u32;
+                    let len = (next() % 4) as u32; // 0 => a zero-length insertion
+                    spans.push((start, start + len));
+                    // One tier for every edit => identical weights => the greedy branch.
+                    diags.push(diag_with_fix(
+                        Span::new(FileId::DUMMY, start, start + len),
+                        "R",
+                        tier,
+                    ));
+                }
+                let got = FixSet::collect(&diags, hints).len();
+                let mut want = 0usize;
+                for mask in 0u32..(1 << n) {
+                    let chosen: Vec<usize> = (0..n).filter(|i| mask >> i & 1 == 1).collect();
+                    let disjoint = chosen.iter().enumerate().all(|(k, &i)| {
+                        chosen[k + 1..]
+                            .iter()
+                            .all(|&j| !conflicts(spans[i], spans[j]))
+                    });
+                    if disjoint {
+                        want = want.max(chosen.len());
+                    }
+                }
+                assert_eq!(
+                    got, want,
+                    "greedy lost optimality for spans {spans:?} (seed {seed0:#x}, tier {tier:?})"
+                );
             }
-            assert_eq!(got, want, "greedy lost optimality for spans {spans:?}");
         }
     }
 
@@ -1125,66 +1399,72 @@ mod tests {
     /// replacements never exercise this.
     #[test]
     fn multi_byte_sources_apply_matches_reverse_splice() {
-        let mut seed: u64 = 0x0b1e_c7a5_5eed_0001;
-        let mut next = || {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            seed >> 33
-        };
-        for _ in 0..200 {
-            // Characters of 1, 2 (é), 3 (你) and 4 (😀) bytes, so boundary
-            // arithmetic is genuinely non-uniform.
-            let n_chars = 3 + (next() % 6) as usize;
-            let mut src = String::new();
-            for _ in 0..n_chars {
-                src.push(match next() % 4 {
-                    0 => 'a',
-                    1 => 'é',
-                    2 => '你',
-                    _ => '😀',
-                });
-            }
-            // Boundary offsets only, so every generated edit is applicable.
-            let bounds: Vec<u32> = src
-                .char_indices()
-                .map(|(i, _)| i as u32)
-                .chain(std::iter::once(src.len() as u32))
-                .collect();
-            let mut edits: Vec<(u32, u32, &'static str)> = Vec::new();
-            for _ in 0..(1 + next() % 3) {
-                let a = bounds[(next() as usize) % bounds.len()];
-                let b = bounds[(next() as usize) % bounds.len()];
-                let (start, end) = if a <= b { (a, b) } else { (b, a) };
-                edits.push((start, end, "R"));
-            }
-            let diags: Vec<Diagnostic<'static>> = edits
-                .iter()
-                .map(|&(start, end, rep)| {
-                    diag_with_fix(
-                        Span::new(FileId::DUMMY, start, end),
-                        rep,
-                        Applicability::MachineApplicable,
-                    )
-                })
-                .collect();
-            let set = FixSet::collect(&diags, FixHints::Auto);
-            // Reference: splice the *collected* edits back-to-front (they are
-            // disjoint, so order of application cannot matter, which is the point).
-            let mut expected = src.clone();
-            for e in set.as_slice().iter().rev() {
-                expected.replace_range(
-                    e.span.start_as_usize()..e.span.end_as_usize(),
-                    &e.replacement,
+        for seed0 in [
+            0x0b1e_c7a5_5eed_0001,
+            0x0b1e_c7a5_5eed_0001 ^ 0x9e37_79b9_7f4a_7c15,
+            0x0b1e_c7a5_5eed_0001 ^ 0x2545_f491_4f6c_dd1d,
+        ] {
+            let mut seed: u64 = seed0;
+            let mut next = || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                seed >> 33
+            };
+            for _ in 0..200 {
+                // Characters of 1, 2 (é), 3 (你) and 4 (😀) bytes, so boundary
+                // arithmetic is genuinely non-uniform.
+                let n_chars = 3 + (next() % 6) as usize;
+                let mut src = String::new();
+                for _ in 0..n_chars {
+                    src.push(match next() % 4 {
+                        0 => 'a',
+                        1 => 'é',
+                        2 => '你',
+                        _ => '😀',
+                    });
+                }
+                // Boundary offsets only, so every generated edit is applicable.
+                let bounds: Vec<u32> = src
+                    .char_indices()
+                    .map(|(i, _)| i as u32)
+                    .chain(std::iter::once(src.len() as u32))
+                    .collect();
+                let mut edits: Vec<(u32, u32, &'static str)> = Vec::new();
+                for _ in 0..(1 + next() % 3) {
+                    let a = bounds[(next() as usize) % bounds.len()];
+                    let b = bounds[(next() as usize) % bounds.len()];
+                    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+                    edits.push((start, end, "R"));
+                }
+                let diags: Vec<Diagnostic<'static>> = edits
+                    .iter()
+                    .map(|&(start, end, rep)| {
+                        diag_with_fix(
+                            Span::new(FileId::DUMMY, start, end),
+                            rep,
+                            Applicability::MachineApplicable,
+                        )
+                    })
+                    .collect();
+                let set = FixSet::collect(&diags, FixHints::Auto);
+                // Reference: splice the *collected* edits back-to-front (they are
+                // disjoint, so order of application cannot matter, which is the point).
+                let mut expected = src.clone();
+                for e in set.as_slice().iter().rev() {
+                    expected.replace_range(
+                        e.span.start_as_usize()..e.span.end_as_usize(),
+                        &e.replacement,
+                    );
+                }
+                let (out, applied) = set.apply_for_file_counted(&src, FileId::DUMMY);
+                assert_eq!(
+                    applied,
+                    set.len(),
+                    "all edits are boundary-aligned: {src:?}"
                 );
+                assert_eq!(&*out.as_ref(), expected.as_str(), "source {src:?}");
             }
-            let (out, applied) = set.apply_for_file_counted(&src, FileId::DUMMY);
-            assert_eq!(
-                applied,
-                set.len(),
-                "all edits are boundary-aligned: {src:?}"
-            );
-            assert_eq!(&*out.as_ref(), expected.as_str(), "source {src:?}");
         }
     }
 
@@ -1195,98 +1475,106 @@ mod tests {
     /// strict generalization of the single-file check.
     #[test]
     fn collect_is_optimal_and_disjoint_across_file_groups() {
-        let mut seed: u64 = 0xdead_beef_1234_5678;
-        let mut next = || {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            seed >> 33
-        };
-        let conflicts = |a: (u32, u32), b: (u32, u32)| -> bool {
-            let (sa, ea) = a;
-            let (sb, eb) = b;
-            match (sa == ea, sb == eb) {
-                (true, true) => sa == sb,
-                (true, false) => sb < sa && sa < eb,
-                (false, true) => sa < sb && sb < ea,
-                (false, false) => sa < eb && sb < ea,
-            }
-        };
-        for _ in 0..400 {
-            let n = 2 + (next() % 6) as usize; // 2..=7
-            let mut spans: Vec<(u32, (u32, u32))> = Vec::with_capacity(n);
-            let mut diags: Vec<Diagnostic<'static>> = Vec::with_capacity(n);
-            for _ in 0..n {
-                let file = FileId::from_raw(1 + (next() % 3) as u32);
-                let start = (next() % 12) as u32;
-                let len = (next() % 4) as u32; // 0 => zero-length insertion
-                let app = match next() % 3 {
-                    0 => Applicability::MachineApplicable,
-                    1 => Applicability::MaybeIncorrect,
-                    _ => Applicability::HasPlaceholders,
-                };
-                spans.push((file.as_u32(), (start, start + len)));
-                diags.push(diag_with_fix(Span::new(file, start, start + len), "R", app));
-            }
-            let set = FixSet::collect(&diags, FixHints::All);
+        for seed0 in [
+            0xdead_beef_1234_5678,
+            0xdead_beef_1234_5678 ^ 0x9e37_79b9_7f4a_7c15,
+            0xdead_beef_1234_5678 ^ 0x2545_f491_4f6c_dd1d,
+        ] {
+            let mut seed: u64 = seed0;
+            let mut next = || {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                seed >> 33
+            };
+            let conflicts = |a: (u32, u32), b: (u32, u32)| -> bool {
+                let (sa, ea) = a;
+                let (sb, eb) = b;
+                match (sa == ea, sb == eb) {
+                    (true, true) => sa == sb,
+                    (true, false) => sb < sa && sa < eb,
+                    (false, true) => sa < sb && sb < ea,
+                    (false, false) => sa < eb && sb < ea,
+                }
+            };
+            for _ in 0..400 {
+                let n = 2 + (next() % 6) as usize; // 2..=7
+                let mut spans: Vec<(u32, (u32, u32))> = Vec::with_capacity(n);
+                let mut diags: Vec<Diagnostic<'static>> = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let file = FileId::from_raw(1 + (next() % 3) as u32);
+                    let start = (next() % 12) as u32;
+                    let len = (next() % 4) as u32; // 0 => zero-length insertion
+                    let app = match next() % 3 {
+                        0 => Applicability::MachineApplicable,
+                        1 => Applicability::MaybeIncorrect,
+                        _ => Applicability::HasPlaceholders,
+                    };
+                    spans.push((file.as_u32(), (start, start + len)));
+                    diags.push(diag_with_fix(Span::new(file, start, start + len), "R", app));
+                }
+                let set = FixSet::collect(&diags, FixHints::All);
 
-            // Per file: the collected weight must equal that file's brute-force
-            // optimum, and the kept edits must be pairwise disjoint.  A leaked
-            // backtrack index shows up as either an inflated weight or an overlap.
-            for file_id in 1..=3u32 {
-                let members: Vec<usize> = (0..n).filter(|&i| spans[i].0 == file_id).collect();
-                let got: u32 = set
-                    .iter()
-                    .filter(|e| e.span.file.as_u32() == file_id)
-                    .map(|e| applicability_weight(e.applicability))
-                    .sum();
-                let mut want = 0u32;
-                for mask in 0u32..(1u32 << members.len()) {
-                    let chosen: Vec<usize> = members
+                // Per file: the collected weight must equal that file's brute-force
+                // optimum, and the kept edits must be pairwise disjoint.  A leaked
+                // backtrack index shows up as either an inflated weight or an overlap.
+                for file_id in 1..=3u32 {
+                    let members: Vec<usize> = (0..n).filter(|&i| spans[i].0 == file_id).collect();
+                    let got: u32 = set
                         .iter()
-                        .enumerate()
-                        .filter(|(k, _)| mask >> k & 1 == 1)
-                        .map(|(_, &i)| i)
+                        .filter(|e| e.span.file.as_u32() == file_id)
+                        .map(|e| applicability_weight(e.applicability))
+                        .sum();
+                    let mut want = 0u32;
+                    for mask in 0u32..(1u32 << members.len()) {
+                        let chosen: Vec<usize> = members
+                            .iter()
+                            .enumerate()
+                            .filter(|(k, _)| mask >> k & 1 == 1)
+                            .map(|(_, &i)| i)
+                            .collect();
+                        let disjoint = chosen.iter().enumerate().all(|(k, &i)| {
+                            chosen[k + 1..]
+                                .iter()
+                                .all(|&j| !conflicts(spans[i].1, spans[j].1))
+                        });
+                        if disjoint {
+                            let w: u32 = chosen
+                                .iter()
+                                .map(|&i| {
+                                    applicability_weight(diags[i].suggestions()[0].applicability)
+                                })
+                                .sum();
+                            want = want.max(w);
+                        }
+                    }
+                    assert_eq!(
+                        got,
+                        want,
+                        "file {file_id}: not maximum-weight for {:?}",
+                        members.iter().map(|&i| spans[i].1).collect::<Vec<_>>()
+                    );
+                    // Disjointness inside the file, under the closed-point model.
+                    let kept: Vec<(u32, u32)> = set
+                        .iter()
+                        .filter(|e| e.span.file.as_u32() == file_id)
+                        .map(|e| (e.span.start_as_usize() as u32, e.span.end_as_usize() as u32))
                         .collect();
-                    let disjoint = chosen.iter().enumerate().all(|(k, &i)| {
-                        chosen[k + 1..]
-                            .iter()
-                            .all(|&j| !conflicts(spans[i].1, spans[j].1))
-                    });
-                    if disjoint {
-                        let w: u32 = chosen
-                            .iter()
-                            .map(|&i| applicability_weight(diags[i].suggestions()[0].applicability))
-                            .sum();
-                        want = want.max(w);
+                    for (k, a) in kept.iter().enumerate() {
+                        for b in &kept[k + 1..] {
+                            assert!(!conflicts(*a, *b), "file {file_id}: {a:?} overlaps {b:?}");
+                        }
                     }
                 }
-                assert_eq!(
-                    got,
-                    want,
-                    "file {file_id}: not maximum-weight for {:?}",
-                    members.iter().map(|&i| spans[i].1).collect::<Vec<_>>()
+                // Global order the type documents, and cross-file independence: the
+                // set must be (file, start)-sorted with no interleaving.
+                assert!(
+                    set.iter()
+                        .zip(set.iter().skip(1))
+                        .all(|(a, b)| (a.span.file, a.span.start) <= (b.span.file, b.span.start)),
+                    "set must stay (file, start)-ordered"
                 );
-                // Disjointness inside the file, under the closed-point model.
-                let kept: Vec<(u32, u32)> = set
-                    .iter()
-                    .filter(|e| e.span.file.as_u32() == file_id)
-                    .map(|e| (e.span.start_as_usize() as u32, e.span.end_as_usize() as u32))
-                    .collect();
-                for (k, a) in kept.iter().enumerate() {
-                    for b in &kept[k + 1..] {
-                        assert!(!conflicts(*a, *b), "file {file_id}: {a:?} overlaps {b:?}");
-                    }
-                }
             }
-            // Global order the type documents, and cross-file independence: the
-            // set must be (file, start)-sorted with no interleaving.
-            assert!(
-                set.iter()
-                    .zip(set.iter().skip(1))
-                    .all(|(a, b)| (a.span.file, a.span.start) <= (b.span.file, b.span.start)),
-                "set must stay (file, start)-ordered"
-            );
         }
     }
 
@@ -1441,6 +1729,322 @@ mod tests {
     /// Zero-length edits are insertions; duplicates at one point collapse to the
     /// highest-weight edit, while an insertion at a replacement boundary is a
     /// disjoint half-open interval and composes with the replacement.
+    /// Per-file resolution is parallel above its gate, so the only thing that may differ is the
+    /// concatenation order — which is `(file, start, end)` in both paths.  Forcing each path on the
+    /// same batch pins that, including per-file overlap resolution (the DP, not the disjoint shortcut).
+    #[test]
+    fn parallel_resolution_matches_serial() {
+        // 10 files x 400 edits with deliberate intra-file overlaps, so every group takes the DP.
+        let mut diags: Vec<Diagnostic<'static>> = Vec::new();
+        for file in 0..10u32 {
+            for k in 0..400u32 {
+                let start = (k * 3) % 1200;
+                let len = if k % 3 == 0 { 0 } else { 2 };
+                let app = match k % 4 {
+                    0 => Applicability::MachineApplicable,
+                    1 => Applicability::MaybeIncorrect,
+                    2 => Applicability::HasPlaceholders,
+                    _ => Applicability::Unspecified,
+                };
+                diags.push(diag_with_fix(
+                    Span::new(FileId::from_raw(100 + file), start, start + len),
+                    "R",
+                    app,
+                ));
+            }
+        }
+        let key = |e: &FixEdit<'static>| {
+            (
+                e.span.file.as_u32(),
+                e.span.start_as_usize(),
+                e.span.end_as_usize(),
+            )
+        };
+
+        PARALLEL_RESOLVE_FORCE.with(|f| f.set(Some(false)));
+        let serial: Vec<_> = FixSet::collect(&diags, FixHints::All)
+            .iter()
+            .map(key)
+            .collect();
+        PARALLEL_RESOLVE_FORCE.with(|f| f.set(Some(true)));
+        let parallel: Vec<_> = FixSet::collect(&diags, FixHints::All)
+            .iter()
+            .map(key)
+            .collect();
+        PARALLEL_RESOLVE_FORCE.with(|f| f.set(None));
+
+        assert!(!serial.is_empty(), "the corpus must produce edits");
+        assert_eq!(
+            parallel, serial,
+            "the chunked resolver must emit the same (file, start, end) sequence as the serial one"
+        );
+    }
+
+    /// The pre-check is instrumented rather than assumed: a batch that already arrives in
+    /// `(file, end, start)` order must skip the sort, a shuffled one must not.  Whether real emitter
+    /// order is near-sorted is the open question the counter exists to answer.
+    #[test]
+    fn presorted_batches_skip_the_sort() {
+        let before = SORT_PRESORTED.with(|c| c.get());
+
+        // Already in (file, end, start) order.
+        let sorted = [
+            diag_with_fix(
+                Span::new(FileId::DUMMY, 0, 1),
+                "a",
+                Applicability::MachineApplicable,
+            ),
+            diag_with_fix(
+                Span::new(FileId::DUMMY, 2, 4),
+                "b",
+                Applicability::MachineApplicable,
+            ),
+        ];
+        swallow_it::swallow!(FixSet::collect(&sorted, FixHints::Auto));
+        let after_sorted = SORT_PRESORTED.with(|c| c.get());
+        assert_eq!(
+            after_sorted - before,
+            1,
+            "an already-ordered batch must skip the sort"
+        );
+
+        // Deliberately out of order.
+        let shuffled = [
+            diag_with_fix(
+                Span::new(FileId::DUMMY, 2, 4),
+                "b",
+                Applicability::MachineApplicable,
+            ),
+            diag_with_fix(
+                Span::new(FileId::DUMMY, 0, 1),
+                "a",
+                Applicability::MachineApplicable,
+            ),
+        ];
+        swallow_it::swallow!(FixSet::collect(&shuffled, FixHints::Auto));
+        assert_eq!(
+            SORT_PRESORTED.with(|c| c.get()) - after_sorted,
+            0,
+            "a shuffled batch must take the sort"
+        );
+    }
+
+    /// An insertion at offset 0 of an **empty** source: the degenerate buffer for the apply core
+    /// (`source.len() == 0`), which only the fuzzers reached before.
+    #[test]
+    fn insertion_at_zero_into_an_empty_source() {
+        let d = diag_with_fix(
+            Span::new(FileId::DUMMY, 0, 0),
+            "!",
+            Applicability::MachineApplicable,
+        );
+        let set = FixSet::collect(&[d], FixHints::Auto);
+        let (out, applied) = set.apply_for_file_counted("", FileId::DUMMY);
+        assert_eq!(out, "!");
+        assert_eq!(applied, 1);
+    }
+
+    /// A mixed multi-file batch in which one file's only edit is filtered at apply time: that file
+    /// borrows while its neighbour splices — the shape a `--fix` driver loop actually sees, and the
+    /// shape that makes `apply_for_file_counted`'s two outcomes coexist in one run.
+    #[test]
+    fn one_file_borrows_while_another_splices() {
+        // File 7's edit starts inside `é` in "xéy" (byte 2), so apply must skip it.
+        let filtered = diag_with_fix(
+            Span::new(FileId::from_raw(7), 2, 3),
+            "",
+            Applicability::MachineApplicable,
+        );
+        let spliced = diag_with_fix(
+            Span::new(FileId::from_raw(8), 0, 1),
+            "Z",
+            Applicability::MachineApplicable,
+        );
+        let set = FixSet::collect(&[filtered, spliced], FixHints::Auto);
+        assert_eq!(set.len(), 2, "both files keep one edit each");
+
+        let (a, a_applied) = set.apply_for_file_counted("xéy", FileId::from_raw(7));
+        assert_eq!(a_applied, 0);
+        assert_eq!(a, "xéy");
+        assert!(
+            matches!(a, std::borrow::Cow::Borrowed(_)),
+            "a fully filtered file must borrow, not copy"
+        );
+
+        let (b, b_applied) = set.apply_for_file_counted("abc", FileId::from_raw(8));
+        assert_eq!(b_applied, 1);
+        assert_eq!(b, "Zbc");
+        assert!(matches!(
+            b,
+            std::borrow::Cow::Borrowed(_) | std::borrow::Cow::Owned(_)
+        ));
+    }
+
+    /// The **batch-level** disjoint fast path: when no two edits conflict, `resolve_overlaps` returns
+    /// the deduped candidates unchanged, so the documented `(file, start, end)` order must fall out of
+    /// the initial sort alone.  The cross-file fuzzers reach this path only probabilistically; naming
+    /// it here prevents a "simplify the fast path" regression from going unnoticed.
+    #[test]
+    fn disjoint_batch_fast_path_keeps_file_then_start_order() {
+        let diags = [
+            // Deliberately shuffled input order.
+            diag_with_fix(
+                Span::new(FileId::from_raw(2), 4, 5),
+                "e",
+                Applicability::MachineApplicable,
+            ),
+            diag_with_fix(
+                Span::new(FileId::from_raw(1), 0, 1),
+                "a",
+                Applicability::MachineApplicable,
+            ),
+            diag_with_fix(
+                Span::new(FileId::from_raw(2), 1, 2),
+                "c",
+                Applicability::MachineApplicable,
+            ),
+            diag_with_fix(
+                Span::new(FileId::from_raw(1), 2, 3),
+                "b",
+                Applicability::MachineApplicable,
+            ),
+        ];
+        let set = FixSet::collect(&diags, FixHints::Auto);
+        let order: Vec<(u32, usize, usize)> = set
+            .iter()
+            .map(|e| {
+                (
+                    e.span.file.as_u32(),
+                    e.span.start_as_usize(),
+                    e.span.end_as_usize(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            order,
+            vec![(1, 0, 1), (1, 2, 3), (2, 1, 2), (2, 4, 5)],
+            "no conflicts: the sort alone must produce (file, start, end) order"
+        );
+    }
+
+    /// The convenience wrapper's contract: a multi-file batch **panics**, in every profile, instead
+    /// of routing the first file's edits into this buffer.  `apply_rejects_multi_file_set` pins the
+    /// method; this pins the free function, whose doc used to promise the lenient behaviour that was
+    /// removed as silent cross-file corruption.
+    #[test]
+    #[should_panic(expected = "multi-file set")]
+    fn apply_fixes_panics_on_a_multi_file_batch() {
+        let d1 = diag_with_fix(
+            Span::new(FileId::from_raw(1), 0, 1),
+            "a",
+            Applicability::MachineApplicable,
+        );
+        let d2 = diag_with_fix(
+            Span::new(FileId::from_raw(2), 0, 1),
+            "b",
+            Applicability::MachineApplicable,
+        );
+        swallow_it::swallow!(apply_fixes(&[d1, d2], "xy", FixHints::Auto));
+    }
+
+    /// The humanize precondition is a plain `assert!`, so an un-humanized kind-built diagnostic fails
+    /// loudly instead of yielding an empty `suggestions()` slice that makes `--fix` "succeed" with
+    /// zero rewrites in release.
+    #[test]
+    #[should_panic(expected = "requires humanized diagnostics")]
+    fn collect_rejects_unhumanized_diagnostics() {
+        let diag = Diagnostic::error_kind(crate::diagnostics::kind::DiagnosticKind::NoSuchField {
+            field_name: "f".into(),
+            type_name: "T".into(),
+            span: Span::new(FileId::DUMMY, 0, 1),
+        });
+        swallow_it::swallow!(FixSet::collect(&[diag], FixHints::Auto));
+    }
+
+    /// An empty insertion changes nothing: it would take a DP node and increment the driver's "N
+    /// fixes applied" while the file is untouched.
+    #[test]
+    fn empty_insertion_is_not_collected() {
+        let empty = diag_with_fix(
+            Span::new(FileId::DUMMY, 3, 3),
+            "",
+            Applicability::MachineApplicable,
+        );
+        let set = FixSet::collect(&[empty], FixHints::Auto);
+        assert!(set.is_empty(), "an empty insertion is not a fix: {set:?}");
+
+        // …while a real insertion at the same point still is one.
+        let real = diag_with_fix(
+            Span::new(FileId::DUMMY, 3, 3),
+            "!",
+            Applicability::MachineApplicable,
+        );
+        let set = FixSet::collect(&[real], FixHints::Auto);
+        assert_eq!(set.len(), 1, "a non-empty insertion is a fix");
+    }
+
+    /// An identity rewrite splices identical bytes, so it must not be *counted*: `applied` is the
+    /// driver's number of changes, and a no-op that reports as one is a lie by inflation.
+    #[test]
+    fn identity_replacement_is_not_counted_as_applied() {
+        let d = diag_with_fix(
+            Span::new(FileId::DUMMY, 1, 3),
+            "bc",
+            Applicability::MachineApplicable,
+        );
+        let set = FixSet::collect(&[d], FixHints::Auto);
+        assert_eq!(
+            set.len(),
+            1,
+            "collect keeps it: identity is only knowable at apply time"
+        );
+        let (out, applied) = set.apply_for_file_counted("abcd", FileId::DUMMY);
+        assert_eq!(applied, 0, "an identity splice is not an applied fix");
+        assert_eq!(out, "abcd");
+        assert!(
+            matches!(out, std::borrow::Cow::Borrowed(_)),
+            "no splice must mean no allocation"
+        );
+    }
+
+    /// A zero-length insertion whose offset is **inside** a multi-byte character: `collect` keeps it
+    /// (it has no source to check) and `apply` filters it, so `applied < len()` holds for an
+    /// *insertion* too — the existing filter test only covered a non-degenerate span.
+    #[test]
+    fn insertion_inside_a_character_is_filtered_at_apply() {
+        // "xéy": x at 0, é at 1..3, y at 3..4.
+        let d = diag_with_fix(
+            Span::new(FileId::DUMMY, 2, 2),
+            "!",
+            Applicability::MachineApplicable,
+        );
+        let set = FixSet::collect(&[d], FixHints::Auto);
+        assert_eq!(set.len(), 1);
+        let (out, applied) = set.apply_for_file_counted("xéy", FileId::DUMMY);
+        assert_eq!(applied, 0, "a mid-character insertion is skipped");
+        assert_eq!(out, "xéy");
+    }
+
+    /// The signed-delta repro, deterministically: an edit that `apply` skips because it sits inside
+    /// `é` must not contribute to the reservation, and the boundary-legal edit must still land.
+    #[test]
+    fn reservation_survives_a_skipped_edit_inside_a_character() {
+        let inside = diag_with_fix(
+            Span::new(FileId::DUMMY, 2, 3),
+            "",
+            Applicability::MachineApplicable,
+        );
+        let legal = diag_with_fix(
+            Span::new(FileId::DUMMY, 3, 4),
+            "LONG",
+            Applicability::MachineApplicable,
+        );
+        let set = FixSet::collect(&[inside, legal], FixHints::Auto);
+        let (out, applied) = set.apply_for_file_counted("xéy", FileId::DUMMY);
+        assert_eq!(out, "xéLONG", "only the boundary-legal edit may splice");
+        assert_eq!(applied, 1);
+    }
+
     // Not `#[cfg(debug_assertions)]`: the assert it covers is a plain `assert!`, so gating the test
     // on debug builds left the *release* panic — the whole point of the upgrade — with no coverage.
     #[test]

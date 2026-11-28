@@ -273,8 +273,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: bench
+      - name: Build every bench (bit-rot guard)
+        # Benches are `harness = false` binaries that `#[path]`-include `src/`
+        # modules, so a refactor can break them while `cargo test` stays green —
+        # which is how a stale `bench-hooks` cfg matrix survives.  Building the
+        # whole set (plus the feature that changes it) is cheap and catches it.
+        run: |
+          cargo check --benches --locked
+          cargo check --benches --features bench-hooks --locked
       - name: ASCII dispatch boundaries (vector vs SWAR)
         run: cargo bench --bench ascii_dispatch --features bench-hooks
+      - name: Sink allocation counts
+        # The sink docs quote allocation *counts* ("one allocation per batch",
+        # "pooling saves the resident buffer"), and those are claims a bench can
+        # answer exactly.  Printed into the job log: this job's output is data,
+        # not a gate (shared runners cannot gate wall-clock, and allocation counts
+        # are printed rather than asserted so a deliberate change shows up as a
+        # number the reviewer reads, not a flaky red).
+        run: |
+          cargo bench --bench alloc_counts --locked | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Diagnostic hot paths (ignored measurement probes)
         # Scoped to `diagnostics::` so the query-engine perf probes (12 ignored
         # tests under `hir::query::defense_tests`) do not run in this job.

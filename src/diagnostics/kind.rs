@@ -179,12 +179,162 @@ pub enum DiagnosticKind<'src> {
     Comptime {
         kind: ComptimeErrorKind,
         span: Span,
-        /// Call stack, most recent first.  `None` marks a frame with no
-        /// source position (the abandoned `(0,0)` sentinel — a real
-        /// zero-length span at offset 0 stays distinguishable as
-        /// `Some`).
-        traceback: Vec<(ComptimeReason, Option<Span>)>,
+        /// Call stack, most recent first.  `None` marks a frame with no source position (the
+        /// abandoned `(0,0)` sentinel — a real zero-length span at offset 0 stays distinguishable
+        /// as `Some`), and the representation is **bounded** — see [`Traceback`].
+        traceback: Traceback,
     },
+}
+
+/// A comptime call stack stored as a bounded window: fixed head, fixed tail, exact counts.
+///
+/// Comptime recursion depth is recursion- or attacker-controlled, so the *stored* traceback was the
+/// unbounded surface: the old render cap bounded only what was drawn, after a `Vec` had already
+/// retained O(depth) frames (~16–24 B each, i.e. ~200 MB at 10⁷ frames) and after humanize had
+/// scanned the whole tail just to decide whether the truncation marker was honest.  Storing the
+/// window instead makes retention O(1) and answers the marker question where the answer exists —
+/// at push time, against the frames the window actually keeps.
+///
+/// Semantics preserved from the previous `Vec` form:
+/// * `total ≤ WINDOW` renders **byte-identically** (nothing is elided, so the window is the stack).
+/// * A frame that is a duplicate of one the window already shows is elided **without** claiming
+///   unseen output (`dropped` still counts it, `dropped_new` does not) — the invariant
+///   `comptime_marker_reflects_omitted_content_not_truncation_alone` pins, now by construction
+///   instead of by a post-cap tail scan.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Traceback {
+    /// `None` is the empty stack — no allocation, and it is the common case (an error raised outside
+    /// any comptime block).
+    ///
+    /// The window is **boxed** rather than stored inline: `DiagnosticKind` is size-pinned at 120
+    /// bytes (`diagnostic_kind_size_is_pinned`), and two eight-slot inline frame arrays took it to
+    /// 352 — the guard caught exactly that.  One pointer keeps the enum small while retention is
+    /// still O(1) in the recursion depth.
+    inner: Option<Box<TracebackInner>>,
+}
+
+/// The retained window: a fixed head, a fixed tail, and exact counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TracebackInner {
+    /// Most recent first: the frames the header prints first.
+    head: smallvec::SmallVec<[(ComptimeReason, Option<Span>); Traceback::HEAD]>,
+    /// The frames a deep stack would end with (oldest evicted first).
+    tail: smallvec::SmallVec<[(ComptimeReason, Option<Span>); Traceback::TAIL]>,
+    /// Frames pushed, including elided ones.
+    total: u64,
+    /// Frames the window does not keep.
+    dropped: u64,
+    /// Whether an elided frame carried information the window does not show.  The marker is gated on
+    /// this rather than on `dropped`, so a stack whose only omissions are repeats does not claim
+    /// unseen output.
+    dropped_new: bool,
+}
+
+impl Traceback {
+    /// Head depth: the frames a reader needs first.
+    pub const HEAD: usize = 8;
+    /// Tail depth: the outermost frames, which name the entry point.
+    pub const TAIL: usize = 8;
+    /// Frames retained in total.
+    pub const WINDOW: usize = Self::HEAD + Self::TAIL;
+
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one frame, eliding from the middle when the window is full.
+    pub fn push(&mut self, frame: (ComptimeReason, Option<Span>)) {
+        let inner = self.inner.get_or_insert_with(Box::default);
+        inner.total += 1;
+        if inner.head.len() < Self::HEAD {
+            inner.head.push(frame);
+            return;
+        }
+        if inner.tail.len() == Self::TAIL {
+            if inner.window_shows(frame) {
+                // Eliding a frame the window already shows loses no information, so it must not arm
+                // the marker — and keeping it would evict a *distinct* frame, making both the
+                // rendering and the marker worse.
+                inner.dropped += 1;
+                return;
+            }
+            // A distinct frame has to leave the window: that is exactly "output was omitted".
+            inner.dropped_new = true;
+            inner.tail.remove(0);
+            inner.dropped += 1;
+        }
+        inner.tail.push(frame);
+    }
+
+    /// Iterate the retained window, most recent first.
+    pub fn iter(&self) -> impl Iterator<Item = &(ComptimeReason, Option<Span>)> {
+        self.inner
+            .as_deref()
+            .into_iter()
+            .flat_map(TracebackInner::iter)
+    }
+
+    /// Frames pushed, elided ones included.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner.as_deref().map_or(0, |inner| {
+            usize::try_from(inner.total).unwrap_or(usize::MAX)
+        })
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Frames the window does not keep.
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.inner.as_deref().map_or(0, |inner| inner.dropped)
+    }
+
+    /// Whether an elided frame carried content the window does not show.
+    #[must_use]
+    pub fn dropped_new(&self) -> bool {
+        self.inner.as_deref().is_some_and(|inner| inner.dropped_new)
+    }
+}
+
+impl TracebackInner {
+    fn iter(&self) -> impl Iterator<Item = &(ComptimeReason, Option<Span>)> {
+        self.head.iter().chain(self.tail.iter())
+    }
+
+    /// Whether the window currently shows `frame`.
+    ///
+    /// **O(WINDOW) per push, deliberately.**  The honest `dropped_new` marker has to answer "is this
+    /// a *repeat* of a frame already shown?", which is a scan over the retained frames rather than a
+    /// set lookup.  The dominant case is ~1 comparison: `head` is checked first, and comptime
+    /// recursion repeats the most recent frame.  The adversarial shape — a cycle of distinct frames —
+    /// costs at most `WINDOW` = 16 compares per push, so a 10⁶-frame traceback pays ~10⁷ compares
+    /// (~5 ms), and a real step limit bounds total pushes well below the 10⁷-frame scale where it
+    /// would matter.  If a pathological bench ever shows this, the fix is an incremental 16-slot tag
+    /// set with O(1) `contains`, rebuilt lazily on eviction — not pre-paid here.
+    fn window_shows(&self, frame: (ComptimeReason, Option<Span>)) -> bool {
+        self.iter().any(|f| *f == frame)
+    }
+}
+
+impl From<Vec<(ComptimeReason, Option<Span>)>> for Traceback {
+    fn from(frames: Vec<(ComptimeReason, Option<Span>)>) -> Self {
+        frames.into_iter().collect()
+    }
+}
+
+impl FromIterator<(ComptimeReason, Option<Span>)> for Traceback {
+    fn from_iter<I: IntoIterator<Item = (ComptimeReason, Option<Span>)>>(iter: I) -> Self {
+        let mut out = Self::new();
+        for frame in iter {
+            out.push(frame);
+        }
+        out
+    }
 }
 
 /// Why a block is being evaluated at compile time — used for error
@@ -566,15 +716,13 @@ fn type_mismatch_message<'src>(
     DiagMessage::Slug { slug, pairs }
 }
 
-/// Frames rendered from a comptime traceback — message lines and secondary
-/// labels alike.
+/// Frames a comptime traceback can contribute — message lines and secondary labels alike.
 ///
-/// Comptime recursion depth is recursion- or attacker-controlled, so an
-/// unbounded traceback produces hundreds of message lines *and* hundreds of
-/// secondary labels for the renderer to lay out.  Every other unbounded surface
-/// in this crate has a budget (`cap_char_prefixes`, the size-guard tests); this
-/// is the traceback's.
-const MAX_TRACEBACK_FRAMES: usize = 16;
+/// This is now the **storage** window ([`Traceback::WINDOW`]), not a render cap applied after the
+/// fact: the traceback keeps at most this many frames, so the message and the label surface cannot
+/// exceed it whatever the recursion depth.  It used to bound only what was drawn, while the `Vec`
+/// behind it retained every frame and the marker decision scanned the tail.
+const MAX_TRACEBACK_FRAMES: usize = Traceback::WINDOW;
 
 /// Secondary labels for a comptime traceback: run-deduped by span, capped like
 /// the message path, and **marked** when the cap cut something.
@@ -586,10 +734,18 @@ const MAX_TRACEBACK_FRAMES: usize = 16;
 /// disagreed about completeness.
 fn comptime_traceback_labels<'src>(
     span: Span,
-    traceback: &[(ComptimeReason, Option<Span>)],
+    traceback: &Traceback,
 ) -> crate::diagnostics::CovariantVec<'src, Label<'src>, 1> {
+    // One base label, at most one secondary label per distinct frame up to the cap, plus the
+    // truncation marker.  The marker can only appear when the cap was reached (`cut` requires
+    // `emitted == MAX_TRACEBACK_FRAMES`), so the bound is exact rather than `2` of slack — and a
+    // traceback that yields only the base label stays **inline** (`with_capacity` does not allocate
+    // at or below `N = 1`), so the cheap case keeps its zero allocations while the deep case — the
+    // one the cap exists for — pays one allocation instead of the 1→2→4→8→16 chain.
+    let frames_cap = traceback.len().min(MAX_TRACEBACK_FRAMES);
+    let wanted = 1 + frames_cap + usize::from(traceback.dropped_new());
     let mut labels: crate::diagnostics::CovariantVec<'src, Label<'src>, 1> =
-        crate::diagnostics::CovariantVec::new();
+        crate::diagnostics::CovariantVec::with_capacity(wanted);
     labels.push(Label::new(
         span,
         crate::diagnostics::i18n::fluent::label_comptime_eval_error().lift(),
@@ -611,7 +767,7 @@ fn comptime_traceback_labels<'src>(
         crate::smallvec::SmallVec::new();
     let mut emitted = 0usize;
     let mut cut = false;
-    for (reason, tb_span) in traceback {
+    for (reason, tb_span) in traceback.iter() {
         let Some(tb) = *tb_span else {
             // `None` frames have no position; message-only, and transparent to the
             // set check (they never occupy a span).
@@ -630,7 +786,13 @@ fn comptime_traceback_labels<'src>(
         emitted += 1;
         labels.push(Label::secondary(tb, reason.as_str()));
     }
-    if cut && let Some(last) = labels.last().map(|l| l.span) {
+    // The marker is now decided at push time: `dropped_new` is true iff the window elided a frame
+    // whose content it does not show.  `cut` is the belt for a window larger than the cap (they are
+    // equal today, so it is unreachable — kept so a future HEAD/TAIL bump cannot silently drop the
+    // marker).
+    if (cut || traceback.dropped_new())
+        && let Some(last) = labels.last().map(|l| l.span)
+    {
         labels.push(Label::secondary(
             last,
             format!(
@@ -654,7 +816,7 @@ fn comptime_traceback_labels<'src>(
 /// labels are eager for the same reason (see `Humanizer::labels`).
 fn comptime_message_with_traceback<'src>(
     kind: &ComptimeErrorKind,
-    traceback: &[(ComptimeReason, Option<Span>)],
+    traceback: &Traceback,
 ) -> DiagMessage<'src> {
     let msg = comptime_message(kind);
     if traceback.is_empty() {
@@ -705,12 +867,13 @@ fn comptime_message_with_traceback<'src>(
     // them transparent there.  Each behaviour matches what its surface shows.
     let mut emitted = 0usize;
     let mut prev: Option<(ComptimeReason, Option<Span>)> = None;
-    // Frames actually printed, so the truncation marker can ask "was anything *new*
-    // omitted?" instead of "did we stop before the end?".
-    let mut shown: SmallVec<[(ComptimeReason, Option<Span>); MAX_TRACEBACK_FRAMES]> =
-        SmallVec::new();
-    let mut truncated = false;
-    for (idx, (reason, span)) in traceback.iter().enumerate() {
+    // "Was anything **new** omitted?" — answered by the marker `dropped_new`, which the window sets
+    // at push time.  There used to be a `shown: SmallVec<..>` here collecting every printed frame so
+    // the marker could scan the tail; the window's `dropped_new` replaced that question, and the
+    // buffer became a dead 192-byte stack residue that still pushed once per printed frame.  Deleted
+    // rather than left as a misleading vestige.
+    let mut truncated = traceback.dropped_new();
+    for (reason, span) in traceback.iter() {
         // Dedup **before** the cap: a frame identical to the last emitted one would be
         // skipped anyway, so counting it against the budget both wasted a slot and —
         // when it was the only remaining frame — printed a truncation marker for
@@ -719,19 +882,13 @@ fn comptime_message_with_traceback<'src>(
             continue;
         }
         if emitted == MAX_TRACEBACK_FRAMES {
-            // Mark only when something genuinely **new** was omitted.  A *non-adjacent*
-            // repeat of an already-shown frame adds no information, and marking it made
-            // the message claim unseen output that the labels surface — which set-dedups
-            // before the cap — does not corroborate.  (A new reason at an already-shown
-            // span still marks here and not there; that is the documented
-            // span-vs-`(reason, span)` asymmetry's shadow, not drift.)
-            truncated = traceback[idx..]
-                .iter()
-                .any(|frame| prev != Some(*frame) && !shown.contains(frame));
+            // Unreachable with `WINDOW == MAX_TRACEBACK_FRAMES` (the window cannot hold more than
+            // the cap); the belt stays for a future divergence, and it must mark, because having
+            // stopped before the window's end genuinely omits retained frames.
+            truncated = true;
             break;
         }
         prev = Some((*reason, *span));
-        shown.push((*reason, *span));
         if emitted > 0 {
             parts.push(DiagMessage::Static(Cow::Borrowed("\n")));
         }
@@ -1258,17 +1415,18 @@ mod humanizer_differential_tests {
                 traceback: vec![
                     (ComptimeReason::Assertion, Some(span(0, 1))),
                     (ComptimeReason::ComptimeBlock, None),
-                ],
+                ]
+                .into(),
             },
             DiagnosticKind::Comptime {
                 kind: ComptimeErrorKind::StepLimitExceeded,
                 span: span(0, 1),
-                traceback: Vec::new(),
+                traceback: Traceback::new(),
             },
             DiagnosticKind::Comptime {
                 kind: ComptimeErrorKind::TypeError("x".into()),
                 span: span(0, 1),
-                traceback: Vec::new(),
+                traceback: Traceback::new(),
             },
             // Traceback shapes: the differential test's only populated traceback
             // used to have no consecutive-duplicate case, which is exactly how
@@ -1280,7 +1438,8 @@ mod humanizer_differential_tests {
                 traceback: vec![
                     (ComptimeReason::ComptimeFnDef, Some(span(7, 9))),
                     (ComptimeReason::ComptimeFnDef, Some(span(7, 9))),
-                ],
+                ]
+                .into(),
             },
             DiagnosticKind::Comptime {
                 kind: ComptimeErrorKind::AssertionFailed("dup-primary".into()),
@@ -1289,7 +1448,8 @@ mod humanizer_differential_tests {
                     (ComptimeReason::Assertion, Some(span(0, 1))),
                     (ComptimeReason::Assertion, Some(span(0, 1))),
                     (ComptimeReason::ComptimeFnCall, Some(span(4, 6))),
-                ],
+                ]
+                .into(),
             },
             DiagnosticKind::Comptime {
                 kind: ComptimeErrorKind::AssertionFailed("none-interleaved".into()),
@@ -1298,7 +1458,8 @@ mod humanizer_differential_tests {
                     (ComptimeReason::ComptimeFnDef, Some(span(7, 9))),
                     (ComptimeReason::ComptimeBlock, None),
                     (ComptimeReason::ComptimeFnDef, Some(span(7, 9))),
-                ],
+                ]
+                .into(),
             },
             DiagnosticKind::Comptime {
                 kind: ComptimeErrorKind::AssertionFailed("non-adjacent".into()),
@@ -1307,7 +1468,8 @@ mod humanizer_differential_tests {
                     (ComptimeReason::ComptimeFnDef, Some(span(7, 9))),
                     (ComptimeReason::Assertion, Some(span(2, 3))),
                     (ComptimeReason::ComptimeFnDef, Some(span(7, 9))),
-                ],
+                ]
+                .into(),
             },
             // Distinct reasons at one span: the label path collapses them (one
             // underline cannot show two texts) while the message keeps both
@@ -1318,7 +1480,8 @@ mod humanizer_differential_tests {
                 traceback: vec![
                     (ComptimeReason::ComptimeFnDef, Some(span(7, 9))),
                     (ComptimeReason::Assertion, Some(span(7, 9))),
-                ],
+                ]
+                .into(),
             },
         ]
     }
@@ -1390,7 +1553,8 @@ mod humanizer_differential_tests {
             traceback: vec![
                 (ComptimeReason::ComptimeFnDef, Some(span(7, 9))),
                 (ComptimeReason::ComptimeFnDef, Some(span(7, 9))),
-            ],
+            ]
+            .into(),
         };
         let out = render(repeated.message());
         let frame = format!("  · {} (offset 7)", ComptimeReason::ComptimeFnDef.as_str());
@@ -1456,7 +1620,7 @@ mod humanizer_differential_tests {
         let kind = DiagnosticKind::Comptime {
             kind: ComptimeErrorKind::Deferred,
             span: span(0, 1),
-            traceback: tb,
+            traceback: tb.into(),
         };
         assert_eq!(
             kind.labels().len(),
@@ -1651,7 +1815,7 @@ mod humanizer_differential_tests {
         let kind = DiagnosticKind::Comptime {
             kind: ComptimeErrorKind::Deferred,
             span: span(0, 1),
-            traceback: tb,
+            traceback: tb.into(),
         };
         assert_eq!(
             kind.labels().len(),
@@ -1687,7 +1851,7 @@ mod humanizer_differential_tests {
         let kind = DiagnosticKind::Comptime {
             kind: ComptimeErrorKind::Deferred,
             span: span(0, 1),
-            traceback: tb,
+            traceback: tb.into(),
         };
         let labels = kind.labels();
         assert_eq!(
@@ -1725,7 +1889,7 @@ mod humanizer_differential_tests {
         let kind = DiagnosticKind::Comptime {
             kind: ComptimeErrorKind::Deferred,
             span: span(0, 1),
-            traceback: tb,
+            traceback: tb.into(),
         };
         let out = render(kind.message());
         assert_eq!(
@@ -1745,7 +1909,7 @@ mod humanizer_differential_tests {
         let kind = DiagnosticKind::Comptime {
             kind: ComptimeErrorKind::Overflow,
             span: span(0, 1),
-            traceback: vec![(ComptimeReason::ComptimeFnDef, Some(span(2, 3)))],
+            traceback: vec![(ComptimeReason::ComptimeFnDef, Some(span(2, 3)))].into(),
         };
         crate::diagnostics::i18n::Lang::set(crate::diagnostics::i18n::Lang::En);
         let en = render(kind.message());
@@ -1900,7 +2064,7 @@ mod humanizer_differential_tests {
             let k = DiagnosticKind::Comptime {
                 kind,
                 span: span(0, 1),
-                traceback: vec![],
+                traceback: Traceback::new(),
             };
             let out = render(k.message());
             assert_eq!(out, want, "comptime slug regression");
@@ -1944,7 +2108,7 @@ mod humanizer_differential_tests {
         let kind = DiagnosticKind::Comptime {
             kind: ComptimeErrorKind::TypeError("boom".into()),
             span: span(100, 101),
-            traceback,
+            traceback: traceback.into(),
         };
         let out = render(kind.message());
         let marker = crate::diagnostics::i18n::fluent::comptime_frame_bullet();
@@ -1958,6 +2122,22 @@ mod humanizer_differential_tests {
             "capped frames + one truncation marker: {out}"
         );
         assert!(out.contains('…'), "truncation must be marked: {out}");
+        // The retained window is **head + tail**, not "the first N frames": a deep stack keeps the
+        // innermost frames *and* the outermost ones, which is the whole point of the bounded
+        // representation (`Traceback`).  For 40 frames the window is `0..8` and `32..40`, so the
+        // outermost frame (offset 39) renders and the middle (offset 20) does not — the discriminator
+        // between this design and the old `Vec` + render cap, which showed exactly the first 16.
+        let offsets: Vec<u32> = out
+            .lines()
+            .filter_map(|line| line.split_once("(offset ").map(|(_, rest)| rest))
+            .filter_map(|rest| rest.split(')').next())
+            .filter_map(|digits| digits.trim().parse::<u32>().ok())
+            .collect();
+        assert_eq!(
+            offsets,
+            (0..8).chain(32..40).collect::<Vec<u32>>(),
+            "the retained window must be the head plus the tail: {out}"
+        );
         // Primary label + capped *secondary* frames: the cap check runs before
         // each push with `len` starting at 1 (the primary), so pushes stop at
         // `MAX + 1` total.  The old `+ 2` and its "MAX + 1 frames plus the
@@ -1989,7 +2169,8 @@ mod humanizer_differential_tests {
             traceback: vec![
                 (ComptimeReason::ComptimeFnDef, Some(span(7, 9))),
                 (ComptimeReason::ComptimeBlock, Some(span(7, 9))),
-            ],
+            ]
+            .into(),
         };
         let out = render(kind.message());
         assert!(
@@ -2023,7 +2204,7 @@ mod humanizer_differential_tests {
         let plain = DiagnosticKind::Comptime {
             kind: kind(),
             span,
-            traceback: Vec::new(),
+            traceback: Traceback::new(),
         };
         assert!(
             matches!(plain.message(), DiagMessage::Slug { .. }),
@@ -2040,7 +2221,8 @@ mod humanizer_differential_tests {
             traceback: vec![
                 (ComptimeReason::ComptimeBlock, Some(span)),
                 (ComptimeReason::ComptimeFnDef, Some(span)),
-            ],
+            ]
+            .into(),
         };
         let DiagMessage::Joined(parts) = with_frames.message() else {
             panic!("a traceback must compose lazily, got a pre-rendered message");
@@ -2096,6 +2278,78 @@ mod humanizer_differential_tests {
     /// that omitted nothing.  Both directions are pinned here, because "…" that the
     /// annotation set does not corroborate is exactly the two-surfaces-disagree bug the
     /// marker exists to prevent.
+    /// The bounded window's own contract — the rendering tests cover the *consequence*, this pins the
+    /// inputs they reason about (retention bound, exact counts, and the repeat-vs-distinct marker
+    /// rule that used to be decided by a post-cap tail scan).
+    #[test]
+    fn traceback_window_is_bounded_and_counts_are_exact() {
+        let span = |i: u32| crate::ast::Span::new(crate::ast::FileId::DUMMY, i, i + 1);
+        let frame = |i: u32| (ComptimeReason::ComptimeBlock, Some(span(i)));
+
+        // At or below the window: everything is retained, nothing is dropped.
+        let mut fits = Traceback::new();
+        for i in 0..Traceback::WINDOW as u32 {
+            fits.push(frame(i));
+        }
+        assert_eq!(fits.len(), Traceback::WINDOW, "len counts pushed frames");
+        assert_eq!(
+            fits.iter().count(),
+            Traceback::WINDOW,
+            "the whole stack is retained"
+        );
+        assert_eq!(fits.dropped(), 0);
+        assert!(!fits.dropped_new());
+
+        // Past the window with distinct frames: retention stays bounded, the count is exact, and the
+        // marker is armed because information left the window.
+        let mut deep = Traceback::new();
+        for i in 0..(Traceback::WINDOW as u32 + 5) {
+            deep.push(frame(i));
+        }
+        assert_eq!(
+            deep.len(),
+            Traceback::WINDOW + 5,
+            "len counts pushed frames"
+        );
+        assert_eq!(
+            deep.iter().count(),
+            Traceback::WINDOW,
+            "retention is bounded"
+        );
+        assert_eq!(deep.dropped(), 5);
+        assert!(deep.dropped_new());
+        let kept: Vec<u32> = deep.iter().map(|f| f.1.unwrap().start).collect();
+        assert_eq!(
+            kept.first().copied(),
+            Some(0),
+            "the head keeps the innermost frames: {kept:?}"
+        );
+        assert_eq!(
+            kept.last().copied(),
+            Some(Traceback::WINDOW as u32 + 4),
+            "the tail keeps the outermost frames: {kept:?}"
+        );
+
+        // A repeat of a frame the window already shows is elided **without** arming the marker:
+        // nothing unseen was lost, and keeping it would have evicted a distinct frame.
+        let mut repeat = Traceback::new();
+        for i in 0..Traceback::WINDOW as u32 {
+            repeat.push(frame(i));
+        }
+        repeat.push(frame(0));
+        assert_eq!(repeat.dropped(), 1);
+        assert!(
+            !repeat.dropped_new(),
+            "a repeat of a shown frame must not claim unseen output"
+        );
+        assert_eq!(repeat.iter().count(), Traceback::WINDOW);
+
+        let empty = Traceback::new();
+        assert!(empty.is_empty());
+        assert_eq!(empty.dropped(), 0);
+        assert_eq!(empty.iter().count(), 0);
+    }
+
     #[test]
     fn comptime_marker_reflects_omitted_content_not_truncation_alone() {
         let _lang = crate::diagnostics::i18n::acquire_test_lang_lock();
@@ -2110,7 +2364,7 @@ mod humanizer_differential_tests {
             |traceback: Vec<(ComptimeReason, Option<crate::ast::Span>)>| DiagnosticKind::Comptime {
                 kind: ComptimeErrorKind::TypeError(std::sync::Arc::from("Int vs Unit")),
                 span: span(0),
-                traceback,
+                traceback: traceback.into(),
             };
 
         // Cap reached, and the frame past it is a *repeat* of one already shown.

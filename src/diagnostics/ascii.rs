@@ -270,6 +270,12 @@ const NNA_SSE2_MIN_LEN: usize = 16;
 // re-dispatch at the same length and recurse until the stack dies.  In release
 // that would be a production stack overflow; here it is a build error.
 const _: () = assert!(CLASSIFY_AVX512_MIN_LEN >= 64);
+// The NNA floor is the `tail_overlap_16` protocol's precondition (that helper subtracts 16), so a
+// value below 16 would make every SSE2/NEON/wasm tail underflow.  Same stance as the canary above:
+// a build error, not a debug-only assert.  This constant had no canary and no dispatch user at all
+// (`next_non_ascii_byte` gated on the literal `16`), i.e. the "one home" its doc promised did not
+// exist.
+const _: () = assert!(NNA_SSE2_MIN_LEN >= 16);
 const _: () = assert!(NNA_AVX512_MIN_LEN >= 64);
 // Same hazard one tier down: `classify_ascii_avx2`'s masked tail is guarded by
 // `s.len() >= 32`, so a threshold below 32 would re-enter the dispatcher at the
@@ -289,6 +295,12 @@ const _: () = assert!(CLASSIFY_SSE2_MIN_LEN >= 16);
 thread_local! {
     static SWAR_FORCED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Requested vector tier for the current thread; `0` means "detected".
+    ///
+    /// `x86_64`-only: `x86_level()` is the sole reader, so on any other target this cell could only
+    /// ever be written and never read — a tier override that silently did nothing, which is worse
+    /// than not compiling.  Callers on other targets must cfg around `set_x86_level_override`
+    /// (all of them are x86-gated tests today).
+    #[cfg(target_arch = "x86_64")]
     static LEVEL_OVERRIDE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
@@ -300,7 +312,7 @@ thread_local! {
 /// is **clamped to the detected level** inside `x86_level`: forcing tier 3 on a
 /// non-AVX-512 host would execute kernels without their `#[target_feature]`
 /// precondition, i.e. exactly the UB the SAFETY comments guard against.
-#[cfg(any(test, feature = "bench-hooks"))]
+#[cfg(all(any(test, feature = "bench-hooks"), target_arch = "x86_64"))]
 pub(crate) fn set_x86_level_override(level: u8) {
     LEVEL_OVERRIDE.with(|f| f.set(level));
 }
@@ -634,7 +646,13 @@ fn classify_scalar(s: &[u8]) -> AsciiClass {
 /// Load 8 bytes as a little-endian word — the lane order every SWAR step here
 /// assumes.
 #[inline]
+/// Load one little-endian word.
+///
+/// Requires `s.len() >= 8`; every call site guards it with an ad-hoc length check, so the panic a
+/// short tail would produce used to name the slice index instead of this contract.  Release is
+/// unchanged (the index still panics); debug now fails here, by name.
 fn load_word8(s: &[u8]) -> u64 {
+    debug_assert!(s.len() >= 8, "load_word8 requires a full 8-byte word");
     u64::from_le_bytes(s[..8].try_into().unwrap())
 }
 
@@ -780,6 +798,11 @@ pub(crate) fn classify_ascii(s: &[u8]) -> AsciiClass {
 }
 
 /// [`classify_ascii`] with an early exit as soon as the class reaches `stop_at`.
+///
+/// **The returned class describes the scanned prefix, not the whole input**, once the early exit has
+/// fired: it is whatever the prefix reached (`>= stop_at`), and bytes past the exit point are never
+/// consulted.  Callers must use only the `>= stop_at` property — `is_printable_ascii`'s fallback
+/// does exactly that — and must not read the value as the full-input classification.
 ///
 /// `stop_at == AsciiClass::Other` is exactly the old behaviour (the class can
 /// only reach `Other` by an offender, which every tier already returns on), so
@@ -1073,6 +1096,13 @@ fn tail_overlap_16(len: usize, i: usize) -> Option<(usize, usize)> {
     if i >= len {
         return None;
     }
+    // Self-checking precondition: `len - 16` underflows below 16, and correctness for the shared
+    // SSE2/NEON/wasm tail protocol rests on dispatch floors plus distant canaries.  This helper is
+    // the one place every backend's tail goes through, so the assert belongs here.
+    debug_assert!(
+        len >= 16,
+        "tail_overlap_16 requires a 16-byte floor, got {len}"
+    );
     let base = len - 16;
     let skip = i - base; // 1..=15
     debug_assert!((1..16).contains(&skip), "tail skip out of range: {skip}");
@@ -1138,7 +1168,7 @@ pub(crate) fn next_non_ascii_byte(s: &[u8]) -> usize {
     // build), so a short remaining run must not pay the whole `cfg` chain (and
     // the level load) to reach a `position()`.  `usize::MAX` is the sentinel
     // shared with every kernel tail.
-    if s.len() < 16 {
+    if s.len() < NNA_SSE2_MIN_LEN {
         // `8..=15` gets one u64 high-bit test first: measured `next_non_ascii/15`
         // 10.58 ns against 4.98 ns at 16 bytes, the same entry cliff as
         // `classify_ascii`.  The 8 bytes are re-scanned scalar-ly only when the
@@ -1192,20 +1222,20 @@ pub(crate) fn next_non_ascii_byte(s: &[u8]) -> usize {
         }
     }
     #[cfg(target_arch = "x86_64")]
-    if !swar_forced() && s.len() >= 16 {
+    if !swar_forced() && s.len() >= NNA_SSE2_MIN_LEN {
         // SAFETY: SSE2 is baseline on x86_64; `!swar_forced()` is the
         // test/bench tier switch: the level-gated arms are all >= 32, so this
         // is the only place that can send a forced run into SSE2.
         return unsafe { x86_64::next_non_ascii_byte_sse2(s) };
     }
     #[cfg(target_arch = "aarch64")]
-    if !swar_forced() && s.len() >= 16 {
+    if !swar_forced() && s.len() >= NNA_SSE2_MIN_LEN {
         // SAFETY: NEON is baseline on aarch64; `!swar_forced()` is the
         // test/bench tier switch.
         return unsafe { neon::next_non_ascii_byte(s) };
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if !swar_forced() && s.len() >= 16 {
+    if !swar_forced() && s.len() >= NNA_SSE2_MIN_LEN {
         // SAFETY: `target_feature = "simd128"` is a compile-time gate — wasm
         // has no runtime feature detection, so the module is only built for
         // an engine that guarantees vector support.
@@ -3304,11 +3334,44 @@ mod tests {
     #[test]
     fn gate_band_declines_under_the_forced_swar_tier() {
         let _swar = ForceSwarGuard::new();
-        for len in [16usize, 31, 64, 127] {
+        // `128`/`256` are past `CLASSIFY_AVX512_MIN_LEN`, i.e. the band the **AVX-512** arm serves
+        // unforced.  That arm carries the same `!swar_forced()` conjunct as the SSE2 one, and the
+        // old sweep stopped at 127, so a forced run leaking into AVX-512 was unpinned.
+        for len in [16usize, 31, 64, 127, 128, 256] {
             let s = vec![b'a'; len];
             assert_eq!(super::gate_band_strict(&s), None, "len {len}");
             assert_eq!(super::gate_band_tab(&s), None, "len {len}");
             assert_eq!(super::gate_band_multiline(&s), None, "len {len}");
+        }
+    }
+
+    /// `x86_level()` must consult `swar_forced()` **before** the cached level.
+    ///
+    /// That ordering is what makes every forced-SWAR tier test and bench row mean "scalar": read the
+    /// cache first and a forced thread inherits whatever another thread already detected, sending the
+    /// run into AVX2/AVX-512 — the shape of the recorded SSE2-vs-SWAR incident that the `!swar_forced()`
+    /// conjuncts were added to fix.  The cache is warmed on this thread *first*, so a reordering
+    /// cannot pass by observing an unpopulated cache (that is the one way the arg
+    /// "-the order matters" could go untested).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn forced_swar_wins_over_an_already_populated_level_cache() {
+        let warm = vec![b'a'; 256];
+        assert_eq!(
+            super::gate_band_strict(&warm),
+            Some(true),
+            "the unforced warm-up must be served by a vector gate"
+        );
+        let _ = super::x86_level();
+        let _swar = ForceSwarGuard::new();
+        assert_eq!(
+            super::x86_level(),
+            0,
+            "a forced thread must observe level 0 even with a populated cache"
+        );
+        for len in [16usize, 63, 127, 128, 256] {
+            let s = vec![b'a'; len];
+            assert_eq!(super::gate_band_strict(&s), None, "len {len}");
         }
     }
 

@@ -12,7 +12,7 @@ expression: out
   "file": "example.ps",
   "span": {"start": 43, "end": 68, "line": 3, "column": 2},
   "additionalSpans": [
-    {"file": "example.ps", "start": 73, "end": 74, "line": 4, "column": 9}
+    {"start": 73, "end": 74, "line": 4, "column": 9, "file": "example.ps"}
   ],
   "labels": [
     {"start": 43, "end": 68, "line": 3, "column": 2, "file": "example.ps", "message": "this is Bool", "kind": "Primary"},

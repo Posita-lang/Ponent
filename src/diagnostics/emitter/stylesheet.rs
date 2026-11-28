@@ -10,10 +10,14 @@
 //! tests, which assert declarations rather than layout.
 //!
 //! The served CSS is a **compile-time constant** (`theme_css!` → `concat!`), so
-//! there is no runtime build, no `OnceLock` and no minify pass.  The palette
-//! literals appear twice — in the macro list and in [`Stylesheet::dark`] /
-//! [`Stylesheet::light`], which the renderers read field by field — and a
-//! `const` assert per entry fails the build if the two disagree.
+//! there is no runtime build, no `OnceLock` and no minify pass.
+//!
+//! The palette literals appear **once**: `theme_css!` emits the CSS *and* both
+//! [`Stylesheet::dark`] / [`Stylesheet::light`] constructors from the same `$dark`/`$light` values,
+//! so one edit per colour.  (They used to be hand-written literals duplicated beside the macro list,
+//! pinned by a per-entry `const` assert; generating both sides retired that design.)  What the
+//! `const` block still pins is *completeness* — a field added to [`Stylesheet`] without a macro entry
+//! is E0063 in every constructor, i.e. a build failure — not pairing.
 //!
 //! The explain server hashes the exact bytes it serves into
 //! `Content-Security-Policy` (`style-src`), which is why the served string must

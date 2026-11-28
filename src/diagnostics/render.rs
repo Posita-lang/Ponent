@@ -119,8 +119,11 @@ struct CachedSourceIndex {
     /// callers enforced by nothing; if it ever breaks, the failure mode is
     /// *wrong line numbers with no crash*.  This converts that into a loud
     /// debug panic at the exact render that would have corrupted output.
-    #[cfg(debug_assertions)]
-    fingerprint: u64,
+    ///
+    /// No longer `#[cfg(debug_assertions)]`: the value feeds `SharedSourceTables::from_cache` in
+    /// **every** profile, where `LineIndex::from_shared` verifies it before trusting a recycled
+    /// table.
+    fingerprint: u128,
 }
 
 /// Cross-emit line-index entry.  Unlike [`CachedSourceIndex`], the key is a
@@ -130,7 +133,7 @@ struct CachedSourceIndex {
 /// line numbers.
 struct StableSourceIndex {
     text: String,
-    fingerprint: u64,
+    fingerprint: u128,
     starts: Arc<[u32]>,
     ascii: bool,
     char_prefixes: crate::diagnostics::LinePrefixTables,
@@ -144,12 +147,18 @@ struct StableSourceIndex {
 /// allocation, which this does with overwhelming probability.  Identical
 /// content (merged literals) produces the same fingerprint — correct, since
 /// the tables would be identical anyway.
-pub(crate) fn source_fingerprint(s: &str) -> u64 {
+pub(crate) fn source_fingerprint(s: &str) -> u128 {
     let b = s.as_bytes();
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut lo = 0xcbf2_9ce4_8422_2325u64;
+    let mut hi = 0x9e37_79b9_7f4a_7c15u64;
     let mut feed = |x: u8| {
-        h ^= u64::from(x);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        lo ^= u64::from(x);
+        lo = lo.wrapping_mul(0x0000_0100_0000_01b3);
+        // Second lane with a different reduction shape, so the two cannot collude on the same byte
+        // pairs.  One 64-bit lane was the *only* guard on tier-0 identity and, now, on the table
+        // identity `LineIndex::from_shared` verifies; both treat equality as a hit, so a same-length
+        // edit outside the sampled windows would mean wrong line numbers with no crash.
+        hi = (hi.rotate_left(7) ^ u64::from(x)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     };
     for &x in b.iter().take(8) {
         feed(x);
@@ -166,7 +175,7 @@ pub(crate) fn source_fingerprint(s: &str) -> u64 {
     for x in (b.len() as u64).to_le_bytes() {
         feed(x);
     }
-    h
+    (u128::from(hi) << 64) | u128::from(lo)
 }
 
 #[derive(Clone)]
@@ -177,7 +186,7 @@ pub(crate) struct PreloadedSource {
     pub ascii: bool,
     pub char_prefixes: crate::diagnostics::LinePrefixTables,
     pub generation: u64,
-    pub fingerprint: u64,
+    pub fingerprint: u128,
 }
 
 /// The line-table half of a [`CachedSourceIndex`], shareable across the
@@ -188,8 +197,8 @@ struct SharedSourceIndex {
     ascii: bool,
     char_prefixes: crate::diagnostics::LinePrefixTables,
     generation: u64,
-    #[cfg(debug_assertions)]
-    fingerprint: u64,
+    /// Load-bearing in every profile — see `CachedSourceIndex::fingerprint`.
+    fingerprint: u128,
 }
 
 /// Cross-worker share of line tables for one parallel batch.
@@ -244,7 +253,6 @@ impl SharedSources {
                     ascii: e.ascii,
                     char_prefixes: e.char_prefixes.clone(),
                     generation: e.generation,
-                    #[cfg(debug_assertions)]
                     fingerprint: e.fingerprint,
                 },
             );
@@ -363,6 +371,46 @@ pub struct RenderCtx<'a> {
     /// content-addressed cache grows across LSP publishes, so `P` can reach
     /// hundreds and every `line_index` call would otherwise pay the scan.
     prebuilt: Option<&'a [PreloadedSource]>,
+}
+
+/// Retained section scratches, so a parallel batch does not allocate a fresh ~16 KB scratch per
+/// worker per batch.
+///
+/// `SectionScratch` is `!Sync`, so it cannot be a shared field of the batch — the pool gives each
+/// worker exclusive ownership instead (take at start, return at the end).  The count matches the
+/// largest worker set this process will run (`host_parallelism`, capped), and the byte bound keeps
+/// one pathological render from pinning megabytes for the process lifetime.
+const SCRATCH_POOL_MAX: usize = 8;
+
+/// A scratch above this retained size is dropped rather than pooled: pooling it would trade one
+/// allocation per batch for lifetime retention of a buffer sized by one diagnostic's source excerpt.
+const SCRATCH_POOL_RETAIN_BYTES: usize = 256 * 1024;
+
+fn scratch_pool() -> &'static std::sync::Mutex<Vec<SectionScratch>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<SectionScratch>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Take a scratch for one parallel worker (the serial path keeps the emitter-hoisted one).
+pub(crate) fn take_pooled_scratch() -> SectionScratch {
+    scratch_pool()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_else(SectionScratch::new)
+}
+
+/// Return a worker's scratch, emptied, if it is worth retaining.
+pub(crate) fn return_pooled_scratch(mut scratch: SectionScratch) {
+    scratch.reset();
+    if scratch.retained_bytes() > SCRATCH_POOL_RETAIN_BYTES {
+        return;
+    }
+    let mut pool = scratch_pool().lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < SCRATCH_POOL_MAX {
+        pool.push(scratch);
+    }
 }
 
 impl<'a> RenderCtx<'a> {
@@ -522,6 +570,8 @@ impl<'a> RenderCtx<'a> {
             cache[0].ascii,
             cache[0].char_prefixes.clone(),
             cache[0].generation,
+            len,
+            cache[0].fingerprint,
         ))
     }
 
@@ -604,7 +654,6 @@ impl<'a> RenderCtx<'a> {
                         ascii: e.ascii,
                         char_prefixes: e.char_prefixes.clone(),
                         generation: e.generation,
-                        #[cfg(debug_assertions)]
                         fingerprint: e.fingerprint,
                     },
                 );
@@ -616,6 +665,8 @@ impl<'a> RenderCtx<'a> {
                     e.ascii,
                     e.char_prefixes.clone(),
                     e.generation,
+                    len,
+                    e.fingerprint,
                 ),
             );
         }
@@ -639,7 +690,9 @@ impl<'a> RenderCtx<'a> {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&SourceKey { ptr, len })
             {
-                #[cfg(debug_assertions)]
+                // Unconditional: this value now feeds `SharedSourceTables::from_cache`, which
+                // `LineIndex::from_shared` verifies in **every** profile.  The `debug_assert_eq!`
+                // inside stays a tripwire, not the check itself.
                 let fingerprint = {
                     let fp = source_fingerprint(source);
                     // Unconditional, for the same reason as the LRU check above:
@@ -669,7 +722,6 @@ impl<'a> RenderCtx<'a> {
                         ascii: e.ascii,
                         char_prefixes: e.char_prefixes.clone(),
                         generation: e.generation,
-                        #[cfg(debug_assertions)]
                         fingerprint,
                     },
                 );
@@ -681,6 +733,8 @@ impl<'a> RenderCtx<'a> {
                         e.ascii,
                         e.char_prefixes.clone(),
                         e.generation,
+                        len,
+                        e.fingerprint,
                     ),
                 );
             }
@@ -741,14 +795,20 @@ impl<'a> RenderCtx<'a> {
                                 ascii,
                                 char_prefixes: char_prefixes.clone(),
                                 generation,
-                                #[cfg(debug_assertions)]
                                 fingerprint,
                             },
                         );
                     }
                     return LineIndex::from_shared(
                         source,
-                        SharedSourceTables::from_cache(starts, ascii, char_prefixes, generation),
+                        SharedSourceTables::from_cache(
+                            starts,
+                            ascii,
+                            char_prefixes,
+                            generation,
+                            len,
+                            fingerprint,
+                        ),
                     );
                 }
             }
@@ -761,7 +821,6 @@ impl<'a> RenderCtx<'a> {
         // Debug builds used to hash the same source twice (once for the LRU entry,
         // once for the shared one); one 24-byte fingerprint per rebuild makes
         // "one content, one fingerprint" locally obvious.
-        #[cfg(debug_assertions)]
         let rebuilt_fingerprint = source_fingerprint(source);
         let shared_entry = if let Some(shared) = &self.shared {
             let mut map = shared.map.write().unwrap_or_else(|e| e.into_inner());
@@ -772,7 +831,6 @@ impl<'a> RenderCtx<'a> {
                     ascii: idx.ascii(),
                     char_prefixes: idx.char_prefixes_arc().clone(),
                     generation: idx.generation(),
-                    #[cfg(debug_assertions)]
                     fingerprint: rebuilt_fingerprint,
                 });
             (
@@ -803,7 +861,6 @@ impl<'a> RenderCtx<'a> {
                 ascii: shared_entry.1,
                 char_prefixes: shared_entry.2.clone(),
                 generation: shared_entry.3,
-                #[cfg(debug_assertions)]
                 fingerprint: rebuilt_fingerprint,
             },
         );
@@ -856,13 +913,29 @@ impl<'a> RenderCtx<'a> {
         // worker), so every worker's first touch of a source paid the `SharedSources`
         // RwLock plus a hash probe for a table the emitter already had.
         prebuilt: &'a [PreloadedSource],
+        // A scratch from the process pool (`take_pooled_scratch`): the worker reuses the capacities a
+        // previous batch's render grew instead of allocating a fresh set per batch.  The fresh one
+        // `Self::new` built is empty (it allocates lazily), so replacing it is free.
+        scratch: SectionScratch,
     ) -> Self {
         let mut cx = Self::new(opts, uri);
+        cx.scratch = CtxCell::Owned(RefCell::new(scratch));
         cx.set_shared_sources(shared_sources);
         cx.set_file_urls(file_urls);
         cx.preload_line_index(preload);
         cx.prebuilt = Some(prebuilt);
         cx
+    }
+
+    /// Hand the owned scratch back to the pool (the borrowed/hoisted shape owns nothing).
+    ///
+    /// Called once per worker at the end of its loop; the returned scratch is emptied before pooling,
+    /// so no diagnostic's bytes can reach the next batch.
+    pub(crate) fn recycle_scratch(self) -> Option<SectionScratch> {
+        match self.scratch {
+            CtxCell::Owned(cell) => Some(cell.into_inner()),
+            CtxCell::Borrowed(_) => None,
+        }
     }
 
     /// Replace the `file://` URL cache with a caller-supplied (shared) map —
@@ -934,7 +1007,6 @@ impl<'a> RenderCtx<'a> {
                     ascii: e.ascii,
                     char_prefixes: e.char_prefixes.clone(),
                     generation: e.generation,
-                    #[cfg(debug_assertions)]
                     fingerprint: e.fingerprint,
                 },
             );
@@ -1142,7 +1214,7 @@ q2
 ";
         assert_eq!(same_len_a.len(), same_len_b.len());
 
-        let entry = |src: &str, fingerprint: u64| PreloadedSource {
+        let entry = |src: &str, fingerprint: u128| PreloadedSource {
             ptr: src.as_ptr() as usize,
             len: src.len(),
             starts: Arc::from(LineIndex::new(src).starts_arc().to_vec()),

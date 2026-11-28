@@ -485,6 +485,39 @@ impl<'src> DiagCtxt<'src> {
     where
         F: Fn(&Diagnostic<'src>) -> bool + Sync,
     {
+        self.humanize_pending_indexed(|d, _| keep(d));
+    }
+
+    /// [`Self::humanize_pending_for`] with the filter **verdicts already computed**.
+    ///
+    /// `verdicts` is aligned to `self.diags[base..]` for a `base` at or below the emit frontier.  The
+    /// collector computes the verdicts once and hands the very same values to the emitter's batch
+    /// loop ([`Emitter::emit_all_prefiltered`](crate::diagnostics::emitter::Emitter::emit_all_prefiltered)),
+    /// so the predicate runs once per diagnostic per emit instead of twice — and, because the value
+    /// is a [`FilterVerdict`] rather than a bit on the diagnostic, the two consumers cannot disagree
+    /// when the filter changes between emits.
+    ///
+    /// The frontier check is an `assert!` in every profile: a base past the frontier would index a
+    /// verdict for the wrong diagnostic and silently drop a survivor (or render a rejected one).
+    pub(crate) fn humanize_pending_for_verdicts(
+        &mut self,
+        base: usize,
+        verdicts: &[crate::diagnostics::FilterVerdict],
+    ) {
+        let seen = self.emit_seen_len;
+        assert!(
+            base <= seen,
+            "verdict base {base} is past the emit frontier {seen}: the verdicts do not cover the \n                 pending suffix"
+        );
+        self.humanize_pending_indexed(move |_, idx| {
+            verdicts.get(seen + idx - base).is_some_and(|v| v.keeps())
+        });
+    }
+
+    fn humanize_pending_indexed<F>(&mut self, keep: F)
+    where
+        F: Fn(&Diagnostic<'src>, usize) -> bool + Sync,
+    {
         debug_assert!(
             self.emit_seen_len <= self.diags.len(),
             "emit frontier outran the vector ({} > {})",
@@ -494,7 +527,19 @@ impl<'src> DiagCtxt<'src> {
         if self.emit_seen_len == self.diags.len() {
             return;
         }
-        if self.diags[self.emit_seen_len..].iter().all(&keep) {
+        // Materialize the verdicts **once**.  The fast-path check and the slow parallel pass below
+        // ask the same question, and `keep` is opaque (`F`), so the old shape evaluated the filter
+        // twice per diagnostic on exactly the filtered shapes the flags target.
+        let mut flags: crate::smallvec::SmallVec<[bool; 64]> =
+            crate::smallvec::SmallVec::with_capacity(self.diags.len() - self.emit_seen_len);
+        flags.extend(
+            self.diags[self.emit_seen_len..]
+                .iter()
+                .enumerate()
+                .map(|(i, d)| keep(d, i)),
+        );
+        debug_assert_eq!(flags.len(), self.diags.len() - self.emit_seen_len);
+        if flags.iter().all(|&kept| kept) {
             if self.dropped_unhumanized {
                 // An earlier filtered emit left an un-humanized drop below the frontier, so only
                 // the contiguous `humanized_len` frontier can be trusted.
@@ -503,7 +548,12 @@ impl<'src> DiagCtxt<'src> {
                 // Everything below the emit frontier is humanized, so the contiguous frontier jumps
                 // straight to it: `humanize_pending` would start at `humanized_len` and re-render
                 // the diagnostics an earlier filtered emit dropped.
-                super::humanize_slice_parallel(&mut self.diags[self.emit_seen_len..], |_| true);
+                // The return value is provably `false` here (every diagnostic is kept), so the
+                // fast path stays a plain humanize.
+                let _ = super::humanize_slice_parallel(
+                    &mut self.diags[self.emit_seen_len..],
+                    |_, _| true,
+                );
                 self.humanized_len = self.diags.len();
             }
             self.emit_seen_len = self.diags.len();
@@ -514,13 +564,12 @@ impl<'src> DiagCtxt<'src> {
         // emitter quantifies at 1–5 µs per diagnostic — tens of milliseconds at 10⁴ diagnostics,
         // and on exactly the `--only-files` / `--allow` / category-filter shape.  Below
         // `PARALLEL_HUMANIZE_MIN` the helper stays serial, so small batches are unchanged.
-        super::humanize_slice_parallel(&mut self.diags[self.emit_seen_len..], &keep);
         // Record whether the filter left an un-humanized diagnostic below the frontier; the fast
-        // path above may only skip it while this stays clear.  O(suffix), on a pass that just
-        // walked it.
-        self.dropped_unhumanized |= self.diags[self.emit_seen_len..]
-            .iter()
-            .any(|d| !d.is_humanized());
+        // path above may only skip it while this stays clear.  The bit comes **from the pass that
+        // just ran** (it inspects exactly the rejected diagnostics), so the second suffix walk this
+        // used to perform is gone — one predicate evaluation per diagnostic, one traversal.
+        self.dropped_unhumanized |=
+            super::humanize_slice_parallel(&mut self.diags[self.emit_seen_len..], |_, i| flags[i]);
         self.emit_seen_len = self.diags.len();
         // `humanized_len` must stay a contiguous humanized prefix, so advance it only over
         // indices that are humanized *now* — a skipped diagnostic stops it, and
@@ -590,7 +639,7 @@ impl<'src> DiagCtxt<'src> {
         // One implementation, shared with the emitter's `&mut` entry points: the threshold, the
         // chunking formula and the cached `available_parallelism` used to exist twice.  The
         // collector keeps every diagnostic, hence the trivial predicate.
-        super::humanize_slice_parallel(pending, |_| true);
+        super::humanize_slice_parallel(pending, |_, _| true);
         self.humanized_len = self.diags.len();
         // Everything is humanized, so it is also processed for emit.
         self.emit_seen_len = self.diags.len();
@@ -623,6 +672,25 @@ impl<'src> DiagCtxt<'src> {
     /// Truncate the unreported list to at most `keep_unreported` items, preserving
     /// the reported prefix.  `keep_unreported` is a *count*, not an absolute
     /// diagnostic index; it is normally obtained from [`Self::unreported_len`].
+    /// Clear `dropped_unhumanized` when nothing below the emit frontier is still un-humanized.
+    ///
+    /// Every mutator that can remove the diagnostic which *armed* the flag used to leave it set, so
+    /// every later all-keep emit stayed on the `humanize_pending` slow path ("a stale `true` is safe"
+    /// is exactly why nobody noticed).  The inspection walks the range the frontiers already bound,
+    /// so the clear is **proven**: a stale `false` would let the fast path skip a genuinely
+    /// un-humanized diagnostic.  One home — `truncate_unreported`, `drain_reported` and
+    /// `discard_reported` all call it after shifting the cursors, instead of the truncation path
+    /// carrying the only copy.
+    fn recheck_dropped_unhumanized(&mut self) {
+        if self.dropped_unhumanized
+            && self.diags[self.humanized_len..self.emit_seen_len]
+                .iter()
+                .all(|d| d.is_humanized())
+        {
+            self.dropped_unhumanized = false;
+        }
+    }
+
     pub fn truncate_unreported(&mut self, keep_unreported: usize) {
         debug_assert!(
             keep_unreported <= self.unreported_len(),
@@ -683,18 +751,7 @@ impl<'src> DiagCtxt<'src> {
         }
         self.humanized_len = self.humanized_len.min(self.diags.len());
         self.emit_seen_len = self.emit_seen_len.min(self.diags.len());
-        // A rollback can remove exactly the un-humanized drop that armed `dropped_unhumanized`, and
-        // without this re-check every later all-keep emit stayed on the `humanize_pending` slow path
-        // forever ("a stale `true` is safe" is exactly why nobody noticed).  The inspection walks the
-        // range the frontiers already bound, so the clear is *proven*: a stale `false` would let the
-        // fast path skip a genuinely un-humanized diagnostic.
-        if self.dropped_unhumanized
-            && self.diags[self.humanized_len..self.emit_seen_len]
-                .iter()
-                .all(|d| d.is_humanized())
-        {
-            self.dropped_unhumanized = false;
-        }
+        self.recheck_dropped_unhumanized();
         if self.diags.len() == self.reported_len {
             // `keep` truncated all the way to the partition: the suffix is empty,
             // so its flag cannot be true any more.
@@ -785,9 +842,30 @@ impl<'src> DiagCtxt<'src> {
         }
         // Filter first, then humanize: the emitter drops diagnostics the filter rejects,
         // and humanizing those was the largest avoidable cost in this path.
-        let filter = emitter.filter();
-        self.humanize_pending_for(|d| filter.matches(d));
-        emitter.emit_all(&self.diags[self.reported_len..])?;
+        let filter = emitter.filter().clone();
+        // **One** predicate evaluation per diagnostic per emit: the verdicts feed both consumers —
+        // this humanize pass (so a rejected diagnostic pays no Fluent render) and the emitter's batch
+        // loop (which otherwise re-ran `matches` for every diagnostic it had just seen rejected).
+        // `FilterVerdict` is the type-level version of that promise; a `pre_filtered` bit on the
+        // diagnostic was rejected precisely because it can outlive the filter it was computed from.
+        let base = self.emit_seen_len.min(self.reported_len);
+        let verdicts: Vec<crate::diagnostics::FilterVerdict> = self.diags[base..]
+            .iter()
+            .map(|d| filter.verdict(d))
+            .collect();
+        self.humanize_pending_for_verdicts(base, &verdicts);
+        let emit_base = self.reported_len;
+        match emit_base
+            .checked_sub(base)
+            .filter(|off| *off <= verdicts.len())
+        {
+            Some(off) => {
+                emitter.emit_all_prefiltered(&self.diags[emit_base..], &verdicts[off..])?
+            }
+            // A frontier behind the vector means the collector is mid-repair (a truncation or a
+            // stale checkpoint); the ordinary entry re-filters rather than slicing a stale offset.
+            None => emitter.emit_all(&self.diags[emit_base..])?,
+        }
         // Repair path (not a detector): an external checkpoint consumer may
         // have called `recount_derived_state` between emits, and this keeps the
         // tallies consistent with the vectors it owns.  Sampled rather than
@@ -994,6 +1072,31 @@ impl<'src> DiagCtxt<'src> {
         &self.diags[self.reported_len..]
     }
 
+    /// Index of [`Self::unreported`]'s first diagnostic.
+    ///
+    /// This is also the base a verdict slice must be aligned to: it is `<= emit_seen_len`, which is
+    /// what [`Self::humanize_pending_for_verdicts`] asserts, and `diags.len() - base` is exactly the
+    /// length the emit side consumes.
+    #[must_use]
+    pub(crate) fn unreported_base(&self) -> usize {
+        self.reported_len
+    }
+
+    /// One [`FilterVerdict`] per diagnostic in [`Self::unreported`], in the same order.
+    ///
+    /// Evaluated once and shared by the humanize pass and the emit pass: the emitter's batch contract
+    /// is "one predicate evaluation per diagnostic", and the collector's convenience path used to ask
+    /// three times (its own pre-scan, the humanize pass, and `screened` inside the emitter).
+    pub(crate) fn unreported_verdicts(
+        &self,
+        filter: &crate::diagnostics::DiagFilter,
+    ) -> Vec<crate::diagnostics::FilterVerdict> {
+        self.diags[self.reported_len..]
+            .iter()
+            .map(|d| filter.verdict(d))
+            .collect()
+    }
+
     /// True when there are unreported diagnostics.
     #[must_use]
     pub fn has_unreported(&self) -> bool {
@@ -1134,6 +1237,7 @@ impl<'src> DiagCtxt<'src> {
             {
                 self.last_recounted_len = 0;
             }
+            self.recheck_dropped_unhumanized();
             self.refresh_unsourced_flag();
             return std::mem::take(&mut self.diags).into_vec();
         }
@@ -1172,6 +1276,10 @@ impl<'src> DiagCtxt<'src> {
         self.emit_seen_len = self.emit_seen_len.min(self.diags.len());
         // The suffix is gone, so nothing unsourced can be left in it.
         self.may_have_unsourced_suffix = false;
+        // The drained region is exactly where the dropped diagnostics lived, so this recheck is free
+        // and normally clears the flag — the siblings (`truncate_unreported`, `discard_reported`) both
+        // do it, and leaving it out kept the slow path armed until something else rechecked.
+        self.recheck_dropped_unhumanized();
         self.refresh_unsourced_flag();
         drained
     }
@@ -1215,6 +1323,7 @@ impl<'src> DiagCtxt<'src> {
         // not independently of that shift.
         self.humanized_len = self.humanized_len.saturating_sub(reported_len);
         self.emit_seen_len = self.emit_seen_len.saturating_sub(reported_len);
+        self.recheck_dropped_unhumanized();
         // The prefix is empty, so it cannot hold an unsourced diagnostic.
         // `refresh_unsourced_flag` only clears when the *whole* vector is empty,
         // so a surviving suffix left this armed and made the next `attach_source`
@@ -1241,6 +1350,7 @@ impl<'src> DiagCtxt<'src> {
         self.may_have_unsourced_prefix = false;
         self.humanized_len = self.humanized_len.saturating_sub(reported_len);
         self.emit_seen_len = self.emit_seen_len.saturating_sub(reported_len);
+        self.recheck_dropped_unhumanized();
         self.reported_errors = 0;
         self.reported_warnings = 0;
         self.errors = self.unreported_errors;
@@ -1839,6 +1949,60 @@ mod tests {
     /// labels, help, suggestions — for every rejected diagnostic, then dropped it.  `emit`
     /// now humanizes through the emitter's own filter, and a filtered diagnostic stays
     /// latched-unhumanized (it is never rendered; `unhumanized_fallback` covers a breach).
+    /// Cross-`DiagCtxt` evidence for the cached-view finding: a **second** emitter over one context
+    /// does no humanization work on what the first already materialized.
+    ///
+    /// The view is keyed by `(lang, *_user_set)` (`humanized` + `humanized_lang`), so the second
+    /// emitter's `emit` finds the reported diagnostic already humanized in the current language and
+    /// derives nothing — the message allocation is untouched.  A re-derive would replace the `String`,
+    /// which is what the pointer comparison detects.
+    #[test]
+    fn a_second_emitter_over_one_context_does_not_rehumanize() {
+        use crate::diagnostics::i18n::{Lang, acquire_test_lang_lock};
+        let _lang = acquire_test_lang_lock();
+        Lang::set(Lang::En);
+        let opts = crate::diagnostics::DiagOpts::default();
+        let mut c = DiagCtxt::new();
+        c.push(Diagnostic::error_kind(
+            crate::diagnostics::kind::DiagnosticKind::NoSuchField {
+                field_name: "width".into(),
+                type_name: "Rect".into(),
+                span: crate::ast::Span::new(crate::ast::FileId::DUMMY, 0, 3),
+            },
+        ));
+        let mut first = Emitter::new(
+            crate::diagnostics::JsonRenderer::new(false),
+            crate::diagnostics::sink::string(),
+            opts.clone(),
+        );
+        c.emit(&mut first).expect("first emit");
+        let first_ptr = c
+            .iter()
+            .next()
+            .expect("one diagnostic")
+            .message_unchecked()
+            .as_ptr();
+
+        // A second surface over the same context: a new diagnostic gives it pending work, and the
+        // already-reported one must come through untouched.
+        c.push(Diagnostic::error("second"));
+        let mut second = Emitter::new(
+            crate::diagnostics::JsonRenderer::new(false),
+            crate::diagnostics::sink::string(),
+            opts,
+        );
+        c.emit(&mut second).expect("second emit");
+        assert_eq!(
+            c.iter()
+                .next()
+                .expect("one diagnostic")
+                .message_unchecked()
+                .as_ptr(),
+            first_ptr,
+            "the second emitter re-humanized a diagnostic the first had already materialized"
+        );
+    }
+
     #[test]
     fn emit_humanizes_only_the_diagnostics_the_filter_keeps() {
         use crate::ast::{FileId, Span};

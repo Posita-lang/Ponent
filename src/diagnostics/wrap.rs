@@ -1719,6 +1719,258 @@ impl WrapScratch {
 /// `badness_tab[lw]` on the final line and adds `JUMP[class][last_class]` in the
 /// terminal selection, so the prefix is the minimizer of the published cost
 /// model rather than of the standalone-paragraph cost.
+/// Words above which [`wrap_dp`] would take the per-class online-Monge transition instead of the
+/// monotone window.  **`usize::MAX`: the transition is implemented and verified, but measured slower
+/// at every size, so production never takes it.**
+///
+/// `perf_wrap_optimal` (release, 200 reps per shape, both paths on the same text) measured the
+/// window at 19 577 / 72 854 / 133 297 ns per call for 130 / 500 / 1000 words (widths 80/80/100),
+/// against 49 201 / 245 019 / 534 390 ns for the deque — the online-Monge path is **2.5×, 3.4× and
+/// 4.0× slower**, and the gap grows with `n`.
+///
+/// That is the constant-factor argument in `wrap_dp`'s decision record, measured.  The window costs
+/// one `class`+`badness` lookup per candidate and its candidate count is `k` = words that fit on one
+/// line (≈ 7–12 at diagnostic widths, independent of `n`), so its per-column work does not grow with
+/// the paragraph.  The deque pays a binary-searched crossover — ~10 value evaluations per inserted
+/// row per class — plus a per-class band window (`class_window`: two binary searches per row per
+/// class).  Only an `O(1)` closed-form crossover would reverse this, and `badness` is **cubic** in
+/// the slack (`x³`), so the closed form is a cubic solve, not the quadratic the original estimate
+/// assumed — it would not be cheap either.
+///
+/// The implementation and its differential test stay: `monge_transition_matches_the_window` forces
+/// both paths (and `wrap_dp` re-runs the window scan per column under `debug_assertions`), so the
+/// deque is known-equivalent rather than hypothetical.  Flip this constant only alongside a
+/// measurement that reverses the numbers.
+const LS_MIN_WORDS: usize = usize::MAX;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: forces either transition path, so a differential test can compare them on one input.
+    static LS_FORCE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`wrap_dp`] should use the online-Monge transition for a paragraph of `n` words.
+#[inline]
+fn ls_enabled(n: usize) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = LS_FORCE.with(|f| f.get()) {
+        return forced;
+    }
+    n >= LS_MIN_WORDS
+}
+
+/// One candidate row of a fitness class's deque.
+#[derive(Clone, Copy)]
+struct MongeCand {
+    row: u32,
+    /// First column at which this row is the cheapest candidate of its class.
+    start: u32,
+    /// First column at which the row's line leaves this class's band (exclusive).
+    ///
+    /// `class(lw(i, j))` is non-increasing in `j`, so a row is in class `c`'s band for one contiguous
+    /// window.  The cand must carry its own exit: the band's *lower* edge moves with `j` too, and a row
+    /// behind the front can leave the band while it is still queued.
+    end: u32,
+}
+
+/// Immutable view of one column's inputs for the online-Monge transition.
+///
+/// A struct rather than seventeen parameters: the crossover binary search needs the whole immutable
+/// context, and bundling it keeps the borrow off `best_cost` short enough that the loop can still
+/// write it through `finalize_prefix`.
+struct MongeColumn<'a, 'b> {
+    words: &'a [Word],
+    pws: &'a [usize],
+    max_width: usize,
+    inv: f64,
+    is_last_at_n: bool,
+    use_table: bool,
+    class_tab: &'a [u8],
+    badness_tab: &'a [f64],
+    best_cost: &'b [[f64; N_FITNESS]],
+    n: usize,
+}
+
+impl MongeColumn<'_, '_> {
+    /// `base_j`: the width of `words[..j)` including every trailing space except the last word's.
+    #[inline]
+    fn base(&self, j: usize) -> usize {
+        self.pws[j] - self.words[j - 1].trailing_space as usize
+    }
+
+    #[inline]
+    fn lw(&self, i: usize, j: usize) -> usize {
+        self.base(j) - self.pws[i]
+    }
+
+    #[inline]
+    fn class(&self, i: usize, j: usize) -> usize {
+        let lw = self.lw(i, j);
+        if self.use_table && lw <= self.max_width {
+            self.class_tab[lw] as usize
+        } else {
+            fitness_class(lw, self.max_width) as usize
+        }
+    }
+
+    /// Cost of putting `words[i..j)` on one line whose fitness class is `c`; `INFINITY` when the
+    /// line belongs to a different class.  Exactly the window loop's per-candidate cost, so the two
+    /// paths agree term for term.
+    #[inline]
+    fn value(&self, i: usize, j: usize, c: usize) -> f64 {
+        let lw = self.lw(i, j);
+        let is_last = j == self.n && self.is_last_at_n;
+        let (class, base) = if self.use_table && lw <= self.max_width {
+            (
+                self.class_tab[lw] as usize,
+                if is_last { 0.0 } else { self.badness_tab[lw] },
+            )
+        } else {
+            (
+                fitness_class(lw, self.max_width) as usize,
+                intrinsic_badness(lw, self.max_width, self.inv, is_last),
+            )
+        };
+        if class != c {
+            f64::INFINITY
+        } else {
+            self.best_cost[i][c] + base
+        }
+    }
+
+    /// The column window `[enter, exit)` in which row `i`'s line has fitness class `c`.
+    ///
+    /// `class(lw(i, j))` is **non-increasing** in `j` — a longer line is fuller, and class 0 is the
+    /// tightest — so the window is contiguous and both ends come from a binary search on that monotone
+    /// predicate.  `None` when the row never reaches class `c` (or jumps past it: a single added word
+    /// can move the class by more than one step).
+    fn class_window(&self, i: usize, c: usize) -> Option<(usize, usize)> {
+        let lo = i + 1;
+        if lo > self.n || self.class(i, self.n) > c {
+            return None;
+        }
+        let (mut a, mut b) = (lo, self.n);
+        while a < b {
+            let mid = a + (b - a) / 2;
+            if self.class(i, mid) <= c {
+                b = mid;
+            } else {
+                a = mid + 1;
+            }
+        }
+        let enter = a;
+        if self.class(i, enter) != c {
+            return None;
+        }
+        if c == 0 {
+            return Some((enter, self.n + 1));
+        }
+        if self.class(i, self.n) >= c {
+            return Some((enter, self.n + 1));
+        }
+        let (mut a, mut b) = (enter, self.n);
+        while a < b {
+            let mid = a + (b - a) / 2;
+            if self.class(i, mid) < c {
+                b = mid;
+            } else {
+                a = mid + 1;
+            }
+        }
+        Some((enter, a))
+    }
+
+    /// First column at which row `i` is strictly cheaper than `back` **within the columns where both
+    /// are in class `c`**, or `None` when their windows do not overlap there.
+    ///
+    /// `value(i, ·, c) - value(back, ·, c)` crosses zero at most once on the overlap (Monge: `g` is
+    /// convex and the per-row `best_cost` is an offset that cancels), so the predicate is monotone
+    /// *there* and a binary search finds the crossing.  Restricting to the overlap is what makes it
+    /// monotone: outside the band a row's value is `INFINITY`, and the naive `better(n)` test would
+    /// read that tail as "this row never wins" — the bug the debug self-check caught (a class-3 column
+    /// where the deque was empty while the window had a candidate).
+    ///
+    /// Strict `<` keeps the window loop's tie-break: the earlier row wins a column where the two are
+    /// equal.
+    fn first_better(
+        &self,
+        i: usize,
+        back: usize,
+        c: usize,
+        from: usize,
+        i_window: (usize, usize),
+        back_window: (usize, usize),
+    ) -> Option<usize> {
+        let lo = from.max(i_window.0);
+        let hi = self
+            .n
+            .min(i_window.1.saturating_sub(1))
+            .min(back_window.1.saturating_sub(1));
+        if lo > hi {
+            return None;
+        }
+        let better = |x: usize| self.value(i, x, c) < self.value(back, x, c);
+        if !better(hi) {
+            return None;
+        }
+        let (mut a, mut b) = (lo, hi);
+        while a < b {
+            let mid = a + (b - a) / 2;
+            if better(mid) {
+                b = mid;
+            } else {
+                a = mid + 1;
+            }
+        }
+        Some(a)
+    }
+}
+
+/// Finish prefix `j`: fold its `N_FITNESS` states into `best_cost[j]`/`best_src[j]` for every target
+/// class (the min-plus convolution over `JUMP`).
+///
+/// One definition for both transition paths, so the jump term cannot drift between them.  The
+/// single-reachable-class case is the common one and needs `N_FITNESS` adds instead of `N²`; the
+/// `mask == 0` case (nothing reachable) leaves the `INFINITY` initialisation untouched.
+#[inline]
+fn finalize_prefix(
+    j: usize,
+    n: usize,
+    dp: &[f64],
+    reachable_mask: &[u8],
+    best_cost: &mut [[f64; N_FITNESS]],
+    best_src: &mut [[u32; N_FITNESS]],
+) {
+    let mask = reachable_mask[j];
+    if j >= n || mask == 0 {
+        return;
+    }
+    let j0 = j * N_FITNESS;
+    if mask.count_ones() == 1 {
+        let pc = mask.trailing_zeros() as usize;
+        let pi = j0 + pc;
+        for class in 0..N_FITNESS {
+            best_cost[j][class] = dp[pi] + JUMP[class][pc];
+            best_src[j][class] = pi as u32;
+        }
+    } else {
+        for class in 0..N_FITNESS {
+            let mut bc = f64::INFINITY;
+            let mut bp = 0u32;
+            for pc in 0..N_FITNESS {
+                let pi = j0 + pc;
+                let cost = dp[pi] + JUMP[class][pc];
+                if cost < bc {
+                    bc = cost;
+                    bp = pi as u32;
+                }
+            }
+            best_cost[j][class] = bc;
+            best_src[j][class] = bp;
+        }
+    }
+}
+
 fn wrap_dp(
     words: &[Word],
     max_width: usize,
@@ -1872,6 +2124,15 @@ fn wrap_dp(
     // enormous measure), and `chain.rs`'s `MAX_RENDER_BYTES` bounds what can be
     // emitted.  A greedy fallback for large inputs would therefore trade a
     // quality-optimal layout for nothing.
+    // Online-Monge state.  `monge` is a whole-paragraph decision, so the per-column branch is
+    // predictable and the deques are allocated once (they only exist on the gated path).
+    let monge = ls_enabled(n);
+    let mut monge_deques: [std::collections::VecDeque<MongeCand>; N_FITNESS] =
+        std::array::from_fn(|_| std::collections::VecDeque::new());
+    // Per class: rows that will enter that class's band later, in `enter` order (both are monotone in
+    // the row index, so a FIFO is exact).
+    let mut monge_pending: [std::collections::VecDeque<(usize, usize, usize)>; N_FITNESS] =
+        std::array::from_fn(|_| std::collections::VecDeque::new());
     let mut i_lo = 0usize;
     for j in 1..=n {
         let is_last_line = j == n && tail.is_none();
@@ -1883,107 +2144,260 @@ fn wrap_dp(
             i_lo += 1;
             lw_lo = base_j - pws[i_lo];
         }
-        // First candidate reuses `lw_lo` from the window advance above,
-        // avoiding a redundant `line_width` call per `j`.
-        {
-            let (class, base) = if use_table && lw_lo <= max_width {
-                let c = class_tab[lw_lo] as usize;
-                let b = if is_last_line {
-                    0.0
+        if monge {
+            // The leftmost candidate first — the window path evaluates `i_lo` before its loop, and
+            // `cost < dp[s]` gives it the tie; keeping that order keeps `prev` byte-identical.
+            {
+                let (class, base) = if use_table && lw_lo <= max_width {
+                    let c = class_tab[lw_lo] as usize;
+                    let b = if is_last_line {
+                        0.0
+                    } else {
+                        badness_tab[lw_lo]
+                    };
+                    (c, b)
                 } else {
-                    badness_tab[lw_lo]
+                    (
+                        fitness_class(lw_lo, max_width) as usize,
+                        intrinsic_badness(lw_lo, max_width, inv_measure, is_last_line),
+                    )
                 };
-                (c, b)
-            } else {
-                (
-                    fitness_class(lw_lo, max_width) as usize,
-                    intrinsic_badness(lw_lo, max_width, inv_measure, is_last_line),
-                )
-            };
-            let s = j * N_FITNESS + class;
-            let cost = best_cost[i_lo][class] + base;
-            if cost < dp[s] {
-                dp[s] = cost;
-                prev[s] = best_src[i_lo][class];
-                reachable_mask[j] |= 1u8 << class;
-            }
-        }
-        for i in (i_lo + 1)..j {
-            // Width of the line covering words[i..j): `pws` is monotone and
-            // `trailing_space_{j-1} ≤ pws[j] - pws[i]` for `i < j`, so this
-            // is the same quantity the two-array form computed.  The `i_lo`
-            // window advance above guarantees `lw <= max_width` for every
-            // `i > i_lo` (`pws` is monotone, so larger `i` yields smaller
-            // `lw`; the first candidate — which *can* be over-wide — is
-            // handled separately before this loop).
-            let lw = base_j - pws[i];
-            debug_assert!(
-                lw <= max_width,
-                "i_lo window must guarantee legal-width lines"
-            );
-            let (class, base) = if use_table {
-                let c = class_tab[lw] as usize;
-                let b = if is_last_line { 0.0 } else { badness_tab[lw] };
-                (c, b)
-            } else {
-                (
-                    fitness_class(lw, max_width) as usize,
-                    intrinsic_badness(lw, max_width, inv_measure, is_last_line),
-                )
-            };
-            let s = j * N_FITNESS + class;
-            // `best_cost[i][class]` already folds the `min_pc` over the
-            // predecessor's fitness class; `base` is independent of `pc`.
-            // `∞ + base < ∞` is false, so unreachable states are skipped
-            // without an explicit check and the loop stays branch-free.
-            let cost = best_cost[i][class] + base;
-            if cost < dp[s] {
-                dp[s] = cost;
-                prev[s] = best_src[i][class];
-                reachable_mask[j] |= 1u8 << class;
-            }
-        }
-        // `dp[j]` is now final — no future iteration writes it.  Precompute
-        // the min-plus convolution for outer iterations `j' > j` that will
-        // use `j` as a predecessor.  Skip `j == n`: its `best_prev` is never
-        // read (there is no `j' > n`).
-        let j0 = j * N_FITNESS;
-        // Skip the min-plus precompute when no state at `j` is reachable —
-        // the inner loop would do 4×4 `INFINITY + JUMP` additions and
-        // comparisons only to leave `best_cost[j]` at `INFINITY` (its
-        // initial value).  Checking all four fitness classes at `j` is
-        // required: different classes can have different reachability.
-        // Reads the one-byte reachability mask instead of four `f64`s.
-        let mask = reachable_mask[j];
-        if j < n && mask != 0 {
-            if mask.count_ones() == 1 {
-                // The common case: exactly one class at this prefix is
-                // reachable.  The min-plus scan then has a single candidate,
-                // so copy the JUMP row directly.
-                let pc = mask.trailing_zeros() as usize;
-                let pi = j0 + pc;
-                for class in 0..N_FITNESS {
-                    best_cost[j][class] = dp[pi] + JUMP[class][pc];
-                    best_src[j][class] = pi as u32;
+                let s = j * N_FITNESS + class;
+                let cost = best_cost[i_lo][class] + base;
+                if cost < dp[s] {
+                    dp[s] = cost;
+                    prev[s] = best_src[i_lo][class];
+                    reachable_mask[j] |= 1u8 << class;
                 }
-            } else {
-                for class in 0..N_FITNESS {
-                    let mut bc = f64::INFINITY;
-                    let mut bp = 0u32;
-                    for pc in 0..N_FITNESS {
-                        let pi = j0 + pc;
-                        let cost = dp[pi] + JUMP[class][pc];
-                        if cost < bc {
-                            bc = cost;
-                            bp = pi as u32;
+            }
+            let col = MongeColumn {
+                words,
+                pws: &*pws,
+                max_width,
+                inv: inv_measure,
+                is_last_at_n: tail.is_none(),
+                use_table,
+                class_tab,
+                badness_tab,
+                best_cost: &*best_cost,
+                n,
+            };
+            // Row `j - 1` is final now.  For every class, work out the column window in which that
+            // row's line has the class and queue it for the column where the window opens: `enter` is
+            // monotone in the row index (a later row is a narrower line, so it reaches a given class
+            // later), which is what lets the queue be a FIFO.
+            {
+                let row = j - 1;
+                for c in 0..N_FITNESS {
+                    if let Some((enter, exit)) = col.class_window(row, c) {
+                        monge_pending[c].push_back((enter, row, exit));
+                    }
+                }
+            }
+            for c in 0..N_FITNESS {
+                while let Some(&(enter, row, exit)) = monge_pending[c].front() {
+                    if enter > j {
+                        break;
+                    }
+                    monge_pending[c].pop_front();
+                    // Already closed, or over-wide (below the window's floor, which the window loop
+                    // skips because a line wider than the measure can only win when nothing legal
+                    // exists — and that case is the `i_lo` candidate above).
+                    if exit <= j || row < i_lo {
+                        continue;
+                    }
+                    let window_row = (enter, exit);
+                    // Larmore–Schieber insertion: the new row replaces every back candidate it beats
+                    // before that candidate's own start column.
+                    let mut start = j;
+                    loop {
+                        let Some(back) = monge_deques[c].back().copied() else {
+                            break;
+                        };
+                        // The back's window opens at or before `j` (it was queued earlier) and the
+                        // search is clamped to `start >= j`, so only its exit matters here.
+                        let back_window = (0, back.end as usize);
+                        match col.first_better(
+                            row,
+                            back.row as usize,
+                            c,
+                            start,
+                            window_row,
+                            back_window,
+                        ) {
+                            Some(x) if (x as u32) < back.start => {
+                                monge_deques[c].pop_back();
+                            }
+                            Some(x) => {
+                                start = x;
+                                break;
+                            }
+                            None => {
+                                // Either the two windows do not overlap, or the back wins every shared
+                                // column.  Both mean the same thing operationally: this row can only
+                                // be the argmin **after** the back's band closes.  Discarding it here
+                                // was the bug the self-check caught — a class-3 column whose only
+                                // candidate had been dropped for "never better" while its window had
+                                // yet to open.
+                                start = back.end as usize;
+                                break;
+                            }
                         }
                     }
-                    best_cost[j][class] = bc;
-                    best_src[j][class] = bp;
+                    // A row whose turn would come at or after its own band closes is never the argmin.
+                    if start < exit {
+                        monge_deques[c].push_back(MongeCand {
+                            row: row as u32,
+                            start: start as u32,
+                            end: exit as u32,
+                        });
+                    }
+                }
+                // Rows whose band has closed, and anything below the window's floor.
+                while monge_deques[c]
+                    .front()
+                    .is_some_and(|cand| (cand.end as usize) <= j || (cand.row as usize) < i_lo)
+                {
+                    monge_deques[c].pop_front();
+                }
+                while monge_deques[c].len() > 1 && (monge_deques[c][1].start as usize) <= j {
+                    monge_deques[c].pop_front();
+                }
+                let Some(front) = monge_deques[c].front().copied() else {
+                    continue;
+                };
+                let row = front.row as usize;
+                let lw = base_j - pws[row];
+                let (class, base) = if use_table && lw <= max_width {
+                    let cc = class_tab[lw] as usize;
+                    let b = if is_last_line { 0.0 } else { badness_tab[lw] };
+                    (cc, b)
+                } else {
+                    (
+                        fitness_class(lw, max_width) as usize,
+                        intrinsic_badness(lw, max_width, inv_measure, is_last_line),
+                    )
+                };
+                if class != c {
+                    continue;
+                }
+                let s = j * N_FITNESS + c;
+                let cost = best_cost[row][c] + base;
+                if cost < dp[s] {
+                    dp[s] = cost;
+                    prev[s] = best_src[row][c];
+                    reachable_mask[j] |= 1u8 << c;
                 }
             }
+            // Self-verification: in debug builds the deque result must equal the window scan's, for
+            // every test that forces this path — a stronger oracle than any corpus I could write,
+            // because it runs over the whole suite.
+            #[cfg(debug_assertions)]
+            {
+                for c in 0..N_FITNESS {
+                    let s = j * N_FITNESS + c;
+                    let (mut want_cost, mut want_prev) = (f64::INFINITY, u32::MAX);
+                    for i in i_lo..j {
+                        let lw = base_j - pws[i];
+                        let (cls, base) = if use_table && lw <= max_width {
+                            (
+                                class_tab[lw] as usize,
+                                if is_last_line { 0.0 } else { badness_tab[lw] },
+                            )
+                        } else {
+                            (
+                                fitness_class(lw, max_width) as usize,
+                                intrinsic_badness(lw, max_width, inv_measure, is_last_line),
+                            )
+                        };
+                        if cls != c {
+                            continue;
+                        }
+                        let cost = best_cost[i][c] + base;
+                        if cost < want_cost {
+                            want_cost = cost;
+                            want_prev = best_src[i][c];
+                        }
+                    }
+                    debug_assert_eq!(
+                        dp[s].to_bits(),
+                        want_cost.to_bits(),
+                        "online-Monge transition disagreed with the window at column {j} class {c}"
+                    );
+                    debug_assert_eq!(
+                        prev[s], want_prev,
+                        "online-Monge predecessor disagreed with the window at column {j} class {c}"
+                    );
+                }
+            }
+        } else {
+            // First candidate reuses `lw_lo` from the window advance above,
+            // avoiding a redundant `line_width` call per `j`.
+            {
+                let (class, base) = if use_table && lw_lo <= max_width {
+                    let c = class_tab[lw_lo] as usize;
+                    let b = if is_last_line {
+                        0.0
+                    } else {
+                        badness_tab[lw_lo]
+                    };
+                    (c, b)
+                } else {
+                    (
+                        fitness_class(lw_lo, max_width) as usize,
+                        intrinsic_badness(lw_lo, max_width, inv_measure, is_last_line),
+                    )
+                };
+                let s = j * N_FITNESS + class;
+                let cost = best_cost[i_lo][class] + base;
+                if cost < dp[s] {
+                    dp[s] = cost;
+                    prev[s] = best_src[i_lo][class];
+                    reachable_mask[j] |= 1u8 << class;
+                }
+            }
+            for i in (i_lo + 1)..j {
+                // Width of the line covering words[i..j): `pws` is monotone and
+                // `trailing_space_{j-1} ≤ pws[j] - pws[i]` for `i < j`, so this
+                // is the same quantity the two-array form computed.  The `i_lo`
+                // window advance above guarantees `lw <= max_width` for every
+                // `i > i_lo` (`pws` is monotone, so larger `i` yields smaller
+                // `lw`; the first candidate — which *can* be over-wide — is
+                // handled separately before this loop).
+                let lw = base_j - pws[i];
+                debug_assert!(
+                    lw <= max_width,
+                    "i_lo window must guarantee legal-width lines"
+                );
+                let (class, base) = if use_table {
+                    let c = class_tab[lw] as usize;
+                    let b = if is_last_line { 0.0 } else { badness_tab[lw] };
+                    (c, b)
+                } else {
+                    (
+                        fitness_class(lw, max_width) as usize,
+                        intrinsic_badness(lw, max_width, inv_measure, is_last_line),
+                    )
+                };
+                let s = j * N_FITNESS + class;
+                // `best_cost[i][class]` already folds the `min_pc` over the
+                // predecessor's fitness class; `base` is independent of `pc`.
+                // `∞ + base < ∞` is false, so unreachable states are skipped
+                // without an explicit check and the loop stays branch-free.
+                let cost = best_cost[i][class] + base;
+                if cost < dp[s] {
+                    dp[s] = cost;
+                    prev[s] = best_src[i][class];
+                    reachable_mask[j] |= 1u8 << class;
+                }
+            }
+            // `dp[j]` is now final — no future iteration writes it.  Precompute
+            // the min-plus convolution for outer iterations `j' > j` that will
+            // use `j` as a predecessor.  Skip `j == n`: its `best_prev` is never
+            // read (there is no `j' > n`).
         }
-        //
+        finalize_prefix(j, n, dp, reachable_mask, best_cost, best_src);
+
         // The argument for pruning only bounds the *jump* term:
         // `JUMP[class][pc]` is zero for `|class - pc| ≤ 1` and
         // ≥ FITNESS_STEP_DEMERIT otherwise. But the minimised quantity
@@ -3246,6 +3660,67 @@ mod tests {
             .sum()
     }
 
+    /// The online-Monge transition must wrap **byte-identically** to the monotone window.
+    ///
+    /// Both paths are forced through `LS_FORCE`, so the comparison is exact regardless of the measured
+    /// gate.  The corpus is chosen for the deque's stress points: more words than the gate (so the
+    /// deques hold many rows), over-wide words (the `i_lo` special candidate is the only legal choice),
+    /// CJK with no spaces, tabs, and widths at both extremes.  `wrap_dp` additionally re-runs the
+    /// window scan per column in debug builds and `debug_assert!`s equality, so every other test in the
+    /// suite that reaches the gated path checks this too.
+    #[test]
+    fn monge_transition_matches_the_window() {
+        let mut long = String::new();
+        for i in 0..1400usize {
+            if i > 0 {
+                long.push(' ');
+            }
+            for _ in 0..(1 + (i * 37) % 9) {
+                long.push('a');
+            }
+        }
+        let corpus: Vec<(String, usize, usize)> = vec![
+            // Above `LS_MIN_WORDS`: the deques really hold many rows.
+            (long.clone(), 80, 4),
+            (long.clone(), 13, 1),
+            // Over-wide words: `i_lo` is the only candidate and must still be evaluated.
+            ("aaaaaaaaaaaaaaaaaaaaaaaaaa b c".to_string(), 5, 4),
+            (
+                "small medium extraordinarily-long-word tail".to_string(),
+                9,
+                4,
+            ),
+            // CJK with no spaces (UAX #14 opportunities only), then tabs.
+            (
+                format!("中文诊断信息需要换行处理{}", "中文".repeat(120)),
+                40,
+                4,
+            ),
+            (
+                format!("tab\tseparated\tshort\twords here{}", " tail".repeat(80)),
+                24,
+                4,
+            ),
+            // Degenerate widths.
+            ("one".to_string(), 1, 1),
+            ("two words".to_string(), 2, 2),
+        ];
+        for (text, width, tab_width) in corpus {
+            LS_FORCE.with(|f| f.set(Some(false)));
+            let window = wrap_optimal(&text, width, tab_width);
+            LS_FORCE.with(|f| f.set(Some(true)));
+            let monge = wrap_optimal(&text, width, tab_width);
+            LS_FORCE.with(|f| f.set(None));
+            assert_eq!(
+                window, monge,
+                "the two transition paths disagree at width {width}, tab {tab_width}"
+            );
+        }
+        // The gate itself: production stays on the window below `LS_MIN_WORDS`.
+        assert!(!ls_enabled(LS_MIN_WORDS.saturating_sub(1)));
+        assert!(ls_enabled(LS_MIN_WORDS));
+    }
+
     /// Measurement probe for the Larmore–Schieber decision (the analysis lives
     /// in `wrap_dp`'s comment: crossover is `n* ≈ 10–15` words, and the current
     /// window wins below it).
@@ -3270,18 +3745,30 @@ mod tests {
                 }
             }
             let reps = 200;
-            let t0 = std::time::Instant::now();
-            let mut lines = 0usize;
-            for rep in 0..reps {
-                // Vary the measure so no memo keyed on (text, width) can serve
-                // the call: this must measure the DP, not a cache.
-                let w = width + rep % 3;
-                lines += wrap_optimal(std::hint::black_box(&text), w, 4).len();
+            // Both transition paths, so the gate is set from a measurement rather than from the
+            // asymptotic argument: `LS_FORCE` selects the window or the online-Monge deques.
+            let mut timings = Vec::new();
+            for forced in [Some(false), Some(true)] {
+                LS_FORCE.with(|f| f.set(forced));
+                let t0 = std::time::Instant::now();
+                let mut lines = 0usize;
+                for rep in 0..reps {
+                    // Vary the measure so no memo keyed on (text, width) can serve
+                    // the call: this must measure the DP, not a cache.
+                    let w = width + rep % 3;
+                    lines += wrap_optimal(std::hint::black_box(&text), w, 4).len();
+                }
+                let ns = t0.elapsed().as_secs_f64() * 1e9 / reps as f64;
+                timings.push((ns, lines / reps));
             }
-            let ns = t0.elapsed().as_secs_f64() * 1e9 / reps as f64;
+            LS_FORCE.with(|f| f.set(None));
+            let (window_ns, lines) = timings[0];
+            let (monge_ns, monge_lines) = timings[1];
+            assert_eq!(lines, monge_lines, "the two paths must wrap identically");
             println!(
-                "wrap_optimal: {words} words, width {width}: {ns:.0} ns/call (avg lines {})",
-                lines / reps
+                "wrap_optimal: {words} words, width {width}: window {window_ns:.0} ns/call, \
+                 monge {monge_ns:.0} ns/call ({:+.0}%), avg lines {lines}",
+                (window_ns - monge_ns) / window_ns * 100.0
             );
         }
     }

@@ -368,6 +368,25 @@ impl SlotSet {
     }
 }
 
+/// One diagnostic's answer from a [`DiagFilter`], produced **once per emit**.
+///
+/// The collector evaluates the filter before humanizing (a rejected diagnostic must pay no Fluent
+/// render) and the batch loop then needs the same answer; the review's rejected shape was a
+/// `pre_filtered` bit on the diagnostic, which can go stale when the filter changes between emits
+/// and whose staleness renders a dropped diagnostic.  A verdict cannot outlive the call that
+/// produced it, and the batch loop's only way to skip the predicate is to be handed these — so "the
+/// filter runs once" is a property of the types rather than of two functions agreeing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterVerdict(bool);
+
+impl FilterVerdict {
+    /// The diagnostic survives this filter.
+    #[must_use]
+    pub const fn keeps(self) -> bool {
+        self.0
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DiagFilter {
     /// Code filters as **interned table slots** for every pattern that names a
@@ -563,6 +582,15 @@ impl DiagFilter {
     /// [`Diagnostic::matches_filter`] exactly, with hash lookups for the
     /// exact-match fields.
     /// Whether `diag` passes this filter.
+    /// Evaluate this filter once and return the answer as a [`FilterVerdict`].
+    ///
+    /// Identical to [`Self::matches`] — same implementation, one call — but the result carries its
+    /// provenance to the batch loop that consumes it.
+    #[must_use]
+    pub fn verdict(&self, diag: &Diagnostic<'_>) -> FilterVerdict {
+        FilterVerdict(self.matches(diag))
+    }
+
     pub fn matches(&self, diag: &Diagnostic<'_>) -> bool {
         // Once per process, not once per diagnostic: every construction path goes through
         // `from_opts`/`Default` with private fields, so the invariant cannot change after
@@ -1330,6 +1358,11 @@ pub struct Diagnostic<'src> {
     /// language — the LSP re-emit contract documented on
     /// [`error_kind`](Self::error_kind).
     humanized_lang: u8,
+    /// The view this diagnostic held before the most recent language switch — see [`SupersededView`].
+    ///
+    /// `None` for a diagnostic that has never switched, so the common case pays one word and no
+    /// allocation.
+    superseded: Option<Box<SupersededView<'src>>>,
     /// Cached result of [`stable_id`](Self::stable_id). `0` means "not yet computed".
     ///
     /// `compute_stable_id` feeds its digest through a word-at-a-time mixer (the FNV-1a
@@ -1338,6 +1371,28 @@ pub struct Diagnostic<'src> {
     /// per diagnostic, and even then the only consequence is recomputing on every call,
     /// which still yields a consistent result.  See [`Self::invalidate_stable_id`].
     stable_id_cache: AtomicU64,
+}
+
+/// One previous materialization of a diagnostic's kind-derived view.
+///
+/// `humanize` is already free in the same language (`humanized_lang` blocks it) and impossible for the
+/// batch entry points (they take `&Diagnostic`), so the only repeat left was switching **back** —
+/// `En -> Zh -> En` re-ran Fluent for every diagnostic on the third step.  One generation bounds that
+/// to a single extra view per diagnostic that has ever switched, and the `Box` keeps the footprint at
+/// one pointer inside the 416-byte `Diagnostic` guard.
+///
+/// Only the language-dependent fields are stored.  `spans` are derived from the *kind's* label spans,
+/// which are language-invariant `Span` data, so a restore leaves them alone (they are already
+/// populated by the first derivation).
+#[derive(Clone, Debug)]
+struct SupersededView<'src> {
+    /// The language this view was derived for.
+    lang: u8,
+    message: Cow<'src, str>,
+    labels: CovariantVec<'src, Label<'src>, 1>,
+    help: Option<Cow<'src, str>>,
+    suggestions: CovariantVec<'src, Suggestion<'src>, 1>,
+    kind_derived_labels: u32,
 }
 
 impl<'src> Clone for Diagnostic<'src> {
@@ -1363,6 +1418,7 @@ impl<'src> Clone for Diagnostic<'src> {
             kind_derived_labels: self.kind_derived_labels,
             humanized: self.humanized,
             humanized_lang: self.humanized_lang,
+            superseded: self.superseded.clone(),
             stable_id_cache: AtomicU64::new(self.stable_id_cache.load(Ordering::Relaxed)),
         }
     }
@@ -1700,6 +1756,13 @@ impl<'src> Diagnostic<'src> {
         // (there is nothing more stable to hash).  This changes every kind-built id
         // once — allowed by the accessor's own contract ("a cross-*run* key, not a
         // persisted one"), the same latitude the length-prefix fix used.
+        // **Comptime tracebacks and `total`/`dropped`:** the traceback is a bounded window
+        // (`kind::Traceback`), and this walk hashes the *message* the window produces — the frame
+        // slugs plus the marker.  `Traceback::len()`/`dropped()` are deliberately **not** hashed:
+        // eliding more of a stack whose retained window and marker are identical cannot change a
+        // single rendered byte, and this accessor's contract is that two diagnostics which render
+        // the same share an id (dedup would otherwise split one finding by stack depth alone).
+        // Hashing the counts would be the regression, not the fix.
         let mut fed_message_identity = false;
         if let Some(kind) = self.kind.as_deref() {
             // An explicit work stack, so the walk is recursive in behaviour but linear in
@@ -1921,6 +1984,37 @@ impl<'src> Subdiag<'src> {
     }
 }
 
+thread_local! {
+    /// Pins this thread's batch parallelism (tests, and `Emitter::with_parallelism`).
+    static PARALLELISM_OVERRIDE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Threads available for a diagnostic batch — detected **once per process**.
+///
+/// One source for every consumer.  `humanize_slice_parallel` kept a static `OnceLock`, while
+/// `Emitter::new`, `Emitter::with_parallelism` and `prebuild_chunk_len` each called
+/// `std::thread::available_parallelism()` themselves, so any new policy (a cgroup-aware limit, say)
+/// would have to be implemented three times and could land in one place and not the others.  The
+/// thread-local override exists because the emitter's forced worker count must move *both* knobs:
+/// a batch forced to one worker that still spawns humanize threads is not "forced to one thread".
+///
+/// `available_parallelism` is a `sched_getaffinity` syscall on Linux and a process's affinity mask
+/// does not change under it, so the detection is cached; the override is checked first and is cheap.
+pub(crate) fn host_parallelism() -> usize {
+    static AVAILABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    if let Some(pinned) = PARALLELISM_OVERRIDE.with(std::cell::Cell::get) {
+        return pinned;
+    }
+    *AVAILABLE
+        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+}
+
+/// Pin this thread's batch parallelism; `None` restores detection (see [`host_parallelism`]).
+pub(crate) fn set_host_parallelism_override(threads: Option<usize>) {
+    PARALLELISM_OVERRIDE.with(|cell| cell.set(threads.map(|n| n.max(1))));
+}
+
 /// Humanize a slice in parallel above a shared threshold.
 ///
 /// `keep` selects which diagnostics are humanized — the emitter's `&mut` entry points pass their
@@ -1933,42 +2027,107 @@ impl<'src> Subdiag<'src> {
 /// through [`Diagnostic::humanize_contained`], so one broken diagnostic costs a placeholder
 /// instead of the batch.  Output is order-independent by construction — each call touches only
 /// its own diagnostic — so the split cannot change a byte.
-pub(crate) fn humanize_slice_parallel<'a, F>(diags: &mut [Diagnostic<'a>], keep: F)
+/// Returns whether some diagnostic the `keep` predicate **rejected** is still un-humanized.
+///
+/// That summary is fused into the same traversal instead of costing a second walk: the collector's
+/// `humanize_pending_for` needs exactly this bit to decide whether the contiguous frontier can be
+/// trusted, and it used to re-scan the whole suffix for it right after this call had already visited
+/// every element.  One predicate evaluation per diagnostic, one pass.
+pub(crate) fn humanize_slice_parallel<'a, F>(diags: &mut [Diagnostic<'a>], keep: F) -> bool
 where
-    F: Fn(&Diagnostic<'a>) -> bool + Sync,
+    F: Fn(&Diagnostic<'a>, usize) -> bool + Sync,
 {
+    humanize_slice_parallel_with(diags, keep, host_parallelism())
+}
+
+/// [`humanize_slice_parallel`] with the worker count passed in.
+///
+/// The emitter's parallel batch knows the count it is using (`Emitter::parallelism`), and reading it
+/// back through a thread-local override leaked that pin into every later batch on the thread.  Taking
+/// the count as an argument is the fix; the delegating wrapper keeps the collector's call sites and
+/// the process-wide default working.
+pub(crate) fn humanize_slice_parallel_with<'a, F>(
+    diags: &mut [Diagnostic<'a>],
+    keep: F,
+    workers: usize,
+) -> bool
+where
+    // The index parameter is the diagnostic's position **within `diags`**: the collector's verdict
+    // slice is aligned to a superset range, so the predicate needs to know which diagnostic it is
+    // answering for.  Every other caller ignores it with `_`.
+    F: Fn(&Diagnostic<'a>, usize) -> bool + Sync,
+{
+    // Armed here as well as in the emitter: the collector calls this directly, and a `Lang::set`
+    // between the chunks' humanize and the emit's render is the same mixed-language hazard.
+    #[cfg(debug_assertions)]
+    let _in_flight = crate::diagnostics::i18n::EmitInFlight::new();
     /// A spawn costs ~50 µs, so chunking pays only once the unit count is well past it.
     const PARALLEL_HUMANIZE_MIN: usize = 64;
-    // `available_parallelism` is a `sched_getaffinity` syscall on Linux and a process's
-    // affinity mask does not change under it, so the answer is cached.
-    static AVAILABLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let threads = if diags.len() >= PARALLEL_HUMANIZE_MIN {
-        (*AVAILABLE.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get())))
-            .min(diags.len() / PARALLEL_HUMANIZE_MIN)
-            .max(1)
+        workers.min(diags.len() / PARALLEL_HUMANIZE_MIN).max(1)
     } else {
         1
     };
     if threads > 1 {
         let chunk = diags.len().div_ceil(threads);
         let keep = &keep;
+        // **Chunk stealing**, not a static partition.  Humanize cost varies with message length and
+        // kind complexity (the render path already carries a weight model for exactly this reason),
+        // so with `len.div_ceil(threads)` fixed slices one heavy chunk left the other workers idle
+        // after they finished — the batch wall clock was the slowest chunk, not the total work.
+        // Claiming is one `Mutex` pop per *chunk* (at most `threads` of them), so the lock is not on
+        // any per-diagnostic path; each chunk carries its absolute offset for the index-aware
+        // predicate.
+        let mut chunks: Vec<(usize, &mut [Diagnostic<'a>])> = diags
+            .chunks_mut(chunk)
+            .enumerate()
+            .map(|(i, slice)| (i * chunk, slice))
+            .collect();
+        let chunks = std::sync::Mutex::new(std::mem::take(&mut chunks));
         std::thread::scope(|scope| {
-            for slice in diags.chunks_mut(chunk) {
-                scope.spawn(move || {
-                    for diag in slice {
-                        if keep(diag) {
-                            diag.humanize_contained();
+            let mut handles = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let chunks = &chunks;
+                handles.push(scope.spawn(move || {
+                    let mut dropped_unhumanized = false;
+                    loop {
+                        let claimed = chunks.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                        let Some((base, slice)) = claimed else {
+                            break;
+                        };
+                        for (i, diag) in slice.iter_mut().enumerate() {
+                            if keep(diag, base + i) {
+                                diag.humanize_contained();
+                            } else if !diag.is_humanized() {
+                                dropped_unhumanized = true;
+                            }
                         }
                     }
-                });
+                    dropped_unhumanized
+                }));
             }
-        });
+            let mut dropped_unhumanized = false;
+            for handle in handles {
+                // `join`'s panic is re-raised rather than folded into `false`: `humanize_contained`
+                // already contains render panics, so anything reaching here is a real bug and must
+                // not become a silently-clean batch.
+                match handle.join() {
+                    Ok(chunk_dropped) => dropped_unhumanized |= chunk_dropped,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            }
+            dropped_unhumanized
+        })
     } else {
-        for diag in diags.iter_mut() {
-            if keep(diag) {
+        let mut dropped_unhumanized = false;
+        for (i, diag) in diags.iter_mut().enumerate() {
+            if keep(diag, i) {
                 diag.humanize_contained();
+            } else if !diag.is_humanized() {
+                dropped_unhumanized = true;
             }
         }
+        dropped_unhumanized
     }
 }
 
@@ -1993,6 +2152,7 @@ impl<'src> Diagnostic<'src> {
             foreign_sources: None,
             humanized: false,
             humanized_lang: 0,
+            superseded: None,
             spans_user_set: false,
             help_user_set: false,
             suggestions_user_set: false,
@@ -2379,6 +2539,30 @@ impl<'src> Diagnostic<'src> {
         self.help = None;
         self.suggestions.clear();
         self.kind_derived_labels = 0;
+        // Spans: leaving them alone is right only for `spans_user_set` (the caller's identity).
+        // For a **kind-derived** set it is the one non-total field in this function's contract —
+        // `with_kind` can swap the kind after a successful `humanize`, so the poisoned render would
+        // draw the *new* kind's placeholder over the *old* kind's source locations.  Re-derive from
+        // the current kind; the derive renders Fluent labels, so a second panic degrades to "no
+        // spans" — visible degradation, never a wrong location.
+        if !self.spans_user_set {
+            let derived = self.kind.as_ref().and_then(|kind| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    kind.labels()
+                        .iter()
+                        .filter(|l| matches!(l.kind, AnnotationKind::Primary))
+                        .map(|l| l.span)
+                        .collect::<Vec<crate::ast::Span>>()
+                }))
+                .ok()
+            });
+            self.spans.clear();
+            if let Some(spans) = derived {
+                for span in spans {
+                    self.spans.push(span);
+                }
+            }
+        }
         // The id hashes the message, so it must be recomputed rather than left describing
         // text that no longer exists.
         self.invalidate_stable_id();
@@ -2393,6 +2577,34 @@ impl<'src> Diagnostic<'src> {
             if self.kind.is_none() || self.humanized_lang == lang {
                 return;
             }
+            // Switch **back** to a view we still hold: restore it instead of re-running Fluent.  The
+            // guards are structural (see `can_swap_views`), so a stored view can never be served for
+            // a diagnostic whose overlays changed since it was taken.
+            if self.can_swap_views()
+                && let Some(cached) = self.superseded.take()
+                && cached.lang == lang
+            {
+                self.message = cached.message;
+                self.labels = cached.labels;
+                self.help = cached.help;
+                self.suggestions = cached.suggestions;
+                self.kind_derived_labels = cached.kind_derived_labels;
+                self.humanized_lang = lang;
+                return;
+            }
+            // Remember the view this switch replaces, so switching back is free.  Taken (not rebuilt)
+            // only when the diagnostic is a pure `(kind, lang)` function; otherwise there is nothing
+            // safe to store, and the memo is simply left empty.
+            self.superseded = self.can_swap_views().then(|| {
+                Box::new(SupersededView {
+                    lang: self.humanized_lang,
+                    message: self.message.clone(),
+                    labels: self.labels.clone(),
+                    help: self.help.clone(),
+                    suggestions: self.suggestions.clone(),
+                    kind_derived_labels: self.kind_derived_labels,
+                })
+            });
         }
         // Only the *first* derive can change something `stable_id` hashes: it fills
         // in the derived primary span (the constructor default is `None`), while a
@@ -2542,6 +2754,18 @@ impl<'src> Diagnostic<'src> {
     }
 
     // ── Query methods ──────────────────────────────────────────────
+
+    /// Whether this diagnostic's kind-derived view is a **pure function of `(kind, lang)`**.
+    ///
+    /// False once the caller has added labels or overridden help/suggestions: those overlays live in
+    /// the very fields [`SupersededView`] restores, so reusing a stored view would silently drop them.
+    /// Checked on both store and restore, which is what makes the memo safe without an invalidation
+    /// sweep through every builder.
+    fn can_swap_views(&self) -> bool {
+        !self.help_user_set
+            && !self.suggestions_user_set
+            && self.labels.len() == self.kind_derived_labels as usize
+    }
 
     pub fn is_error(&self) -> bool {
         self.level.is_error()
@@ -3736,7 +3960,14 @@ pub fn emit_diagnostics(diags: &mut [Diagnostic<'_>], use_color: bool) {
     let renderer = HumanRenderer::with_opts(use_color, Some(&opts));
     let mut emitter = Emitter::new(renderer, sink::stderr_buffered(), opts);
 
-    swallow_it::swallow!(emitter.emit_all(diags));
+    // `emit_all` renders `&Diagnostic` and requires **pre-humanized** input (the documented batch
+    // contract), which is why its siblings (`emit_all_to`, `emit_all_streaming_to`,
+    // `emit_collector`) all humanize first.  This `&mut` entry point — the signature that historically
+    // meant "I humanize for you" — routed straight to the non-humanizing path: in debug builds Phase 1
+    // trips `debug_assert!(diag.is_humanized())`, and in release `display_message`'s fallback saves the
+    // text while `labels()` has **no** fallback, so every kind-built diagnostic rendered without
+    // source underlines.  One body, shared with the regression pin.
+    swallow_it::swallow!(emitter.emit_all_mut_humanized(diags));
 }
 
 /// Convenience function to emit a DiagCtxt without cloning its diagnostics.
@@ -3779,8 +4010,18 @@ pub fn emit_collector(collector: &mut DiagCtxt<'_>, use_color: bool) {
     // predicate itself is `Sync`, which is the honest requirement — the filter is the only state the
     // parallel chunks share.
     let filter = emitter.filter();
-    collector.humanize_pending_for(|d| filter.matches(d));
-    if emitter.emit_all_iter(collector.unreported().iter()).is_ok() {
+    // One predicate evaluation per diagnostic: the verdicts serve both the humanize pass and the
+    // emit pass.  The old shape asked three times — the collector's own pre-scan inside
+    // `humanize_pending_for`, its parallel humanize pass, and `screened` inside the emitter.
+    let verdicts = collector.unreported_verdicts(filter);
+    collector.humanize_pending_for_verdicts(collector.unreported_base(), &verdicts);
+    let pending = collector.unreported();
+    assert_eq!(
+        pending.len(),
+        verdicts.len(),
+        "the verdict slice must cover exactly the unreported suffix"
+    );
+    if emitter.emit_all_prefiltered(pending, &verdicts).is_ok() {
         collector.mark_all_reported();
     }
     // The tallies can no longer drift through the emitter; this stays as the
@@ -4415,31 +4656,45 @@ pub(crate) struct SharedSourceTables {
     ascii: bool,
     char_prefixes: LinePrefixTables,
     generation: u64,
+    /// Byte length of the source these tables describe, and its content fingerprint.  Together they
+    /// are what makes `from_shared` able to *prove* the tables belong to the caller's source instead
+    /// of arguing that a mismatched producer is unlikely — see `from_shared`'s note on the window
+    /// these two close.
+    len: usize,
+    fingerprint: u128,
 }
 
 impl SharedSourceTables {
     /// From a freshly built index: the only path that knows the four fields agree.
     pub(crate) fn of(index: &LineIndex<'_>) -> Self {
+        let source = index.source();
         Self {
             starts: Arc::clone(index.starts_arc()),
             ascii: index.ascii(),
             char_prefixes: index.char_prefixes_arc().clone(),
             generation: index.generation(),
+            len: source.len(),
+            fingerprint: crate::diagnostics::render::source_fingerprint(source),
         }
     }
 
     /// Re-assemble from a cache entry's fields (cache layer only — see the type doc).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_cache(
         starts: Arc<[u32]>,
         ascii: bool,
         char_prefixes: LinePrefixTables,
         generation: u64,
+        len: usize,
+        fingerprint: u128,
     ) -> Self {
         Self {
             starts,
             ascii,
             char_prefixes,
             generation,
+            len,
+            fingerprint,
         }
     }
 }
@@ -5021,6 +5276,8 @@ impl<'a> LineIndex<'a> {
             ascii,
             char_prefixes,
             generation,
+            len,
+            fingerprint,
         } = tables;
         // **Release-checked, and a fallback rather than an assert.**  These were
         // `debug_assert!`s, so in release a stale or wrong-source cache entry rendered
@@ -5046,15 +5303,18 @@ impl<'a> LineIndex<'a> {
         // *missing-table* sentinel, not "all ASCII" (an all-ASCII source still has one `spans` slot
         // per line).  The fix is the opaque-table change named above; until then this is the
         // documented boundary rather than an unnoticed one.
-        debug_assert_eq!(
-            ascii,
-            source.is_ascii(),
-            "from_shared: ascii flag does not match source"
-        );
-        const ASCII_RECHECK_MAX: usize = 4096;
-        if starts.first().copied() != Some(0)
+        // `len` + `fingerprint` close the last window this function had: a table built for one source
+        // and served for another with a stale `ascii == true` rendered every char column wrong in
+        // **release** for sources above the old 4 KiB recheck bound (`ascii` selects the byte==column
+        // shortcut).  `source_fingerprint` is a pure function of the content, so a mismatch *proves*
+        // the entry belongs to different text and a fresh scan is the correct answer; equality is a
+        // 128-bit trust level, the same one tier-0 grants.  This replaces the former
+        // `ASCII_RECHECK_MAX` split (unconditional for small sources, debug-only above it) with one
+        // unconditional check that is cheaper than the `is_ascii()` scan it subsumes.
+        if len != source.len()
+            || fingerprint != crate::diagnostics::render::source_fingerprint(source)
+            || starts.first().copied() != Some(0)
             || (!char_prefixes.is_empty() && char_prefixes.len() != starts.len())
-            || (source.len() <= ASCII_RECHECK_MAX && ascii != source.is_ascii())
         {
             return Self::new(source);
         }
@@ -5103,7 +5363,15 @@ impl<'a> LineIndex<'a> {
         tab_width: usize,
     ) -> usize {
         let line = self.line(line_idx);
-        let slot = (line_idx ^ (tab_width << 8)) & 3;
+        // `tab_width << 8` contributes **zero** bits below bit 2, so the old key was exactly
+        // `line_idx & 3` and two tab widths always contended for the same slot per line — the
+        // mixing intent was never implemented (compare `render::line_columns_slot`, which mixes
+        // correctly).  No linear mix can separate multiples of 4 (`4k ≡ 0 mod 4`), so fold the
+        // width in non-linearly: `leading_zeros` maps the widths that matter {2,4,8,16} to
+        // {2,1,0,3}, a bijection on the low bits, and xor keeps "consecutive lines differ".
+        // Correctness never depended on this (the full `(line_idx, tab_width)` key is compared);
+        // a bad mix can only cost a miss, never a wrong column.
+        let slot = (line_idx ^ (tab_width.leading_zeros() as usize)) & 3;
         let mut memo = self.display_cols.lock().unwrap_or_else(|e| e.into_inner());
         if memo[slot].0 != line_idx || memo[slot].1 != tab_width {
             memo[slot] = (
@@ -5417,6 +5685,53 @@ mod tests {
         assert_ne!(d.stable_id(), 0);
     }
 
+    /// The poisoned diagnostic must not wear a *previous* kind's source locations.
+    ///
+    /// `poison_for_render` used to leave `spans` untouched on the "they are the identity" argument,
+    /// which holds only for `spans_user_set`.  A kind swap after a successful humanize made the
+    /// placeholder message render over the old kind's spans — outside the function's own totality
+    /// claim ("every field `humanize` can have touched is overwritten").
+    #[test]
+    fn poison_rederives_kind_derived_spans() {
+        let first = crate::ast::Span::new(crate::ast::FileId::DUMMY, 0, 1);
+        let second = crate::ast::Span::new(crate::ast::FileId::DUMMY, 40, 42);
+        let mut diag =
+            Diagnostic::error_kind(crate::diagnostics::kind::DiagnosticKind::TypeMismatch {
+                expected: "int".into(),
+                found: "string".into(),
+                span: first,
+                found_span: None,
+                reason: None,
+                context: None,
+            })
+            .with_kind(crate::diagnostics::kind::DiagnosticKind::TypeMismatch {
+                expected: "u8".into(),
+                found: "bool".into(),
+                span: second,
+                found_span: None,
+                reason: None,
+                context: None,
+            });
+        assert!(
+            !diag.spans_user_set,
+            "the fixture must keep derivation active"
+        );
+        diag.poison_for_render();
+        let spans = diag.spans().primary_ref();
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.start == second.start && s.end == second.end),
+            "the current kind's span must be derived: {spans:?}"
+        );
+        assert!(
+            !spans
+                .iter()
+                .any(|s| s.start == first.start && s.end == first.end),
+            "the previous kind's span must be gone: {spans:?}"
+        );
+    }
+
     use crate::ast::Span;
 
     /// The fused scan must be *bit-identical* to the standalone mixer, and must
@@ -5587,7 +5902,7 @@ mod tests {
                 Diagnostic::error_kind(crate::diagnostics::kind::DiagnosticKind::Comptime {
                     kind: crate::diagnostics::kind::ComptimeErrorKind::DivisionByZero,
                     span,
-                    traceback: traceback.clone(),
+                    traceback: traceback.clone().into(),
                 });
             d.set_file_name("src/wide.pn");
             d
@@ -6703,7 +7018,14 @@ mod tests {
         // the on-demand fallback are the same rule.
         let idx = super::LineIndex::from_shared(
             src,
-            SharedSourceTables::from_cache(starts.into(), ascii, tables, 0),
+            SharedSourceTables::from_cache(
+                starts.into(),
+                ascii,
+                tables,
+                0,
+                src.len(),
+                crate::diagnostics::render::source_fingerprint(src),
+            ),
         );
         let lines = idx.starts.len();
         for line_idx in 0..lines {
@@ -7960,6 +8282,158 @@ mod tests {
     /// that no other test exercises.
     ///
     /// [`Lang`]: crate::diagnostics::i18n::Lang
+    /// The derived view is keyed by `(lang, *_user_set)` — `humanized` plus `humanized_lang` — so the
+    /// cost the "cached `Sync` humanized view" finding names (a *second* emitter over one `DiagCtxt`
+    /// re-humanizing every diagnostic) is already zero, and only a language **switch** re-derives.
+    ///
+    /// Pointer identity is the assertion that matters: a re-derive replaces `message` with a freshly
+    /// rendered `String`, so an unchanged data pointer proves the Fluent path did not run.  This is the
+    /// pin the design record's precondition asked for; the entry now records the outcome.
+    /// Chunk stealing must visit **every** diagnostic exactly once: a stolen chunk must never overlap
+    /// the chunk another worker is running, and none may be dropped when a worker runs out of work.
+    ///
+    /// The static partition this replaced could not get either wrong; the claim protocol can, and a
+    /// duplicate visit would silently re-humanize (or a miss would leave a diagnostic raw and render an
+    /// empty message).  The indices are recorded from several threads — the mutex is the test's, not
+    /// the production path's.
+    #[test]
+    fn chunk_stealing_visits_every_diagnostic_exactly_once() {
+        const N: usize = 512;
+        let mut diags: Vec<Diagnostic<'_>> =
+            (0..N).map(|i| Diagnostic::error(format!("d{i}"))).collect();
+        let visited = std::sync::Mutex::new(Vec::with_capacity(N));
+        let dropped = crate::diagnostics::humanize_slice_parallel(&mut diags, |_, i| {
+            visited.lock().unwrap_or_else(|e| e.into_inner()).push(i);
+            true
+        });
+        assert!(
+            !dropped,
+            "every diagnostic was kept, so nothing was left un-humanized"
+        );
+        let mut visited = visited.into_inner().unwrap_or_else(|e| e.into_inner());
+        visited.sort_unstable();
+        assert_eq!(
+            visited,
+            (0..N).collect::<Vec<_>>(),
+            "every index exactly once: no overlap, no gap"
+        );
+    }
+
+    #[test]
+    fn humanize_view_is_free_within_one_language_and_rederives_on_a_switch() {
+        use crate::diagnostics::i18n::{Lang, acquire_test_lang_lock};
+        let _lang_guard = acquire_test_lang_lock();
+        Lang::set(Lang::En);
+        let mut diag = Diagnostic::error_kind(DiagnosticKind::NoSuchField {
+            field_name: Cow::Borrowed("width"),
+            type_name: Cow::Borrowed("Rect"),
+            span: Span::new(FileId::DUMMY, 0, 3),
+        });
+        diag.humanize();
+        assert!(diag.is_humanized());
+        assert_eq!(diag.humanized_lang, Lang::En as u8);
+        let first_ptr = diag.message_unchecked().as_ptr();
+        let english = diag.message_unchecked().to_owned();
+        assert!(!english.is_empty());
+
+        // Same language: the latch returns before any Fluent work, so the materialized view is the
+        // very same allocation.  A second emitter over one `DiagCtxt` (stderr + an LSP publish, or one
+        // emitter per format) takes exactly this path once per diagnostic, not once per emitter.
+        diag.humanize();
+        assert_eq!(
+            diag.message_unchecked().as_ptr(),
+            first_ptr,
+            "a same-language humanize must not re-render the view"
+        );
+        assert_eq!(diag.message_unchecked(), english.as_str());
+        assert_eq!(diag.humanized_lang, Lang::En as u8);
+
+        // A switch re-derives — the message is language-specific, so this is the one case where the
+        // view cannot be reused — and the latch follows the new language.
+        Lang::set(Lang::Zh);
+        diag.humanize();
+        assert_eq!(
+            diag.humanized_lang,
+            Lang::Zh as u8,
+            "the latch must follow the language"
+        );
+        assert_ne!(
+            diag.message_unchecked(),
+            english.as_str(),
+            "a language switch must re-derive the kind's message"
+        );
+    }
+
+    /// The one-generation memo behind the cached-view finding: switching **back** consumes the stored
+    /// view instead of re-running Fluent, and any user overlay keeps the memo empty so a stored view
+    /// can never drop one.
+    ///
+    /// `superseded` is the observable: it is `Some` exactly while a view is being held for a switch
+    /// back, and the restore path `take`s it.  Content alone cannot distinguish a reuse from a
+    /// re-render (the forward path reuses the message buffer), which is why the assertion is on the
+    /// memo's state rather than on a pointer.
+    #[test]
+    fn switch_back_reuses_the_view_and_user_overlays_disable_the_memo() {
+        use crate::diagnostics::i18n::{Lang, acquire_test_lang_lock};
+        let _lang_guard = acquire_test_lang_lock();
+        Lang::set(Lang::En);
+        let plain = || {
+            Diagnostic::error_kind(DiagnosticKind::NoSuchField {
+                field_name: Cow::Borrowed("width"),
+                type_name: Cow::Borrowed("Rect"),
+                span: Span::new(FileId::DUMMY, 0, 3),
+            })
+        };
+
+        let mut diag = plain();
+        diag.humanize();
+        let english = diag.message_unchecked().to_owned();
+        assert!(
+            diag.superseded.is_none(),
+            "nothing to store before a switch"
+        );
+
+        Lang::set(Lang::Zh);
+        diag.humanize();
+        assert_ne!(diag.message_unchecked(), english.as_str());
+        assert!(
+            diag.superseded.is_some(),
+            "a pure (kind, lang) view is remembered for the way back"
+        );
+
+        Lang::set(Lang::En);
+        diag.humanize();
+        assert_eq!(
+            diag.message_unchecked(),
+            english.as_str(),
+            "switching back restores the earlier view"
+        );
+        assert!(
+            diag.superseded.is_none(),
+            "the restore consumes the memo instead of re-deriving and re-storing"
+        );
+
+        // A user label makes the view no longer a pure function of `(kind, lang)`, so nothing is
+        // stored — and the label survives every switch.
+        let mut labelled = plain().with_label(Span::new(FileId::DUMMY, 7, 9), "user label");
+        labelled.humanize();
+        let labels_before = labelled.labels().len();
+        Lang::set(Lang::Zh);
+        labelled.humanize();
+        assert!(
+            labelled.superseded.is_none(),
+            "a user overlay disables the memo rather than risking a stale view"
+        );
+        Lang::set(Lang::En);
+        labelled.humanize();
+        assert_eq!(
+            labelled.labels().len(),
+            labels_before,
+            "the user label survives every switch"
+        );
+        assert_eq!(labelled.message_unchecked(), english.as_str());
+    }
+
     #[test]
     fn humanize_rederives_on_language_change_and_keeps_manual_messages() {
         use crate::diagnostics::i18n::{Lang, acquire_test_lang_lock};

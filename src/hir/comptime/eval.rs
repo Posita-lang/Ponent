@@ -309,6 +309,20 @@ pub struct ComptimeEvalContext<'a, 'src, 'input> {
     scope_shadows: Vec<HashMap<Symbol, SlotId>>,
 }
 
+/// Compose a comptime traceback: the checker's outer frames first, then the inner call stack (most
+/// recent first), pushed straight into the bounded window as they arrive.
+///
+/// Free rather than a method so the ordering contract is testable without building a sandbox, a type
+/// context and a diagnostics sink — none of which bear on "outer before inner, oldest to most
+/// recent".  Pushing on arrival is the point: materialising a `Vec` first would retain O(depth) frames
+/// for the length of the call, which a depth-10⁷ recursion turns into hundreds of megabytes.
+pub(crate) fn compose_traceback(
+    outer: &[(ComptimeReason, Option<crate::ast::Span>)],
+    inner: impl IntoIterator<Item = (ComptimeReason, Option<crate::ast::Span>)>,
+) -> crate::diagnostics::kind::Traceback {
+    outer.iter().copied().chain(inner).collect()
+}
+
 impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
     pub fn new(
         ctx: &'a mut TypeContext<'input>,
@@ -432,9 +446,9 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                 ComptimeErrorKind::Internal(std::sync::Arc::from(s.as_str()))
             }
         };
-        // Merge outer traceback (from checker's region_tree) with inner call stack.
-        let mut traceback = self.outer_traceback.clone();
-        traceback.extend(self.format_call_stack_traceback());
+        // Merge the outer traceback (from the checker's `region_tree`) with the inner call stack.
+        let traceback =
+            compose_traceback(&self.outer_traceback, self.format_call_stack_traceback());
         let diag = if is_fatal {
             Diagnostic::fatal_kind(DiagnosticKind::Comptime {
                 kind,
@@ -1911,5 +1925,50 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
             },
             HirPattern::Error(_) => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::Span;
+
+    /// The producer's ordering contract and the window it feeds: outer frames first, then the inner
+    /// call stack, with the middle elided and the marker armed.
+    ///
+    /// This is the half the `kind.rs` tests cannot see — they are handed a `Traceback`, not the
+    /// evaluator's composition of the two sources.
+    #[test]
+    fn compose_traceback_orders_outer_then_inner_and_elides_the_middle() {
+        let span = |i: u32| Some(Span::new(FileId::DUMMY, i, i + 1));
+        let outer: Vec<(ComptimeReason, Option<Span>)> = (0..3)
+            .map(|i| (ComptimeReason::ComptimeBlock, span(100 + i)))
+            .collect();
+        let inner: Vec<(ComptimeReason, Option<Span>)> = (0..20)
+            .map(|i| (ComptimeReason::ComptimeFnCall, span(i)))
+            .collect();
+
+        let traceback = compose_traceback(&outer, inner);
+        assert_eq!(traceback.len(), 23, "len counts every pushed frame");
+        assert_eq!(
+            traceback.iter().count(),
+            16,
+            "retention is the bounded window"
+        );
+        assert_eq!(traceback.dropped(), 7, "23 frames, 16 retained");
+        assert!(
+            traceback.dropped_new(),
+            "the elided middle frames were new information"
+        );
+
+        let offsets: Vec<u32> = traceback
+            .iter()
+            .map(|(_, frame_span)| frame_span.expect("every frame here has a span").start)
+            .collect();
+        assert_eq!(
+            offsets,
+            vec![100, 101, 102, 0, 1, 2, 3, 4, 12, 13, 14, 15, 16, 17, 18, 19],
+            "head = outer frames + innermost inner; tail = outermost inner frames"
+        );
     }
 }

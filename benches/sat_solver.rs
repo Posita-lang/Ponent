@@ -17,6 +17,12 @@
 // remainder would otherwise flood the build with dead-code warnings.
 #![allow(dead_code, unused_imports)]
 
+// The path-included family reaches `smallvec` through `crate::smallvec` (the bin crate
+// re-exports it at its root).  A bench is its own crate, so the same re-export has to exist here or
+// every `crate::smallvec::SmallVec` in `puto.rs` fails to resolve — which is what the CI bench-build
+// guard found: the bench had rotted while `cargo test` stayed green.
+pub use smallvec;
+
 #[path = "../src/sat/mod.rs"]
 mod sat;
 

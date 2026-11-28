@@ -340,6 +340,57 @@ pub(crate) struct SectionScratch {
 }
 
 impl SectionScratch {
+    /// Empty the scratch for reuse, **keeping every capacity**.
+    ///
+    /// A pooled scratch outlives one batch (see `render::take_pooled_scratch`), so it must leave
+    /// nothing behind: a stale `row_buf` or `underlines_buf` entry would leak one diagnostic's bytes
+    /// into the next one's render — the silent-wrong-output class this subsystem rates worst.
+    /// `UnderlineLanes`/`LabelWindowScratch` are recreated instead of cleared: both are inline
+    /// `SmallVec`/heap shells rebuilt per section anyway, so walking their internals to save a
+    /// pointer-sized allocation would be all cost and no benefit.
+    pub(crate) fn reset(&mut self) {
+        self.ranges.clear();
+        self.extra_lines.clear();
+        self.all_label_lines.clear();
+        self.row_buf.clear();
+        self.gutter_head.clear();
+        self.gutter_tail.clear();
+        self.connector.clear();
+        self.lanes = UnderlineLanes::new();
+        self.multiline_flags.clear();
+        self.label_start_cols.clear();
+        self.ranges_buf.clear();
+        self.display_buf.clear();
+        self.order_buf.clear();
+        self.done_buf.clear();
+        self.active_buf.clear();
+        self.indent.clear();
+        self.hl_buf.clear();
+        self.suggestion_lines_buf.clear();
+        self.section_label_lines.clear();
+        self.section_label_sources.clear();
+        self.section_label_order.clear();
+        self.anchor_suggestion_lines.clear();
+        self.label_window = LabelWindowScratch::new();
+        self.underlines_buf.clear();
+        self.meta_buf.clear();
+    }
+
+    /// Bytes this scratch would keep alive — the pool's retention bound.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.row_buf.capacity()
+            + self.gutter_head.capacity()
+            + self.gutter_tail.capacity()
+            + self.connector.capacity()
+            + self.indent.capacity()
+            + self.hl_buf.capacity()
+            + self.ranges_buf.capacity() * std::mem::size_of::<(usize, usize)>()
+            + self.display_buf.capacity() * std::mem::size_of::<(usize, usize)>()
+            + self.order_buf.capacity() * std::mem::size_of::<usize>()
+            + self.done_buf.capacity()
+            + self.suggestion_lines_buf.capacity() * std::mem::size_of::<Option<(usize, usize)>>()
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             ranges: SmallVec::new(),
@@ -1309,14 +1360,23 @@ impl GlyphRenderer {
 
     /// Render the summary line (e.g. "aborting due to N previous errors").
     pub fn render_summary(&self, error_count: usize, warning_count: usize) -> String {
+        let mut out = String::with_capacity(64);
+        self.render_summary_into(error_count, warning_count, &mut out);
+        out
+    }
+
+    /// [`Self::render_summary`] writing into `out` instead of allocating.
+    ///
+    /// The trait's `_into` hooks exist so a renderer that can write directly need not build a
+    /// `String` and copy it; that only pays if the *leaf* is push-based too, which is why this lives
+    /// beside `render_summary` rather than in `render.rs`.
+    pub fn render_summary_into(&self, error_count: usize, warning_count: usize, out: &mut String) {
         if self.quiet {
-            return String::new();
+            return;
         }
         if error_count == 0 && warning_count == 0 {
-            return String::new();
+            return;
         }
-
-        let mut out = String::with_capacity(64);
         let accent = if error_count > 0 {
             self.s.error
         } else {
@@ -1361,7 +1421,6 @@ impl GlyphRenderer {
             }
         }
         swrite!(out, "{}", self.s.reset);
-        out
     }
 
     /// Render the summary line with a file count (e.g. "aborting due to
@@ -1373,19 +1432,28 @@ impl GlyphRenderer {
         warning_count: usize,
         file_count: usize,
     ) -> String {
-        if file_count <= 1 {
-            return self.render_summary(error_count, warning_count);
-        }
-        let mut s = self.render_summary(error_count, warning_count);
-        if s.is_empty() {
-            return s;
+        let mut out = String::with_capacity(64);
+        self.render_summary_full_into(error_count, warning_count, file_count, &mut out);
+        out
+    }
+
+    /// [`Self::render_summary_full`] writing into `out` instead of allocating.
+    pub fn render_summary_full_into(
+        &self,
+        error_count: usize,
+        warning_count: usize,
+        file_count: usize,
+        out: &mut String,
+    ) {
+        self.render_summary_into(error_count, warning_count, out);
+        if file_count <= 1 || out.is_empty() {
+            return;
         }
         swrite!(
-            s,
+            out,
             " {}",
             crate::diagnostics::i18n::fluent::summary_files(DisplayArg(file_count))
         );
-        s
     }
 
     // ── Header ──────────────────────────────────────────────────
@@ -7032,6 +7100,56 @@ mod tests {
             rendered.push_str(highlight_off);
         }
         (display_width, rendered, underlines)
+    }
+
+    /// A **foreign-file** related span contributes nothing to the anchor excerpt.
+    ///
+    /// This is the pin `human.rs`'s `needs_index` comment names as its reopening trigger ("a glyph test
+    /// proving a foreign-file related error still renders").  The answer is stronger than the trigger
+    /// assumed: the renderer draws a related error's *message* as a numbered item but never maps its
+    /// offset through the anchor buffer, so the bytes are identical to the same related error with
+    /// `span: None` — a foreign span can therefore never be the reason a line index is needed.
+    ///
+    /// The contrast is asserted too (`span: Some(anchor)`: the excerpt gains a secondary underline),
+    /// otherwise the equality below would also hold for a renderer that dropped every related span and
+    /// the test would pin nothing.
+    #[test]
+    fn a_foreign_related_span_contributes_nothing_to_the_anchor_excerpt() {
+        use crate::ast::{FileId, Span};
+        let anchor = FileId::from_raw(1);
+        let foreign = FileId::from_raw(2);
+        let anchor_src = "fn main() {\n    let x = 1;\n}\n";
+        let span = Span::new(anchor, 20, 21);
+        let render = |rel_span: Option<Span>| {
+            GlyphRenderer::new(false).render_diagnostic(
+                &Diagnostic::error("boom")
+                    .with_source(anchor_src)
+                    .with_span(span)
+                    .with_label(span, "here")
+                    .with_related(crate::diagnostics::RelatedError {
+                        code: None,
+                        message: "related elsewhere".into(),
+                        span: rel_span,
+                        label: None,
+                    }),
+            )
+        };
+        let no_span = render(None);
+        let foreign_span = render(Some(Span::new(foreign, 34, 55)));
+        let anchor_span = render(Some(Span::new(anchor, 20, 21)));
+
+        assert!(
+            no_span.contains("related elsewhere"),
+            "the related message must still render: {no_span}"
+        );
+        assert_eq!(
+            foreign_span, no_span,
+            "a foreign-file related span must not reach the anchor excerpt"
+        );
+        assert_ne!(
+            anchor_span, no_span,
+            "an anchor-file related span must draw (otherwise the equality above pins nothing)"
+        );
     }
 
     #[test]

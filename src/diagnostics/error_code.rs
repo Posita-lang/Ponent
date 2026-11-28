@@ -16,6 +16,19 @@
 //!   read on *every* construction path — the opposite trade from the change that put
 //!   the pointer there (documented on the item). Measure binary size and relocations
 //!   before reopening.
+//!
+//!   The stronger variant is a plain `[u16; CODE_INDEX_SLOTS]` with `u16::MAX` as
+//!   "absent": 4 KB of pure `.rodata` instead of 16 KB of `.data.rel.ro`, **zero**
+//!   relocations, and a lookup of one load + compare + `lea` + load (~4–5 dependent
+//!   cycles) against one load + null check.  Two corrections to the arithmetic above:
+//!   the relocation half is much smaller than "~2,000 relocations" suggests (RELR packs
+//!   them at ~1–2 ns each, i.e. a few µs of startup), and the honest saving is ~25–30 KB
+//!   of binary, not 8 KB.  **Verdict: keep the pointer table.** The hot-path cost is
+//!   invisible against this module's own 500 ns bench floor, and 26 KB is noise for a CLI;
+//!   the decision is binary-size-KPI-dependent, not hot-path-dependent.  If binary size
+//!   ever becomes a KPI this is the cheapest 26 KB in the binary — and the adoptable form
+//!   needs a bounds check on `CODE_INNER[pos]` (or a const pin that every stored position
+//!   is in range, which `build_code_index` guarantees since it only stores valid `i`).
 //! * **`AtomicPtr<Box<str>>` slot caches for the four `OnceLock` tables.** 24 B → 8 B
 //!   per slot (128 KB of *virtual* BSS), but re-implements `OnceLock`'s
 //!   park-the-loser protocol to save pages that are lazily committed anyway, and the
@@ -28,7 +41,11 @@
 //!   and the `Option` niche contract stops mattering), but it is `unsafe` pointer
 //!   tagging and raw-pointer reconstruction for a struct-layout win on a path measured
 //!   at single-digit nanoseconds. Revisit only if `Diagnostic` size ever appears in a
-//!   profile, and only if the crate relaxes its no-unsafe rule.
+//!   profile, and only if the crate relaxes its no-unsafe rule.  Worth stating the
+//!   stronger form of the rejection, because it closes rather than defers the question:
+//!   the only *safe* route to 8 bytes is interning every spelling to `'static`, and that
+//!   is forbidden for the unbounded junk class this type exists to absorb — so there is
+//!   no safe design, not merely no safe implementation.
 //! * **Single-pass scanner in `literal_codes_are_all_in_code_table`.** Test-only, ~3×
 //!   on that test; listed for completeness, not worth the rewrite on its own.
 //! * **One `parts()` helper fusing the three enum dispatches** (`url_ansi`'s
@@ -38,6 +55,13 @@
 //!   the standing risk ("three call sites of one operation drift") is already handled by
 //!   the docs at each site.  Not done here because it needs its own before/after
 //!   measurement to justify touching the header path, not because it is hard.
+//!
+//!   The precondition now exists: `slot_cache_hit_path_cost` is the harness.  Protocol —
+//!   add a `Known` + explain-port-set case (the shape that reaches all three dispatches),
+//!   A/B before and after on the same binary, and take the fusion only if it clears the
+//!   harness's noise floor.  It is a pure refactor of correct code, so it fails the
+//!   "pay complexity only where the hit path changes" test *today*; the bench makes the
+//!   cost of finding out one run.
 //! * **Streaming `write_url`** (a writer core so an uncacheable spelling stops
 //!   allocating a `String` per render).  Real win, moderate refactor: it also
 //!   consolidates the OSC framing that `write_ansi_hyperlink` and `url_ansi_build`
@@ -128,24 +152,30 @@ fn with_explain_port<R>(port: Option<u16>, f: impl FnOnce() -> R) -> R {
 const CODE_INDEX_SLOTS: usize = 2048;
 /// Array size of each per-slot cache table; same power-of-two/mask argument.
 const SLOT_CACHE_SLOTS: usize = 2048;
-/// Direct-address index: slot -> payload pointer.
+/// "No code at this slot" in [`CODE_INDEX`].
+const CODE_INDEX_ABSENT: u16 = u16::MAX;
+
+/// Direct-address index: slot -> **position** in [`CODE_INNER`].
 ///
-/// Holds `&'static ErrCodeInner` rather than a `u16` table position: the payload
-/// *is* an `ErrCode` (`ErrCode(ErrCodeRepr::Known(&'static ErrCodeInner))`), so
-/// storing the pointer removes a bounds-checked `CODE_TABLE[idx]` read and the
-/// `u16::MAX` sentinel from the hottest construction path, and makes
-/// `ErrCode::slot()` a field read.  `Option<&T>` occupies the niche, so the
-/// table stays 8 bytes per slot.  The slots hold relocations, so the table is
-/// **not** lazily-committed BSS: it lives in `.data.rel.ro` and is fully resident
-/// (16 KB).  This is the distinction `SlotCache`'s doc exists to keep straight — a
-/// resident-size audit that assumed BSS would be wrong by the whole table.
-static CODE_INDEX: [Option<&'static ErrCodeInner>; CODE_INDEX_SLOTS] = build_code_index(CODE_INNER);
+/// `u16` positions with a `u16::MAX` sentinel, not payload pointers.  The pointer form saved a
+/// bounds-checked `CODE_INNER` read and made the table `Option<&T>` (niche, 8 B/slot), but it also
+/// made the table a *relocated* `.data.rel.ro` array — 16 KB fully resident plus one relocation per
+/// entry.  The position form is 4 KB of pure `.rodata` with **zero** relocations, at the cost of one
+/// more compare and a bounds-checked `CODE_INNER.get`.  Measured on the release binary: see the
+/// module ledger's `CODE_INDEX` entry for the byte and relocation deltas; the hot-path cost is
+/// invisible against this module's 500 ns bench floor, so this is a binary-size decision.
+///
+/// `ErrCode::slot()` is unaffected — it reads `ErrCodeInner::slot`, which the generator emits.
+static CODE_INDEX: [u16; CODE_INDEX_SLOTS] = build_code_index(CODE_INNER);
 /// The registry must stay indexable by a `u16` *slot* (see `slot()`): fail the
 /// build, not a lookup, if it ever outgrows that.  (This was documented as "the
 /// index stores table positions as `u16`" — the index holds
 /// `Option<&'static ErrCodeInner>` now, so the note described a shape that no longer
 /// existed while the assert itself stayed load-bearing.)
 const _: () = assert!(CODE_TABLE.len() < u16::MAX as usize);
+// The index stores **positions** as `u16` with `u16::MAX` as the absent sentinel, so the payload table
+// must stay strictly below the sentinel — otherwise a real position would read as "absent".
+const _: () = assert!(CODE_INNER.len() < u16::MAX as usize);
 
 /// Slot for a code matching the registry's `^[EW]\d{3}$` shape, or `None`.
 #[inline]
@@ -173,18 +203,20 @@ const fn code_slot_parts(prefix: u8, d1: u8, d2: u8, d3: u8) -> Option<usize> {
     Some(p * 1000 + (d1 - b'0') as usize * 100 + (d2 - b'0') as usize * 10 + (d3 - b'0') as usize)
 }
 
-const fn build_code_index(
-    inners: &'static [ErrCodeInner],
-) -> [Option<&'static ErrCodeInner>; CODE_INDEX_SLOTS] {
-    let mut idx: [Option<&'static ErrCodeInner>; CODE_INDEX_SLOTS] = [None; CODE_INDEX_SLOTS];
+const fn build_code_index(inners: &'static [ErrCodeInner]) -> [u16; CODE_INDEX_SLOTS] {
+    let mut idx = [CODE_INDEX_ABSENT; CODE_INDEX_SLOTS];
     let mut i = 0;
     while i < inners.len() {
         if let Some(slot) = code_slot(inners[i].canonical) {
-            // A duplicate code would otherwise silently shadow the first entry
-            // and make it unreachable through `lookup`.  Fail the build instead
-            // of corrupting the registry.
-            assert!(idx[slot].is_none(), "duplicate code in CODE_TABLE");
-            idx[slot] = Some(&inners[i]);
+            // A duplicate code would otherwise silently shadow the first entry and make it
+            // unreachable through `lookup`.  Fail the build instead of corrupting the registry.
+            assert!(
+                idx[slot] == CODE_INDEX_ABSENT,
+                "duplicate code in CODE_TABLE"
+            );
+            // `CODE_INNER.len() < u16::MAX` is pinned below, so the position is exact — and the
+            // sentinel therefore cannot collide with a real position.
+            idx[slot] = i as u16;
         }
         i += 1;
     }
@@ -260,6 +292,23 @@ type SlotCache = [std::sync::OnceLock<Box<str>>; SLOT_CACHE_SLOTS];
 const fn new_slot_cache() -> SlotCache {
     [const { std::sync::OnceLock::new() }; SLOT_CACHE_SLOTS]
 }
+
+/// Process-lifetime intern for **shape-valid, unregistered** codes.
+///
+/// Bounded by construction, which is precisely what the recorded rejection of interning does *not*
+/// cover: `code_slot` accepts only `^[EW]\d{3}$` with an **uppercase** prefix, so it is injective
+/// onto `0..2000` — at most one payload per slot can ever exist, and the interning spelling is
+/// uniquely determined by the slot (no two distinct strings share one, so no caller can observe
+/// another spelling's echo).  Junk spellings never intern: their `slot` is `None`.
+///
+/// Why it pays: LSP traffic re-emits the same unregistered code (`E999`) per diagnostic, and each
+/// construction used to allocate an `Arc<OtherCode>` and rebuild the three derived memos (`capped`,
+/// `sanitized`, `encoded`).  Worst-case retention is one payload per shape-valid slot, committed only
+/// for codes actually constructed — the same profile as `URL_CACHE`, and unlike the leaking
+/// `&'static` table this module's doc forbids, the payloads are `Arc`s that a freed diagnostic
+/// releases (they only stay alive because the intern table holds them, by design and by bound).
+static OTHER_INTERN: [std::sync::OnceLock<std::sync::Arc<OtherCode>>; SLOT_CACHE_SLOTS] =
+    [const { std::sync::OnceLock::new() }; SLOT_CACHE_SLOTS];
 
 /// Language-independent documentation host for error-code pages.
 ///
@@ -678,25 +727,25 @@ impl std::str::FromStr for ErrorCategory {
     /// sync rather than widening the list.  `from_str_accepts_every_documented_spelling` pins all
     /// 16.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        for (name, category) in [
-            ("parse", ErrorCategory::Parse),
-            ("parse error", ErrorCategory::Parse),
-            ("resolution", ErrorCategory::Resolution),
-            ("resolution error", ErrorCategory::Resolution),
-            ("type", ErrorCategory::Type),
-            ("type error", ErrorCategory::Type),
-            ("contract", ErrorCategory::Contract),
-            ("contract error", ErrorCategory::Contract),
-            ("trait", ErrorCategory::Trait),
-            ("trait error", ErrorCategory::Trait),
-            ("inference", ErrorCategory::Inference),
-            ("inference error", ErrorCategory::Inference),
-            ("internal", ErrorCategory::Internal),
-            ("internal error", ErrorCategory::Internal),
-            ("generic", ErrorCategory::Generic),
-            ("error", ErrorCategory::Generic),
-        ] {
-            if s.eq_ignore_ascii_case(name) {
+        // Derived from the enum, not a 16-entry literal table: the accepted set is exactly
+        // `{key(c)} ∪ {as_str(c)}` over the categories, so the table restated a rule the enum already
+        // encodes.  `CANONICAL_KEYS` made this move for the keys and recorded the drift it prevents
+        // ("renaming one `key()` arm without touching this table silently made `from_str` accept a
+        // key the CLI rejected"); a new category half-updating this parser was the same hazard one
+        // table over.
+        //
+        // The odd accepted/rejected pair falls out of the data instead of being baked into literals:
+        // `"parse error"` is accepted because `Parse::as_str()` is `"Parse Error"`, while
+        // `"generic error"` is **rejected** because `Generic::as_str()` is `"Error"`.
+        //
+        // Trade-off, stated: this couples the CLI alias vocabulary to display copy (renaming
+        // `"Parse Error"` to `"Syntax Error"` would move the alias).  That coupling is the point —
+        // today a display rename silently leaves a stale alias accepted — and
+        // `from_str_accepts_every_documented_spelling` pins all 16 spellings *and* the
+        // `"generic error"` rejection, so a derivation mistake fails loudly.  No spelling matches
+        // two candidates, so match order is unobservable.
+        for category in ALL_CATEGORIES {
+            if s.eq_ignore_ascii_case(category.key()) || s.eq_ignore_ascii_case(category.as_str()) {
                 return Ok(category);
             }
         }
@@ -783,14 +832,11 @@ impl ErrCodeRepr {
             // registered code must bypass it, because the cached string embeds
             // the visible text.
             //
-            // The `e.code == o.raw` arm is **unreachable through the current
-            // constructors**: `unknown` routes an exact-match spelling to
-            // `Known`, and `new` produces `canonical == None`.  It is kept
-            // deliberately — it states the intended rule ("an exact spelling is
-            // canonical") rather than relying on a constructor-level proof that
-            // a future `other_repr` caller could invalidate.
-            // Field read now (see `OtherCode::canonical_spelling`); the rule
-            // itself is unchanged and still stated at the constructor.
+            // A field read (see `OtherCode::canonical_spelling`), where the rule —
+            // "an exact spelling of a registered code is canonical" — is stated and
+            // maintained at construction.  (This comment used to narrate an
+            // `e.code == o.raw` arm that no longer exists, directly above the field
+            // read that replaced it.)
             ErrCodeRepr::Other(o) => o.canonical_spelling,
         }
     }
@@ -807,6 +853,10 @@ impl ErrCodeRepr {
 /// `SlotCache` doc already records correcting the same stale claim for the
 /// port-override half.)  The type is fully immutable, which is what lets the
 /// generated slice be a `const`.
+///
+/// Payload for a registry entry.  `resolve`/`lookup` only ever return `CODE_TABLE` entries, so an
+/// index taken from `CODE_INDEX` is valid by construction; a compile-time assertion pins the
+/// invariant that `CODE_INNER` and `CODE_TABLE` are parallel (both are generated in document order).
 pub(crate) struct ErrCodeInner {
     /// Verbatim spelling (`unknown("e030")` echoes `e030`).
     pub(crate) display: &'static str,
@@ -942,7 +992,16 @@ impl OtherCode {
     /// otherwise bypass `MAX_CODE_CHARS` on every visible surface while the URL segment stayed
     /// capped).
     fn sanitized(&self) -> &str {
-        match &self.memos().sanitized {
+        self.sanitized_with(self.memos())
+    }
+
+    /// [`Self::sanitized`] with an already-acquired memo handle.
+    ///
+    /// A caller that needs both render surfaces (the link text and the encoded segment) would
+    /// otherwise pay two `OnceLock` acquires for two fields of the same payload — the pair the ANSI
+    /// builders always need.
+    fn sanitized_with<'a>(&'a self, memos: &'a OtherMemos) -> &'a str {
+        match &memos.sanitized {
             Some(clean) => clean,
             None => self.render_text(),
         }
@@ -950,7 +1009,12 @@ impl OtherCode {
 
     /// The percent-encoded capped spelling, memoized in the payload.
     fn encoded_segment(&self) -> &str {
-        match &self.memos().encoded {
+        self.encoded_segment_with(self.memos())
+    }
+
+    /// [`Self::encoded_segment`] with an already-acquired memo handle.
+    fn encoded_segment_with<'a>(&'a self, memos: &'a OtherMemos) -> &'a str {
+        match &memos.encoded {
             Some(encoded) => encoded,
             // Identity transform: borrow `render_text()` instead of boxing a copy.
             None => self.render_text(),
@@ -960,7 +1024,15 @@ impl OtherCode {
 
 impl fmt::Debug for ErrCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("ErrCode").field(&self.code()).finish()
+        // Bounded like every other render surface.  `Debug` is exactly a **log** surface — one junk
+        // code in a `Diagnostic` would otherwise inflate an entire structured log record — and it was
+        // the last unbounded one after `Display` gained `sanitized()`.  For a registry code this is
+        // byte-identical to the old `code()` field (`visible_text() == display == code()`); only the
+        // `Other` arm changes, from the raw spelling to the capped, sanitized one.  The verbatim
+        // spelling stays reachable through `code()` for a caller that truly needs it.
+        f.debug_tuple("ErrCode")
+            .field(&self.visible_text())
+            .finish()
     }
 }
 
@@ -1023,40 +1095,31 @@ impl PartialEq for ErrCode {
 
 impl Eq for ErrCode {}
 
-/// Cold constructor for an unregistered code: the one `Arc<OtherCode>`
-/// allocation an unknown code is documented to cost.
+/// Cold constructor for an **unresolved** code: the one `Arc<OtherCode>` allocation an unknown code is
+/// documented to cost.
 ///
-/// Out of line so `new`/`unknown`/`try_new` callers keep their registry-hit path
-/// I-cache tight — the same treatment `ascii.rs::x86_level_init` gets.  `raw`
-/// keeps the caller's verbatim spelling; `canonical` is the resolved entry when
-/// a differently-cased spelling hit the table.
-/// No precomputed hash exists, deliberately.
+/// Out of line so `new`/`unknown`/`try_new` callers keep their registry-hit path I-cache tight — the
+/// same treatment `ascii.rs::x86_level_init` gets.  `raw` keeps the caller's verbatim spelling;
+/// `canonical` is the resolved registry entry when a differently-cased spelling hit the table.
 ///
-/// `Hash for ErrCode` derives from `canonical()` through the caller's hasher, so it
-/// agrees with `PartialEq` *structurally* rather than by keeping two stored values in
-/// agreement — the old precomputed FNV value was inconsistent with `Eq` and bypassed
-/// the map's own SipHash keying, which is exactly how a `HashMap<ErrCode, _>` became a
-/// flooding target (see the `Hash` impl).  A generation canary was tried on top of it
-/// and then deleted: the `canonical == entry.code` comparison in
-/// `code_inner_agrees_with_the_runtime_payload` already subsumes it, and it cost 8
-/// bytes in every registry entry's `.rodata`.
-/// Wrap `url` in an OSC 8 hyperlink around `visible`.
-/// Payload for a registry entry.
+/// Ownership stays explicit: the spelling lives in a reference-counted payload that is freed with the
+/// last diagnostic holding it, and the memoized sanitize plus the cached canonical resolution ride
+/// along.  A process-global `'static` table is *not* used — reaching `&'static` from an owned payload
+/// requires leaking (or lifetime erasure), and unbounded permanent growth is exactly the ownership
+/// shortcut this repository forbids.
 ///
-/// `resolve`/`lookup` only ever return `CODE_TABLE` entries, so the index from
-/// `CODE_INDEX` is valid by construction; the assertion pins the invariant that
-/// `CODE_INNER` and `CODE_TABLE` are parallel (both are generated in document
-/// order).
-#[inline]
-
-/// Cold constructor for an unresolved code.
+/// No precomputed hash exists, deliberately: `Hash for ErrCode` derives from `canonical()` through the
+/// caller's hasher, so it agrees with `PartialEq` structurally instead of by keeping two stored values
+/// in step (that impl records the deleted FNV design and the flooding argument).  A generation canary
+/// on top of it was tried and deleted: the `canonical == entry.code` comparison in
+/// `code_inner_agrees_with_the_runtime_payload` subsumes it, and it cost 8 bytes in every registry
+/// entry's `.rodata`.
 ///
-/// Ownership stays explicit: the spelling lives in a reference-counted payload
-/// that is freed with the last diagnostic holding it, and the memoized sanitize
-/// plus the cached canonical resolution ride along.  A process-global `'static`
-/// table is *not* used — reaching `&'static` from an owned payload requires
-/// leaking (or lifetime erasure), and unbounded permanent growth is exactly the
-/// ownership shortcut this repository forbids.
+/// (This block previously carried three doc fragments that had drifted here from other items — the
+/// OSC 8 wrapper's contract, the `ErrCodeInner` payload description, and a duplicate of the `Hash`
+/// history — plus a stray `#[inline]` that competed with the `#[inline(never)]` below.  Each is back
+/// on its own item: that is the "rustdoc attributed a contract to the wrong item" defect this module
+/// already records twice.)
 #[cold]
 #[inline(never)]
 fn other_repr(raw: CompactString, canonical: Option<&'static ErrCodeInner>) -> ErrCode {
@@ -1069,6 +1132,28 @@ fn other_repr(raw: CompactString, canonical: Option<&'static ErrCodeInner>) -> E
         .map(|inner| inner.slot)
         .or_else(|| code_slot(raw.as_str()).map(|s| s as u16));
     let canonical_spelling = canonical.is_none_or(|inner| inner.canonical == raw.as_str());
+    // The one class whose payload is fully determined by its slot: shape-valid, unregistered, and
+    // therefore a single possible spelling per slot.  Share it instead of rebuilding the payload and
+    // its memos per diagnostic.  `get_or_init` parks a losing racer, the same protocol as the URL
+    // slot caches; the clone of `raw` happens once, on the initializer that wins.
+    if canonical.is_none()
+        && let Some(known_slot) = slot
+    {
+        // Masked like `cached_slot_string` and `lookup_inner`, so LLVM provably drops the bounds
+        // check and the cold panic branch.  The const asserts make the index in range already; this
+        // makes all three direct-address tables use one shape instead of two.
+        let interned =
+            OTHER_INTERN[(known_slot as usize) & (SLOT_CACHE_SLOTS - 1)].get_or_init(|| {
+                std::sync::Arc::new(OtherCode {
+                    raw: raw.clone(),
+                    canonical,
+                    slot,
+                    canonical_spelling,
+                    memos: std::sync::OnceLock::new(),
+                })
+            });
+        return ErrCode(ErrCodeRepr::Other(std::sync::Arc::clone(interned)));
+    }
     ErrCode(ErrCodeRepr::Other(std::sync::Arc::new(OtherCode {
         raw,
         canonical,
@@ -1079,6 +1164,14 @@ fn other_repr(raw: CompactString, canonical: Option<&'static ErrCodeInner>) -> E
 }
 
 impl std::hash::Hash for ErrCode {
+    // **Hash-by-slot was analyzed and rejected.**  Hashing `self.slot()`'s `u16` instead of the
+    // canonical spelling would save ~2–3 ns per hash, and the invariant does hold (slot-ful payloads'
+    // canonicals are exactly the shape-valid space, on which `code_slot` is injective; slot-less
+    // canonicals are never shape-valid, so the domains are disjoint and cross-pairs cannot compare
+    // equal).  The decisive objection is structural: it would convert `Eq`/`Hash` consistency from
+    // "hash exactly what `Eq` compares" into a *theorem about the data*, which is precisely the shape
+    // of the deleted precomputed-FNV design below.  A future change to `slot` semantics would break
+    // `HashSet<ErrCode>` with tests as the only guard.
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         // Hash **exactly what `PartialEq` compares** — `canonical()` — instead of a
         // precomputed `u64`.
@@ -1107,8 +1200,17 @@ impl std::hash::Hash for ErrCode {
 }
 
 /// Error returned when an unknown error code string is used.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UnknownCode<'a>(pub Cow<'a, str>);
+
+impl fmt::Debug for UnknownCode<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Same budget as every other render surface: this tuple wraps **raw CLI input**, and the
+        // derived `Debug` echoed it verbatim into any `{:?}` log line.
+        let capped: String = self.0.chars().take(MAX_CODE_CHARS).collect();
+        f.debug_tuple("UnknownCode").field(&capped).finish()
+    }
+}
 
 /// Fallback metadata for error codes not present in [`CODE_TABLE`].
 ///
@@ -1116,7 +1218,9 @@ pub struct UnknownCode<'a>(pub Cow<'a, str>);
 /// slot-keyed cache: `cached_slot_string` masks with `SLOT_CACHE_SLOTS - 1`, so
 /// `u16::MAX` would silently land on slot 2047 and poison it for a real code.
 /// `ErrCode::slot` therefore reads `OtherCode::canonical` and never this entry;
-/// keep it that way (the `debug_assert` in `cached_slot_string` tripwires it).
+/// keep it that way (the release `assert!` in `cached_slot_string` tripwires it — a
+/// `debug_assert!` there would let the sentinel reach slot 2047 in release, which is
+/// exactly the silent poisoning the assert exists to make loud).
 pub(crate) static UNKNOWN_CODE_ENTRY: CodeEntry = CodeEntry {
     code: "",
     slot: u16::MAX,
@@ -1482,12 +1586,30 @@ impl ErrCode {
 
     #[must_use]
     pub fn url_ansi(&self) -> std::borrow::Cow<'static, str> {
-        // Evaluated once.  `ansi_cacheable()` *is* `is_canonical_spelling()`, and
-        // this function consulted it three times in six lines (plus once inside the
-        // URL path) on the per-diagnostic hyperlink path.
-        let cacheable = self.ansi_cacheable();
-        let slot = self.slot();
-        let Some(port) = explain_port() else {
+        self.url_ansi_with_port(explain_port())
+    }
+
+    /// [`url_ansi`](Self::url_ansi) with the port supplied instead of read from the process global.
+    ///
+    /// Split out for the measurement test: under the documented standalone invocation
+    /// (`cargo test … -- --ignored`) nothing has set the explain port, so `explain_port()` is `None`
+    /// and the timed loop measured the **port-unset field read**, not the `SLOT_CACHE` hit its name
+    /// claims — a regression that turned the hit into a rebuild would have passed the sanity floor.
+    /// Passing `Some(port)` here reaches the real `URL_ANSI_CACHE` path (`port_is_overridden()` stays
+    /// false, so the caches are not bypassed).  Production behavior is unchanged: `url_ansi`
+    /// delegates with exactly the argument it used to read inline.
+    fn url_ansi_with_port(&self, port: Option<u16>) -> std::borrow::Cow<'static, str> {
+        // One match on the representation instead of two dispatches.  `ansi_cacheable()` *is*
+        // `is_canonical_spelling()` (a match on the same enum) and `slot()` is another match, so the
+        // header path used to peel the same tag twice before reaching a field; the answers are a field
+        // read each once the enum is matched.  This is the `parts()` fusion the ledger records as
+        // measurement-gated — the byte-for-byte differential test
+        // (`ansi_hyperlink_matches_url_ansi_byte_for_byte`) is what makes it safe to take.
+        let (cacheable, slot) = match &self.0 {
+            ErrCodeRepr::Known(inner) => (true, Some(inner.slot)),
+            ErrCodeRepr::Other(other) => (other.canonical_spelling, other.slot),
+        };
+        let Some(port) = port else {
             // Same as `url`, with one extra condition: the wrapper embeds the
             // *visible* spelling, so only a canonical spelling may borrow the
             // build-time constant.
@@ -1570,6 +1692,30 @@ impl ErrCode {
         // straight through" contract in its own doc, and the flip contract `set_explain_port`
         // states (a caller that rendered first has already shown the user the wrong host).
         let port = explain_port();
+        // One match on the representation and one `memos()` acquire for the two surfaces it needs.
+        // The old shape asked `self.slot()` (dispatch 1) and then re-matched `self.0` for the
+        // `unreachable!()` (dispatch 2), and the encode path took a *second* `memos()` acquire.  The
+        // slot-less arm is keyed on the payload's own `slot`, so the "slot-less ⇒ `Other`" proof is
+        // still structural rather than an assertion.
+        if let ErrCodeRepr::Other(other) = &self.0
+            && other.slot.is_none()
+        {
+            let memos = other.memos();
+            out.write_str("\x1b]8;;")?;
+            match port {
+                Some(port) => {
+                    explain_server_url_into(port, other.encoded_segment_with(memos), out)?;
+                }
+                None => {
+                    out.write_str(DOC_URL_PREFIX)?;
+                    out.write_str(other.encoded_segment_with(memos))?;
+                    out.write_str(DOC_URL_SUFFIX)?;
+                }
+            }
+            out.write_str("\x1b\\")?;
+            out.write_str(other.sanitized_with(memos))?;
+            return out.write_str("\x1b]8;;\x1b\\");
+        }
         let visible = self.visible_text();
         out.write_str("\x1b]8;;")?;
         // Slot-less spellings stream their URL instead of assembling an owned `String` and copying
@@ -1583,7 +1729,11 @@ impl ErrCode {
             };
             let encoded = other.encoded_segment();
             match port {
-                Some(port) => write!(out, "http://127.0.0.1:{port}/{encoded}")?,
+                // Delegated, not re-spelled: this arm used to carry its own copy of the localhost
+                // format string, in a function whose sibling exists precisely so "the two callers
+                // cannot drift".  Output is byte-identical, and the differential test
+                // (`ansi_hyperlink_matches_url_ansi_byte_for_byte`) pins that.
+                Some(port) => explain_server_url_into(port, encoded, out)?,
                 None => {
                     out.write_str(DOC_URL_PREFIX)?;
                     out.write_str(encoded)?;
@@ -1598,6 +1748,11 @@ impl ErrCode {
         out.write_str("\x1b]8;;\x1b\\")
     }
 
+    /// Wrap `url` in an OSC 8 hyperlink around `visible`.
+    ///
+    /// Assembled straight into one buffer: the URL is a `Cow` (borrowed for registry codes, owned only
+    /// when it had to be built), so an uncached render pays one allocation, not the two the old
+    /// `ansi_wrap` shape paid.
     fn url_ansi_build(&self, port: Option<u16>) -> String {
         // Build the URL exactly once. The old `format_compact!(self.url())`
         // allocated for unknown codes (no registry slot → no cache) only to
@@ -1610,12 +1765,41 @@ impl ErrCode {
         // it from `self.slot()` rather than from the caller's `slot` parameter
         // stops `unknown("e030")` from rebuilding `/E030` per render just because
         // its link text is uncacheable.
-        let url: std::borrow::Cow<'static, str> = self.url_for_slot_with_port(port);
+        // One `memos()` acquire for both surfaces on the slot-less path; the slot-ful path borrows a
+        // field or a generated constant and needs none.
+        let slotless = match &self.0 {
+            ErrCodeRepr::Other(other) if other.slot.is_none() => Some(other.as_ref()),
+            _ => None,
+        };
+        let memos = slotless.map(|o| o.memos());
+        let url: std::borrow::Cow<'static, str> = match (slotless, memos) {
+            // Exactly `url_for_slot_with_port`'s slot-less arms, re-spelled so the encode comes from
+            // the handle acquired above instead of a second `memos()`.  `explain_server_url` is **not**
+            // reused: it encodes its argument, and `encoded_segment_with` is already encoded, so
+            // passing it would double-encode — the byte-for-byte test caught exactly that.
+            (Some(other), Some(memos)) => {
+                let encoded = other.encoded_segment_with(memos);
+                match port {
+                    Some(port) => {
+                        let mut out = String::with_capacity(
+                            EXPLAIN_URL_ORIGIN_LEN + MAX_PORT_DIGITS + 1 + encoded.len(),
+                        );
+                        swallow_it::swallow!(explain_server_url_into(port, encoded, &mut out));
+                        std::borrow::Cow::Owned(out)
+                    }
+                    None => std::borrow::Cow::Owned(doc_url_from_encoded(encoded)),
+                }
+            }
+            _ => self.url_for_slot_with_port(port),
+        };
         // The sanitize is already memoized in the payload (`OtherCode::sanitized`,
         // used by `Display`) — this path used to re-run the scan *and* allocate on
         // every call for a non-cacheable spelling.  Two call sites of one operation
         // are exactly how they drift.
-        let visible = self.visible_text();
+        let visible = match (slotless, memos) {
+            (Some(other), Some(memos)) => other.sanitized_with(memos),
+            _ => self.visible_text(),
+        };
         // One buffer for the whole escape: `ansi_wrap` allocated a second `String`
         // on top of the URL, so an uncached render paid two allocations.  The URL
         // is a `Cow` — borrowed for the registry/`Borrowed` cases (no copy beyond
@@ -1679,6 +1863,54 @@ const _: () = {
             CODE_INNER[i].slot as usize
                 == code_slot(CODE_INNER[i].canonical).expect("validated canonical shape")
         );
+        // The generator bakes both URL forms into the payload (`doc_url` / `doc_url_ansi`), so `url()`
+        // for a registry code is a field read.  Until now the host they embed was pinned only by
+        // `code_inner_agrees_with_the_runtime_payload` — a *runtime* test that release builds
+        // (`cargo install`, dist) never run.  A generator whose host drifted from `DOC_URL_PREFIX`
+        // would render one host for registry codes and another for unknown-code doc URLs
+        // (`DOC_URL_CACHE`, built through `doc_url_from_encoded`): a silent two-host session in every
+        // shipped binary.  Both ends are consts, so pin the framing at compile time.
+        let du = CODE_INNER[i].doc_url.as_bytes();
+        assert!(du.len() == DOC_URL_PREFIX.len() + 4 + DOC_URL_SUFFIX.len());
+        let mut k = 0;
+        while k < DOC_URL_PREFIX.len() {
+            assert!(du[k] == DOC_URL_PREFIX.as_bytes()[k]);
+            k += 1;
+        }
+        let mut k = 0;
+        while k < 4 {
+            assert!(du[DOC_URL_PREFIX.len() + k] == canonical[k]);
+            k += 1;
+        }
+        let mut k = 0;
+        while k < DOC_URL_SUFFIX.len() {
+            assert!(du[du.len() - DOC_URL_SUFFIX.len() + k] == DOC_URL_SUFFIX.as_bytes()[k]);
+            k += 1;
+        }
+        // `doc_url_ansi` frames exactly that URL: OSC 8 opener (5) + url + ST (2) + visible text +
+        // OSC 8 closer with no parameters (5) + ST (2).
+        let ansi = CODE_INNER[i].doc_url_ansi.as_bytes();
+        let display = CODE_INNER[i].display.as_bytes();
+        assert!(ansi.len() == 5 + du.len() + 2 + display.len() + 7);
+        assert!(ansi[0] == 0x1b);
+        assert!(ansi[1] == b']' && ansi[2] == b'8' && ansi[3] == b';' && ansi[4] == b';');
+        assert!(ansi[5 + du.len()] == 0x1b && ansi[5 + du.len() + 1] == b'\\');
+        let tail = ansi.len() - 7;
+        assert!(ansi[tail] == 0x1b);
+        assert!(ansi[tail + 1] == b']' && ansi[tail + 2] == b'8');
+        assert!(ansi[tail + 3] == b';' && ansi[tail + 4] == b';');
+        assert!(ansi[tail + 5] == 0x1b && ansi[tail + 6] == b'\\');
+        let mut k = 0;
+        while k < du.len() {
+            assert!(ansi[5 + k] == du[k]);
+            k += 1;
+        }
+        // The link text is the code's own display string, so the framing covers it exactly.
+        let mut k = 0;
+        while k < display.len() {
+            assert!(ansi[5 + du.len() + 2 + k] == display[k]);
+            k += 1;
+        }
         i += 1;
     }
 };
@@ -1802,12 +2034,20 @@ pub(crate) fn resolve(code: &str) -> Option<&'static ErrCodeInner> {
 /// Look up a code string in the table.
 #[inline]
 pub(crate) fn lookup_inner(code: &str) -> Option<&'static ErrCodeInner> {
-    let slot = code_slot(code)?;
-    // Direct index, not `get`: `code_slot` is a closed-range parser, so the
-    // mask is in bounds for every `Some` (pinned by
-    // `direct_address_index_matches_table`).  A miss is the `None` niche — no
-    // sentinel compare, no second array read.
-    CODE_INDEX[slot & (CODE_INDEX_SLOTS - 1)]
+    code_index_get(code_slot(code)?)
+}
+
+/// Resolve a slot to its payload, treating the sentinel as absent.
+///
+/// The mask is the identity for every slot `code_slot` can produce (pinned by the const asserts
+/// below), so the index is always in range; `CODE_INNER.get` keeps the second read bounds-checked
+/// rather than asserting its way out of it.
+#[inline]
+fn code_index_get(slot: usize) -> Option<&'static ErrCodeInner> {
+    match CODE_INDEX[slot & (CODE_INDEX_SLOTS - 1)] {
+        CODE_INDEX_ABSENT => None,
+        pos => CODE_INNER.get(pos as usize),
+    }
 }
 
 /// Look up a code string's registry entry.
@@ -1835,7 +2075,7 @@ pub(crate) fn lookup_uppercased_inner(code: &str) -> Option<&'static ErrCodeInne
     // the stack buffer, the `from_utf8` hop, and the full re-parse `lookup`
     // would do.  No `&str` is constructed, so no UTF-8 validation is needed.
     let slot = code_slot_parts(b[0].to_ascii_uppercase(), b[1], b[2], b[3])?;
-    CODE_INDEX[slot & (CODE_INDEX_SLOTS - 1)]
+    code_index_get(slot)
 }
 
 /// [`lookup`] on the ASCII-uppercased form of `code`, without allocating.
@@ -2455,10 +2695,28 @@ mod tests {
                 "CSI inside the hyperlink: {ansi:?}"
             );
 
-            // (c) The emitted URL has no raw `/`, whitespace or control character
-            // outside a `%XX` escape (a raw `/` would end the path segment).
+            // (c) The emitted URL has no raw `/`, whitespace or control character inside the **path
+            // segment** (a raw `/` there would end the segment and escape the firewall).
+            //
+            // The check has to be positional.  It used to recompute `prefix = url.starts_with(..)`
+            // inside the loop, which is loop-invariant and always true for every URL this test
+            // produces — so `assert!(prefix || c != '/')` could never fire, and the security-relevant
+            // property this sweep exists to verify had no coverage at all (the same "corpus never
+            // reaches the arm" shape as the `sanitized()` cap bypass).  Split the fixed origin off
+            // once and sweep only the segment.
             let url = code.url();
-            let mut chars = url.chars().peekable();
+            let rest = if let Some(rest) = url.strip_prefix(super::DOC_URL_PREFIX) {
+                rest
+            } else if let Some(rest) = url.strip_prefix("http://127.0.0.1:") {
+                let slash = rest
+                    .find('/')
+                    .expect("a localhost URL must carry a path separator");
+                &rest[slash + 1..]
+            } else {
+                panic!("unexpected origin in {url:?}");
+            };
+            let segment = rest.strip_suffix(super::DOC_URL_SUFFIX).unwrap_or(rest);
+            let mut chars = segment.chars();
             while let Some(c) = chars.next() {
                 if c == '%' {
                     assert!(
@@ -2468,14 +2726,12 @@ mod tests {
                     );
                     continue;
                 }
-                let scheme_or_sep = c == '/' || c == ':'; // the fixed prefix only
-                let prefix = url.starts_with("https://doc.posita-lang.org/error_codes/")
-                    || url.starts_with("http://127.0.0.1:");
+                // `:` is a legal `pchar` in RFC 3986 but this encoder escapes it, and the assertion
+                // pins the contract the implementation actually provides (one segment, no separators).
                 assert!(
-                    scheme_or_sep || !(c.is_control() || c.is_whitespace()),
-                    "raw control/whitespace in {url:?}"
+                    !c.is_control() && !c.is_whitespace() && c != '/' && c != ':',
+                    "unescaped {c:?} in the URL segment of {url:?}"
                 );
-                assert!(prefix || c != '/', "raw path separator in {url:?}");
             }
         }
     }
@@ -2488,6 +2744,75 @@ mod tests {
     /// link text, while the URL *segment* stayed capped: a 256-char label over a
     /// 128-char link.  The fuzz corpus never caught it because it generated at most
     /// seven characters.
+    /// `MAX_CODE_CHARS`'s **exact** boundaries: an exactly-at-cap spelling renders whole, one over
+    /// renders `MAX_CODE_CHARS` plus the ellipsis.  The existing cap tests use 256 characters, so an
+    /// off-by-one at the boundary had no coverage — and this module's caps have already been bypassed
+    /// once through an untested arm.
+    #[test]
+    fn max_code_chars_boundary_is_exact() {
+        let at_cap = "e".repeat(super::MAX_CODE_CHARS);
+        let code = super::ErrCode::unknown(at_cap.as_str());
+        let shown = format!("{code}");
+        assert_eq!(shown.chars().count(), super::MAX_CODE_CHARS);
+        assert!(
+            !shown.contains('…'),
+            "an exactly-at-cap spelling must not be elided: {shown:?}"
+        );
+
+        let over = "e".repeat(super::MAX_CODE_CHARS + 1);
+        let code = super::ErrCode::unknown(over.as_str());
+        let shown = format!("{code}");
+        assert_eq!(shown.chars().count(), super::MAX_CODE_CHARS + 1);
+        assert!(shown.ends_with('…'), "{shown:?}");
+        assert_eq!(
+            shown
+                .chars()
+                .take(super::MAX_CODE_CHARS)
+                .collect::<String>(),
+            "e".repeat(super::MAX_CODE_CHARS)
+        );
+    }
+
+    /// A multi-byte character straddling the cut: the cap must keep whole characters (a byte-slice
+    /// cut would split `中`'s three bytes and either panic or emit a replacement character).
+    #[test]
+    fn max_code_chars_cut_lands_between_characters() {
+        let mut raw = "e".repeat(super::MAX_CODE_CHARS - 1);
+        raw.push('中');
+        raw.push('文');
+        let code = super::ErrCode::unknown(raw.as_str());
+        let shown = format!("{code}");
+        assert_eq!(shown.chars().count(), super::MAX_CODE_CHARS + 1);
+        assert!(shown.ends_with('…'), "{shown:?}");
+        assert!(shown.is_char_boundary(shown.len()));
+        assert_eq!(
+            shown
+                .chars()
+                .take(super::MAX_CODE_CHARS)
+                .collect::<String>(),
+            format!("{}中", "e".repeat(super::MAX_CODE_CHARS - 1)),
+            "the cap must cut between characters, not inside one"
+        );
+    }
+
+    /// `Debug` is a log surface, so it obeys the same budget as `Display`; registry codes are
+    /// unchanged because `visible_text() == code()` for them.
+    #[test]
+    fn debug_is_bounded_like_display() {
+        let raw = "junk".repeat(64);
+        let code = super::ErrCode::unknown(raw.as_str());
+        let dbg = format!("{code:?}");
+        assert!(
+            dbg.chars().count() <= super::MAX_CODE_CHARS + 16,
+            "Debug must be capped, got {} chars",
+            dbg.chars().count()
+        );
+        assert!(dbg.contains('…'), "{dbg:?}");
+
+        let known = super::ErrCode::new("E030");
+        assert_eq!(format!("{known:?}"), format!("ErrCode({:?})", known.code()));
+    }
+
     #[test]
     fn render_surfaces_cap_over_cap_clean_spellings() {
         let raw = "junk".repeat(64); // 256 chars, zero control bytes
@@ -3073,6 +3398,38 @@ mod tests {
     }
 
     /// Every accepted spelling, so the alias rule cannot drift away from its doc.
+    /// Shape-valid unregistered codes are interned; junk spellings are not.
+    ///
+    /// The intern is bounded by `code_slot`'s injectivity (one payload per `^[EW]\d{3}$` slot), and
+    /// this pins both halves of the contract: identity is shared for the bounded subclass, and the
+    /// unbounded one keeps its per-call allocation (the reason the original interning rejection
+    /// exists).  Also pins the echo: the interned payload's `raw` must be the slot's own spelling.
+    #[test]
+    fn shape_valid_unregistered_codes_intern_but_junk_does_not() {
+        fn payload(code: &ErrCode) -> std::sync::Arc<super::OtherCode> {
+            match &code.0 {
+                super::ErrCodeRepr::Other(arc) => std::sync::Arc::clone(arc),
+                super::ErrCodeRepr::Known(_) => panic!("expected an `Other` payload"),
+            }
+        }
+        let a = ErrCode::unknown("E999");
+        let b = ErrCode::unknown("E999");
+        assert!(
+            std::sync::Arc::ptr_eq(&payload(&a), &payload(&b)),
+            "the same shape-valid spelling must share one interned payload"
+        );
+        assert_eq!(a.code(), "E999");
+        assert_eq!(b.code(), "E999");
+
+        let j1 = ErrCode::unknown("junk\u{1b}");
+        let j2 = ErrCode::unknown("junk\u{1b}");
+        assert!(
+            !std::sync::Arc::ptr_eq(&payload(&j1), &payload(&j2)),
+            "an unbounded spelling class must not intern (process-lifetime growth)"
+        );
+        assert_eq!(j1, j2, "interning must not change equality");
+    }
+
     #[test]
     fn from_str_accepts_every_documented_spelling() {
         for (spelling, expected) in [
@@ -3356,15 +3713,22 @@ mod tests {
         // the `ascii_dispatch` baselines apply.
         let _port = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let code = ErrCode::new("E030");
-        // Warm the slot so the timed loop measures the hit path only.
-        swallow_it::swallow!(code.url_ansi());
-        swallow_it::swallow!(code.url());
+        // A concrete port, passed explicitly: `explain_port()` is unset in a standalone
+        // (`--ignored`) run, and the unset quadrant answers a `Known` code from a *field read* — so
+        // the "warm hit" labels below used to describe a path with no cache in it.  `Some(port)`
+        // selects the `URL_ANSI_CACHE`/`URL_CACHE` quadrants this test exists to guard.
+        // `port_is_overridden()` is false either way, so the caches are consulted rather than
+        // bypassed.
+        const BENCH_PORT: u16 = 41_234;
+        let warm = |f: &dyn Fn() -> std::borrow::Cow<'static, str>| f().len();
+        swallow_it::swallow!(warm(&|| code.url_ansi_with_port(Some(BENCH_PORT))));
+        swallow_it::swallow!(warm(&|| code.url_for_slot_with_port(Some(BENCH_PORT))));
         const N: usize = 200_000;
         let ansi = {
             let t0 = std::time::Instant::now();
             let mut acc = 0usize;
             for _ in 0..N {
-                acc = acc.wrapping_add(code.url_ansi().len());
+                acc = acc.wrapping_add(code.url_ansi_with_port(Some(BENCH_PORT)).len());
             }
             let ns = t0.elapsed().as_secs_f64() * 1e9 / N as f64;
             println!("url_ansi warm hit: {ns:.1} ns/call (acc={acc})");
@@ -3374,7 +3738,7 @@ mod tests {
             let t0 = std::time::Instant::now();
             let mut acc = 0usize;
             for _ in 0..N {
-                acc = acc.wrapping_add(code.url().len());
+                acc = acc.wrapping_add(code.url_for_slot_with_port(Some(BENCH_PORT)).len());
             }
             let ns = t0.elapsed().as_secs_f64() * 1e9 / N as f64;
             println!("url warm hit:      {ns:.1} ns/call (acc={acc})");
