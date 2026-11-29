@@ -67,16 +67,22 @@ impl Renderer for HumanRenderer {
         // do occur) would otherwise pay an O(file) scan on an LRU miss.
         //
         // This deliberately does NOT mirror the JSON renderer's `needs_index`,
-        // which is `anchor_file.is_some()` only.  JSON narrowed to the anchor
-        // because none of its other consumers (labels, suggestions, children)
-        // ever read line/column, so the extra disjuncts only forced an O(n) scan
-        // for data it discards.  The glyph renderer *does* draw label markers
-        // and the call-chain footer against the source excerpt, so it needs the
-        // index for a span-less diagnostic that carries labels or a chain —
-        // dropping those disjuncts here would silently render such a diagnostic
-        // without line numbers.  Keep the policies divergent on purpose: this
-        // disjunction IS the pin, so narrowing it to match JSON is a rendering
-        // regression, not a cleanup.
+        // which is `anchor_file.is_some()` only.
+        //
+        // The **chain** disjunct is live: the footer locates a spanned entry through `idx` even
+        // when `anchor == None` (`chain::ChainFacts::has_span_in(None)` returns "any spanned
+        // entry"), pinned by `a_chain_only_diagnostic_renders_located_footer_entries`.
+        //
+        // The **labels** disjunct is defensive, not load-bearing today.  Glyph picks its excerpt
+        // from `diag.spans.primary_ref()`, so a labels-only diagnostic has no anchor excerpt and
+        // every label is "foreign" against its `anchor_file == None` — it renders a byte range
+        // (`here at 16..19`), pinned by
+        // `a_labels_only_diagnostic_renders_a_byte_range_note`.  Keeping the disjunct means a
+        // renderer change that starts drawing label markers against an excerpt still finds the
+        // index; it is not current coverage for coordinates.
+        //
+        // Keep the policies divergent on purpose: narrowing to match JSON would drop the live
+        // chain disjunct.
         //
         // `related_errors` is here for the same reason, and it was the missing
         // disjunct: glyph turns every related error that has a span into a
@@ -123,6 +129,10 @@ impl Renderer for HumanRenderer {
                 .iter()
                 .any(|r| r.span.is_some_and(|s| s.file == file)),
         };
+        // The chain disjunct is deliberately **not** gated on `anchor_file.is_some()`: the
+        // `anchor == None` path is a documented legacy same-file assumption, and `ChainFacts::
+        // has_span_in(None)` returns "any spanned entry", so the footer can still consume `idx`.
+        // Gating it here would drop an index that path uses.
         let needs_index = first_primary.is_some()
             || !labels.is_empty()
             || call_chain.is_some_and(|c| !c.is_empty())
@@ -265,6 +275,72 @@ mod tests {
         assert!(
             !out.contains("anchor.pn:3:"),
             "a foreign offset must never be mapped through the anchor buffer: {out}"
+        );
+    }
+
+    /// A labels-only diagnostic has no anchor excerpt: glyph selects the excerpt from
+    /// `spans.primary_ref()`, so with no primary span every label is foreign to
+    /// `anchor_file == None` and renders as a **byte range**, not coordinates.  Pinned as the
+    /// actual contract (the `needs_index` labels disjunct is defensive, see its comment).
+    #[test]
+    fn a_labels_only_diagnostic_renders_a_byte_range_note() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::render::{RenderCtx, Renderer as _};
+
+        let src = "fn main() {\n    bad();\n}\n";
+        let f = FileId::from_raw(1);
+        // `bad` on line 2, columns 5..7 (1-based) — but with no primary span there is no
+        // excerpt to place it against.
+        let span = Span::new(f, 16, 19);
+        let diag = Diagnostic::error("boom")
+            .with_source(src)
+            .with_file_name("a.pn")
+            .with_label(span, "here");
+        assert!(
+            diag.spans.first().is_none(),
+            "the fixture must exercise the labels-only shape"
+        );
+        let opts = crate::diagnostics::DiagOpts::default();
+        let cx = RenderCtx::new(&opts, None);
+        let mut out = String::new();
+        HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
+        assert!(
+            out.contains("here at 16..19"),
+            "a labels-only label renders its byte range: {out}"
+        );
+        assert!(
+            !out.contains("a.pn:2:"),
+            "no excerpt means no coordinates to print: {out}"
+        );
+    }
+
+    /// `needs_index`'s **chain-only** disjunct: the footer locates a spanned entry through the
+    /// index even when the diagnostic carries no primary span and no labels.  The `anchor == None`
+    /// path is a documented legacy same-file assumption, so the index *is* consumed.
+    #[test]
+    fn a_chain_only_diagnostic_renders_located_footer_entries() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::chain::{CallChain, ChainEntry, ChainEntryKind};
+        use crate::diagnostics::render::{RenderCtx, Renderer as _};
+
+        let src = "fn main() {\n    bad();\n}\n";
+        let f = FileId::from_raw(1);
+        let span = Span::new(f, 16, 19);
+        let mut chain = CallChain::new();
+        chain.push(ChainEntry::new(ChainEntryKind::Call, Some(span), "caller"));
+        let diag = Diagnostic::error("boom")
+            .with_source(src)
+            .with_file_name("a.pn")
+            .with_call_chain(chain);
+        assert!(diag.spans.first().is_none());
+        assert!(diag.labels().is_empty());
+        let opts = crate::diagnostics::DiagOpts::default();
+        let cx = RenderCtx::new(&opts, None);
+        let mut out = String::new();
+        HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
+        assert!(
+            out.contains("a.pn:2:"),
+            "the footer must locate the chain entry via needs_index's chain disjunct: {out}"
         );
     }
 }

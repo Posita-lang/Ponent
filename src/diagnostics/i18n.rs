@@ -390,17 +390,21 @@ fn format_slug_in_into(
     // every label — which is the "they agreed by maintenance" drift shape.
     let lang_idx = Lang::current().index();
     let primary_is_current = std::ptr::eq(primary, &bundles()[lang_idx]);
+    // Simple slugs (literal text plus `{ $var }` string substitutions) skip Fluent
+    // entirely — no argument map, no `format_pattern`, no `Cow`.  Only for the *current*
+    // language's own pattern: the retry-to-`en` walk below is Fluent's job.
+    //
+    // Before the memoized-pattern lookup: that lookup was computed and then unused on the
+    // simple path (a slot read for generated slugs, an `FxHashMap` probe otherwise), and
+    // `try_fluent_into` / `try_fluent_owned_into` already order it this way.
+    if primary_is_current && write_simple_into(slug, lang_idx, args, out) {
+        return true;
+    }
     let memoized = if primary_is_current {
         cached_primary_pattern(lang_idx, slug)
     } else {
         None
     };
-    // Simple slugs (literal text plus `{ $var }` string substitutions) skip Fluent
-    // entirely — no argument map, no `format_pattern`, no `Cow`.  Only for the *current*
-    // language's own pattern: the retry-to-`en` walk below is Fluent's job.
-    if primary_is_current && write_simple_into(slug, lang_idx, args, out) {
-        return true;
-    }
     let mut errors = Vec::new();
     walk_chain(primary, en, out, |b, out| {
         errors.clear();

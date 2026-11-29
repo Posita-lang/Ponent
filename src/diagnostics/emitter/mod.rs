@@ -397,16 +397,11 @@ impl FilesSeen {
                 if !names.claimed.contains(name) {
                     names.claimed.insert(CompactString::from(name));
                 }
-                // `(FileId, name)` has no borrowed-key projection (a tuple of
-                // two borrowed halves is not `Borrow`-able from the owned key),
-                // so the membership probe is a linear scan instead of a hash
-                // lookup.  That is the right trade here: the set is bounded by
-                // the number of *distinct* files in a batch (a handful), while
-                // an unconditional `insert` allocated a `CompactString` for
-                // every single diagnostic that re-mentioned a file.
                 // Bucket probe first, so the common (already-seen) case allocates
                 // nothing: `get` is an integer hash, and the bucket is empty or holds
-                // this file's aliases.
+                // this file's aliases.  (This paragraph used to describe the retired
+                // `FxHashSet<(FileId, CompactString)>`: the probe is a hash lookup now, not a
+                // linear scan.)
                 if !names
                     .id_names
                     .get(&id)
@@ -1400,6 +1395,12 @@ fn phase1<'r, 'src>(
         emitted_errors: 0,
         total_weight: 0,
     };
+    // The serial shape (one chunk) is a move, not a union: `merge` would replay every distinct
+    // file through the claim/alias state machine for nothing.  `pass.files` is then empty, so the
+    // loop's `merge` below is a no-op.
+    if passes.len() == 1 {
+        out.files = std::mem::replace(&mut passes[0].files, FilesSeen::new());
+    }
     let mut base = 0usize;
     for (pass, adm) in passes.iter().zip(&admitted) {
         let overlap = items.len().saturating_sub(base);
@@ -1474,10 +1475,15 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     pub(crate) fn with_parallelism(mut self, workers: usize) -> Self {
         let workers = workers.max(1);
         self.parallelism = workers;
-        // Drop any pool built for the previous count; the next parallel batch
-        // rebuilds it at `workers`.  A stale `OnceLock` here would give every
-        // worker the wrong pool (and `worker_jobs`' debug assert would fire).
+        // Reset **all three** count-derived knobs together.  Resetting only the string pools
+        // (as this first did) left `pool` resident at the old count, so the promised rebuild
+        // never happened and `render_dynamic` submitted jobs derived from the new count to a
+        // pool sized for the old one.  The token must go with the pool: `pool.get_or_init`
+        // stores a fresh token *before* `BatchPermit::take`, so resetting the pool alone would
+        // hand the old token to a new pool.  No batch can be in flight across a builder call.
         self.string_pools = std::sync::OnceLock::new();
+        self.pool = std::sync::OnceLock::new();
+        self.pool_token = std::sync::Mutex::new(None);
         self
     }
 
@@ -1677,10 +1683,31 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     /// with half-derived state; a panic in `render_into` becomes the renderer's
     /// internal-error placeholder (see [`Renderer::render_internal_error`]).  Either way one
     /// broken diagnostic never aborts an LSP batch.
+    /// Close the document frame on an error path, then return the original failure.
+    ///
+    /// `begin`/`end` own document-level framing (a JSON array's brackets, an HTML page), and
+    /// every batch entry used to `?` straight out of the first sink failure — so a structured
+    /// document died unterminated.  A truncated-but-well-formed document is what a consumer can
+    /// at least parse; `end`'s own error is swallowed because the sink is already failing.
+    fn finish_batch_on_error<S: DiagnosticSink>(
+        &self,
+        sink: &mut S,
+        err: io::Error,
+    ) -> io::Result<()> {
+        let _ = self.renderer.end(&mut *sink);
+        Err(err)
+    }
+
     pub fn emit(&mut self, diag: &mut Diagnostic<'_>) -> io::Result<()> {
         if !self.filter.matches(diag) {
             return Ok(());
         }
+        // The "no `Lang::set` during an emit" tripwire covered only the batch paths, but this
+        // window also reads `Lang` at render time (level/category labels resolve through
+        // `cached_label_static!`), so a concurrent `set` could put one diagnostic's message and
+        // its labels in different languages — the hazard the tripwire names, for a batch of one.
+        #[cfg(debug_assertions)]
+        let _in_flight = crate::diagnostics::i18n::EmitInFlight::new();
         // `humanize` must run *before* the prebuilt lookup: it derives the primary
         // spans from the kind's labels, and `prebuilt_for_single` keys the line
         // table on the first span's file.  It is guarded (rather than simply
@@ -1751,7 +1778,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // `poison_for_render`, which also sets `humanized = true` — so the branch that used to sit
         // here was unreachable, and preserving it implied a live un-humanized shape that does not
         // exist.  The assertion names the two guaranteeing paths instead.
-        self.shared.with_render_buf(|buf| -> std::io::Result<()> {
+        let write_result = self.shared.with_render_buf(|buf| -> std::io::Result<()> {
             // **Outside** the containment: inside it, a tripped assert panics into `catch_unwind`
             // and degrades to the internal-error placeholder — the contract breach this guard exists
             // to catch would look like a weird render instead of a failed test.  The batch path's
@@ -1769,7 +1796,10 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 fill_internal_error(&self.renderer, buf);
             }
             sink.write_str(buf)
-        })?;
+        });
+        if let Err(err) = write_result {
+            return self.finish_batch_on_error(&mut sink, err);
+        }
         self.renderer.end(&mut sink)?;
         sink.flush()
     }
@@ -2097,7 +2127,9 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             self.render_sequential(filtered.as_slice(), sink, &cx)
         };
         self.batch = batch;
-        render_result?;
+        if let Err(err) = render_result {
+            return self.finish_batch_on_error(sink, err);
+        }
 
         // ── Phase 3: trailer.  Always single-threaded. ─────────────────────
         // The suppressed note is a human-facing trailer: like the summary, it
@@ -2108,19 +2140,25 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             // dropped, so a fresh `String` per batch was a pure allocation/free in the
             // documented LSP re-emit loop.  `render_suppressed_note_into` already existed; this
             // path just never called it.
-            self.shared.with_render_buf(|note| {
+            let note_result = self.shared.with_render_buf(|note| {
                 self.renderer.render_suppressed_note_into(suppressed, note);
                 sink.write_str(note)
-            })?;
+            });
+            if let Err(err) = note_result {
+                return self.finish_batch_on_error(sink, err);
+            }
         }
         if !self.opts.quiet && (errors > 0 || warnings > 0) {
             // Same reused buffer as the suppressed note: one `String` per batch was a pure
             // allocation/free in the documented LSP re-emit loop.
-            self.shared.with_render_buf(|summary| {
+            let summary_result = self.shared.with_render_buf(|summary| {
                 self.renderer
                     .render_summary_full_into(errors, warnings, files.len(), summary);
                 sink.write_str(summary)
-            })?;
+            });
+            if let Err(err) = summary_result {
+                return self.finish_batch_on_error(sink, err);
+            }
         }
 
         self.renderer.end(sink)?;
@@ -2619,7 +2657,10 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             // evicted half the pool on an every-other-empty workload, forcing a
             // fresh allocation on the next pop — the churn the pool exists to
             // remove.  A cleared buffer is worth exactly as much as before.
-            if !buf.is_empty() {
+            // After the first sink failure the remaining writes are doomed (a dead pipe / full
+            // disk), so skip the attempt entirely — the buffer is still recycled below, which is
+            // the part that must happen for every slot.
+            if !buf.is_empty() && write_err.is_none() {
                 // Separator + body in **one** boundary crossing (same bytes; the per-`write_str`
                 // framing is not a contract).  Kept byte-identical to `render_sequential`'s
                 // stitcher, which the tests pin across both paths.
@@ -2631,9 +2672,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 } else {
                     sink.write_parts(&[separator, buf.as_str()])
                 };
-                if write_err.is_none()
-                    && let Err(e) = written
-                {
+                if let Err(e) = written {
                     write_err = Some(e);
                 }
             }

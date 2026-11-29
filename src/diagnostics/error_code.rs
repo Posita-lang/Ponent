@@ -23,12 +23,11 @@
 //!   cycles) against one load + null check.  Two corrections to the arithmetic above:
 //!   the relocation half is much smaller than "~2,000 relocations" suggests (RELR packs
 //!   them at ~1–2 ns each, i.e. a few µs of startup), and the honest saving is ~25–30 KB
-//!   of binary, not 8 KB.  **Verdict: keep the pointer table.** The hot-path cost is
-//!   invisible against this module's own 500 ns bench floor, and 26 KB is noise for a CLI;
-//!   the decision is binary-size-KPI-dependent, not hot-path-dependent.  If binary size
-//!   ever becomes a KPI this is the cheapest 26 KB in the binary — and the adoptable form
-//!   needs a bounds check on `CODE_INNER[pos]` (or a const pin that every stored position
-//!   is in range, which `build_code_index` guarantees since it only stores valid `i`).
+//!   of binary, not 8 KB.  **Adopted — the u16-position form shipped and was measured; the
+//!   corrections above are the record.**  Do not revert to payload pointers without
+//!   re-measuring binary size and relocations: the shipped `CODE_INDEX` *is* the variant
+//!   this bullet describes, and the superseded "keep the pointer table" verdict contradicted
+//!   the binary.
 //! * **`AtomicPtr<Box<str>>` slot caches for the four `OnceLock` tables.** 24 B → 8 B
 //!   per slot (128 KB of *virtual* BSS), but re-implements `OnceLock`'s
 //!   park-the-loser protocol to save pages that are lazily committed anyway, and the
@@ -69,10 +68,10 @@
 //!   uncacheable spellings rendering repeatedly — today only junk shapes and
 //!   non-canonical `unknown("e030")` do.
 //! * **One `Memo` struct instead of three `OnceLock<Option<Box<str>>>`** in `OtherCode`
-//!   (~24-32 B per unknown code, plus two lock round-trips).  Deferred with the C1
-//!   `sanitized()` fix in place: merging the memos changes the invariant that fix
-//!   documents ("`None` ⇒ borrow `render_text()`"), so it wants one deliberate edit
-//!   rather than a drive-by while fixing the cap bypass.
+//!   (~24-32 B per unknown code, plus two lock round-trips).  **Adopted — shipped as
+//!   `OtherMemos`.**  The merge carries the invariant the C1 fix documents ("`None` ⇒ borrow
+//!   `render_text()`") and is acyclic by construction (capped first, the other two derived in
+//!   one closure), which retired the "wants one deliberate edit" objection.
 
 use compact_str::CompactString;
 use std::borrow::Cow;
@@ -751,7 +750,7 @@ impl std::str::FromStr for ErrorCategory {
         }
         Err(format!(
             "unknown error category `{}` (valid: {})",
-            super::sanitize_for_terminal(s),
+            capped_render(s),
             // Derived from the table above rather than a hand-written list: a new
             // category updates one place, and the CLI can never reject a value
             // `from_str` accepts.
@@ -929,6 +928,32 @@ struct OtherCode {
 /// spellings therefore render identically, which is acceptable for junk input and is
 /// stated here rather than left implicit.
 const MAX_CODE_CHARS: usize = 128;
+
+/// The capped, sanitized form of an untrusted spelling, for **every** render surface.
+///
+/// Cap first, then sanitize — `OtherMemos`' order: sanitizing a megabyte of control-dense junk
+/// before capping it would scan the whole input to produce 128 bytes.
+///
+/// One helper rather than a fourth cap implementation: `OtherCode::memos` and the former
+/// `UnknownCode::Debug` already spelled the cap two different ways (and the latter omitted the
+/// `…`), which is the drift this module's ledger exists to stop.  `UnknownCode` — the error
+/// returned for raw CLI/LSP input — is the surface this was missing: its `Display` printed the
+/// spelling verbatim, so a megabyte of junk that failed validation printed a megabyte.
+fn capped_render(s: &str) -> std::borrow::Cow<'_, str> {
+    let capped: std::borrow::Cow<'_, str> = match s.char_indices().nth(MAX_CODE_CHARS) {
+        Some((off, _)) => {
+            let mut out = String::with_capacity(off + '…'.len_utf8());
+            out.push_str(&s[..off]);
+            out.push('…');
+            std::borrow::Cow::Owned(out)
+        }
+        None => std::borrow::Cow::Borrowed(s),
+    };
+    match super::sanitize_for_terminal(&capped) {
+        std::borrow::Cow::Borrowed(_) => capped,
+        std::borrow::Cow::Owned(clean) => std::borrow::Cow::Owned(clean),
+    }
+}
 
 /// The three derived render surfaces of one [`OtherCode`] payload.
 ///
@@ -1144,8 +1169,18 @@ fn other_repr(raw: CompactString, canonical: Option<&'static ErrCodeInner>) -> E
         // makes all three direct-address tables use one shape instead of two.
         let interned =
             OTHER_INTERN[(known_slot as usize) & (SLOT_CACHE_SLOTS - 1)].get_or_init(|| {
+                // Derive the spelling from the slot instead of cloning the caller's: `code_slot`
+                // is injective over `^[EW]\d{3}$`, so this is byte-identical for every slot, and
+                // it makes the payload's consistency **structural** rather than a theorem the
+                // doc has to state (a widened `code_slot` could otherwise store a spelling that
+                // disagrees with its slot).  It also removes a per-racing-loser `raw` clone.
+                let spelling = if (known_slot as usize) < 1000 {
+                    format!("E{known_slot:03}")
+                } else {
+                    format!("W{:03}", (known_slot as usize) - 1000)
+                };
                 std::sync::Arc::new(OtherCode {
-                    raw: raw.clone(),
+                    raw: spelling.into(),
                     canonical,
                     slot,
                     canonical_spelling,
@@ -1205,10 +1240,12 @@ pub struct UnknownCode<'a>(pub Cow<'a, str>);
 
 impl fmt::Debug for UnknownCode<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Same budget as every other render surface: this tuple wraps **raw CLI input**, and the
-        // derived `Debug` echoed it verbatim into any `{:?}` log line.
-        let capped: String = self.0.chars().take(MAX_CODE_CHARS).collect();
-        f.debug_tuple("UnknownCode").field(&capped).finish()
+        // Same budget **and** the same truncation convention as every other render surface.
+        // This tuple wraps raw CLI input; the old form capped without the `…` (so a truncation
+        // was indistinguishable from a 128-character spelling) and its `Display` sibling capped
+        // nothing at all.
+        let shown = capped_render(&self.0);
+        f.debug_tuple("UnknownCode").field(&shown).finish()
     }
 }
 
@@ -1234,14 +1271,13 @@ pub(crate) static UNKNOWN_CODE_ENTRY: CodeEntry = CodeEntry {
 impl fmt::Display for UnknownCode<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // `self.0` is the untrusted code string that failed lookup.  It is
-        // surfaced verbatim in the message (e.g. via the explain server's
-        // `io::Error` → `eprintln!` path), so neutralize control characters
-        // that could inject terminal escapes.
-        write!(
-            f,
-            "unknown error code: `{}`",
-            super::sanitize_for_terminal(&self.0)
-        )
+        // surfaced in the message (e.g. via the explain server's
+        // `io::Error` → `eprintln!` path), so neutralize control characters that
+        // could inject terminal escapes **and** apply the same `MAX_CODE_CHARS`
+        // budget every other surface does: a megabyte spelling that failed
+        // validation used to print a megabyte.
+        let shown = capped_render(&self.0);
+        write!(f, "unknown error code: `{}`", shown)
     }
 }
 
@@ -1535,7 +1571,7 @@ impl ErrCode {
             // the memo exists to prevent.  The port is part of the URL, so the URL itself
             // stays uncached; the per-render segment does not.
             let ErrCodeRepr::Other(other) = &self.0 else {
-                unreachable!("a registry code always carries a generator slot")
+                unreachable!("a slot-less code is always an `Other` payload")
             };
             let encoded = other.encoded_segment();
             let mut out =
@@ -1718,31 +1754,12 @@ impl ErrCode {
         }
         let visible = self.visible_text();
         out.write_str("\x1b]8;;")?;
-        // Slot-less spellings stream their URL instead of assembling an owned `String` and copying
-        // it: `url_for_slot_with_port` builds one for exactly those quadrants (junk shapes,
-        // over-cap clean spellings, the empty code), which made this function's "without an
-        // intermediate buffer" claim false for the one class that needed it.  Slot-ful classes were
-        // already borrowed from the caches / the generated constant, so they take the `Cow` path.
-        if self.slot().is_none() {
-            let ErrCodeRepr::Other(other) = &self.0 else {
-                unreachable!("a slot-less code is always an `Other` payload")
-            };
-            let encoded = other.encoded_segment();
-            match port {
-                // Delegated, not re-spelled: this arm used to carry its own copy of the localhost
-                // format string, in a function whose sibling exists precisely so "the two callers
-                // cannot drift".  Output is byte-identical, and the differential test
-                // (`ansi_hyperlink_matches_url_ansi_byte_for_byte`) pins that.
-                Some(port) => explain_server_url_into(port, encoded, out)?,
-                None => {
-                    out.write_str(DOC_URL_PREFIX)?;
-                    out.write_str(encoded)?;
-                    out.write_str(DOC_URL_SUFFIX)?;
-                }
-            }
-        } else {
-            out.write_str(self.url_for_slot_with_port(port).as_ref())?;
-        }
+        // Every slot-less code already returned above, so this tail is slot-ful by construction:
+        // the URL is borrowed from the per-slot cache or the generated constant.  The
+        // `if self.slot().is_none()` branch that used to sit here re-derived the slot-less case
+        // and re-spelled the same framing; it could never fire (which is why the byte-for-byte
+        // differential test could not see it) and was a second copy of the code above.
+        out.write_str(self.url_for_slot_with_port(port).as_ref())?;
         out.write_str("\x1b\\")?;
         out.write_str(visible)?;
         out.write_str("\x1b]8;;\x1b\\")
@@ -1832,6 +1849,13 @@ include!(concat!(env!("OUT_DIR"), "/error_codes_gen.rs"));
 /// build — not a lookup / a silently wrong suggestion — if the registry grows
 /// a 5-char code.
 const _: () = {
+    // Hoisted ahead of the per-entry indexing below: without this, a generator that emitted
+    // mismatched lengths fails as a raw const-eval index panic before any of the curated
+    // per-entry messages can run.
+    assert!(
+        CODE_TABLE.len() == CODE_INNER.len(),
+        "the generated CODE_TABLE and CODE_INNER must have one entry each"
+    );
     let mut i = 0;
     while i < CODE_TABLE.len() {
         let b = CODE_TABLE[i].code.as_bytes();
@@ -1847,6 +1871,13 @@ const _: () = {
         assert!(
             CODE_TABLE[i].slot as usize
                 == code_slot(CODE_TABLE[i].code).expect("validated code shape")
+        );
+        // `SlotSet`'s bitmap is `SLOT_BITS` wide; a registry that outgrew it would compile and
+        // fail at the first `DiagFilter::from_opts` (a runtime `insert` assert).  Pin it where
+        // the slot is validated, so the build fails instead.
+        assert!(
+            (CODE_TABLE[i].slot as usize) < super::SLOT_BITS,
+            "a registry slot exceeds SlotSet's bitmap"
         );
         // `CODE_INDEX` is built from `CODE_INNER`, and `build_code_index`
         // *silently skips* an entry whose `canonical` fails `code_slot` — so a
@@ -1942,10 +1973,7 @@ const fn str_eq(a: &str, b: &str) -> bool {
 // `std::ptr::eq` is not a `const fn`, so the identity check compares the addresses
 // as `usize` — same question, const-legal.
 const _: () = {
-    assert!(
-        CODE_TABLE.len() == CODE_INNER.len(),
-        "the generated CODE_TABLE and CODE_INNER must have one entry each"
-    );
+    // The table-length pin lives in the shape block above, which must run before any indexing.
     let mut i = 0;
     while i < CODE_TABLE.len() {
         let entry = &CODE_TABLE[i];
@@ -2835,6 +2863,57 @@ mod tests {
         assert!(
             ansi.ends_with("…\x1b]8;;\x1b\\"),
             "the hyperlink label must be capped too: {ansi:?}"
+        );
+    }
+
+    /// `UnknownCode` is the raw CLI/LSP surface: its `Display` was the one uncapped render path
+    /// left, and its `Debug` capped without the `…` convention.  Pin both at the exact boundary
+    /// and across a multi-byte straddle, mirroring `max_code_chars_boundary_is_exact`.
+    #[test]
+    fn unknown_code_render_surfaces_cap_exactly() {
+        const PREFIX: &str = "unknown error code: `";
+        let label = |shown: &str| -> String {
+            shown
+                .strip_prefix(PREFIX)
+                .and_then(|r| r.strip_suffix('`'))
+                .expect("Display shape")
+                .to_owned()
+        };
+
+        let at_cap = "e".repeat(super::MAX_CODE_CHARS);
+        let u = super::UnknownCode(std::borrow::Cow::Borrowed(at_cap.as_str()));
+        assert_eq!(
+            label(&format!("{u}")),
+            at_cap,
+            "exactly-at-cap must render whole"
+        );
+        assert!(!format!("{u:?}").contains('…'));
+
+        let over = "e".repeat(super::MAX_CODE_CHARS + 1);
+        let u = super::UnknownCode(std::borrow::Cow::Borrowed(over.as_str()));
+        let shown = label(&format!("{u}"));
+        assert_eq!(shown.chars().count(), super::MAX_CODE_CHARS + 1);
+        assert!(shown.ends_with('…'), "{shown:?}");
+        // `Debug` now obeys the same budget *and* convention.
+        let dbg = format!("{u:?}");
+        assert!(dbg.contains('…'), "{dbg:?}");
+        assert!(dbg.chars().count() <= super::MAX_CODE_CHARS + 16, "{dbg:?}");
+
+        // A multi-byte character straddling the cut must be kept whole.
+        let mut raw = "e".repeat(super::MAX_CODE_CHARS - 1);
+        raw.push('中');
+        raw.push('文');
+        let u = super::UnknownCode(std::borrow::Cow::Borrowed(raw.as_str()));
+        let shown = label(&format!("{u}"));
+        assert!(shown.ends_with('…'), "{shown:?}");
+        assert!(shown.is_char_boundary(shown.len()));
+        assert_eq!(
+            shown
+                .chars()
+                .take(super::MAX_CODE_CHARS)
+                .collect::<String>(),
+            format!("{}中", "e".repeat(super::MAX_CODE_CHARS - 1)),
+            "the cap must cut between characters, not inside one"
         );
     }
 

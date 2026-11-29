@@ -333,15 +333,20 @@ impl Default for DiagOpts {
 /// pays no lookup work at all.
 /// Registry slots as a 512-bit map.
 ///
-/// Slots come from a fixed table (`CODE_TABLE`, ~452 entries, slot < 512), so a
+/// Slots come from `CODE_TABLE`'s fixed `^[EW]\d{3}$` domain (`slot < 2048`), so a
 /// bit test replaces the `u16` hashing a `FxHashSet` did on the per-diagnostic
-/// path — no hasher, no probe, one cache line, and a smaller `DiagFilter`.
-/// `SLOT_BITS` is asserted against the registry size in `error_code.rs`
-/// (`code_slot_is_a_bijection_onto_the_direct_address_range`).
+/// path — no hasher, no probe, and a smaller `DiagFilter`.
+/// `SLOT_BITS` is pinned by the shape-validation block in `error_code.rs` (a
+/// `CODE_TABLE[i].slot < SLOT_BITS` const assert next to the code-shape checks), so a
+/// registry that outgrows the bitmap is a build error rather than a runtime `insert` panic.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SlotSet([u64; SLOT_WORDS]);
 
-const SLOT_WORDS: usize = 8;
+/// 2048 bits, not 512.  `code_slot` maps `^[EW]\d{3}$` to `E000..E999 = 0..999` and
+/// `W000..W999 = 1000..1999`, and the registry already carries `E601` and the `W` family,
+/// so the former 512-bit map made `--allow E601` (and every `W` pattern) panic at
+/// `SlotSet::insert`.  This size matches `CODE_INDEX_SLOTS`, i.e. the slot domain itself.
+const SLOT_WORDS: usize = 32;
 const SLOT_BITS: usize = SLOT_WORDS * 64;
 
 impl SlotSet {
@@ -376,6 +381,12 @@ impl SlotSet {
 /// and whose staleness renders a dropped diagnostic.  A verdict cannot outlive the call that
 /// produced it, and the batch loop's only way to skip the predicate is to be handed these — so "the
 /// filter runs once" is a property of the types rather than of two functions agreeing.
+///
+/// **Deliberate trust boundary:** a verdict is *not* bound to the `DiagFilter` instance that
+/// produced it.  `emit_all_prefiltered` (public) consumes verdicts verbatim; the collector's
+/// epoch machinery guards its own drop-cache, not that API.  A verdict computed under a different
+/// filter could therefore be applied there — the contract is the caller's, and tagging verdicts
+/// with the epoch would change a public type for a misuse shape the collector cannot hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilterVerdict(bool);
 
@@ -4779,8 +4790,13 @@ pub(crate) struct LineIndex<'a> {
     /// is `Arc`-shared across workers.
     ///
     /// `Arc` (not a bare `Mutex`) because `LineIndex` is `Clone`: a clone shares one memo
-    /// for the same source, which is both cheaper and the right sharing model.
-    untrusted_memo: std::sync::Arc<std::sync::Mutex<[(usize, SmallVec<[(u32, u32); 8]>); 4]>>,
+    /// for the same source, which is both cheaper and the right sharing model.  The
+    /// `OnceLock` defers the four-slot table to first use: `line_index` runs once per
+    /// diagnostic per source, and the dominant clean-ASCII path never touches this memo — the
+    /// eager form paid two allocations plus the `DisplayColumns` warm-up per diagnostic.
+    untrusted_memo: std::sync::Arc<
+        std::sync::OnceLock<std::sync::Mutex<[(usize, SmallVec<[(u32, u32); 8]>); 4]>>,
+    >,
     /// Display-column checkpoint tables, direct-mapped by `(line, tab_width)`.
     ///
     /// The last O(prefix) per-span cost in the renderers: `byte_offset_to_display` walked
@@ -4788,7 +4804,9 @@ pub(crate) struct LineIndex<'a> {
     /// cover a diagnostic's header + label + note rows; a slot is rebuilt only when the key
     /// changes, and a pure-ASCII tab-free line builds no checkpoints at all.
     display_cols: std::sync::Arc<
-        std::sync::Mutex<[(usize, usize, crate::diagnostics::glyph::DisplayColumns); 4]>,
+        std::sync::OnceLock<
+            std::sync::Mutex<[(usize, usize, crate::diagnostics::glyph::DisplayColumns); 4]>,
+        >,
     >,
     /// Process-wide monotonic id, assigned in [`LineIndex::new`] and carried
     /// through [`from_shared`](Self::from_shared).  Paired with the
@@ -4802,6 +4820,23 @@ pub(crate) struct LineIndex<'a> {
 /// index construction — `LineIndex::new` runs once per source per batch, so
 /// this is never on the span-conversion hot path.
 static LINE_INDEX_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Fresh, all-empty `untrusted_memo` table — built on the first past-gate query.
+fn new_untrusted_memo() -> std::sync::Mutex<[(usize, SmallVec<[(u32, u32); 8]>); 4]> {
+    std::sync::Mutex::new(std::array::from_fn(|_| (usize::MAX, SmallVec::new())))
+}
+
+/// Fresh, all-empty `display_cols` table — built on the first tab/non-ASCII column query.
+fn new_display_cols()
+-> std::sync::Mutex<[(usize, usize, crate::diagnostics::glyph::DisplayColumns); 4]> {
+    std::sync::Mutex::new(std::array::from_fn(|_| {
+        (
+            usize::MAX,
+            usize::MAX,
+            crate::diagnostics::glyph::DisplayColumns::new("", 1),
+        )
+    }))
+}
 
 /// Word-at-a-time content hash: 8-byte chunks, one multiply+shift each.
 ///
@@ -5246,16 +5281,8 @@ impl<'a> LineIndex<'a> {
             source,
             ascii,
             char_prefixes,
-            untrusted_memo: std::sync::Arc::new(std::sync::Mutex::new(std::array::from_fn(|_| {
-                (usize::MAX, SmallVec::new())
-            }))),
-            display_cols: std::sync::Arc::new(std::sync::Mutex::new(std::array::from_fn(|_| {
-                (
-                    usize::MAX,
-                    usize::MAX,
-                    crate::diagnostics::glyph::DisplayColumns::new("", 1),
-                )
-            }))),
+            untrusted_memo: std::sync::Arc::new(std::sync::OnceLock::new()),
+            display_cols: std::sync::Arc::new(std::sync::OnceLock::new()),
             generation: LINE_INDEX_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         (idx, content_hash)
@@ -5334,16 +5361,8 @@ impl<'a> LineIndex<'a> {
             source,
             ascii,
             char_prefixes,
-            untrusted_memo: std::sync::Arc::new(std::sync::Mutex::new(std::array::from_fn(|_| {
-                (usize::MAX, SmallVec::new())
-            }))),
-            display_cols: std::sync::Arc::new(std::sync::Mutex::new(std::array::from_fn(|_| {
-                (
-                    usize::MAX,
-                    usize::MAX,
-                    crate::diagnostics::glyph::DisplayColumns::new("", 1),
-                )
-            }))),
+            untrusted_memo: std::sync::Arc::new(std::sync::OnceLock::new()),
+            display_cols: std::sync::Arc::new(std::sync::OnceLock::new()),
             generation,
         }
     }
@@ -5370,9 +5389,15 @@ impl<'a> LineIndex<'a> {
         // width in non-linearly: `leading_zeros` maps the widths that matter {2,4,8,16} to
         // {2,1,0,3}, a bijection on the low bits, and xor keeps "consecutive lines differ".
         // Correctness never depended on this (the full `(line_idx, tab_width)` key is compared);
-        // a bad mix can only cost a miss, never a wrong column.
+        // a bad mix can only cost a miss, never a wrong column.  (On a 64-bit `usize` the
+        // pre-mask values are 62/61/60/59, so widths 1↔16 and 2↔32 share a slot — still a
+        // miss-only collision, not a wrong answer.)
         let slot = (line_idx ^ (tab_width.leading_zeros() as usize)) & 3;
-        let mut memo = self.display_cols.lock().unwrap_or_else(|e| e.into_inner());
+        let mut memo = self
+            .display_cols
+            .get_or_init(new_display_cols)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if memo[slot].0 != line_idx || memo[slot].1 != tab_width {
             memo[slot] = (
                 line_idx,
@@ -5517,6 +5542,7 @@ impl<'a> LineIndex<'a> {
         {
             let mut memo = self
                 .untrusted_memo
+                .get_or_init(new_untrusted_memo)
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Four direct-mapped slots, not one: interleaved lines (label + source row
@@ -5557,7 +5583,11 @@ impl<'a> LineIndex<'a> {
     /// and keeps the position's own line.
     pub(crate) fn span_lines(&self, span: Span) -> (usize, usize) {
         let start = span.start_as_usize();
-        let end = span.end_as_usize();
+        // Clamp **before** the `- 1`: an over-long end (a malformed span past EOF) would
+        // otherwise be floored to `len`, land on the phantom empty line after a trailing
+        // newline, and make a span covering only the last real line report one line past it.
+        // In-range and EOF-exact ends are unchanged (`end == len` already lands correctly).
+        let end = span.end_as_usize().min(self.source.len());
         let start_line = self.line_of(floor_char_boundary(self.source, start));
         let end_offset = if end > start { end - 1 } else { end };
         // The end is almost always on `start_line` or the next one, so this
@@ -6563,6 +6593,28 @@ mod tests {
         assert!(suppressed.matches_filter(&unfiltered));
     }
 
+    /// The slot bitmap must cover the registry's real domain: `E601` (slot 601) and `W114` (slot
+    /// 1114, the highest in `CODE_TABLE`) are both registry codes, and the former 512-bit map
+    /// panicked at `SlotSet::insert` for them.
+    #[test]
+    fn filter_accepts_slots_beyond_the_old_512_bit_map() {
+        let mut opts = DiagOpts::default();
+        opts.allow_codes = vec![CompactString::const_new("E601")];
+        let diag = Diagnostic::error("x").with_code_str("E601");
+        assert!(
+            !diag.matches_filter(&opts),
+            "E601 must be suppressed, not panic"
+        );
+
+        let mut opts = DiagOpts::default();
+        opts.allow_codes = vec![CompactString::const_new("W114")];
+        let diag = Diagnostic::error("x").with_code_str("W114");
+        assert!(
+            !diag.matches_filter(&opts),
+            "W114 must be suppressed, not panic"
+        );
+    }
+
     /// The slot-keyed filter must answer exactly like the string-set version it
     /// replaced: the reference below is the old `canon` + `code_matches` logic,
     /// evaluated over plain `Vec<String>` sets.
@@ -7189,6 +7241,22 @@ mod tests {
         assert_eq!(idx.span_lines(Span::new(FileId::DUMMY, 1, 5)), (0, 1));
     }
 
+    /// An over-long (malformed) end must clamp to the last real line, not the phantom empty line
+    /// after a trailing newline.  `"a\n"` has exactly one real line; `end = 9` used to floor to
+    /// `len = 2` and report line 1, which `text_line_count` deliberately excludes.
+    #[test]
+    fn span_lines_clamps_an_over_long_end_to_the_last_real_line() {
+        let idx = LineIndex::new("a\n");
+        assert_eq!(idx.span_lines(Span::new(FileId::DUMMY, 0, 9)), (0, 0));
+        // EOF-exact and in-range ends are unchanged.
+        assert_eq!(idx.span_lines(Span::new(FileId::DUMMY, 0, 2)), (0, 0));
+        assert_eq!(idx.span_lines(Span::new(FileId::DUMMY, 0, 1)), (0, 0));
+
+        let multi = LineIndex::new("a\nb\n");
+        assert_eq!(multi.span_lines(Span::new(FileId::DUMMY, 0, 99)), (0, 1));
+        assert_eq!(multi.span_lines(Span::new(FileId::DUMMY, 0, 4)), (0, 1));
+    }
+
     // ── Renderer timing harness (benchmark-first, no speed asserts) ──
     // Run: `cargo test perf_ -- --nocapture`. Plain `#[test]`s (not
     // criterion) because the crate is binary-only, so an external
@@ -7496,35 +7564,63 @@ mod tests {
     /// rejected too.
     #[test]
     fn every_test_module_fn_is_collected() {
+        /// Ranges of every module that *directly* contains a `#[test]`.
+        ///
+        /// This used to match the literal `"mod tests {"`, so `mod humanizer_differential_tests`
+        /// (`kind.rs`), `mod coalescing_probe_tests` (`sink.rs`) and `mod perf_probes`
+        /// (`render.rs`) escaped the guard entirely — and `kind.rs`'s differential suite is
+        /// exactly where the cross-path drift this guard protects against lives.  A module counts
+        /// only when the `#[test]` is at **its own** brace depth 1, so a production module that
+        /// merely nests a test module is not pulled in (which would expose its private helpers to
+        /// the orphan scan).
         fn test_module_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+            let bytes = text.as_bytes();
             let mut out = Vec::new();
-            let mut from = 0usize;
-            while let Some(rel) = text[from..].find("mod tests {") {
-                let at = from + rel;
-                let open = at + "mod tests ".len();
-                let bytes = text.as_bytes();
-                let mut depth = 0usize;
-                let mut i = open;
-                let mut end = text.len();
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'{' => depth += 1,
-                        b'}' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = i;
-                                break;
+            let mut line_start = 0usize;
+            while line_start < text.len() {
+                let line_end = text[line_start..]
+                    .find('\n')
+                    .map_or(text.len(), |r| line_start + r);
+                let raw = &text[line_start..line_end];
+                let trimmed = raw.trim_start();
+                if let Some(rest) = trimmed.strip_prefix("mod ")
+                    && let Some(name) = rest.split(['{', ';']).next().map(str::trim)
+                    && !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && let Some(rel) = raw.find('{')
+                {
+                    let open = line_start + rel;
+                    let mut depth = 0usize;
+                    let mut has_test = false;
+                    let mut end = text.len();
+                    let mut i = open;
+                    while i < bytes.len() {
+                        match bytes[i] {
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    end = i;
+                                    break;
+                                }
                             }
+                            _ => {}
                         }
-                        _ => {}
+                        // Depth 1 is the module's own body; a nested `mod` takes its `#[test]`s
+                        // to depth ≥ 2.
+                        if depth == 1 && bytes[i..].starts_with(b"#[test]") {
+                            has_test = true;
+                        }
+                        i += 1;
                     }
-                    i += 1;
+                    if has_test {
+                        let at = line_start + (raw.len() - trimmed.len());
+                        out.push(at..end);
+                        line_start = end.max(at + 1);
+                        continue;
+                    }
                 }
-                out.push(at..end);
-                from = end.max(at + 1);
-                if from >= text.len() {
-                    break;
-                }
+                line_start = line_end + 1;
             }
             out
         }
@@ -7623,8 +7719,25 @@ mod tests {
                             }
                         })
                         .count();
+                    // A function passed as a **value** (`.map(label_key)`,
+                    // `.map(label_key, other)`) has no `(` after the name, so the call count
+                    // alone reported it as an orphan once this guard started covering modules
+                    // that use that idiom.  Count whole-word references in value position;
+                    // calls are still counted above, and the definition is subtracted below.
+                    let bytes = test_code.as_bytes();
+                    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+                    let bare_refs = test_code
+                        .match_indices(fname)
+                        .filter(|(at, _)| {
+                            let after = at + fname.len();
+                            let prev_ok = *at == 0 || !ident(bytes[at - 1]);
+                            let next = bytes.get(after).copied();
+                            let next_ok = next.is_none_or(|b| !ident(b));
+                            prev_ok && next_ok && matches!(next, Some(b')') | Some(b','))
+                        })
+                        .count();
                     let defined = test_code.matches(&format!("fn {fname}(")).count();
-                    if calls <= defined {
+                    if calls + bare_refs <= defined {
                         offenders.push(format!(
                             "{name}:{}: `{fname}` has no `#[test]` and is never called — an \
                              orphaned test body (its attribute slid onto a neighbour)",

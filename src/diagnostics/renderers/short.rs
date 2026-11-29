@@ -504,24 +504,18 @@ impl Renderer for ShortRenderer {
         // rare, and `String` grows amortized rather than paying a pre-scan.
         let raw_msg = diag.display_message();
 
-        // ---- Size the reservation to a lower bound -----------------------
+        // ---- Size the reservation exactly, and reuse that pass for the write ----
         //   location + tag + ": " + message + "\n"
         // Every term saturates: this feeds `reserve`, so for an absurd diagnostic the
         // right answer is "huge", not a debug-build overflow panic (`json.rs::estimate_cap`
         // documents the same rule for the same reason).
-        // `raw_msg.len()` is exact for a **clean** message (the flatten returns the input unchanged),
-        // but it is only a lower bound for a dirty one: a control byte grows to U+FFFD (3 bytes) and a
-        // space run collapses to one.  Rather than duplicating the flatten state machine as a counter
-        // — the drift hazard this file avoids — measure it by running the *same* function into a local
-        // buffer.  Dirty messages are rare, so this trades one extra pass on the rare path for a
-        // single exact allocation on the common one.
-        let msg_len = if needs_flatten_or_sanitize(raw_msg.as_bytes()) {
-            let mut measure = String::with_capacity(raw_msg.len());
-            push_sanitized_flattened(&mut measure, &raw_msg);
-            measure.len()
-        } else {
-            raw_msg.len()
-        };
+        // `flatten_component` materializes the flattened form once: its `len()` is the exact
+        // payload size and its `Cow` *is* what the writer appends.  The old shape measured a
+        // dirty message by running `push_sanitized_flattened` into a temporary and then ran the
+        // same machine again into `out` — a throwaway allocation plus a duplicate pass.  Clean
+        // input still borrows and costs one gate + one memcpy.
+        let flat_msg = flatten_component(&raw_msg);
+        let msg_len = flat_msg.len();
         let mut len = msg_len
             .saturating_add(2 /* ": " */)
             .saturating_add(1 /* "\n" */);
@@ -638,7 +632,7 @@ impl Renderer for ShortRenderer {
         // ---- Message, sanitized and flattened in a single pass ----------
         // A multi-line message would break the one-line format, and a stray
         // `\r` would make a terminal redraw the line.
-        push_sanitized_flattened(out, &raw_msg);
+        out.push_str(flat_msg.as_ref());
         out.push('\n');
     }
 

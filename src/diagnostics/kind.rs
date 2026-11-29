@@ -1230,17 +1230,25 @@ impl<'src> DiagnosticKind<'src> {
                     Some(ps) => {
                         labels.push(Label::new(
                             span,
-                            fluent::label_expected_found(expected.clone(), found).lift(),
+                            fluent::label_expected_found(
+                                capped_payload(expected.clone()),
+                                capped_payload(found),
+                            )
+                            .lift(),
                         ));
                         labels.push(Label::secondary(
                             ps,
-                            fluent::label_declared_here(expected).lift(),
+                            fluent::label_declared_here(capped_payload(expected)).lift(),
                         ));
                     }
                     None => {
                         labels.push(Label::new(
                             span,
-                            fluent::label_expected_found(expected, found).lift(),
+                            fluent::label_expected_found(
+                                capped_payload(expected),
+                                capped_payload(found),
+                            )
+                            .lift(),
                         ));
                     }
                 }
@@ -1380,6 +1388,25 @@ mod humanizer_differential_tests {
                 param_name: Cow::Borrowed("a"),
                 expected: Cow::Borrowed("Int"),
                 found: Cow::Borrowed("Bool"),
+                span: span(5, 6),
+                param_span: None,
+            },
+            // Over-cap payloads: `capped_payload` must truncate the *labels* on both humanize
+            // paths, not just the message pairs.  Every corpus payload used to be under the cap,
+            // so the consuming path could skip the label cap and the differential still agreed.
+            DiagnosticKind::ArgumentTypeMismatch {
+                callee: Cow::Borrowed("f"),
+                param_name: Cow::Borrowed("a"),
+                expected: Cow::Owned("expected_".repeat(200)),
+                found: Cow::Owned("found_".repeat(200)),
+                span: span(5, 6),
+                param_span: Some(span(7, 8)),
+            },
+            DiagnosticKind::ArgumentTypeMismatch {
+                callee: Cow::Borrowed("f"),
+                param_name: Cow::Borrowed("a"),
+                expected: Cow::Owned("expected_".repeat(200)),
+                found: Cow::Owned("found_".repeat(200)),
                 span: span(5, 6),
                 param_span: None,
             },

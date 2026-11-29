@@ -509,13 +509,25 @@ impl<S: DiagnosticSink> Drop for CoalescingSink<S> {
 ///
 /// This is what makes `write_fmt` obey the capacity, oversized-bypass and pre-drain rules of every
 /// other entry point instead of formatting into the buffer and checking afterwards.
-struct CoalescingFmt<'a, S: DiagnosticSink>(&'a mut CoalescingSink<S>);
+struct CoalescingFmt<'a, S: DiagnosticSink> {
+    sink: &'a mut CoalescingSink<S>,
+    /// Kind of the last inner I/O error, if any.  `fmt::Error` carries no payload, so without
+    /// this cell a `BrokenPipe` from the inner sink would surface as `ErrorKind::Other` — while
+    /// the same failure through `write_str` reports `BrokenPipe`.  Callers that retry on a
+    /// channel-closed kind (`sink.rs`'s documented contract) must see the same kind from both
+    /// entry points.
+    error: Option<io::ErrorKind>,
+}
 
 impl<S: DiagnosticSink> fmt::Write for CoalescingFmt<'_, S> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        // The io error is not recoverable inside a `Formatter`, so it becomes `fmt::Error` and the
-        // caller maps it back to the same `io::Error::other("formatter error")` it always reported.
-        DiagnosticSink::write_str(self.0, s).map_err(|_| fmt::Error)
+        match DiagnosticSink::write_str(self.sink, s) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.error = Some(e.kind());
+                Err(fmt::Error)
+            }
+        }
     }
 }
 
@@ -552,10 +564,18 @@ impl<S: DiagnosticSink> DiagnosticSink for CoalescingSink<S> {
         // past capacity, and was then copied out (two copies), and its flush point
         // (`buf.len() >= capacity`, after) differed from `write_str`'s (`len + piece > capacity`,
         // before).  One set of rules, one place.
-        match fmt::write(&mut CoalescingFmt(self), args) {
-            // Keep whatever the formatter wrote (the partial-prefix invariant) and report it the way
-            // every other sink does.
-            Err(fmt::Error) => Err(io::Error::other("formatter error")),
+        let mut adapter = CoalescingFmt {
+            sink: self,
+            error: None,
+        };
+        match fmt::write(&mut adapter, args) {
+            // Preserve the inner sink's error kind when there was one (the message is
+            // unrecoverable through `fmt::Error`, so the kind is the load-bearing half); a
+            // formatter-side failure (`Display` returned `fmt::Error`) still reports the generic
+            // "formatter error" it always did.
+            Err(fmt::Error) => Err(adapter
+                .error
+                .map_or_else(|| io::Error::other("formatter error"), io::Error::from)),
             Ok(()) => Ok(()),
         }
     }
@@ -741,6 +761,11 @@ impl DiagnosticSink for ChannelSink {
     fn write_str(&mut self, s: &str) -> io::Result<()> {
         if self.disconnected {
             return Err(broken_pipe());
+        }
+        // No bytes in, no frame out — the shape `write_parts` documents for an all-empty
+        // list.  Without this the same call through `write_str` sent an empty message.
+        if s.is_empty() {
+            return Ok(());
         }
         self.send_owned(s.to_owned())
     }
@@ -1732,6 +1757,35 @@ mod coalescing_probe_tests {
         // and the drop delivers it — both halves of the partial-prefix invariant.
         drop(sink);
         assert_eq!(seen.lock().unwrap().as_str(), "prefix");
+    }
+
+    /// A real inner I/O failure reached through `write_fmt` keeps its `ErrorKind`.
+    ///
+    /// The adapter used to collapse every inner error into `fmt::Error`, and the wrapper then
+    /// reported `ErrorKind::Other` — while the same failure through `write_str` reported
+    /// `BrokenPipe`.  A caller that retries on a channel-closed kind (the documented contract)
+    /// must not get a different answer from the formatted entry point.
+    #[test]
+    fn coalescing_write_fmt_preserves_the_inner_error_kind() {
+        struct BrokenPipeSink;
+        impl io::Write for BrokenPipeSink {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut sink = CoalescingSink::new(BrokenPipeSink);
+        // Larger than the default 8 KiB capacity, so `write_str`'s oversized bypass writes
+        // straight to the inner sink and its kind is what the adapter must remember.  A
+        // non-literal argument keeps this off `write_fmt`'s literal fast path.
+        let payload = "x".repeat(9 * 1024);
+        let err = sink
+            .write_fmt(format_args!("{payload}"))
+            .expect_err("the inner BrokenPipe must surface");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     }
 
     /// A bare literal and the same text through `write_str` must be byte- and

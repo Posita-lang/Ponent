@@ -189,6 +189,23 @@ pub(crate) struct PreloadedSource {
     pub fingerprint: u128,
 }
 
+/// Debug tripwire for the tier-0 binary search's construction invariant.
+///
+/// `prebuilt` is sorted once by `prebuild_sources`, and the lookup relies on it.  Checking
+/// that here per `line_index` call was an O(P) scan per diagnostic in debug suites — the same
+/// shape `DiagFilter`'s once-per-process `CHECKED` static exists to avoid.  The check now runs
+/// at the two places `prebuilt` is installed.  Release behavior is unchanged either way: an
+/// unsorted slice only makes the binary search miss and fall through to a correct rebuild.
+#[inline]
+fn debug_assert_prebuilt_sorted(prebuilt: &[PreloadedSource]) {
+    debug_assert!(
+        prebuilt
+            .windows(2)
+            .all(|w| (w[0].ptr, w[0].len) <= (w[1].ptr, w[1].len)),
+        "prebuilt must be sorted by (ptr, len) for the tier-0 binary search"
+    );
+}
+
 /// The line-table half of a [`CachedSourceIndex`], shareable across the
 /// workers of one parallel batch.
 #[derive(Clone)]
@@ -471,6 +488,7 @@ impl<'a> RenderCtx<'a> {
         shared: &'a SharedRenderState,
         prebuilt: &'a [PreloadedSource],
     ) -> Self {
+        debug_assert_prebuilt_sorted(prebuilt);
         Self {
             opts,
             uri,
@@ -599,22 +617,18 @@ impl<'a> RenderCtx<'a> {
         // from the source text (`source_fingerprint(source)` at the construction
         // sites), so a sentinel here is a producer bug: loud in debug, a miss
         // (never wrong output) in release.
-        // Sortedness is a documented construction invariant; unenforced, a missed
-        // sort turns every tier-0 lookup into a silent O(n)-tier fallback with no
-        // wrongness and no signal.
-        debug_assert!(
-            self.prebuilt.is_none_or(|p| p
-                .windows(2)
-                .all(|w| (w[0].ptr, w[0].len) <= (w[1].ptr, w[1].len))),
-            "prebuilt must be sorted by (ptr, len) for the tier-0 binary search"
-        );
+        // Sortedness is a documented construction invariant, checked where `prebuilt` is
+        // installed (`hoisted_with_prebuilt`, `for_parallel_worker`) rather than on every call:
+        // the per-call form was an O(P) scan per diagnostic in debug suites.
         // The per-ctx LRU is consulted **first**, and that ordering is the point: tier 0
         // intercepts on *every* call for a prebuilt source, so with tier 0 ahead of it the LRU
         // hit path was unreachable for exactly those sources — the tier-0 backfill below ran per
         // render and could never produce a hit, each render re-paid the binary search + the
         // release-mode fingerprint + two `Arc` clones, and the worker preload's slots for prebuilt
         // sources were shadowed and never read.  The backfill's own comment states this design
-        // ("an LRU hit is an O(4) scan with no fingerprint at all"); the code did the opposite.
+        // ("an LRU hit skips the *tier-0* fingerprint"); the code did the opposite.  Note that
+        // `from_shared` still fingerprints every hit as the ABA backstop — the saving here is
+        // the tier-0 binary search and its compare, not the fingerprint.
         //
         // Trusting the LRU here extends the same batch-scoped-liveness argument every other
         // backfill already relies on (shared/stable/rebuild entries), and tier 0's fingerprint
@@ -633,8 +647,9 @@ impl<'a> RenderCtx<'a> {
             && e.fingerprint == source_fingerprint(source)
         {
             // Backfill the per-ctx LRU: without this every render re-pays the
-            // tier-0 `find` plus the release-mode fingerprint, while an LRU hit is
-            // an O(4) scan with no fingerprint at all.  The entry is already
+            // tier-0 `find` plus the release-mode fingerprint.  An LRU hit is an O(4)
+            // scan that skips the *tier-0* fingerprint; `from_shared` still re-verifies as
+            // the ABA backstop, which the old wording here denied.  The entry is already
             // content-verified here, so the LRU's tripwire invariant holds.
             {
                 let mut cache = self.source_index.borrow_mut();
@@ -936,6 +951,7 @@ impl<'a> RenderCtx<'a> {
         cx.set_shared_sources(shared_sources);
         cx.set_file_urls(file_urls);
         cx.preload_line_index(preload);
+        debug_assert_prebuilt_sorted(prebuilt);
         cx.prebuilt = Some(prebuilt);
         cx
     }
@@ -1458,7 +1474,9 @@ pub trait Renderer: Send + Sync {
     /// `Box<dyn Renderer>`.  The vtable dispatch happens twice per batch —
     /// immeasurable against the render work.
     fn begin(&self, out: &mut dyn DiagnosticSink) -> io::Result<()> {
-        swallow_it::swallow!(out);
+        // A no-op by design; `swallow!` is for discarded `Result`s, not for silencing a
+        // parameter that the default simply does not use.
+        let _ = out;
         Ok(())
     }
 
@@ -1546,7 +1564,7 @@ pub trait Renderer: Send + Sync {
     /// so existing renderers keep working; human/HTML overrides include
     /// the file count while JSON keeps the empty summary (machine-consumed).
     fn render_summary_full(&self, errors: usize, warnings: usize, files: usize) -> String {
-        swallow_it::swallow!(files);
+        let _ = files;
         self.render_summary(errors, warnings)
     }
 
@@ -1603,7 +1621,8 @@ pub trait Renderer: Send + Sync {
 
     /// Called once per batch, after all diagnostics and the summary.
     fn end(&self, out: &mut dyn DiagnosticSink) -> io::Result<()> {
-        swallow_it::swallow!(out);
+        // No-op by design (see `begin`); not a discarded `Result`.
+        let _ = out;
         Ok(())
     }
 }

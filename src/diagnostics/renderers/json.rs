@@ -70,16 +70,20 @@ use std::io;
 #[derive(Debug)]
 struct Prefetch<'a> {
     message: std::borrow::Cow<'a, str>,
-    /// `escaped_extra(message)`, computed once.  (The **file name**'s extra is deliberately not
-    /// cached here: the writer resolves it per span-shaped object through `name_for`, so a foreign
-    /// span needs a different answer, and a per-diagnostic quoted-name cache only wins at ≥3 objects
-    /// — the review's own "gate or skip" verdict.  The message is the largest string in the record and
-    /// appears once, which is where the duplicate scan actually cost.)
+    /// `escaped_extra(message)`, computed once.
     ///
-    /// `estimate_cap` already pays that SWAR scan to reserve the buffer, and `push_json_str` paid it
-    /// again to escape — one full pass over the message per diagnostic, the largest string in the
-    /// record.  The estimate is the natural place to keep it, since it is the only reader that has to
-    /// scan the whole message anyway.
+    /// The **file name**'s extra is deliberately not memoized per diagnostic.  A full memo would
+    /// save one `esc(anchor)` per anchor-file object; the ordinary diagnostic has ~4 such objects
+    /// (file + primary span + two labels) over a ~60-byte clean name, i.e. roughly 4 × 5 ns
+    /// against a µs-scale render — below this module's own harness noise floor.  The former
+    /// "wins at ≥3 objects" rule is met by the common shape, so it no longer decides; this is a
+    /// recorded decline, not an unconsidered one.  `estimate_cap` *does* hoist the one escape it
+    /// can (`anchor_esc`), which is free.  Revisit only if a profile shows long or escape-dense
+    /// paths dominating.
+    ///
+    /// The message itself is the largest string in the record and appears once, which is where
+    /// the duplicate scan actually cost: `estimate_cap` must scan it to reserve the buffer, and
+    /// `push_json_str` would scan it again to escape.
     message_esc: usize,
     primary: std::borrow::Cow<'a, [crate::ast::Span]>,
 }
@@ -223,7 +227,7 @@ impl Renderer for JsonRenderer {
         obj.key("level");
         obj.string_static("error");
         obj.key("message");
-        obj.string("internal: diagnostic rendering panicked");
+        obj.string_static("internal: diagnostic rendering panicked");
         obj.close();
     }
 
@@ -382,26 +386,42 @@ impl JsonRenderer {
         // module had no fixture for.
         let anchor_file = diag.spans.first().map(|s| s.file);
         let anchor_name = anchor_file.and_then(|f| diag.file_name_for(f));
+        // Hoisted: `fname_for` runs once per span-shaped object, so the anchor branch would
+        // otherwise rescan the same name for every one of them.  (The full memo is declined —
+        // see `Prefetch::message_esc` — but this part is free.)
+        let anchor_esc = anchor_name.map_or(20, esc);
         let fname_for = |file: crate::ast::FileId| -> usize {
-            let name = if Some(file) == anchor_file {
-                anchor_name
+            if Some(file) == anchor_file {
+                anchor_esc
             } else {
-                diag.file_name_for(file)
-            };
-            // A span whose file has no display name emits `"fileId": D` instead, which is shorter —
-            // but book a floor so the term is never zero.
-            name.map_or(16, esc)
+                // A span whose file has no display name emits `"fileId": D` instead.  The
+                // largest possible id is `4294967295`, so the whole literal is 20 bytes; the old
+                // floor of 16 under-booked exactly that degraded shape.
+                diag.file_name_for(file).map_or(20, esc)
+            }
         };
-        // The message term and the top-level `file` term are separate: the comment used to sit on the
-        // message line and read as if it annotated that one.
+        // The two repeated shapes have one booking each, so the top-level and the
+        // children/related/chain terms cannot be calibrated independently — the old child
+        // constants stayed at 1-digit widths while the top-level label term moved to ~130.
+        //   * a span-shaped object: `{start,end,line,column,file}` at 10-digit coordinates;
+        //   * a label element: that plus `message` and `kind`.
+        let span_object = |file: crate::ast::FileId| 104usize.saturating_add(fname_for(file));
+        let label_element = |file: crate::ast::FileId, message: &str| {
+            130usize
+                .saturating_add(fname_for(file))
+                .saturating_add(esc(message))
+        };
+        // The message's escaped extra was already computed by `Prefetch::of` for the writer;
+        // rescanning it here was the duplicate O(n) pass that field exists to prevent.
         let mut cap = 192usize
-            .saturating_add(esc(&pf.message))
+            .saturating_add(pf.message.len())
+            .saturating_add(pf.message_esc)
             .saturating_add(fname)
             .saturating_add(64);
         // The top-level `span` object (`{start, end, line, column}`) had no term of its own until
         // the capacity pin caught it leaning on the 64-byte slack.
         if !pf.primary.is_empty() {
-            cap = cap.saturating_add(96);
+            cap = cap.saturating_add(span_object(pf.primary[0].file));
         }
         // The fixed part of a label element is ~94 bytes at 1-digit coordinates — the width the
         // original 96 was calibrated at — and ~130 at 10-digit offsets/coordinates, which a
@@ -412,11 +432,7 @@ impl JsonRenderer {
         let label_bytes: usize = diag
             .labels()
             .iter()
-            .map(|l| {
-                130usize
-                    .saturating_add(fname_for(l.span.file))
-                    .saturating_add(esc(&l.message))
-            })
+            .map(|l| label_element(l.span.file, &l.message))
             .fold(0usize, |a, b| a.saturating_add(b));
         cap = cap.saturating_add(label_bytes);
         // A code contributes its **own escaped spelling** (`"code": "…"` plus the key and quotes),
@@ -424,11 +440,15 @@ impl JsonRenderer {
         // (`with_code_str` accepts arbitrary untrusted strings by design) booked zero for a payload
         // that can be hundreds of bytes.  A registered code also contributes its prose title.
         cap = cap.saturating_add(diag.code().map_or(0, |c| esc(c.code()).saturating_add(12)));
-        cap = cap.saturating_add(
-            diag.code()
-                .and_then(|c| c.entry())
-                .map_or(0, |e| esc(e.title).saturating_add(32)),
-        );
+        cap = cap.saturating_add(diag.code().and_then(|c| c.entry()).map_or(0, |e| {
+            esc(e.title)
+                .saturating_add(32)
+                // `"category": "…"` is emitted unconditionally for a registered code; it used
+                // to ride on the title term's slack.  The key is fixed ASCII vocabulary, so its
+                // byte length is its escaped length.
+                .saturating_add(e.category.key().len())
+                .saturating_add(14)
+        }));
         let suggestion_bytes: usize = diag
             .suggestions()
             .iter()
@@ -437,11 +457,7 @@ impl JsonRenderer {
                     .as_deref()
                     .map_or(96, |r| 96usize.saturating_add(esc(r)))
                     .saturating_add(esc(&s.message))
-                    .saturating_add(s.span.map_or(0, |sp| {
-                        // A `{start,end,line,column,file}` object is ~60 B at 1-digit coordinates and
-                        // ~104 at 10-digit ones; see the label term above.
-                        fname_for(sp.file).saturating_add(104)
-                    }))
+                    .saturating_add(s.span.map_or(0, |sp| span_object(sp.file)))
             })
             .fold(0usize, |a, b| a.saturating_add(b));
         cap = cap.saturating_add(suggestion_bytes);
@@ -458,8 +474,8 @@ impl JsonRenderer {
                 if let Some(label) = r.label.as_deref() {
                     bytes = bytes.saturating_add(esc(label)).saturating_add(24);
                 }
-                if r.span.is_some() {
-                    bytes = bytes.saturating_add(fname).saturating_add(64);
+                if let Some(sp) = r.span {
+                    bytes = bytes.saturating_add(span_object(sp.file));
                 }
                 bytes
             })
@@ -475,23 +491,41 @@ impl JsonRenderer {
             diag.children()
                 .iter()
                 .fold((0usize, 0usize, 0usize), |(base, styled, labels), c| {
+                    // The writer emits `"message"` for **every** child.  For a styled-only child
+                    // (`message == None`) `plain_message()` derives it by concatenating the part
+                    // contents, and `escaped_extra` is additive over concatenation — so the exact
+                    // escaped length of the derived payload is the sum of the parts' escaped
+                    // lengths, which the styled arm already computes.  The old `map_or(0, esc)`
+                    // booked **zero** for that shape; the deficit was silently absorbed by the
+                    // base-96 slack.
+                    let (styled, plain_esc) = match c.styled_message.as_ref() {
+                        None => (styled, 0usize),
+                        // `{"text": "…", "highlighted": true}` is `len + extra + 34` per part,
+                        // plus a `,` between parts and ~20 bytes of `"styledMessage": [`/`]`
+                        // chrome once.
+                        Some(parts) => {
+                            let mut acc = styled.saturating_add(20);
+                            let mut plain = 0usize;
+                            for p in &parts.0 {
+                                let extra = esc(&p.content);
+                                acc = acc.saturating_add(extra).saturating_add(34);
+                                plain = plain.saturating_add(extra);
+                            }
+                            (acc, plain)
+                        }
+                    };
                     let mut base = base
                         .saturating_add(96)
                         .saturating_add(c.message.as_deref().map_or(0, esc));
-                    // A child with a span emits a span-shaped object (file + four offsets).
-                    if c.span.is_some() {
-                        base = base.saturating_add(fname).saturating_add(64);
+                    if c.message.is_none() {
+                        base = base.saturating_add(plain_esc);
                     }
-                    let styled = match c.styled_message.as_ref() {
-                        None => styled,
-                        Some(parts) => parts.0.iter().fold(styled, |acc, p| {
-                            acc.saturating_add(esc(&p.content)).saturating_add(24)
-                        }),
-                    };
+                    // A child with a span emits a span-shaped object (file + four offsets).
+                    if let Some(sp) = c.span {
+                        base = base.saturating_add(span_object(sp.file));
+                    }
                     let labels = c.labels.iter().fold(labels, |acc, l| {
-                        acc.saturating_add(96)
-                            .saturating_add(fname)
-                            .saturating_add(esc(&l.message))
+                        acc.saturating_add(label_element(l.span.file, &l.message))
                     });
                     (base, styled, labels)
                 });
@@ -500,12 +534,11 @@ impl JsonRenderer {
             .saturating_add(child_styled)
             .saturating_add(child_labels);
         // `additionalSpans`: one span-shaped object per extra primary span.
-        cap = cap.saturating_add(
-            pf.primary
-                .len()
-                .saturating_sub(1)
-                .saturating_mul(96usize.saturating_add(fname)),
-        );
+        cap = pf
+            .primary
+            .iter()
+            .skip(1)
+            .fold(cap, |acc, sp| acc.saturating_add(span_object(sp.file)));
         // Hold on: a spanned chain entry emits a `file` field **and** a `location` object that
         // carries the escaped name again (`flat_location` reserves `2*file + 44`).
         cap.saturating_add(diag.call_chain.as_ref().map_or(0, |c| {
@@ -513,9 +546,9 @@ impl JsonRenderer {
                 .iter()
                 .map(|e| {
                     let mut bytes = 96usize.saturating_add(esc(&e.message));
-                    if e.span.is_some() {
+                    if let Some(sp) = e.span {
                         bytes = bytes
-                            .saturating_add(fname.saturating_mul(2))
+                            .saturating_add(fname_for(sp.file).saturating_mul(2))
                             .saturating_add(44);
                     }
                     bytes
@@ -691,9 +724,9 @@ impl JsonRenderer {
             {
                 let mut sp = JsonContainer::compact_object(&mut *obj.out);
                 sp.key("start");
-                sp.u64(span.start as u64);
+                sp.u32(span.start);
                 sp.key("end");
-                sp.u64(span.end as u64);
+                sp.u32(span.end);
                 if let Some((line, col)) = anchor_linecol(idx.as_ref(), src, anchor_file, span) {
                     sp.key("line");
                     sp.u64(line);
@@ -1204,14 +1237,12 @@ fn flat_key0(out: &mut String, key: &str) {
 
 /// `push_json_str`-shaped helper for the inline flat-object path.
 fn flat_location(out: &mut String, file: &str, line: u64, col: u64) {
-    // One reserve for `"file:line:col"`: the escaped file may expand, so this covers the
-    // common (clean) case and the escapes below grow amortized.  The other flat helpers all
-    // reserve; this one did not.
-    //
-    // The fixed part is `"` + `:` + up to 20 digits + `:` + up to 20 digits + `"` = 44 for
-    // u64-scale values (the previous 24 assumed <=9-digit line/col).  A lower bound by design:
-    // a longer escaped file simply grows once.
-    out.reserve(file.len().saturating_mul(2).saturating_add(44));
+    // One reserve for `"file:line:col"`.  The fixed part is `"` + `:` + up to 20 digits + `:` +
+    // up to 20 digits + `"` = 44 for u64-scale values.  `file.len() + 44` is **exact** for a
+    // clean name; a dirty name's growth belongs to `push_json_escaped_str`, which reserves its
+    // own escaped length exactly.  The old `2 * len` was neither an exact reserve nor a bound (a
+    // C0-dense path escapes up to 6 bytes per input byte) — it did no work in either direction.
+    out.reserve(file.len().saturating_add(44));
     out.push('"');
     // An **empty** file omits the colon entirely (`"3:5"`), never `":3:5"`: a consumer
     // splitting this field on ':' must not meet an empty leading component.  (A review of this
@@ -1266,6 +1297,16 @@ struct JsonContainer<'a> {
     /// cooperate: any value write appends bytes, so equality alone answers it and a
     /// missed method cannot desynchronise the flag.
     pending_value_at: Option<usize>,
+    /// `(slot_start, truncate_to, was_first)` for the most recent [`Self::element`].
+    ///
+    /// `slot_start` is the buffer length immediately after the separator/indent of that
+    /// element; `truncate_to` is the length before the separator (the position to restore if
+    /// the element never received content); `was_first` restores [`Self::first`] so a later
+    /// element/close still lays out correctly.  A container dropped or closed with
+    /// `out.len() == slot_start` has an empty trailing element; truncating it removes the
+    /// dangling separator that used to leave `[…,]` / `{…,}` on the wire.  Any real element
+    /// content appends bytes, invalidating the mark exactly.
+    element_mark: Option<(usize, usize, bool)>,
 }
 
 impl<'a> JsonContainer<'a> {
@@ -1291,6 +1332,7 @@ impl<'a> JsonContainer<'a> {
             close: '}',
             closed: false,
             pending_value_at: None,
+            element_mark: None,
         }
     }
 
@@ -1308,6 +1350,7 @@ impl<'a> JsonContainer<'a> {
             close: ']',
             closed: false,
             pending_value_at: None,
+            element_mark: None,
         }
     }
 
@@ -1327,6 +1370,23 @@ impl<'a> JsonContainer<'a> {
             close: '}',
             closed: false,
             pending_value_at: None,
+            element_mark: None,
+        }
+    }
+
+    /// Roll back a trailing element that received no content.
+    ///
+    /// [`Self::element`] writes its separator (and pretty indent) before the value arrives, so
+    /// a container closed or dropped right after `element()` used to ship `[…,]` / `{…,}` — the
+    /// last documented route to invalid JSON.  The mark records the slot start, so
+    /// `out.len() == slot_start` proves no value was written; truncating to `truncate_to`
+    /// removes exactly that separator/indent, and `was_first` restores the layout state.
+    fn truncate_empty_element(&mut self) {
+        if let Some((slot_start, truncate_to, was_first)) = self.element_mark.take()
+            && self.out.len() == slot_start
+        {
+            self.out.truncate(truncate_to);
+            self.first = was_first;
         }
     }
 
@@ -1360,6 +1420,8 @@ impl<'a> JsonContainer<'a> {
                 self.out.push_str("null");
             }
         }
+        let truncate_to = self.out.len();
+        let was_first = self.first;
         if self.first {
             self.first = false;
         } else {
@@ -1369,6 +1431,9 @@ impl<'a> JsonContainer<'a> {
             self.out.push('\n');
             self.out.push_str(self.elem_ind);
         }
+        // Recorded *after* the separator/indent, so `out.len() == slot_start` at close/drop
+        // proves the element never received content — see `truncate_empty_element`.
+        self.element_mark = Some((self.out.len(), truncate_to, was_first));
     }
 
     /// Begin an object field: [`element`](Self::element) plus `"key": `.
@@ -1416,6 +1481,8 @@ impl<'a> JsonContainer<'a> {
         // repair the `Drop` tripwire applies — and keep it loud in debug.
         if s.is_empty() {
             debug_assert!(false, "raw(\"\") would emit `\"key\": }}`; emitting null");
+            // `null` is four bytes; a degraded path should not force a reallocation either.
+            self.out.reserve(4);
             self.out.push_str("null");
         } else {
             self.out.push_str(s);
@@ -1426,6 +1493,14 @@ impl<'a> JsonContainer<'a> {
     /// Value: a bare `u64` (JSON number) — no quoting, no `core::fmt`.
     fn u64(&mut self, n: u64) {
         super::fmt::push_uint(self.out, n);
+    }
+
+    /// Value: a bare `u32` (JSON number) — itoa's dedicated `u32` path.
+    ///
+    /// Span offsets are `u32`; widening them to `u64` first forced the `u64` formatter for a
+    /// value that can never need its range.
+    fn u32(&mut self, n: u32) {
+        super::fmt::push_u32(self.out, n);
     }
 
     /// Value: a JSON string literal `"0x{:016x}"` — the stable diagnostic id.
@@ -1452,6 +1527,7 @@ impl<'a> JsonContainer<'a> {
         // it did not, and `Drop`'s tripwire is silenced by `closed = true`, so
         // `key("x")` followed by `close()` had no repair path at all in release.
         self.repair_pending();
+        self.truncate_empty_element();
         if self.pretty && !self.first {
             self.out.push('\n');
             self.out.push_str(self.close_ind);
@@ -1484,11 +1560,11 @@ impl Drop for JsonContainer<'_> {
             );
         }
         // A key whose value never arrived would auto-close as `"x": }`, which does
-        // not parse; `null` keeps the degradation valid.  A missing *element*
-        // cannot be repaired this way (the flat helpers bypass the bookkeeping),
-        // so a container dropped right after `element()` can still leave a trailing
-        // comma — the doc says so rather than overclaiming.
+        // not parse; `null` keeps the degradation valid.  A trailing *element* with no
+        // content is rolled back the same way (its separator/indent is removed), so the
+        // former `[…,]` route to invalid JSON is closed too.
         self.repair_pending();
+        self.truncate_empty_element();
         if self.pretty && !self.first {
             self.out.push('\n');
             self.out.push_str(self.close_ind);
@@ -2124,6 +2200,13 @@ mod tests {
             .push(crate::diagnostics::Label::new(wide_span, "second"));
         wide.labels
             .push(crate::diagnostics::Label::new(wide_span, "third"));
+        // The child shape the oracle was structurally blind to: the estimator's child span
+        // and label terms stayed at 1-digit widths while only the top-level terms moved to
+        // the wide calibration.
+        wide.children_mut()[0].span = Some(wide_span);
+        wide.children_mut()[0]
+            .labels
+            .push(crate::diagnostics::Label::new(wide_span, long));
         // Unregistered: `with_code_str` accepts arbitrary untrusted strings by design, and the
         // estimator used to book only the registry `title`.
         wide.code = Some(ErrCode::unknown(
@@ -2146,16 +2229,21 @@ mod tests {
             .push(crate::diagnostics::Label::new(foreign_span, "second"));
         // A styled child message: its parts are `esc + 34` each plus array/key chrome, and the old
         // booking gave it `esc + 24` with no chrome.
-        let styled = crate::diagnostics::StyledString::new(vec![
-            crate::diagnostics::StringPart {
-                content: "part one ".into(),
-                style: crate::diagnostics::StringPartStyle::Normal,
-            },
-            crate::diagnostics::StringPart {
-                content: "part two".into(),
-                style: crate::diagnostics::StringPartStyle::Highlighted,
-            },
-        ]);
+        // Ten parts: the per-part booking was `esc + 24` against a writer that emits
+        // `esc + 34` plus ~20 bytes of array/key chrome, and the two-part fixture survived
+        // only on the child base's slack — a many-part message erodes it linearly.
+        let styled = crate::diagnostics::StyledString::new(
+            (0..10)
+                .map(|i| crate::diagnostics::StringPart {
+                    content: format!("styled part {i} ").into(),
+                    style: if i % 2 == 0 {
+                        crate::diagnostics::StringPartStyle::Normal
+                    } else {
+                        crate::diagnostics::StringPartStyle::Highlighted
+                    },
+                })
+                .collect(),
+        );
         let mut foreign = foreign.with_highlighted_note(styled);
         // Compact output only: the indentation `pretty` adds is not part of the estimate, so a pretty
         // render legitimately grows once (and asserting equality there would pin the wrong thing).
@@ -2296,6 +2384,21 @@ mod tests {
                 .with_label(span, dirty(&mut state, 16)),
             );
             diag.children_mut()[0].span = Some(span);
+            // A styled-only child (`message == None`): the writer derives `"message"` from the
+            // parts, and dirty parts exercise the additive-escaped booking of that derived
+            // payload.  Appended after the plain child so the `[0].span` above keeps its target.
+            let mut parts = Vec::new();
+            for _ in 0..(1 + round % 12) {
+                parts.push(crate::diagnostics::StringPart {
+                    content: dirty(&mut state, 24).into(),
+                    style: if round % 2 == 0 {
+                        crate::diagnostics::StringPartStyle::Normal
+                    } else {
+                        crate::diagnostics::StringPartStyle::Highlighted
+                    },
+                });
+            }
+            diag = diag.with_highlighted_note(crate::diagnostics::StyledString::new(parts));
             assert_exact::<0>(&diag, &cx, round);
             assert_exact::<2>(&diag, &cx, round);
         }
