@@ -55,6 +55,8 @@ allow = [
     "CDLA-Permissive-2.0",
     # foldhash (transitive via iddqd): zlib license, very permissive.
     "Zlib",
+    # to_method: CC0 (public domain dedication), maximally permissive.
+    "CC0-1.0",
 ]
 confidence-threshold = 0.8
 exceptions = [

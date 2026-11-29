@@ -252,6 +252,13 @@ impl Traceback {
             return;
         }
         if inner.tail.len() == Self::TAIL {
+            if inner.tail.last() == Some(&frame) {
+                // Pure recursion repeats the most recent frame, and that frame is `tail.last()`
+                // (`iter()` is `head.chain(tail)`).  One comparison instead of the full window
+                // scan the doc used to budget as "~1 comparison" while actually paying all 16.
+                inner.dropped += 1;
+                return;
+            }
             if inner.window_shows(frame) {
                 // Eliding a frame the window already shows loses no information, so it must not arm
                 // the marker — and keeping it would evict a *distinct* frame, making both the
@@ -308,14 +315,14 @@ impl TracebackInner {
 
     /// Whether the window currently shows `frame`.
     ///
-    /// **O(WINDOW) per push, deliberately.**  The honest `dropped_new` marker has to answer "is this
-    /// a *repeat* of a frame already shown?", which is a scan over the retained frames rather than a
-    /// set lookup.  The dominant case is ~1 comparison: `head` is checked first, and comptime
-    /// recursion repeats the most recent frame.  The adversarial shape — a cycle of distinct frames —
-    /// costs at most `WINDOW` = 16 compares per push, so a 10⁶-frame traceback pays ~10⁷ compares
-    /// (~5 ms), and a real step limit bounds total pushes well below the 10⁷-frame scale where it
-    /// would matter.  If a pathological bench ever shows this, the fix is an incremental 16-slot tag
-    /// set with O(1) `contains`, rebuilt lazily on eviction — not pre-paid here.
+    /// **O(WINDOW) per call, but `push` short-circuits the dominant case first.**  The honest
+    /// `dropped_new` marker has to answer "is this a *repeat* of a frame already shown?", a scan
+    /// over the retained frames rather than a set lookup.  `push` checks `tail.last()` before this
+    /// function, so pure recursion (which repeats the most recent frame) costs one comparison; a
+    /// cycle of distinct frames costs at most `WINDOW` = 16 compares, and a real step limit bounds
+    /// total pushes well below the 10⁷-frame scale where that would matter.  If a pathological
+    /// bench ever shows this, an incremental tag set rebuilt on eviction is the fix — not
+    /// pre-paid here.
     fn window_shows(&self, frame: (ComptimeReason, Option<Span>)) -> bool {
         self.iter().any(|f| *f == frame)
     }

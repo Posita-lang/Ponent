@@ -61,6 +61,16 @@
 //!   harness's noise floor.  It is a pure refactor of correct code, so it fails the
 //!   "pay complexity only where the hit path changes" test *today*; the bench makes the
 //!   cost of finding out one run.
+//! * **`parts()` fusion in `url_for_slot_with_port`.**  The last unfused dispatcher named by the
+//!   ledger: it re-matches the representation for slot + inner + canonical, and
+//!   `url_ansi_with_port` already took the fused form.  Gated by `slot_cache_hit_path_cost`; the
+//!   hit path is one dispatch either way, so the win is confined to the per-slot build and the
+//!   `write_ansi_hyperlink` tail.  Not taken without that row.
+//! * **Bounded LRU interning for non-canonical case variants** (`unknown("e030")`).  The
+//!   unbounded-interning rejection closed the attacker-controlled spelling class; a per-slot
+//!   N-entry, byte-budgeted LRU (evict ⇒ allocate per call, today's behavior) would bound the
+//!   duplicate-variant LSP workload without weakening that rejection.  Needs a repeated-variant
+//!   benchmark row first.
 //! * **Streaming `write_url`** (a writer core so an uncacheable spelling stops
 //!   allocating a `String` per render).  Real win, moderate refactor: it also
 //!   consolidates the OSC framing that `write_ansi_hyperlink` and `url_ansi_build`
@@ -923,11 +933,20 @@ struct OtherCode {
 /// The spelling is the last attacker-influenced surface in this module without a budget:
 /// `ErrCode::unknown` accepts arbitrary length and `Diagnostic::with_code_str` takes
 /// LSP/CLI text, so a 100 KB spelling used to flow into the encoder, the OSC wrapper and
-/// an unbounded `Display` line.  Applied at the render surfaces only — see
-/// [`OtherCode::capped`] for why storage must stay verbatim.  Two distinct over-cap
+/// an unbounded `Display` line.  Applied at the render surfaces only; the stored payload is
+/// bounded separately by [`MAX_STORED_CODE_BYTES`] (see [`OtherCode::capped`] for why echo fidelity
+/// within that bound matters).  Two distinct over-cap
 /// spellings therefore render identically, which is acceptable for junk input and is
 /// stated here rather than left implicit.
 const MAX_CODE_CHARS: usize = 128;
+
+/// Storage cap for untrusted spellings (bytes).
+///
+/// `MAX_CODE_CHARS` bounds every **render** surface; this bounds the payload's allocation and its
+/// O(len) `Hash`/`Eq`, which `Diagnostic::with_code_str`/`unknown` otherwise let an LSP client drive
+/// unbounded (1 MB per diagnostic, hashed in full by any dedup set).  Far above any real code, so
+/// echo fidelity is unchanged in practice; the absurd class gets a `…` marker instead of a megabyte.
+const MAX_STORED_CODE_BYTES: usize = 512;
 
 /// The capped, sanitized form of an untrusted spelling, for **every** render surface.
 ///
@@ -1342,6 +1361,22 @@ impl ErrCode {
     /// dynamically-constructed code strings (e.g. `Diagnostic::with_code_str`).
     pub(crate) fn unknown(code: impl Into<CompactString>) -> Self {
         let raw = code.into();
+        // Bound the *identity* surface, not just rendering: storage used to stay verbatim for
+        // echo fidelity, but that let untrusted LSP text drive a megabyte-sized `CompactString`
+        // per diagnostic plus full-length hashing/comparison.  No real code exceeds a handful of
+        // bytes, so only the absurd class is cut, and it is marked.
+        let raw = if raw.len() > MAX_STORED_CODE_BYTES {
+            let mut cut = MAX_STORED_CODE_BYTES;
+            while !raw.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let mut capped = String::with_capacity(cut + '…'.len_utf8());
+            capped.push_str(&raw[..cut]);
+            capped.push('…');
+            CompactString::from(capped)
+        } else {
+            raw
+        };
         // One table read: `resolve` covers both the exact and the uppercased
         // spelling, and comparing the entry's canonical `code` against `raw`
         // decides `Known` vs `Other` without a second lookup.  Exact canonical
@@ -2917,6 +2952,22 @@ mod tests {
         );
     }
 
+    /// Storage is capped independently of rendering: `with_code_str`/`unknown` take untrusted text,
+    /// and an uncapped 1 MB payload costs an allocation plus O(len) `Hash`/`Eq` per diagnostic.
+    #[test]
+    fn unknown_spelling_storage_is_bounded() {
+        let huge = "x".repeat(100_000);
+        let code = ErrCode::unknown(huge.as_str());
+        assert!(
+            code.code().len() <= super::MAX_STORED_CODE_BYTES + '…'.len_utf8(),
+            "stored spelling must be bounded, got {}",
+            code.code().len()
+        );
+        assert!(code.code().ends_with('…'));
+        // Rendering still uses the independent `MAX_CODE_CHARS` budget.
+        assert_eq!(format!("{code}").chars().count(), super::MAX_CODE_CHARS + 1);
+    }
+
     #[test]
     fn encode_url_path_segment_contract() {
         assert_eq!(encode_url_path_segment("E030"), "E030");
@@ -2971,12 +3022,9 @@ mod tests {
     /// violate `Eq`/`Hash` consistency.
     #[test]
     fn code_inner_agrees_with_the_runtime_payload() {
-        // There is **no** generated `AsRef<str> for
-        // ErrCode`.  `ErrCode::E030` (the const the call sites pass to
-        // `with_code_str`/`new`) is a `&'static str` — the registry spelling — so those
-        // calls pass a string and need no impl.  Asserted here so the distinction stays
-        // visible: if the generator ever switched the constant to an `ErrCode`, this
-        // stops compiling and the site is forced to decide.
+        // The generated constant is a `&'static str`, not an `ErrCode`: the call sites pass it to
+        // `with_code_str`/`new`, so they need no `AsRef<str>` impl.  The assertion below pins that
+        // shape so a generator change to an `ErrCode` fails to compile here and forces a decision.
         let spelling: &str = super::ErrCode::E030;
         assert_eq!(spelling, "E030");
         assert_eq!(super::CODE_INNER.len(), super::CODE_TABLE.len());
@@ -3134,8 +3182,6 @@ mod tests {
         }
     }
 
-    /// Skip a char literal starting at the opening `'`, honouring `'\''` and
-    /// `'\u{…}'`, returning the index just past the closing quote (or `len`).
     /// Skip a `"…"` literal, returning the index just past the closing quote.
     ///
     /// `i` points at the opening quote.  Escapes are honoured so a `\"` inside does
@@ -3154,16 +3200,21 @@ mod tests {
         len
     }
 
-    fn skip_char_literal(bytes: &[u8], i: usize) -> usize {
+    /// End of the char literal whose opening quote is at `i`, or `None` for a lifetime /
+    /// malformed quote (the caller then skips just the quote).
+    ///
+    /// One implementation for all three scanners: `strip_non_code` carried an inline copy of this
+    /// exact escape/UTF-8 logic, the drift shape `skip_block_comment`'s doc records.
+    fn char_literal_end(bytes: &[u8], i: usize) -> Option<usize> {
         let len = bytes.len();
         let mut j = i + 1;
         if j >= len {
-            return len;
+            return None;
         }
         if bytes[j] == b'\\' {
             j += 1;
             if j >= len {
-                return len;
+                return None;
             }
             if bytes[j] == b'u' && j + 1 < len && bytes[j + 1] == b'{' {
                 j += 2;
@@ -3189,13 +3240,13 @@ mod tests {
             // `.rs`) that made the scanner O(k·n) in char-literal count.
             j = (j + utf8_len_from_lead(bytes[j])).min(len);
         }
-        if j < len && bytes[j] == b'\'' {
-            (j + 1).min(len)
-        } else {
-            // A lifetime such as `'static` is not a char literal: skip only
-            // the quote so the following identifier is scanned normally.
-            i + 1
-        }
+        (j < len && bytes[j] == b'\'').then(|| (j + 1).min(len))
+    }
+
+    /// Shared skip used by `argument_span`/`code_literals`: a lifetime falls back to one byte so
+    /// the following identifier is scanned normally.
+    fn skip_char_literal(bytes: &[u8], i: usize) -> usize {
+        char_literal_end(bytes, i).unwrap_or(i + 1)
     }
 
     fn argument_span(source: &str, open_idx: usize) -> Option<&str> {
@@ -3425,28 +3476,8 @@ mod tests {
                 None
             };
             if let Some(q) = ch_quote {
-                let mut j = q + 1;
-                if j < bytes.len() && bytes[j] == b'\\' {
-                    j += 1;
-                    if j < bytes.len() {
-                        match bytes[j] {
-                            b'x' => j = (j + 3).min(bytes.len()),
-                            b'u' if j + 1 < bytes.len() && bytes[j + 1] == b'{' => {
-                                j += 2;
-                                while j < bytes.len() && bytes[j] != b'}' {
-                                    j += 1;
-                                }
-                                j = (j + 1).min(bytes.len());
-                            }
-                            _ => j += 1,
-                        }
-                    }
-                } else if j < bytes.len() {
-                    let c = src[j..].chars().next().unwrap();
-                    j += c.len_utf8();
-                }
-                if j < bytes.len() && bytes[j] == b'\'' {
-                    i = j + 1;
+                if let Some(end) = char_literal_end(bytes, q) {
+                    i = end;
                     continue;
                 }
                 // Lifetime or malformed — copy the quote and move on.
@@ -3791,7 +3822,12 @@ mod tests {
         // a cold quadrant and trip the sanity floor spuriously — the same comparability argument
         // the `ascii_dispatch` baselines apply.
         let _port = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let code = ErrCode::new("E030");
+        // A shape-valid *unregistered* spelling: it exercises the same slot-cache + build closure
+        // path (slot 1999) without warming a slot another test asserts on.  The old `E030` warm-up
+        // permanently pinned slot 30 to `BENCH_PORT`, and `set_explain_port_reports_second_set`
+        // asserts `E030` at port 0 — safe today only because this bench is `#[ignore]`d, i.e. a
+        // test-order flake waiting for `--include-ignored`.
+        let code = ErrCode::unknown("W999");
         // A concrete port, passed explicitly: `explain_port()` is unset in a standalone
         // (`--ignored`) run, and the unset quadrant answers a `Known` code from a *field read* — so
         // the "warm hit" labels below used to describe a path with no cache in it.  `Some(port)`

@@ -357,6 +357,16 @@ impl<'src> DiagCtxt<'src> {
                 // more traffic at every `kept ≤ u`, and an extra allocation for
                 // an all-warning batch, which is the exact batch a
                 // warnings-disabled build produces.
+                // Only run the reserve/shrink dance when the batch dominates the context: `shrink_to_fit`
+                // is global, so a long-lived vector receiving one mostly-warning batch would
+                // otherwise pay a full realloc to reserve (moving the prefix) and a second full
+                // realloc to shrink it back — per batch.
+                if self.diags.len() > u {
+                    for diag in iter {
+                        self.push(diag);
+                    }
+                    return;
+                }
                 self.diags.reserve(u);
                 let start_len = self.diags.len();
                 for diag in iter {

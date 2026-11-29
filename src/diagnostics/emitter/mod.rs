@@ -653,15 +653,27 @@ fn shared_insert(
     hash: u64,
     prebuilt: &Prebuilt,
 ) {
+    let key = (id.as_u32(), len, fingerprint);
+    // Warm batches republish unchanged tables: check under a **read** lock first, so the write lock
+    // is only taken on a miss or a hash difference (the fingerprint-collision correction path).
+    {
+        let shard = shared_index_shard(id)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if shard
+            .get(&key)
+            .is_some_and(|(existing, _)| *existing == hash)
+        {
+            return;
+        }
+    }
     let mut shard = shared_index_shard(id)
         .write()
         .unwrap_or_else(|e| e.into_inner());
-    // A warm hit calls this on every batch: the entry is already there with the same content hash, so
-    // the insert would clone a `Prebuilt` (three refcount ops) and rewrite an identical value.  Keep
-    // inserting when the hash *differs*: that is the fingerprint-collision correction path, and
-    // skipping it would strand a stale table under the key.
+    // Re-check under the write lock: another thread may have published the identical entry between
+    // the read and this upgrade, and the insert would clone a `Prebuilt` to rewrite it.
     if shard
-        .get(&(id.as_u32(), len, fingerprint))
+        .get(&key)
         .is_some_and(|(existing, _)| *existing == hash)
     {
         return;
@@ -669,7 +681,7 @@ fn shared_insert(
     if shard.len() >= SHARED_INDEX_SHARD_MAX {
         shard.clear();
     }
-    shard.insert((id.as_u32(), len, fingerprint), (hash, prebuilt.clone()));
+    shard.insert(key, (hash, prebuilt.clone()));
 }
 
 /// Full-content hash for the cross-batch line-table cache key.
@@ -1204,7 +1216,6 @@ fn classify(
 /// Result of Phase 1: the admitted diagnostics in emission order, plus every tallied value.
 struct Phase1Outcome<'r, 'src> {
     filtered: Vec<&'r Diagnostic<'src>>,
-    weights: Vec<usize>,
     files: FilesSeen,
     errors: usize,
     warnings: usize,
@@ -1263,6 +1274,9 @@ fn phase1<'r, 'src>(
     track_files: bool,
     max_errors: Option<usize>,
     parallelism: usize,
+    // The caller's hoisted scratch: Phase 1 pushes weights straight into it, so a batch pays no
+    // fresh `Vec` plus a second copy (`filtered` stays per-batch, being lifetime-bound).
+    weights: &mut Vec<usize>,
 ) -> Phase1Outcome<'r, 'src> {
     /// Diagnostics per batch before the chunked passes pay for threads.  A whole Phase 1 is a few
     /// hundred nanoseconds per diagnostic, so below this the ~50 µs spawn dominates — the same
@@ -1304,7 +1318,6 @@ fn phase1<'r, 'src>(
     // and the O(chunks) prefix-sum pass; `phase1_matches_between_serial_and_chunked` is the gate.
     let mut out = Phase1Outcome {
         filtered: Vec::with_capacity(items.len()),
-        weights: Vec::with_capacity(items.len()),
         files: FilesSeen::new(),
         errors: 0,
         warnings: 0,
@@ -1342,7 +1355,7 @@ fn phase1<'r, 'src>(
             }
             out.filtered.push(items_chunk[i].0);
             out.total_weight += class.weight;
-            out.weights.push(class.weight);
+            weights.push(class.weight);
         }
         out.files.merge(&pass.files);
         base += items_chunk.len();
@@ -1985,7 +1998,6 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // parallelisable at all.
         let Phase1Outcome {
             filtered,
-            weights,
             files,
             errors,
             warnings,
@@ -1999,8 +2011,8 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             track_files,
             self.opts.max_errors,
             self.parallelism,
+            &mut batch.weights,
         );
-        batch.weights.extend_from_slice(&weights);
         let num_renderable = filtered.len();
 
         // ── Phase 2: render.  Parallel when the batch is large enough that
@@ -2112,10 +2124,17 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // batch.  `render_sequential` takes `&self`, so the hoisted buffer is
         // borrowable; the renderer never re-enters the emitter, so there is
         // no nested borrow.
-        // One borrow for the whole batch: the per-diagnostic `borrow_mut()`/drop pair on the
-        // serial path — which every small batch takes — was pure `RefCell` traffic, and the
-        // renderer never re-enters the emitter, so no nested borrow can exist.
-        let mut buf = self.shared.render_buf.borrow_mut();
+        // One borrow **attempt** for the whole batch — `try_borrow_mut`, not `borrow_mut`: a panic
+        // hook that emits through the same emitter while this guard is live re-enters here and
+        // `borrow_mut()` would panic inside panic handling (process abort).  The single-diagnostic
+        // path already defends this with `with_render_buf`; this is the same fallback, held for
+        // the batch.  The contended branch is only reachable under that reentrancy.
+        let mut held = self.shared.render_buf.try_borrow_mut().ok();
+        let mut local = String::new();
+        let buf: &mut String = match &mut held {
+            Some(r) => &mut **r,
+            None => &mut local,
+        };
         let mut first = true;
         for diag in filtered.iter() {
             // Render boundary: materialize `kind` only for diagnostics we
@@ -2135,14 +2154,14 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 // `&Diagnostic`, so humanization is the caller's step (see
                 // `DiagCtxt::humanize_pending`) and the emitter cannot mutate a
                 // diagnostic — hence no channel to desynchronise tallies.
-                self.renderer.render_into(diag, &cx, &mut buf);
+                self.renderer.render_into(diag, &cx, buf);
             }));
             if rendered.is_err() {
                 // Same panic containment as `emit` and the worker path: the
                 // fallback's fallback must be global, and this was the one route
                 // where a panic inside `render_internal_error` escaped into the
                 // caller (aborting an LSP batch, or killing a pooled thread).
-                fill_internal_error(&self.renderer, &mut buf);
+                fill_internal_error(&self.renderer, buf);
             }
             if buf.is_empty() {
                 continue;
@@ -2155,9 +2174,9 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             // into `buf` — `insert_str(0, ..)` would memmove the whole rendered diagnostic.
             if first {
                 first = false;
-                sink.write_str(&buf)?;
+                sink.write_str(buf.as_str())?;
             } else if separator.is_empty() {
-                sink.write_str(&buf)?;
+                sink.write_str(buf.as_str())?;
             } else {
                 sink.write_parts(&[separator, buf.as_str()])?;
             }
@@ -2330,49 +2349,53 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             }
         }
 
-        // Snapshot before fanning out: `file_index_cache` is a `RefCell`, so the workers
-        // cannot consult it, and a mid-batch mutation would make the warm/cold decision
-        // depend on thread timing.
-        // `iter().cloned()` rather than `.clone()`: the cache is a `SmallVec`, and this
-        // phase needs a plain `Vec` it can share with scoped threads.
-        let snapshot: Vec<(crate::ast::FileId, u64, usize, Prebuilt)> =
-            self.file_index_cache.borrow().iter().cloned().collect();
         let total_bytes: usize = pending.iter().map(|(_, _, src)| src.len()).sum();
         let built: Vec<(Option<crate::ast::FileId>, (usize, usize), u64, Prebuilt)> =
             match Self::prebuild_chunk_len(pending.len(), total_bytes, self.parallelism) {
-                Some(chunk_len) => std::thread::scope(|scope| {
-                    // One task per *chunk*, in order; `flat_map` over the joined
-                    // handles keeps the merge below in first-appearance order, which
-                    // is the order the cache and the prebuilt slice must have.
-                    let handles: Vec<_> = pending
-                        .chunks(chunk_len)
-                        .map(|chunk| {
-                            let snapshot = snapshot.as_slice();
-                            scope.spawn(move || {
-                                let mut part: Vec<_> = Vec::with_capacity(chunk.len());
-                                for (key, id, src) in chunk {
-                                    part.extend(Self::build_prebuilt_contained(
-                                        snapshot, *id, *key, src,
-                                    ));
-                                }
-                                part
+                Some(chunk_len) => {
+                    // Snapshot only on the fan-out path: `file_index_cache` is a `RefCell`, so the
+                    // workers cannot consult it, and a mid-batch mutation would make the warm/cold
+                    // decision depend on thread timing.  The serial arm borrows it directly, so
+                    // the majority (sub-threshold) batches pay no clone at all.
+                    let snapshot: Vec<(crate::ast::FileId, u64, usize, Prebuilt)> =
+                        self.file_index_cache.borrow().iter().cloned().collect();
+                    std::thread::scope(|scope| {
+                        // One task per *chunk*, in order; `flat_map` over the joined
+                        // handles keeps the merge below in first-appearance order, which
+                        // is the order the cache and the prebuilt slice must have.
+                        let handles: Vec<_> = pending
+                            .chunks(chunk_len)
+                            .map(|chunk| {
+                                let snapshot = snapshot.as_slice();
+                                scope.spawn(move || {
+                                    let mut part: Vec<_> = Vec::with_capacity(chunk.len());
+                                    for (key, id, src) in chunk {
+                                        part.extend(Self::build_prebuilt_contained(
+                                            snapshot, *id, *key, src,
+                                        ));
+                                    }
+                                    part
+                                })
                             })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        // A worker panic can only come from outside the contained job
-                        // body, so treat it as "this chunk produced nothing" rather
-                        // than aborting the batch.
-                        .flat_map(|h| h.join().unwrap_or_default())
-                        .collect()
-                }),
-                None => pending
-                    .iter()
-                    .filter_map(|(key, id, src)| {
-                        Self::build_prebuilt_contained(snapshot.as_slice(), *id, *key, src)
+                            .collect();
+                        handles
+                            .into_iter()
+                            // A worker panic can only come from outside the contained job
+                            // body, so treat it as "this chunk produced nothing" rather
+                            // than aborting the batch.
+                            .flat_map(|h| h.join().unwrap_or_default())
+                            .collect()
                     })
-                    .collect(),
+                }
+                None => {
+                    let cache = self.file_index_cache.borrow();
+                    pending
+                        .iter()
+                        .filter_map(|(key, id, src)| {
+                            Self::build_prebuilt_contained(&cache[..], *id, *key, src)
+                        })
+                        .collect()
+                }
             };
 
         let mut out: Vec<Prebuilt> = Vec::with_capacity(built.len());
@@ -3205,8 +3228,10 @@ mod tests {
 
         // One chunk is the serial shape (`phase1` runs the very same code with a single chunk);
         // four chunks is the chunked one, above the `PARALLEL_PHASE1_MIN` gate at this `N`.
-        let serial = phase1(&items, true, true, Some(4), 1);
-        let chunked = phase1(&items, true, true, Some(4), 4);
+        let mut serial_weights = Vec::new();
+        let serial = phase1(&items, true, true, Some(4), 1, &mut serial_weights);
+        let mut chunked_weights = Vec::new();
+        let chunked = phase1(&items, true, true, Some(4), 4, &mut chunked_weights);
 
         assert_eq!(
             chunked.errors, serial.errors,
@@ -3220,7 +3245,7 @@ mod tests {
         );
         assert_eq!(chunked.emitted_errors, 4, "the gate really fired");
         assert_eq!(chunked.total_weight, serial.total_weight);
-        assert_eq!(chunked.weights, serial.weights);
+        assert_eq!(chunked_weights, serial_weights);
         assert_eq!(
             chunked.files.len(),
             serial.files.len(),

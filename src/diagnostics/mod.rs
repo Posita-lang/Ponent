@@ -1561,6 +1561,10 @@ impl<'src> Diagnostic<'src> {
 
     // ── Mutable accessors ───────────────────────────────────────────
     pub fn labels_mut(&mut self) -> &mut CovariantVec<'src, Label<'src>, 1> {
+        // Exact-count surgery (add one label, remove another) would otherwise satisfy
+        // `labels.len() == kind_derived_labels` and let the next switch-back serve a memo that
+        // predates the edits.  Invalidate unconditionally; a re-derive is cheap and correct.
+        self.superseded = None;
         &mut self.labels
     }
     pub fn related_errors_mut(&mut self) -> &mut Vec<RelatedError<'src>> {
@@ -5310,13 +5314,28 @@ impl<'a> LineIndex<'a> {
     /// prefix map from [`ascii`](Self::ascii) and
     /// [`char_prefixes_arc`](Self::char_prefixes_arc) of a freshly-built index.
     pub(crate) fn from_shared(source: &'a str, tables: SharedSourceTables) -> Self {
+        let fingerprint = crate::diagnostics::render::source_fingerprint(source);
+        Self::from_shared_with_fp(source, tables, fingerprint)
+    }
+
+    /// [`from_shared`] with the source's fingerprint already computed by the caller.
+    ///
+    /// The cache tiers verify `(ptr, len, fingerprint)` before calling this, so recomputing the
+    /// fingerprint here made `line_index` hash the source up to three times per call (tier-0,
+    /// `from_shared`, and the cold path).  The caller-supplied value is the same 128-bit trust
+    /// level: it is what the cache entry was matched against.
+    pub(crate) fn from_shared_with_fp(
+        source: &'a str,
+        tables: SharedSourceTables,
+        fingerprint: u128,
+    ) -> Self {
         let SharedSourceTables {
             starts,
             ascii,
             char_prefixes,
             generation,
             len,
-            fingerprint,
+            fingerprint: cached_fingerprint,
         } = tables;
         // **Release-checked, and a fallback rather than an assert.**  These were
         // `debug_assert!`s, so in release a stale or wrong-source cache entry rendered
@@ -5351,7 +5370,7 @@ impl<'a> LineIndex<'a> {
         // `ASCII_RECHECK_MAX` split (unconditional for small sources, debug-only above it) with one
         // unconditional check that is cheaper than the `is_ascii()` scan it subsumes.
         if len != source.len()
-            || fingerprint != crate::diagnostics::render::source_fingerprint(source)
+            || cached_fingerprint != fingerprint
             || starts.first().copied() != Some(0)
             || (!char_prefixes.is_empty() && char_prefixes.len() != starts.len())
         {

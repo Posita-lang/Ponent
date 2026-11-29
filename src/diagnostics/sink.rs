@@ -1348,10 +1348,9 @@ impl<S: DiagnosticSink> std::fmt::Debug for CoalescingSink<S> {
 /// reused instead; it aims for one buffer per concurrent batch, kept across
 /// batches.
 ///
-/// The pool is `Arc<Mutex<Vec<String>>>` rather than a thread-local so a sink can
-/// be moved between worker threads (the parallel emitter does exactly that).  A
-/// poisoned or contended pool degrades to "allocate a fresh buffer", never to an
-/// error.
+/// The pool is an `Arc<BufferPool>` over a bounded `ArrayQueue`, not a thread-local, so a sink can
+/// be moved between worker threads (the parallel emitter does exactly that).  A contended or
+/// empty pool degrades to "allocate a fresh buffer", never to an error.
 pub struct PooledStringSink {
     buf: String,
     /// Bounded MPMC stack, shared by every pooled sink.  Its capacity is

@@ -673,7 +673,7 @@ impl<'a> RenderCtx<'a> {
                     },
                 );
             }
-            return LineIndex::from_shared(
+            return LineIndex::from_shared_with_fp(
                 source,
                 SharedSourceTables::from_cache(
                     Arc::clone(&e.starts),
@@ -683,6 +683,7 @@ impl<'a> RenderCtx<'a> {
                     len,
                     e.fingerprint,
                 ),
+                e.fingerprint,
             );
         }
         // (The per-ctx LRU was consulted at the top of this function; reaching here means it
@@ -748,7 +749,7 @@ impl<'a> RenderCtx<'a> {
                         },
                     );
                     let cached = &cache[0];
-                    return LineIndex::from_shared(
+                    return LineIndex::from_shared_with_fp(
                         source,
                         SharedSourceTables::from_cache(
                             Arc::clone(&cached.starts),
@@ -758,6 +759,7 @@ impl<'a> RenderCtx<'a> {
                             len,
                             cached.fingerprint,
                         ),
+                        cached.fingerprint,
                     );
                 }
             }

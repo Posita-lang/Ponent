@@ -138,9 +138,6 @@ fn push_flattened(out: &mut String, msg: &str, first: Option<usize>) {
     }
 }
 
-/// Sanitize + flatten in one pass over the original message.  The old
-/// `sanitize_for_terminal_flatten_with_break` returned a break offset into the
-/// *original* bytes; a U+FFFD replacement before that offset shifted the
 /// Could these bytes require a sanitize/flatten change at all?
 ///
 /// Exact for everything the two rules care about:
@@ -219,6 +216,19 @@ fn needs_flatten_or_sanitize(s: &[u8]) -> bool {
 }
 
 fn push_sanitized_flattened(out: &mut String, msg: &str) {
+    // Clean fast path.  Without a break, control or bidi byte, `pending_break` can
+    // never be set, so no space run is truncated, no joiner is emitted and no char is
+    // replaced: the output is byte-identical to the input.  The dominant case *is* a
+    // clean ASCII sentence.
+    if !needs_flatten_or_sanitize(msg.as_bytes()) {
+        out.push_str(msg);
+        return;
+    }
+    push_sanitized_flattened_unchecked(out, msg);
+}
+
+/// The sanitize/flatten state machine alone: the caller has already proven the bytes are dirty.
+fn push_sanitized_flattened_unchecked(out: &mut String, msg: &str) {
     // Sanitize and flatten in one pass, byte-identical to `push_flattened`'s
     // split/trim/join rule: segment edges abut a break, so a space there belongs
     // to the run — the *trailing* spaces of a segment a break follows are
@@ -229,15 +239,6 @@ fn push_sanitized_flattened(out: &mut String, msg: &str) {
     // Suppressing the joiner alone is not enough: spaces pushed before the break
     // are already in the buffer.  `"a  \tb"` used to emit `"a  b"` where the
     // reference emits `"a b"`, and `" \ta"` emitted `" a"` vs. `"a"`.
-    // Clean fast path.  Without a break, control or bidi byte, `pending_break` can
-    // never be set, so no space run is truncated, no joiner is emitted and no char is
-    // replaced: the output is byte-identical to the input.  The dominant case *is* a
-    // clean ASCII sentence, and it now costs one scan plus one `push_str` instead of
-    // a per-char state machine.
-    if !needs_flatten_or_sanitize(msg.as_bytes()) {
-        out.push_str(msg);
-        return;
-    }
     let mut emitted = false; // a non-space char survives the truncation
     let mut pending_break = false;
     let mut space_run: Option<usize> = None; // where the trailing space run began
@@ -309,9 +310,11 @@ fn push_sanitized_flattened(out: &mut String, msg: &str) {
             .next()
             .expect("pos is a char boundary and < len");
         let next = pos + c.len_utf8();
-        if !matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' | ' ')
-            && !c.is_control()
-            && !crate::diagnostics::is_bidi_override(c)
+        // Bind the two predicate results once: both are consulted up to three times below, and
+        // `is_bidi_override` is a range/table check.
+        let is_ctrl = c.is_control();
+        let is_bidi = crate::diagnostics::is_bidi_override(c);
+        if !matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' | ' ') && !is_ctrl && !is_bidi
         {
             // A non-graphic plain char (multi-byte text): part of the run, flushed by byte range.
             if run_start.is_none() {
@@ -329,7 +332,7 @@ fn push_sanitized_flattened(out: &mut String, msg: &str) {
             &mut space_run,
             &mut emitted,
         );
-        if crate::diagnostics::is_bidi_override(c) {
+        if is_bidi {
             pos = next;
             continue;
         }
@@ -347,7 +350,7 @@ fn push_sanitized_flattened(out: &mut String, msg: &str) {
             pos = next;
             continue;
         }
-        let c = if c.is_control() { '\u{FFFD}' } else { c };
+        let c = if is_ctrl { '\u{FFFD}' } else { c };
         if pending_break {
             // Leading spaces of the segment a break precedes are absorbed; the
             // loop stays "pending" so a whole run collapses.
@@ -415,7 +418,7 @@ fn flatten_component(s: &str) -> Cow<'_, str> {
     // message path makes; documented here so the asymmetry with the exact reservations in
     // `json.rs` reads as contract rather than oversight.
     let mut out = String::with_capacity(s.len());
-    push_sanitized_flattened(&mut out, s);
+    push_sanitized_flattened_unchecked(&mut out, s);
     Cow::Owned(out)
 }
 
@@ -683,14 +686,11 @@ mod tests {
         RenderCtx::new(opts, None)
     }
 
-    /// The reservation is `raw_msg.len()`, a **lower bound**: U+FFFD replacement
-    /// and the joiner spaces can grow the output by a byte or two, which `String`
-    /// absorbs by reallocating.  What this test actually pins is the other half —
-    /// that `push_flattened` never grows its input — so keep that separate from
-    /// the "reservation is exact" claim the old comment made.
-    /// Pin that over a random corpus in both sanitizer modes — a future
-    /// "improvement" to `push_flattened` that grows output would otherwise
-    /// make the reserve under-book.
+    /// The reservation is `flat_msg.len()`, **exact** for both clean and dirty messages:
+    /// `render_into` measures the flattened form before reserving.  What this test pins is
+    /// the other half — that the flatten state machine never grows its input — over a
+    /// random corpus in both sanitizer modes, so a future "improvement" cannot make the
+    /// exact reserve under-book.
     #[test]
     fn fused_sanitize_flatten_matches_reference_bytes() {
         for raw in [
@@ -839,6 +839,36 @@ mod tests {
         let opts = DiagOpts::default();
         let out = ShortRenderer::new().render(&diag, &ctx(&opts));
         assert_eq!(out, "src/main.pn:2:2: error[E030]: type mismatch\n");
+    }
+
+    /// The empty-buffer contract is a debug assertion plus an emitter invariant.  A caller that
+    /// violates it must get a loud panic in debug builds, not a silently concatenated line; in
+    /// release the contract is documented rather than enforced (clearing would hide the bug).
+    #[test]
+    #[should_panic(expected = "short renderer expects an empty buffer")]
+    fn render_into_requires_an_empty_buffer() {
+        use crate::diagnostics::render::Renderer as _;
+        let diag = Diagnostic::error("boom");
+        let opts = DiagOpts::default();
+        let mut out = String::from("stale");
+        ShortRenderer::new().render_into(&diag, &ctx(&opts), &mut out);
+    }
+
+    /// Pin the *current* decision for adversarial identity characters: the tag is not escaped, so
+    /// `[`/`]` in an unknown code reach the wire verbatim, and a `:` in a file name is the
+    /// consumer's responsibility (parse from the right).  Pinned so a future change is a
+    /// deliberate decision rather than silent drift.
+    #[test]
+    fn unknown_code_brackets_and_file_colons_render_verbatim() {
+        let diag = Diagnostic::error("boom")
+            .with_code_str("a]b")
+            .with_file_name("a:b")
+            .with_span(Span::new(FileId::DUMMY, 0, 1))
+            .with_source("x\n");
+        let opts = DiagOpts::default();
+        let out = ShortRenderer::new().render(&diag, &ctx(&opts));
+        assert!(out.contains("a:b:1:1"), "{out}");
+        assert!(out.contains("error[a]b]"), "{out}");
     }
 
     #[test]
