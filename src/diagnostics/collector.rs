@@ -873,24 +873,38 @@ impl<'src> DiagCtxt<'src> {
         // `&mut emitter` (the same pattern `emit_collector` uses).  Cloning the filter here
         // allocated a bitset, two string sets and the `memmem` finder needles on every emit —
         // the LSP per-publish path is exactly where those needles make the clone expensive.
-        let verdicts: Vec<crate::diagnostics::FilterVerdict> = {
+        let filter_empty = emitter.filter().is_empty();
+        let verdicts: Vec<crate::diagnostics::FilterVerdict> = if filter_empty {
+            // No predicate: skip the per-diagnostic evaluation and the one-byte-per-diagnostic
+            // verdict slice entirely; the emitter supplies `KEPT` on the fly.
+            Vec::new()
+        } else {
             let filter = emitter.filter();
             self.diags[base..]
                 .iter()
                 .map(|d| filter.verdict(d))
                 .collect()
         };
-        self.humanize_pending_for_verdicts(base, &verdicts);
+        if filter_empty {
+            self.humanize_pending();
+        } else {
+            self.humanize_pending_for_verdicts(base, &verdicts);
+        }
         let emit_base = self.reported_len;
         match emit_base
             .checked_sub(base)
             .filter(|off| *off <= verdicts.len())
         {
             Some(off) => {
-                emitter.emit_all_prefiltered(&self.diags[emit_base..], &verdicts[off..])?
+                if filter_empty {
+                    emitter.emit_all_unfiltered(&self.diags[emit_base..])?
+                } else {
+                    emitter.emit_all_prefiltered(&self.diags[emit_base..], &verdicts[off..])?
+                }
             }
             // A frontier behind the vector means the collector is mid-repair (a truncation or a
             // stale checkpoint); the ordinary entry re-filters rather than slicing a stale offset.
+            None if filter_empty => emitter.emit_all_unfiltered(&self.diags[emit_base..])?,
             None => emitter.emit_all(&self.diags[emit_base..])?,
         }
         // Repair path (not a detector): an external checkpoint consumer may

@@ -138,6 +138,7 @@ exitcode = "1.1.2"
 swallow-it = "0.1.0"
 to_method = "1.1.0"
 shrewd-rs = "0.1.0"
+simd-string-from-utf8 = "0.1.2"
 
 # The AUTHORITATIVE Polonius R1-R8 engine (rustc's own), used as a
 # differential oracle in tests: our `evaluate_rules` must agree with it

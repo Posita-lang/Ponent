@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
+use to_method::To as _;
 
 /// A `FnOnce` with a caller borrow.  `Send` is a real bound: every closure
 /// this pool receives captures only `&BatchShared`, `Arc` clones and other
@@ -119,7 +120,7 @@ impl WorkerPool {
             // SAFETY: see the protocol on `submit`; the jobs are reachable
             // only through `state.jobs` until `remaining` reaches zero.
             let erased: Vec<SendJob<'static>> = unsafe { std::mem::transmute(jobs) };
-            state.jobs = Some(erased.into());
+            state.jobs = Some(erased.to::<VecDeque<SendJob<'static>>>());
             self.core.work.notify_all();
         }
         BatchWait { core: &self.core }

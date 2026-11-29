@@ -137,7 +137,8 @@ impl ContentStore {
             [0xEF, 0xBB, 0xBF, rest @ ..] => (rest, true),
             other => (other, false),
         };
-        let text = std::str::from_utf8(text_bytes).map_err(|_| SourceFileError::InvalidUtf8)?;
+        let text = simd_string_from_utf8::from_utf8_slice(text_bytes)
+            .map_err(|_| SourceFileError::InvalidUtf8)?;
         if text.is_empty() {
             return Ok((self.empty_ref(), had_bom));
         }

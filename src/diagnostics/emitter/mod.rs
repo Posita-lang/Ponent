@@ -1809,6 +1809,30 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         self.emit_ordered(iter, &mut sink, false)
     }
 
+    /// Emit a batch known to have an **empty** filter: no verdict slice is built.
+    ///
+    /// [`Self::emit_all_prefiltered`] otherwise needs one `FilterVerdict` per diagnostic, and the
+    /// collector would evaluate the predicate per diagnostic; with no filter configured both are
+    /// pure overhead on the hottest emit path.  `FilterVerdict::KEPT` is supplied on the fly, so
+    /// the batch still goes through the same [`Self::emit_ordered`] implementation.
+    pub fn emit_all_unfiltered(&mut self, diags: &[Diagnostic<'_>]) -> io::Result<()> {
+        let mut sink = self.make_sink.make();
+        self.emit_all_unfiltered_to(diags, &mut sink)
+    }
+
+    /// [`Self::emit_all_unfiltered`] into a caller-owned sink.  Pre-humanized, exactly like
+    /// [`Self::emit_all_prefiltered`].
+    pub fn emit_all_unfiltered_to<S: DiagnosticSink>(
+        &mut self,
+        diags: &[Diagnostic<'_>],
+        sink: &mut S,
+    ) -> io::Result<()> {
+        let iter = diags
+            .iter()
+            .map(|d| (d, crate::diagnostics::FilterVerdict::KEPT));
+        self.emit_ordered(iter, sink, false)
+    }
+
     /// Emit a `&mut` batch, humanizing it first with **one predicate evaluation per diagnostic**.
     ///
     /// [`Self::emit_all`] renders `&Diagnostic` and requires pre-humanized input, so every `&mut`
@@ -2868,6 +2892,35 @@ mod tests {
         Diagnostic::warning("boom")
             .with_span(Span::new(FileId::DUMMY, 0, 1))
             .with_source("x")
+    }
+
+    /// The verdict-free entry point must be byte-identical to the prefiltered one on a batch an
+    /// empty filter keeps entirely: the collector now routes every unfiltered emit through it.
+    #[test]
+    fn unfiltered_emit_matches_prefiltered_bytes() {
+        assert!(
+            crate::diagnostics::DiagFilter::from_opts(&DiagOpts::default()).is_empty(),
+            "the default options must produce the empty filter this path exists for"
+        );
+        let mut prefiltered_diags = [warn_diag(), warn_diag()];
+        let mut prefiltered = StringSink::new();
+        Emitter::new(
+            JsonRenderer::new(false),
+            || StringSink::new(),
+            DiagOpts::default(),
+        )
+        .emit_all_to(&mut prefiltered_diags, &mut prefiltered)
+        .unwrap();
+        // `emit_all_to` humanized the batch; the verdict-free path takes pre-humanized input.
+        let mut unfiltered = StringSink::new();
+        Emitter::new(
+            JsonRenderer::new(false),
+            || StringSink::new(),
+            DiagOpts::default(),
+        )
+        .emit_all_unfiltered_to(&prefiltered_diags, &mut unfiltered)
+        .unwrap();
+        assert_eq!(prefiltered.into_string(), unfiltered.into_string());
     }
 
     fn emit(opts: DiagOpts) -> String {

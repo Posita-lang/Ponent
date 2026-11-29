@@ -167,11 +167,15 @@ pub fn push_spaces(out: &mut String, n: usize) {
 /// Append `n` right-justified to `width` columns (left-padded with spaces).
 #[inline]
 pub fn push_uint_padded(out: &mut String, n: u64, width: usize) {
-    let digits = dec_digits(n);
-    if width > digits {
-        push_spaces(out, width - digits);
+    // `itoa` returns the formatted slice, so its length *is* the digit count: `dec_digits` was a
+    // second arithmetic implementation of the same answer (kept only for `short.rs`'s reservation
+    // math), and this dual oracle is exactly the drift class this module's history records.
+    let mut buf = itoa::Buffer::new();
+    let s = buf.format(n);
+    if width > s.len() {
+        push_spaces(out, width - s.len());
     }
-    push_uint(out, n);
+    out.push_str(s);
 }
 
 /// Append the fold marker text shared by the glyph and HTML renderers:

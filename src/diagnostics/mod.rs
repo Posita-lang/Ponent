@@ -92,6 +92,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use swrite::{SWrite, swriteln};
+use to_method::To as _;
 
 // ── Diagnostic options (inspired by GHC's DiagOpts) ────────────────
 
@@ -391,6 +392,10 @@ impl SlotSet {
 pub struct FilterVerdict(bool);
 
 impl FilterVerdict {
+    /// The all-kept verdict: the unfiltered entry points supply this instead of allocating a
+    /// one-bit-per-diagnostic slice.
+    pub(crate) const KEPT: Self = Self(true);
+
     /// The diagnostic survives this filter.
     #[must_use]
     pub const fn keeps(self) -> bool {
@@ -600,6 +605,15 @@ impl DiagFilter {
     #[must_use]
     pub fn verdict(&self, diag: &Diagnostic<'_>) -> FilterVerdict {
         FilterVerdict(self.matches(diag))
+    }
+
+    /// No predicate is configured: every diagnostic survives.
+    ///
+    /// Precomputed at construction (the `is_empty` field), so the unfiltered emit path is one
+    /// predictable branch rather than four collection checks per batch.
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.is_empty
     }
 
     pub fn matches(&self, diag: &Diagnostic<'_>) -> bool {
@@ -5265,8 +5279,8 @@ fn scan_line_starts_and_ascii_capped(
         ascii,
         hash,
         LinePrefixTables {
-            entries: entries.into(),
-            spans: spans.into(),
+            entries: entries.to::<Arc<[(u32, u32)]>>(),
+            spans: spans.to::<Arc<[Option<(u32, u32)>]>>(),
             trusted,
         },
     )

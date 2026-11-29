@@ -185,7 +185,8 @@ impl SourceFile {
             [0xEF, 0xBB, 0xBF, rest @ ..] => (rest, true),
             other => (other, false),
         };
-        let text = std::str::from_utf8(text_bytes).map_err(|_| SourceFileError::InvalidUtf8)?;
+        let text = simd_string_from_utf8::from_utf8_slice(text_bytes)
+            .map_err(|_| SourceFileError::InvalidUtf8)?;
         let fp = Fingerprint::of(text);
         let content = Arc::new(Content::build(text, fp));
         Ok(Self::from_parts(

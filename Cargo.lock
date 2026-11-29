@@ -1747,6 +1747,7 @@ dependencies = [
  "sha2",
  "shrewd-rs",
  "shuttle",
+ "simd-string-from-utf8",
  "simdutf8",
  "small-map",
  "smallbox",
@@ -2386,6 +2387,15 @@ dependencies = [
  "shuttle-engine",
  "smallvec",
  "tracing",
+]
+
+[[package]]
+name = "simd-string-from-utf8"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0634273dff6669f79cf395557c75170c3395ba8a8a3dd1e2f65b3e42acbae3dd"
+dependencies = [
+ "simdutf8",
 ]
 
 [[package]]

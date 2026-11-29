@@ -366,17 +366,25 @@ impl JsonRenderer {
     /// indented closing brace.  Counting the elements the diagnostic actually carries keeps this
     /// proportional instead of a blanket multiplier, and it can only over-book (which costs bytes, not
     /// correctness) because pretty output is allowed to be larger than the compact estimate.
-    fn pretty_overhead(diag: &Diagnostic<'_>) -> usize {
+    fn pretty_overhead(diag: &Diagnostic<'_>, pf: &Prefetch<'_>) -> usize {
         let elements = 8usize
             .saturating_add(diag.labels().len())
             .saturating_add(diag.suggestions().len())
             .saturating_add(diag.related_errors.len())
             .saturating_add(diag.children().len())
+            // `additionalSpans` is one indented element per extra primary span; the old count
+            // omitted it, so a diagnostic with enough extra spans reallocated in pretty mode (the
+            // only mode with no exactness oracle).
+            .saturating_add(pf.primary.len().saturating_sub(1))
             .saturating_add(diag.call_chain.as_ref().map_or(0, |c| c.entries().len()));
         24usize.saturating_mul(elements).saturating_add(64)
     }
 
     fn estimate_cap(diag: &Diagnostic<'_>, pf: &Prefetch<'_>) -> usize {
+        // Digit margins (derived, not assumed): `label_element`'s fixed part is `101 + 2·d`
+        // against a booked 130, so it holds through d ≤ 14; `span_object` is `60 + 2·d` against
+        // 104 (d ≤ 22); the chain terms are similarly safe.  Display columns ≤ ~8× source bytes
+        // and offsets are `u32`, so the first failing input is a ≥1.25 TB single-line source.
         // Escaped length of the file name: the writer emits it once at top level and once per
         // span-shaped object, so it is escaped once here and reused.
         let fname = esc(diag.file_name());
@@ -439,8 +447,9 @@ impl JsonRenderer {
         // which used to be booked only through the registry `title` term — so an unregistered code
         // (`with_code_str` accepts arbitrary untrusted strings by design) booked zero for a payload
         // that can be hundreds of bytes.  A registered code also contributes its prose title.
-        cap = cap.saturating_add(diag.code().map_or(0, |c| esc(c.code()).saturating_add(12)));
-        cap = cap.saturating_add(diag.code().and_then(|c| c.entry()).map_or(0, |e| {
+        let code = diag.code();
+        cap = cap.saturating_add(code.map_or(0, |c| esc(c.code()).saturating_add(12)));
+        cap = cap.saturating_add(code.and_then(|c| c.entry()).map_or(0, |e| {
             esc(e.title)
                 .saturating_add(32)
                 // `"category": "…"` is emitted unconditionally for a registered code; it used
@@ -602,7 +611,7 @@ impl JsonRenderer {
         // the compact oracles assert `capacity == estimate`; over-booking only costs bytes.
         let mut cap = Self::estimate_cap(diag, &pf);
         if self.pretty {
-            cap = cap.saturating_add(Self::pretty_overhead(diag));
+            cap = cap.saturating_add(Self::pretty_overhead(diag, &pf));
         }
         out.reserve(cap);
         let mut obj = JsonContainer::object(out, &ind0, &ind, self.pretty);
@@ -624,9 +633,9 @@ impl JsonRenderer {
         // `short.rs` pins the equivalence for its own use; this is the JSON side of the
         // same contract, and it is what keeps "`span` == `primary_ref()[0]`" true.
         debug_assert_eq!(
-            diag.spans.first().map(|s| s.file),
-            pf.primary.first().map(|s| s.file),
-            "spans.first() and primary_ref().first() disagree on the file — the JSON \
+            diag.spans.first().as_ref(),
+            pf.primary.first(),
+            "spans.first() and primary_ref().first() are different spans — the JSON \
              section layout assumes one sorted view"
         );
         let anchor_file = diag.spans.first().map(|s| s.file);
@@ -1408,6 +1417,11 @@ impl<'a> JsonContainer<'a> {
     /// Begin the next element: separator first, then (in pretty mode) the
     /// newline and indentation.
     fn element(&mut self) {
+        // Roll back a *preceding* element that never received content: two `element()` calls in a
+        // row would otherwise overwrite `element_mark`, leave the first separator in place, and
+        // emit `[…,x]`.  Unreachable today (every call site writes content immediately), but this
+        // makes the invariant structural instead of call-site-maintained.
+        self.truncate_empty_element();
         // Repair first: `key("x")` followed by another `key(..)`/`element()` would
         // otherwise write the separator and make `out.len() > mark`, after which no
         // repair path can fire and the stream is invalid.  One well-predicted
@@ -2024,6 +2038,57 @@ mod tests {
     ///
     /// The label is the first field of the related-error object whenever it is
     /// present, which is exactly where a `flat_key` (comma-prefixed) write and a
+    /// Pretty-mode diagnostics with many additional primary spans must not reallocate: the old
+    /// `pretty_overhead` omitted that section's element indents.
+    #[test]
+    fn pretty_mode_with_many_additional_spans_does_not_reallocate() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::render::{RenderCtx, Renderer as _};
+
+        let src = "a\nb\nc\n";
+        let mut diag = Diagnostic::error("boom")
+            .with_source(src)
+            .with_file_name("f.ps")
+            .with_span(Span::new(FileId::DUMMY, 0, 1));
+        // `with_span` *replaces* the span list; the extras must go through `with_additional_span`.
+        for i in 1..24u32 {
+            diag = diag.with_additional_span(Span::new(FileId::DUMMY, i % 3, i % 3 + 1));
+        }
+        let estimate = {
+            let pf = super::prefetch_for_test(&diag);
+            super::JsonRenderer::estimate_cap(&diag, &pf)
+                .saturating_add(super::JsonRenderer::pretty_overhead(&diag, &pf))
+        };
+        let opts = crate::diagnostics::DiagOpts::default();
+        let cx = RenderCtx::new(&opts, None);
+        let mut out = String::new();
+        super::JsonRenderer::new(true).write_diagnostic::<0>(&diag, &cx, &mut out);
+        assert!(
+            out.len() <= estimate,
+            "pretty render wrote {} bytes past the {estimate}-byte estimate",
+            out.len()
+        );
+        assert_eq!(
+            out.capacity(),
+            estimate,
+            "pretty mode reallocated ({} bytes into {estimate})",
+            out.len()
+        );
+    }
+
+    /// Consecutive `element()` calls with no content between them must not leave a dangling
+    /// separator (`[,1]`); `element()` now rolls the preceding empty element back.
+    #[test]
+    fn consecutive_empty_elements_do_not_leave_a_dangling_separator() {
+        let mut out = String::new();
+        let mut arr = super::JsonContainer::array(&mut out, "", "", false);
+        arr.element();
+        arr.element();
+        arr.out.push('1');
+        arr.close();
+        assert_eq!(out, "[1]");
+    }
+
     /// stale `first` both produced invalid JSON.  Pin the whole shape through a
     /// real parser, not a substring check.
     #[test]
@@ -2761,6 +2826,8 @@ mod tests {
     /// panic (and, through the panic handler, a lost diagnostic).
     #[test]
     fn escape_masks_are_exact_per_lane() {
+        // Alphabet deliberately excludes `\b`/`\f`: this writer spells C0 as `\u0008`/`\u000c`,
+        // serde_json uses `\b`/`\f`.  Extend only with a normalizing comparator.
         let needles = [b'"', b'\\', b'\n', b'\t', 0x00u8, 0x01, 0x1f];
         let neighbours = [0x20u8, b'#', b']', b'a', 0x7f, 0x80, 0xff, b'\n', b'\t'];
         for n in needles {
@@ -2942,6 +3009,8 @@ mod tests {
 
     #[test]
     fn push_json_str_matches_serde_json_across_the_dispatch_boundary() {
+        // Same caveat as `escape_masks_are_exact_per_lane`: no `\b`/`\f` in the alphabet, because
+        // this writer emits `\u0008`/`\u000c` where serde emits `\b`/`\f`.
         fn check(s: &str, ctx: &str) {
             let mut out = String::new();
             JsonRenderer::push_json_str(&mut out, s);

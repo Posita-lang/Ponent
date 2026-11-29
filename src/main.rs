@@ -82,6 +82,7 @@ use session::CompilerSession;
 use std::fs;
 use std::io::{IsTerminal, Write as _};
 use std::process;
+use to_method::To as _;
 
 /// Attach source text to all diagnostics in a slice so the emitter can
 /// render `^`-underline annotations (Rust-style source context).
@@ -276,7 +277,7 @@ fn main() {
         target: cli.target,
         strict: cli.strict,
         enable_experimental: cli.enable_experimental,
-        feature: cli.feature.into(),
+        feature: cli.feature.to::<std::sync::Arc<[String]>>(),
         debug: cli.debug,
     };
 

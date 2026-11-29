@@ -4,6 +4,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use simd_string_from_utf8::from_utf8;
 use swallow_it::swallow;
 use swrite::{SWrite, swrite};
 
@@ -4464,9 +4465,9 @@ fn percent_decode(s: &str) -> CompactString {
         i += 1;
     }
     // HTTP paths are almost always ASCII after `%XX` decoding, so the common
-    // case takes `String::from_utf8`'s zero-allocation `Ok` path; the lossy
-    // fallback runs only on genuinely malformed UTF-8.
-    match String::from_utf8(out) {
+    // case takes the zero-allocation `Ok` path; the lossy fallback runs
+    // only on genuinely malformed UTF-8.
+    match from_utf8(out) {
         Ok(s) => CompactString::from(s),
         Err(e) => CompactString::from(String::from_utf8_lossy(e.as_bytes()).as_ref()),
     }

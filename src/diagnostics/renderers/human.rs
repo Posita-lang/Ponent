@@ -122,19 +122,23 @@ impl Renderer for HumanRenderer {
         let anchor_file = first_primary
             .map(|s| s.file)
             .or_else(|| labels.first().map(|l| l.span.file));
+        // The **labels** disjunct was removed: glyph has no anchor excerpt for a labels-only
+        // diagnostic, so every label is foreign against `anchor_file == None` and renders a byte
+        // range — the index was built and never consumed (and its LRU insertion could evict a
+        // hotter entry).  `a_labels_only_diagnostic_renders_a_byte_range_note` pins the rendering.
+        //
+        // The **anchor-less related** arm was removed for the same reason: with no anchor, glyph
+        // draws related errors as numbered items and never maps their offsets
+        // (`a_foreign_related_span_contributes_nothing_to_the_anchor_excerpt` is the proof).  The
+        // chain disjunct stays: the footer *does* locate spanned entries when `anchor == None`.
         let related_needs_index = match anchor_file {
-            None => diag.related_errors.iter().any(|r| r.span.is_some()),
+            None => false,
             Some(file) => diag
                 .related_errors
                 .iter()
                 .any(|r| r.span.is_some_and(|s| s.file == file)),
         };
-        // The chain disjunct is deliberately **not** gated on `anchor_file.is_some()`: the
-        // `anchor == None` path is a documented legacy same-file assumption, and `ChainFacts::
-        // has_span_in(None)` returns "any spanned entry", so the footer can still consume `idx`.
-        // Gating it here would drop an index that path uses.
         let needs_index = first_primary.is_some()
-            || !labels.is_empty()
             || call_chain.is_some_and(|c| !c.is_empty())
             || related_needs_index;
         let idx = if needs_index {
@@ -278,10 +282,42 @@ mod tests {
         );
     }
 
+    /// A related-only diagnostic with no anchor builds **no** index: every related span is foreign
+    /// to `anchor_file == None`, and glyph draws it as a numbered item whose offsets are never
+    /// mapped.  The item must still render (the removal is pinned by both halves).
+    #[test]
+    fn a_related_only_anchorless_diagnostic_renders_without_an_index() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::RelatedError;
+        use crate::diagnostics::render::{RenderCtx, Renderer as _};
+
+        let diag = Diagnostic::error("boom")
+            .with_source("x\n")
+            .with_file_name("a.pn")
+            .with_related(RelatedError {
+                code: None,
+                message: "see also".into(),
+                span: Some(Span::new(FileId::from_raw(2), 0, 1)),
+                label: None,
+            });
+        let opts = crate::diagnostics::DiagOpts::default();
+        let cx = RenderCtx::new(&opts, None);
+        let mut out = String::new();
+        HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
+        assert!(
+            out.contains("see also"),
+            "the related item must still render: {out}"
+        );
+        assert!(
+            !out.contains("a.pn:"),
+            "no anchor means no coordinates: {out}"
+        );
+    }
+
     /// A labels-only diagnostic has no anchor excerpt: glyph selects the excerpt from
     /// `spans.primary_ref()`, so with no primary span every label is foreign to
     /// `anchor_file == None` and renders as a **byte range**, not coordinates.  Pinned as the
-    /// actual contract (the `needs_index` labels disjunct is defensive, see its comment).
+    /// actual contract; the index is no longer built for this shape.
     #[test]
     fn a_labels_only_diagnostic_renders_a_byte_range_note() {
         use crate::ast::{FileId, Span};
