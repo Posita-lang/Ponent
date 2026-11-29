@@ -353,8 +353,9 @@ fn swar_forced() -> bool {
 /// "SWAR lane proof (canonical)".  This doc carried a second copy of it (`# Chunk independence`:
 /// `wrapping_sub` discards the top-lane borrow-out, so lane 0 of every chunk enters with
 /// `borrow_in = 0`), which is precisely the drift hazard that proof's own doctrine names: an edit
-/// admitting a byte in one copy would pass every test that reads only the other.  A virtual
-/// elimination: this predicate never executes the SWAR body on a vector target.
+/// admitting a byte in one copy would pass every test that reads only the other.  The second
+/// copy was deleted rather than kept in sync: on a vector target this predicate never executes
+/// the SWAR body at all, so a divergent copy could only mislead the next editor.
 /// Byte-set membership for one gate: printable ASCII, optionally `\t` and `\n`.
 ///
 /// The three gates differ only in which of the two layout controls is *accepted*;
@@ -611,13 +612,9 @@ fn classify_scalar(s: &[u8]) -> AsciiClass {
             return AsciiClass::Other;
         }
     }
-    if saw_newline {
-        AsciiClass::PrintableOrTabNewline
-    } else if saw_tab {
-        AsciiClass::PrintableOrTab
-    } else {
-        AsciiClass::Printable
-    }
+    // The flags-to-class mapping has one home (`running_class`); a second copy here is
+    // exactly the drift shape the module header forbids.
+    running_class(saw_tab, saw_newline)
 }
 
 /// Four-way classification of one row: the **widest** accepted set that
@@ -745,7 +742,7 @@ pub(crate) fn first_byte_outside_range(s: &[u8], lo: u8, hi: u8) -> usize {
     // A 9..=15-byte remainder takes two **overlapping** words (at `i` and `len - 8`) with one
     // branch each, where the sequential loop paid a branch per 8 bytes and then a scalar walk for
     // the last 1..=7 — the same trick [`classify_swar_wide`]'s entry path uses, and the caller
-    // (`char_col`'s plain-run scan) is per message run.  Overlap is idempotent: both words compute
+    // (`short.rs`'s plain-run scan) is per message run.  Overlap is idempotent: both words compute
     // the same per-lane masks, and the first offender wins by position.
     if s.len() - i >= 9 {
         for at in [i, s.len() - 8] {
@@ -1071,42 +1068,62 @@ fn classify_swar_wide(s: &[u8], stop_at: AsciiClass) -> AsciiClass {
     compose_classify_tail(saw_tab, saw_newline, AsciiClass::Printable)
 }
 
-/// Overlap-tail parameters for a 16-byte-wide kernel (NEON, wasm).
+/// Overlap-tail parameters: the base of the final window and the lanes already scanned.
 ///
-/// A kernel scans `0..i` in whole 16-byte chunks and then covers the `1..=15`
-/// remaining bytes with **one load of the final 16 bytes**, at
-/// `base = len - 16`.  The first `skip = i - base` lanes of that load were
-/// already scanned, so a tail must mask them out before taking
-/// `trailing_zeros` / `first_high_lane`.
+/// Every kernel — SSE2/AVX2/AVX-512 on x86, NEON on aarch64, simd128 on wasm — scans `0..i` in
+/// whole `width`-byte chunks and then covers the `1..=width-1` remaining bytes with **one load of
+/// the final `width` bytes**, at `base = len - width`.  The first `skip = i - base` lanes of that
+/// load were already scanned, so a tail must mask them out before taking `trailing_zeros` /
+/// `first_high_lane`.
 ///
-/// Returns `None` when `i == len`: an exact multiple of 16 leaves nothing to
-/// scan, and `skip` would be `0`, which the mask forms do not express.
+/// Returns `None` when `i >= len`: an exact multiple of the chunk width leaves nothing to scan,
+/// and `skip` would be `0`, which the mask forms do not express.
 ///
-/// Extracted rather than duplicated per backend because the arithmetic is the
-/// only part of the protocol testable on a host without that backend: both
-/// call sites are `#[target_feature]` kernels on aarch64/wasm32, which x86 CI
-/// never compiles.  `tail_overlap_16` is plain integer code, so the off-by-one
-/// that broke both backends ships with a portable test.
+/// This is the **one home** for the protocol arithmetic.  It exists because that arithmetic is the
+/// only part testable on a host without the backend, and because six hand-copied sites are exactly
+/// how the wasm `next_non_ascii_byte` tail once divided a per-lane bitmask by 8 and returned an
+/// already-scanned offset.  `width` is the caller's own chunk size.
 ///
-/// `base = len - 16` underflows below 16, which is why every caller's arm in
-/// [`next_non_ascii_byte`] is gated on `s.len() >= 16`; the `const _` canaries
-/// below pin that gate, the in-kernel check is a debug assert.
+/// `base = len - width` underflows below `width`, which is why every caller's dispatch arm is gated
+/// on its kernel's `MIN_LEN`; the `const _` canaries pin those floors, the in-kernel check is a
+/// debug assert.
 #[inline]
-fn tail_overlap_16(len: usize, i: usize) -> Option<(usize, usize)> {
+fn overlap_tail(len: usize, i: usize, width: usize) -> Option<(usize, usize)> {
     if i >= len {
         return None;
     }
-    // Self-checking precondition: `len - 16` underflows below 16, and correctness for the shared
-    // SSE2/NEON/wasm tail protocol rests on dispatch floors plus distant canaries.  This helper is
-    // the one place every backend's tail goes through, so the assert belongs here.
+    // Self-checking precondition: `len - width` underflows below `width`, and correctness for the
+    // shared tail protocol rests on dispatch floors plus distant canaries.  This helper is the one
+    // place every backend's tail goes through, so the assert belongs here.
     debug_assert!(
-        len >= 16,
-        "tail_overlap_16 requires a 16-byte floor, got {len}"
+        len >= width,
+        "overlap_tail requires a {width}-byte floor, got {len}"
     );
-    let base = len - 16;
-    let skip = i - base; // 1..=15
-    debug_assert!((1..16).contains(&skip), "tail skip out of range: {skip}");
+    let base = len - width;
+    let skip = i - base; // 1..=width-1
+    debug_assert!(
+        (1..width).contains(&skip),
+        "tail skip out of range: {skip} (width {width})"
+    );
     Some((base, skip))
+}
+
+/// The lanes at or after `skip` in a little-endian per-lane mask.
+///
+/// One home for the "already scanned" mask, so the shifting (which differs only by the caller's
+/// domain: `__mmask64` is `u64`, `_mm{,256}_movemask_epi8` is `i32`, a wasm/NEON bitmask is `u16`)
+/// cannot drift per backend.  `skip ∈ 1..width` per [`overlap_tail`], so the shift is always
+/// defined; the assert below pins the widest-domain bound.
+#[inline]
+fn keep_from(skip: usize) -> u64 {
+    debug_assert!(skip < 64, "keep_from shift overflow: {skip}");
+    (!0u64) << skip
+}
+
+/// 16-byte convenience wrapper over [`overlap_tail`] for the NEON/wasm backends.
+#[inline]
+fn tail_overlap_16(len: usize, i: usize) -> Option<(usize, usize)> {
+    overlap_tail(len, i, 16)
 }
 
 /// Lane index of the lowest set bit of a **per-lane** bitmask, or `None`.
@@ -1407,18 +1424,15 @@ mod x86_64 {
         // kernel re-enters the dispatcher any more, every tier has its own masked tail.)  The
         // canary on the constant is asserted next to its definition.
         {
-            debug_assert!(s.len() >= 32, "AVX2 kernel entered below its minimum");
             // 32-byte peer of the SSE2 tier's masked tail: one overlapping load
             // covers the 1..=31-byte remainder that used to re-enter the
             // dispatcher (measured on the SSE2 tier as ~1.5 ns per tail byte).
-            let base = s.len() - 32;
-            let skip = i - base; // 1..=31
-            // The `keep` shift is only defined for 1..=31: `skip == 0` would keep
-            // lanes before `i` (already scanned) and `skip == 32` is a shift
-            // overflow.  Both bounds come from the loop invariant and the early
-            // return above; pin them so a future loop rewrite cannot shift into UB.
-            debug_assert!((1..32).contains(&skip), "tail skip out of range: {skip}");
-            let keep = (!0i32) << skip;
+            // `overlap_tail` owns the base/skip arithmetic and its `1..32` bound — the
+            // off-by-one class the hand-copied wasm tail once shipped.
+            let Some((base, skip)) = super::overlap_tail(s.len(), i, 32) else {
+                unreachable!("classify_ascii_avx2's tail runs only with a remainder")
+            };
+            let keep = super::keep_from(skip) as i32;
             let v = unsafe { _mm256_loadu_si256(s.as_ptr().add(base) as *const __m256i) };
             let (bad_v, tab_v_, nl_v_) = {
                 let lt = _mm256_cmpgt_epi8(sp, v);
@@ -1486,14 +1500,11 @@ mod x86_64 {
             }
             i += 32;
         }
-        if i < s.len() && s.len() >= 32 {
-            // One overlapping load covers the whole 1..=31-byte remainder.
-            // The `i < len` guard is load-bearing: an exact multiple of 32 leaves
-            // nothing over, and `(!0i32) << 32` would be a shift overflow.
-            let base = s.len() - 32;
-            let skip = i - base; // 1..=31
-            debug_assert!((1..32).contains(&skip), "tail skip out of range: {skip}");
-            let keep = (!0i32) << skip;
+        if let Some((base, skip)) = super::overlap_tail(s.len(), i, 32) {
+            // One overlapping load covers the whole 1..=31-byte remainder.  `overlap_tail`
+            // returns `None` on an exact multiple of 32 (where the shift would overflow) and
+            // owns the base/skip bounds.
+            let keep = super::keep_from(skip) as i32;
             let v = unsafe { _mm256_loadu_si256(s.as_ptr().add(base) as *const __m256i) };
             let mask = unsafe { _mm256_movemask_epi8(v) } & keep;
             return if mask == 0 {
@@ -1597,10 +1608,10 @@ mod x86_64 {
         // level load, then a whole SSE2 kernel call) instead of one masked load;
         // that is the `/255` spike in the bench table.  The `>= 64` canary above
         // makes `s.len() >= 64` always true here.
-        let base = s.len() - 64;
-        let skip = i - base; // 1..=63
-        debug_assert!((1..64).contains(&skip), "tail skip out of range: {skip}");
-        let keep = (!0u64) << skip;
+        let Some((base, skip)) = super::overlap_tail(s.len(), i, 64) else {
+            unreachable!("classify_ascii_avx512's tail runs only with a remainder")
+        };
+        let keep = super::keep_from(skip);
         let v = unsafe { _mm512_loadu_si512(s.as_ptr().add(base).cast()) };
         let lt = unsafe { _mm512_cmpgt_epi8_mask(sp, v) };
         let tab = unsafe { _mm512_cmpeq_epi8_mask(v, tab_v) };
@@ -1644,19 +1655,11 @@ mod x86_64 {
             }
             i += 64;
         }
-        if i < s.len() && s.len() >= 64 {
-            // One overlapping 64-byte load covers the 1..=63-byte remainder; the
-            // `i < len` guard keeps the shift below the lane count.
-            //
-            // `base = len - 64` underflows below 64, which is why this kernel's
-            // dispatch arm is gated on `NNA_AVX512_MIN_LEN` (pinned `>= 64` by
-            // the `const _` canary next to the constant).  The `s.len() >= 64`
-            // conjunct above is the second, local copy of that gate — it is what
-            // a re-entrant tail call would rely on, so it cannot be dropped as
-            // redundant.
-            let base = s.len() - 64;
-            let skip = i - base; // 1..=63
-            let keep = (!0u64) << skip;
+        if let Some((base, skip)) = super::overlap_tail(s.len(), i, 64) {
+            // One overlapping 64-byte load covers the 1..=63-byte remainder; `overlap_tail`
+            // returns `None` on an exact multiple and owns the base/skip bounds, including the
+            // `base = len - 64` floor this kernel's dispatch arm guarantees.
+            let keep = super::keep_from(skip);
             let v = unsafe { _mm512_loadu_si512(s.as_ptr().add(base).cast()) };
             let mask = unsafe { _mm512_movepi8_mask(v) } & keep;
             return if mask == 0 {
@@ -1744,11 +1747,10 @@ mod x86_64 {
         //
         // `base = len - 16` underflows below 16, which the dispatch floor
         // (`CLASSIFY_SSE2_MIN_LEN`) guarantees; the `const _` canary pins it.
-        debug_assert!(s.len() >= 16, "the floor guarantees a full final chunk");
-        let base = s.len() - 16;
-        let skip = i - base; // 1..=15
-        debug_assert!((1..16).contains(&skip), "tail skip out of range: {skip}");
-        let keep = (!0i32) << skip;
+        let Some((base, skip)) = super::overlap_tail(s.len(), i, 16) else {
+            unreachable!("gate_sse2's tail runs only with a remainder")
+        };
+        let keep = super::keep_from(skip) as i32;
         let v = unsafe { _mm_loadu_si128(s.as_ptr().add(base) as *const __m128i) };
         let lt = unsafe { _mm_cmpgt_epi8(sp, v) };
         let mut bad = unsafe { _mm_or_si128(lt, _mm_cmpeq_epi8(v, del)) };
@@ -1805,11 +1807,10 @@ mod x86_64 {
         // `base = len - 64` underflows below 64, which the dispatch arm
         // (`>= CLASSIFY_AVX512_MIN_LEN`, pinned `>= 64` by its `const _`) and the
         // local `s.len() >= 64` check both guarantee.
-        debug_assert!(s.len() >= 64, "the floor guarantees a full final chunk");
-        let base = s.len() - 64;
-        let skip = i - base; // 1..=63
-        debug_assert!((1..64).contains(&skip), "tail skip out of range: {skip}");
-        let keep = (!0u64) << skip;
+        let Some((base, skip)) = super::overlap_tail(s.len(), i, 64) else {
+            unreachable!("gate_avx512's tail runs only with a remainder")
+        };
+        let keep = super::keep_from(skip);
         let v = unsafe { _mm512_loadu_si512(s.as_ptr().add(base).cast()) };
         let mut bad =
             unsafe { _mm512_cmpgt_epi8_mask(sp, v) } | unsafe { _mm512_cmpeq_epi8_mask(v, del) };
@@ -1923,13 +1924,12 @@ mod x86_64 {
             // `bad` lane means the remainder holds a non-printable byte — the
             // scalar path then settles *which* byte and the caller only needs the
             // class.
-            let base = s.len() - 16;
-            let skip = i - base; // 1..=15: lanes already scanned
-            debug_assert!((1..16).contains(&skip), "tail skip out of range: {skip}");
-            // `_mm_movemask_epi8` yields 16 bits in an `i32`, so the keep mask
-            // is built in the same signed type; the bits above 15 are masked off
-            // by the AND anyway.
-            let keep = !((1i32 << skip) - 1);
+            let Some((base, skip)) = super::overlap_tail(s.len(), i, 16) else {
+                unreachable!("classify_ascii_sse2's tail runs only with a remainder")
+            };
+            // `_mm_movemask_epi8` yields 16 bits in an `i32`, so the keep mask is built in the
+            // same signed type; the bits above 15 are masked off by the AND anyway.
+            let keep = super::keep_from(skip) as i32;
             let v = unsafe { _mm_loadu_si128(s.as_ptr().add(base) as *const __m128i) };
             let tab = unsafe { _mm_cmpeq_epi8(v, tab_v) };
             let nl = unsafe { _mm_cmpeq_epi8(v, nl_v) };
@@ -2009,20 +2009,16 @@ mod x86_64 {
         // 16..31-byte band — `classify_ascii_avx2` owns 32+, and AVX-512 owns
         // 128+ — so the band that reaches it is the *narrow* one, not the
         // 16..127 rows later kernels cover.
-        if s.len() >= 16 {
-            // `s.len() >= 16` is the kernel's own dispatch threshold
-            // (`CLASSIFY_SSE2_MIN_LEN`), which is what keeps this subtraction in
-            // range: below it `len - 16` would underflow.  The `const _` canary
-            // on the threshold is the only other guard.
-            let skip = 16 - (s.len() - i);
-            debug_assert!(skip > 0 && skip < 16, "tail is a strict sub-chunk");
-            let v = unsafe { _mm_loadu_si128(s.as_ptr().add(s.len() - 16) as *const __m128i) };
+        if let Some((base, skip)) = super::overlap_tail(s.len(), i, 16) {
+            // `overlap_tail` returns `None` on an exact multiple and owns the `len - 16` floor
+            // (`NNA_SSE2_MIN_LEN`, pinned by the `const _` canary).
+            let v = unsafe { _mm_loadu_si128(s.as_ptr().add(base) as *const __m128i) };
             let mask = unsafe { _mm_movemask_epi8(v) };
-            let keep = mask & !((1i32 << skip) - 1);
+            let keep = mask & super::keep_from(skip) as i32;
             return if keep == 0 {
                 usize::MAX
             } else {
-                s.len() - 16 + keep.trailing_zeros() as usize
+                base + keep.trailing_zeros() as usize
             };
         }
         // Same policy as the classify kernels: the dispatcher's SSE2 arm is gated on
@@ -2169,7 +2165,7 @@ mod wasm {
                     andnot(i8x16_lt(v, sp), v128_or(tabm, nlm)),
                 )
             };
-            let keep = !((1u16 << skip) - 1);
+            let keep = super::keep_from(skip) as u16;
             if unsafe { u8x16_bitmask(bad) } & keep != 0 {
                 return super::AsciiClass::Other;
             }
@@ -2819,9 +2815,10 @@ mod tests {
                 0x80,
                 0xFF,
             ];
-            // 16..=33 exercises the u128 body (16/32) and leaves 1..=15/17-byte
-            // remainders for the u64 step and the scalar tail.
-            for len in [16usize, 17, 24, 31, 32, 33] {
+            // 9..=15 exercise the two-overlapping-word remainder branch (the one place the
+            // `at ∈ [i, len - 8]` overlap argument lives); 16..=33 exercise the u128 body
+            // (16/32) and leave 1..=15/17-byte remainders for the u64 step and the scalar tail.
+            for len in [9usize, 10, 11, 12, 13, 14, 15, 16, 17, 24, 31, 32, 33] {
                 for at in 0..len {
                     for &probe in &probes {
                         let mut s = vec![lo; len]; // in-range filler

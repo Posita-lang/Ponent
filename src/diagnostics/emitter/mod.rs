@@ -770,13 +770,13 @@ struct BatchShared<'a, 'src, R: Renderer> {
 /// Recorded rather than re-derived — the same discipline `render.rs`'s "Decision
 /// record" block established.  Each entry names the blocker or the number.
 ///
-/// * **Phase 1 (filter + weight + files) parallelization.** Not done.  The
-///   order-dependent `max_errors` gate needs chunk-prefix arithmetic plus a
-///   `FilesSeen` union that preserves the distinct-file count and the suppressed
-///   tally *bit-identically*, and the payoff only starts around 10^4 diagnostics.  No
-///   workload here reaches that; reopen with a rustc-scale batch as an explicit target,
-///   and differential-test the merged Phase 1 against the serial one exactly as
-///   `human_parallel_matches_serial` does for rendering.
+/// * **Phase 1 (filter + weight + files) parallelization.** **Resolved — shipped as
+///   `phase1`** above `PARALLEL_PHASE1_MIN` (4096) items: chunked pass A, a serial O(chunks)
+///   exclusive prefix sum of the `max_errors` budget, chunk-local admission, and the
+///   `FilesSeen` union merge.  The order-dependent gate and the distinct-file count are pinned
+///   by `phase1_matches_between_serial_and_chunked`, which differential-tests the merged
+///   outcome against the serial path.  Pass B stayed serial deliberately — the second
+///   `thread::scope` round was a measured net loss at every batch the gate admits.
 /// * **Folding the prebuild phase into the resident pool.** Not done.  It needs a
 ///   two-phase `submit` (prebuild jobs, latch, render jobs) under one `BatchToken`,
 ///   with `BatchPermit` retired across the whole window.  The scoped spawns are now
@@ -838,17 +838,15 @@ struct BatchShared<'a, 'src, R: Renderer> {
 ///   a shared view to save.  Pinned by
 ///   `diagnostics::tests::switch_back_reuses_the_view_and_user_overlays_disable_the_memo` and
 ///   `diagnostics::tests::humanize_view_is_free_within_one_language_and_rederives_on_a_switch`.
-/// * **Parallel Phase 1 revisited with prefix arithmetic.** The entry above says "reopen with a
-///   rustc-scale batch"; sharpening it, the mechanics are known and none is conceptual: (a) split
-///   `filtered` into C chunks, pass A computes per-chunk `error_count`/weight/file-key sets, a
-///   serial O(C) exclusive prefix sum gives each chunk's starting `emitted_errors`, pass B applies
-///   the `max_errors` gate locally (diagnostic *i* depends only on its chunk's start plus the
-///   admits before it); (b) `FilesSeen` merges order-freely — union `id -> alias-set`, union
-///   anonymous names, then drop anonymous names claimed by any id, which is exactly what
-///   `claim_anonymous` computes; (c) the suppressed tally and weight sum are counts.  The risk is
-///   (b): three tests pin the claim/alias shapes and a merge that reuses them must be
-///   differential-tested against the serial path, `human_parallel_matches_serial`-style.  Still not
-///   done because the payoff starts around 10^4 diagnostics and nothing here reaches it.
+/// * **Parallel Phase 1 revisited with prefix arithmetic.** **Resolved — this is `phase1`.**
+///   The mechanics sketched here are the shipped implementation: (a) chunked pass A with a
+///   serial O(C) exclusive prefix sum feeding chunk-local `max_errors` admission (diagnostic
+///   *i* depends only on its chunk's start plus the admits before it in that chunk); (b)
+///   `FilesSeen`'s order-free union, which is exactly what `claim_anonymous` computes; (c)
+///   counts for the suppressed tally and the weight sum.  The differential gate is
+///   `phase1_matches_between_serial_and_chunked`, which compares the merged outcome under
+///   adversarial alias orderings.  The risk was (b); the merge was made order-free and pinned
+///   there rather than leaving the entry open.
 /// * **Cross-`Emitter` line-table cache.** Not done.  `file_index_cache` is per-emitter (8-entry
 ///   FIFO), so a dual-surface process pays the O(source) `source_content_hash` warm check per
 ///   emitter per publish — ~0.5–1 ms per keystroke for a 1 MB source.  The `BufferPool` precedent
@@ -1132,7 +1130,16 @@ pub struct Emitter<R, M> {
     batch: BatchScratch,
     /// One reusable `String` pool per resident worker.  Workers only ever push
     /// into and pop from their own pool, so the old single hot mutex is gone.
-    string_pools: Vec<crate::diagnostics::sink::BufferPool>,
+    ///
+    /// **Lazily built.**  `Emitter::new` used to seed one `String` per worker
+    /// unconditionally — ~512 KiB at 8 workers, ~1 MiB at 128 — even though the
+    /// convenience paths (`emit_diagnostics`, `emit_collector`) construct a fresh
+    /// emitter per call and a serial/single-emit batch never touches the parallel
+    /// pools.  The seed now happens inside the first parallel batch, where the
+    /// spawn cost it amortizes is already being paid.  The `OnceLock` also makes
+    /// the "`string_pools.len() == worker count`" invariant structural: the vector
+    /// is built once from `parallelism` and never mutated afterwards.
+    string_pools: std::sync::OnceLock<Vec<crate::diagnostics::sink::BufferPool>>,
     /// Cross-batch line tables keyed by `(FileId, full-content hash)`, newest
     /// at the front with FIFO eviction past 8 entries (a recent-files window,
     /// not a timestamp LRU — the per-batch `line_cache` is that).
@@ -1433,7 +1440,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             pool_token: std::sync::Mutex::new(None),
             pool_retired: std::sync::atomic::AtomicBool::new(false),
             batch: BatchScratch::default(),
-            string_pools: build_string_pools(parallelism),
+            string_pools: std::sync::OnceLock::new(),
             file_index_cache: std::cell::RefCell::new(crate::smallvec::SmallVec::new()),
         }
     }
@@ -1467,8 +1474,19 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     pub(crate) fn with_parallelism(mut self, workers: usize) -> Self {
         let workers = workers.max(1);
         self.parallelism = workers;
-        self.string_pools = build_string_pools(workers);
+        // Drop any pool built for the previous count; the next parallel batch
+        // rebuilds it at `workers`.  A stale `OnceLock` here would give every
+        // worker the wrong pool (and `worker_jobs`' debug assert would fire).
+        self.string_pools = std::sync::OnceLock::new();
         self
+    }
+
+    /// The per-worker string pools, built on first parallel use.
+    ///
+    /// See the field doc for why this is not seeded in [`Self::new`].
+    fn string_pools(&self) -> &[crate::diagnostics::sink::BufferPool] {
+        self.string_pools
+            .get_or_init(|| build_string_pools(self.parallelism))
     }
 
     /// Line table for one source, reusing the cross-batch `(FileId, content
@@ -2481,7 +2499,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             opts: &self.opts,
             prebuilt,
             preload,
-            string_pools: &self.string_pools,
+            string_pools: self.string_pools(),
             streaming,
         }
     }
@@ -2568,7 +2586,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // the scratch's slot vector a win instead of trading one allocation for `n`
         // mutex round-trips.
         let _shared_wrap = crate::diagnostics::wrap::enter_shared_wrap();
-        let pool_count = self.string_pools.len();
+        let pool_count = self.string_pools().len();
         {
             let shared = self.make_batch_shared(filtered, &prebuilt, &preload, &slots[..n], false);
             let jobs = Self::worker_jobs(
@@ -2623,7 +2641,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             // `POOL_OVERSIZE_CAP`): a single huge diagnostic used to evict its
             // size class from the pool permanently, so every later batch
             // re-allocated.
-            self.string_pools[owner].recycle(std::mem::take(&mut buf));
+            self.string_pools()[owner].recycle(std::mem::take(&mut buf));
         }
         // The slot vector lives in the scratch itself now (borrowed in place), so there is
         // nothing to hand back — and nothing an early `?` can drop.  See the note above.
@@ -2669,7 +2687,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             // batch is worse than aborting.
             .expect("batch token is absent only while a batch is in flight (no reentrant emit)");
         let _shared_wrap = crate::diagnostics::wrap::enter_shared_wrap();
-        let pool_count = self.string_pools.len();
+        let pool_count = self.string_pools().len();
         let jobs = Self::worker_jobs(
             &shared,
             &shared_sources,
@@ -3508,7 +3526,7 @@ mod tests {
         let mut sink = StringSink::new();
         emitter.emit_all_to(&mut diags, &mut sink).unwrap();
         let resident: usize = emitter
-            .string_pools
+            .string_pools()
             .iter()
             .map(crate::diagnostics::sink::BufferPool::len)
             .sum();

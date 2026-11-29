@@ -690,53 +690,54 @@ impl<'a> RenderCtx<'a> {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&SourceKey { ptr, len })
             {
-                // Unconditional: this value now feeds `SharedSourceTables::from_cache`, which
-                // `LineIndex::from_shared` verifies in **every** profile.  The `debug_assert_eq!`
-                // inside stays a tripwire, not the check itself.
-                let fingerprint = {
-                    let fp = source_fingerprint(source);
-                    // Unconditional, for the same reason as the LRU check above:
-                    // `from_entries` refuses sentinels.
-                    debug_assert_eq!(
-                        e.fingerprint, fp,
-                        "SharedSources entry belongs to a different source — \
-                         batch-scoped lifetime violated"
+                // The fingerprint is verified before the entry is trusted.  Passing the
+                // *source's own* fingerprint here (as this path used to) made
+                // `from_shared`'s release-mode check compare the source against itself — a
+                // tautology — and stored that same value in the LRU, so every later
+                // `lru_tables` tripwire on the entry was equally vacuous.  A mismatch is a
+                // producer bug (the batch-liveness invariant was violated); it must degrade
+                // to a fresh scan, never to wrong line numbers.
+                let fp = source_fingerprint(source);
+                debug_assert_eq!(
+                    e.fingerprint, fp,
+                    "SharedSources entry belongs to a different source — \
+                     batch-scoped lifetime violated"
+                );
+                if e.fingerprint == fp {
+                    let mut cache = self.source_index.borrow_mut();
+                    if cache.len() >= CACHE_SLOTS {
+                        cache.pop();
+                    }
+                    // Insert first, then build the returned index from the cached entry.  Counting
+                    // both orderings shows the same two `Arc` + two `char_prefixes` clones, so the
+                    // old "clones two `Arc`s instead of four" claim here was simply wrong; the
+                    // ordering is kept because building from the cache entry keeps the borrow scope
+                    // in one place.  Storing `e.fingerprint` (not `fp`) keeps the LRU tripwire live.
+                    cache.insert(
+                        0,
+                        CachedSourceIndex {
+                            ptr,
+                            len,
+                            starts: Arc::clone(&e.starts),
+                            ascii: e.ascii,
+                            char_prefixes: e.char_prefixes.clone(),
+                            generation: e.generation,
+                            fingerprint: e.fingerprint,
+                        },
                     );
-                    fp
-                };
-                let mut cache = self.source_index.borrow_mut();
-                if cache.len() >= CACHE_SLOTS {
-                    cache.pop();
+                    let cached = &cache[0];
+                    return LineIndex::from_shared(
+                        source,
+                        SharedSourceTables::from_cache(
+                            Arc::clone(&cached.starts),
+                            cached.ascii,
+                            cached.char_prefixes.clone(),
+                            cached.generation,
+                            len,
+                            cached.fingerprint,
+                        ),
+                    );
                 }
-                // Insert first, then build the returned index from the cached entry.  Counting
-                // both orderings shows the same two `Arc` + two `char_prefixes` clones, so the
-                // old "clones two `Arc`s instead of four" claim here was simply wrong; the
-                // ordering is kept because building from the cache entry keeps the borrow scope
-                // in one place.
-                cache.insert(
-                    0,
-                    CachedSourceIndex {
-                        ptr,
-                        len,
-                        starts: Arc::clone(&e.starts),
-                        ascii: e.ascii,
-                        char_prefixes: e.char_prefixes.clone(),
-                        generation: e.generation,
-                        fingerprint,
-                    },
-                );
-                let e = &cache[0];
-                return LineIndex::from_shared(
-                    source,
-                    SharedSourceTables::from_cache(
-                        Arc::clone(&e.starts),
-                        e.ascii,
-                        e.char_prefixes.clone(),
-                        e.generation,
-                        len,
-                        e.fingerprint,
-                    ),
-                );
             }
         }
         // One fingerprint for the whole cold path: the stable-tier check below and the rebuild's
@@ -821,18 +822,30 @@ impl<'a> RenderCtx<'a> {
         // Debug builds used to hash the same source twice (once for the LRU entry,
         // once for the shared one); one 24-byte fingerprint per rebuild makes
         // "one content, one fingerprint" locally obvious.
-        let rebuilt_fingerprint = source_fingerprint(source);
+        let rebuilt_fingerprint = cold_fingerprint.unwrap_or_else(|| source_fingerprint(source));
         let shared_entry = if let Some(shared) = &self.shared {
             let mut map = shared.map.write().unwrap_or_else(|e| e.into_inner());
-            let e = map
-                .entry(SourceKey { ptr, len })
-                .or_insert_with(|| SharedSourceIndex {
-                    starts: Arc::clone(idx.starts_arc()),
-                    ascii: idx.ascii(),
-                    char_prefixes: idx.char_prefixes_arc().clone(),
-                    generation: idx.generation(),
-                    fingerprint: rebuilt_fingerprint,
-                });
+            let key = SourceKey { ptr, len };
+            // A **mismatched** entry is the one case where reusing the existing table is
+            // wrong: the shared tier above rejected it, so adopting its `starts` here would
+            // tag a foreign table with this rebuild's fingerprint — and every later LRU hit on
+            // that entry would then pass the release guard and render the wrong lines.  Replace
+            // it.  A matching entry is kept so a losing racer still adopts the winner's `Arc`s
+            // (the memory argument in the comment above).
+            let fresh = || SharedSourceIndex {
+                starts: Arc::clone(idx.starts_arc()),
+                ascii: idx.ascii(),
+                char_prefixes: idx.char_prefixes_arc().clone(),
+                generation: idx.generation(),
+                fingerprint: rebuilt_fingerprint,
+            };
+            if map
+                .get(&key)
+                .is_some_and(|e| e.fingerprint != rebuilt_fingerprint)
+            {
+                map.insert(key, fresh());
+            }
+            let e = map.entry(key).or_insert_with(fresh);
             (
                 Arc::clone(&e.starts),
                 e.ascii,
@@ -1167,6 +1180,53 @@ mod tests {
         let b = "HEADER00\nab\n\nTAIL0000";
         assert_eq!(a.len(), b.len());
         assert_ne!(source_fingerprint(a), source_fingerprint(b));
+    }
+
+    /// A `SharedSources` entry whose fingerprint does not match the rendered source must degrade
+    /// to a fresh scan, never be trusted on `(ptr, len)` alone.
+    ///
+    /// Release-only: debug builds panic at the producer-bug tripwire in the tier, which is the
+    /// other half of the same guarantee (loud in debug, correct in release).  Before the fix the
+    /// tier passed the *source's own* fingerprint to `from_shared`, so its release-mode check
+    /// compared the source against itself and could never fire.
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn shared_tier_rejects_a_mismatched_fingerprint_in_release() {
+        let opts = DiagOpts::default();
+        let src = "a\nbb\nccc\ndddd\n";
+        // Same `(ptr, len)` key, different content: the entry's table describes `other`, so
+        // trusting it would yield a different line structure.
+        let other = "x\nyy\nzzz\n";
+        let wrong = LineIndex::new(other);
+        assert_ne!(source_fingerprint(src), source_fingerprint(other));
+        let entries = [PreloadedSource {
+            ptr: src.as_ptr() as usize,
+            len: src.len(),
+            starts: Arc::from(wrong.starts_arc().to_vec()),
+            ascii: true,
+            char_prefixes: crate::diagnostics::LinePrefixTables::default(),
+            generation: 9,
+            fingerprint: source_fingerprint(other),
+        }];
+        let mut cx = RenderCtx::new(&opts, None);
+        cx.set_shared_sources(SharedSources::from_entries(&entries));
+        let got = cx.line_index(src);
+        let fresh = LineIndex::new(src);
+        assert_eq!(
+            got.starts_arc().as_ref(),
+            fresh.starts_arc().as_ref(),
+            "a mismatched shared entry must fall back to a fresh scan, never serve another \
+             source's line table"
+        );
+        // The second call hits the LRU the rebuild backfilled.  Without replacing the
+        // mismatched shared entry, that backfill would carry the foreign table under this
+        // source's fingerprint and the release guard would then pass on wrong data.
+        let again = cx.line_index(src);
+        assert_eq!(
+            again.starts_arc().as_ref(),
+            fresh.starts_arc().as_ref(),
+            "the rebuild must replace the mismatched shared entry, not reuse its table"
+        );
     }
 
     /// The single-slot column cache must be keyed by the line *slice*, not just

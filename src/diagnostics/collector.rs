@@ -842,17 +842,23 @@ impl<'src> DiagCtxt<'src> {
         }
         // Filter first, then humanize: the emitter drops diagnostics the filter rejects,
         // and humanizing those was the largest avoidable cost in this path.
-        let filter = emitter.filter().clone();
         // **One** predicate evaluation per diagnostic per emit: the verdicts feed both consumers —
         // this humanize pass (so a rejected diagnostic pays no Fluent render) and the emitter's batch
         // loop (which otherwise re-ran `matches` for every diagnostic it had just seen rejected).
         // `FilterVerdict` is the type-level version of that promise; a `pre_filtered` bit on the
         // diagnostic was rejected precisely because it can outlive the filter it was computed from.
         let base = self.emit_seen_len.min(self.reported_len);
-        let verdicts: Vec<crate::diagnostics::FilterVerdict> = self.diags[base..]
-            .iter()
-            .map(|d| filter.verdict(d))
-            .collect();
+        // Scoped borrow: `verdicts` is fully materialized before `emit_all_prefiltered` needs
+        // `&mut emitter` (the same pattern `emit_collector` uses).  Cloning the filter here
+        // allocated a bitset, two string sets and the `memmem` finder needles on every emit —
+        // the LSP per-publish path is exactly where those needles make the clone expensive.
+        let verdicts: Vec<crate::diagnostics::FilterVerdict> = {
+            let filter = emitter.filter();
+            self.diags[base..]
+                .iter()
+                .map(|d| filter.verdict(d))
+                .collect()
+        };
         self.humanize_pending_for_verdicts(base, &verdicts);
         let emit_base = self.reported_len;
         match emit_base

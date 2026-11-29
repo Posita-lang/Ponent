@@ -560,46 +560,46 @@ fn write_simple_into(
     let Some(args) = args else {
         return false;
     };
-    // Validate before writing: a partial write followed by a fallback would duplicate
-    // text.  Every variable must resolve to a plain string — a number, a missing
-    // argument or a non-string value is Fluent's business.
+    // Validate **and** collect before writing: a partial write followed by a fallback would
+    // duplicate text, and looking every variable up three times (validate, reserve, write)
+    // paid one argument scan per lookup on the per-label simple-segment path.  The pairs
+    // twin collects during validation; this writer now does the same.
+    let mut values: smallvec::SmallVec<[&str; 4]> = smallvec::SmallVec::new();
     for part in parts {
-        if let SimplePart::Var(name) = part
-            && !matches!(args.get(*name), Some(FluentValue::String(_)))
-        {
-            return false;
-        }
-    }
-    // Exact reserve, mirroring the hot-path twin `write_simple_pairs_into`: a fixed guess
-    // per variable (8 bytes) under-reserved for every parameterized label — a type name
-    // reaches `MAX_PAYLOAD_CHARS` (512) after `capped_payload` — so `label_expected(Int<32>)`
-    // reallocated mid-write on the per-label render path.  Both writers now compute the
-    // same number from the same pieces; the reserve was the last behavioural asymmetry
-    // between them (`simple_writer_matches_fluent_byte_for_byte` pins the bytes, not this).
-    out.reserve(
-        parts
-            .iter()
-            .map(|p| match p {
-                SimplePart::Text(t) => t.len(),
-                SimplePart::Var(name) => match args.get(*name) {
-                    Some(FluentValue::String(value)) => value.len(),
-                    // Unreachable (validated above), but a wrong guess here only
-                    // over-reserves; never write 0.
-                    _ => 8,
-                },
-            })
-            .sum::<usize>(),
-    );
-    for part in parts {
-        match part {
-            SimplePart::Text(text) => out.push_str(text),
-            SimplePart::Var(name) => {
-                if let Some(FluentValue::String(value)) = args.get(*name) {
-                    out.push_str(value.as_ref());
-                }
+        if let SimplePart::Var(name) = part {
+            match args.get(*name) {
+                // A number, a missing argument or a non-string value is Fluent's business.
+                Some(FluentValue::String(value)) => values.push(value.as_ref()),
+                _ => return false,
             }
         }
     }
+    // Exact reserve from the same pieces the writer uses: a fixed guess per variable
+    // (8 bytes) under-reserved every parameterized label — a type name reaches
+    // `MAX_PAYLOAD_CHARS` (512) after `capped_payload` — so `label_expected(Int<32>)`
+    // reallocated mid-write on the per-label render path.
+    let text_len: usize = parts
+        .iter()
+        .map(|p| match p {
+            SimplePart::Text(t) => t.len(),
+            SimplePart::Var(_) => 0,
+        })
+        .sum();
+    let var_len: usize = values.iter().map(|v| v.len()).sum();
+    out.reserve(text_len + var_len);
+    let mut var_i = 0;
+    for part in parts {
+        match part {
+            SimplePart::Text(text) => out.push_str(text),
+            SimplePart::Var(_) => {
+                out.push_str(values[var_i]);
+                var_i += 1;
+            }
+        }
+    }
+    // The collection pass above visits the same `parts`, so the counts agree by
+    // construction; indexing (not `next()`) keeps a future mismatch loud.
+    debug_assert_eq!(var_i, values.len());
     true
 }
 
