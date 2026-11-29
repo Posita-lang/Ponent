@@ -449,10 +449,10 @@ enum SimplePart {
 /// *sets*.  Anything not classified (a function, a term, a message reference, a numeric
 /// key) or any argument that is not a plain `FluentValue::String` returns `false` and the
 /// Fluent path runs — the fast path is an observation about this pattern, never a guess.
-static SIMPLE_SLUGS: [[OnceLock<Option<Vec<SimplePart>>>; N_LANGS]; fluent::N_SLUGS] =
+static SIMPLE_SLUGS: [[OnceLock<Option<Box<[SimplePart]>>>; N_LANGS]; fluent::N_SLUGS] =
     [const { [const { OnceLock::new() }; N_LANGS] }; fluent::N_SLUGS];
 
-fn simple_parts(pattern: &'static Pattern) -> Option<Vec<SimplePart>> {
+fn simple_parts(pattern: &'static Pattern) -> Option<Box<[SimplePart]>> {
     use fluent_syntax::ast::{Expression, InlineExpression, PatternElement};
     let mut out = Vec::with_capacity(pattern.elements.len());
     for el in &pattern.elements {
@@ -474,7 +474,7 @@ fn simple_parts(pattern: &'static Pattern) -> Option<Vec<SimplePart>> {
             }
         }
     }
-    Some(out)
+    Some(out.into_boxed_slice())
 }
 
 /// [`write_simple_into`] over raw pairs — the **hot-path** twin.
@@ -572,7 +572,7 @@ fn write_simple_into(
     // paid one argument scan per lookup on the per-label simple-segment path.  The pairs
     // twin collects during validation; this writer now does the same.
     let mut values: smallvec::SmallVec<[&str; 4]> = smallvec::SmallVec::new();
-    for part in parts {
+    for part in parts.iter() {
         if let SimplePart::Var(name) = part {
             match args.get(*name) {
                 // A number, a missing argument or a non-string value is Fluent's business.
@@ -595,7 +595,7 @@ fn write_simple_into(
     let var_len: usize = values.iter().map(|v| v.len()).sum();
     out.reserve(text_len + var_len);
     let mut var_i = 0;
-    for part in parts {
+    for part in parts.iter() {
         match part {
             SimplePart::Text(text) => out.push_str(text),
             SimplePart::Var(_) => {

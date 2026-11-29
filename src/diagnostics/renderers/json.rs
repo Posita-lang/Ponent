@@ -458,6 +458,12 @@ impl JsonRenderer {
                 .saturating_add(e.category.key().len())
                 .saturating_add(14)
         }));
+        // An unregistered code still writes `"title": null` and `"category": null` (15 + 18
+        // bytes); booking it explicitly keeps the base constant's slack from silently becoming
+        // load-bearing in the `capacity == estimate` oracle.
+        if code.is_some_and(|c| c.entry().is_none()) {
+            cap = cap.saturating_add(34);
+        }
         let suggestion_bytes: usize = diag
             .suggestions()
             .iter()
@@ -1278,13 +1284,11 @@ struct JsonContainer<'a> {
     out: &'a mut String,
     /// Separator written before every element but the first.
     ///
-    /// The rule is **layout**, not style: a *multi-line* container (pretty mode
-    /// writes a newline + indent before each element) uses `","` — a `", "`
-    /// there would leave a trailing space at the end of the line before the
-    /// newline.  A *single-line* container (`compact_object`, and the flat
-    /// `{"k": v, …}` helpers) uses `", "` in both modes, since the space is the
-    /// only thing separating adjacent fields.  So the two spellings coexist by
-    /// design; this field documents which container is which.
+    /// The rule is **per container kind**, not per mode: `object`/`array` always use `","`
+    /// (the pretty newline carries the spacing, and a bare `,` matches serde's compact
+    /// convention), while the `", "` spelling is owned by `compact_object`/`flat_key*` for the
+    /// single-line `{"k": v, …}` helpers.  So the two spellings coexist by design; this field
+    /// documents which container is which.
     sep: &'static str,
     /// Indentation written before each element in pretty mode.
     elem_ind: &'a str,
@@ -1640,7 +1644,6 @@ fn next_json_escape_byte(b: &[u8]) -> Option<usize> {
 /// one mask.  The tail pads with `0xFF` lanes: they cannot flag (their `hasless`
 /// and `has_zero` masks are all zero, and the high-bit test clears them even
 /// when a borrow propagates out of a real lane).
-#[inline]
 /// Lane mask for the three JSON escape classes in one 8-byte word.
 ///
 /// `hasless` for the control range (`< 0x20`; the lowest flagged lane is always
@@ -2002,8 +2005,9 @@ const C0_ESCAPED: [&str; 32] = [
 /// stacked above the `C0_ESCAPED` table it describes the consumer of, so a reader auditing the
 /// escape path never saw it.)
 fn push_json_escaped(out: &mut String, b: u8) {
-    // The scanner (`next_escape_swar`, or the long path's `memchr2` + control
-    // scan) only ever *selects bytes*: `"`, `\`, or a byte `< 0x20`.  Taking
+    // The scanner (`EscapeIter`) only ever *selects bytes*: `"`, `\`, or a byte < 0x20.  (The
+    // old text named `next_escape_swar` and the long path's `memchr2` fork; both are gone, and a
+    // safety argument that names a deleted implementation cannot be checked.)  Taking
     // `char` forced two arms the scanner can never reach — hex-building for C1
     // controls and a `write_char` fallback — into the hottest escape path, and
     // made the match non-total over the real domain.  The doc used to promise
@@ -3036,6 +3040,97 @@ mod tests {
         // Mixed, including a multi-byte codepoint adjacent to escapes, so the
         // byte-level scanner and the char-boundary slice agree.
         check(&"é\n雪\"\\\u{1}".repeat(200), "mixed");
+    }
+
+    /// Every variant of the five tables `push_json_str_static` trusts must be escape-free ASCII.
+    /// A hostile new name would otherwise ship invalid JSON in release; extend these arrays with
+    /// any added variant (the tables live outside this module).
+    #[test]
+    fn static_vocabulary_is_escape_free() {
+        use crate::diagnostics::chain::ChainEntryKind;
+        use crate::diagnostics::label::AnnotationKind;
+        use crate::diagnostics::level::DiagnosticLevel;
+        use crate::diagnostics::{
+            Applicability, SuggestionStyle, annotation_kind_name, applicability_name,
+            chain_entry_kind_name, suggestion_style_name,
+        };
+
+        let mut names: Vec<&'static str> = Vec::new();
+        for lvl in [
+            DiagnosticLevel::Info,
+            DiagnosticLevel::Note,
+            DiagnosticLevel::Help,
+            DiagnosticLevel::Warning,
+            DiagnosticLevel::Error,
+            DiagnosticLevel::Fatal,
+        ] {
+            names.push(lvl.as_str());
+        }
+        for k in [
+            AnnotationKind::Primary,
+            AnnotationKind::Secondary,
+            AnnotationKind::Note,
+            AnnotationKind::Help,
+        ] {
+            names.push(annotation_kind_name(k));
+        }
+        for a in [
+            Applicability::MachineApplicable,
+            Applicability::MaybeIncorrect,
+            Applicability::HasPlaceholders,
+            Applicability::Unspecified,
+        ] {
+            names.push(applicability_name(a));
+        }
+        for s in [
+            SuggestionStyle::ShowAlways,
+            SuggestionStyle::ShowCode,
+            SuggestionStyle::HideCodeInline,
+            SuggestionStyle::HideCodeAlways,
+            SuggestionStyle::CompletelyHidden,
+        ] {
+            names.push(suggestion_style_name(s));
+        }
+        for k in [
+            ChainEntryKind::Call,
+            ChainEntryKind::Inlined,
+            ChainEntryKind::Reference,
+            ChainEntryKind::Defines,
+        ] {
+            names.push(chain_entry_kind_name(k));
+        }
+        for name in names {
+            assert!(
+                !super::needs_json_escape(name),
+                "static vocabulary needs escaping: {name:?}"
+            );
+            assert!(name.is_ascii(), "vocabulary must stay ASCII: {name:?}");
+        }
+    }
+
+    /// Compact top-level keys use a bare `,`; the flat `{"k": v, …}` helpers own `", "`.
+    #[test]
+    fn compact_top_level_separator_is_bare_and_flat_keys_keep_the_space() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::render::{RenderCtx, Renderer as _};
+
+        let diag = Diagnostic::error("boom")
+            .with_source("x\n")
+            .with_file_name("a.pn")
+            .with_span(Span::new(FileId::DUMMY, 0, 1))
+            .with_label(Span::new(FileId::DUMMY, 0, 1), "here");
+        let opts = crate::diagnostics::DiagOpts::default();
+        let cx = RenderCtx::new(&opts, None);
+        let mut out = String::new();
+        super::JsonRenderer::new(false).write_diagnostic::<0>(&diag, &cx, &mut out);
+        assert!(
+            out.contains(",\"message\":"),
+            "top-level keys use a bare comma: {out}"
+        );
+        assert!(
+            out.contains(", \"end\":"),
+            "flat keys keep the \", \" spelling: {out}"
+        );
     }
 
     #[test]

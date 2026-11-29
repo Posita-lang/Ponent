@@ -534,9 +534,9 @@ impl Renderer for ShortRenderer {
                     .saturating_add(2); // "line:col: "
             }
             // Byte-range fallback: two `push_uint` calls (start, end) need at
-            // most 20 digits each plus the `..`, i.e. 44 bytes — reserved here so
-            // the two writes cannot grow the buffer.  (The old comment claimed a
-            // bound for `Span`'s `Display`, which this branch never calls.)
+            // most 20 digits each plus the `..`, i.e. 48 bytes — reserved here so
+            // the two writes cannot grow the buffer.  (The old comment claimed 44,
+            // which the 48-byte reservation below already contradicted.)
             (None, Some(_)) => {
                 // A corrupt span with `start > end` is printed in the order given.  This branch
                 // is a backstop for malformed input, and echoing the values unchanged is the

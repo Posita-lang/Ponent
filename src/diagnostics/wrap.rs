@@ -1756,7 +1756,7 @@ fn ls_enabled(n: usize) -> bool {
     if let Some(forced) = LS_FORCE.with(|f| f.get()) {
         return forced;
     }
-    n >= LS_MIN_WORDS
+    n == LS_MIN_WORDS
 }
 
 /// One candidate row of a fitness class's deque.

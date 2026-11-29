@@ -118,7 +118,10 @@ impl Renderer for HumanRenderer {
         let labels = diag.labels();
         // The file the attached excerpt belongs to is not a field of `Diagnostic` (there is no
         // `source_file: FileId`), so it is derived from the spans the diagnostic draws against that
-        // excerpt — the same model `short.rs` documents.
+        // excerpt — the same model `short.rs` documents.  The labels fallback therefore *assumes*
+        // `diag.source()` belongs to the first label's file; a chain entry in that file is mapped
+        // through that buffer on the strength of this pairing, which the model does not record.
+        // The deferred `source_file: Option<FileId>` change is the structural fix.
         let anchor_file = first_primary
             .map(|s| s.file)
             .or_else(|| labels.first().map(|l| l.span.file));

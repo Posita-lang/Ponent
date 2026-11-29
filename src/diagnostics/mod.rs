@@ -2044,6 +2044,14 @@ pub(crate) fn set_host_parallelism_override(threads: Option<usize>) {
     PARALLELISM_OVERRIDE.with(|cell| cell.set(threads.map(|n| n.max(1))));
 }
 
+/// The current thread's pinned batch parallelism, if any.
+///
+/// Exists so an RAII guard can restore the *previous* value rather than blindly clearing it (a
+/// nested pin would otherwise drop the outer one).
+pub(crate) fn host_parallelism_override() -> Option<usize> {
+    PARALLELISM_OVERRIDE.with(std::cell::Cell::get)
+}
+
 /// Humanize a slice in parallel above a shared threshold.
 ///
 /// `keep` selects which diagnostics are humanized — the emitter's `&mut` entry points pass their
@@ -2465,6 +2473,10 @@ impl<'src> Diagnostic<'src> {
         // cached `stable_id` (hashed over `(code, span, message)`) is stale
         // until then — invalidate it exactly like every other mutator.
         self.humanized = false;
+        // A stored view describes the **old** kind; the switch-back path in `humanize` checks
+        // only `can_swap_views()` + the cached language, so without this a re-kind followed by a
+        // language round-trip serves the old kind's message while `kind()` is the new one.
+        self.superseded = None;
         self.invalidate_stable_id();
         self
     }
@@ -2566,6 +2578,10 @@ impl<'src> Diagnostic<'src> {
     fn poison_for_render(&mut self) {
         const PLACEHOLDER: &str = "<internal: diagnostic humanization panicked>";
         self.humanized = true;
+        // A view stored before the panic describes fields this function is about to overwrite;
+        // serving it on a switch-back would undo the recovery below.  The totality contract covers
+        // this slot too.
+        self.superseded = None;
         self.humanized_lang = crate::diagnostics::i18n::Lang::current() as u8;
         self.message = Cow::Borrowed(PLACEHOLDER);
         self.labels.clear();
@@ -5722,6 +5738,76 @@ impl<'a> LineIndex<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A re-kind followed by a language round-trip must re-derive, not restore.
+    ///
+    /// `humanize`'s switch-back path checks only `can_swap_views()` and the cached language, so a
+    /// `SupersededView` stored before `with_kind` would serve the *old* kind's message while
+    /// `kind()` is the new one.
+    #[test]
+    fn with_kind_drops_the_superseded_view() {
+        use crate::diagnostics::i18n::{Lang, LangGuard, acquire_test_lang_lock};
+
+        let _lang = acquire_test_lang_lock();
+        let span = crate::ast::Span::new(crate::ast::FileId::DUMMY, 0, 1);
+        let kind =
+            |expected: &'static str| crate::diagnostics::kind::DiagnosticKind::TypeMismatch {
+                expected: expected.into(),
+                found: "string".into(),
+                span,
+                found_span: None,
+                reason: None,
+                context: None,
+            };
+        let mut d = Diagnostic::error_kind(kind("k1type"));
+        {
+            let _en = LangGuard::new(Lang::En);
+            d.humanize();
+        }
+        {
+            let _zh = LangGuard::new(Lang::Zh);
+            d.humanize(); // stores the k1/En view
+        }
+        let mut d = d.with_kind(kind("k2type"));
+        {
+            let _ru = LangGuard::new(Lang::Ru);
+            d.humanize();
+        }
+        {
+            let _en = LangGuard::new(Lang::En);
+            d.humanize();
+        }
+        assert!(
+            d.message().contains("k2type"),
+            "the switch-back served the old kind's view: {:?}",
+            d.message()
+        );
+    }
+
+    /// `plain_message` must be a bare concatenation of the styled parts: the JSON estimator books a
+    /// styled-only child's message as the additive sum of part escapes, which is exact only while
+    /// no separator bytes are inserted between parts.
+    #[test]
+    fn plain_message_concatenates_styled_parts_without_separators() {
+        let parts = vec![
+            StringPart {
+                content: "alpha".into(),
+                style: StringPartStyle::Normal,
+            },
+            StringPart {
+                content: "beta".into(),
+                style: StringPartStyle::Normal,
+            },
+        ];
+        let child = Subdiag {
+            level: DiagnosticLevel::Note,
+            message: None,
+            styled_message: Some(StyledString::new(parts)),
+            span: None,
+            labels: CovariantVec::new(),
+        };
+        assert_eq!(child.plain_message(), "alphabeta");
+    }
+
     /// A panic mid-`humanize` must leave a *renderable* diagnostic, not half-derived state.
     ///
     /// `humanize_contained` is the containment half of the policy (it wraps the batch paths
@@ -5755,6 +5841,9 @@ mod tests {
         assert!(d.help().is_none());
         assert!(d.suggestions().is_empty());
         assert!(d.labels().is_empty());
+        // The superseded slot is one of the fields `humanize` can have touched; a view stored
+        // before the panic would restore pre-panic text on a language switch-back.
+        assert!(d.superseded.is_none(), "poison must drop the stored view");
         // Still a usable diagnostic: the id is recomputed over the placeholder rather than
         // left describing the text that vanished.
         assert_ne!(d.stable_id(), 0);

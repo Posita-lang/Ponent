@@ -3648,7 +3648,7 @@ impl<S: Scheduler> DepGraph<S> {
         let prev = self
             .next_index
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                if cur >= u32::MAX { None } else { Some(cur + 1) }
+                if cur == u32::MAX { None } else { Some(cur + 1) }
             })
             .unwrap_or_else(|cur| {
                 panic!("DepNodeIndex address space exhausted (next_index = {cur})")

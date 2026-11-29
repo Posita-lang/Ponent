@@ -66,11 +66,19 @@
 //!   `url_ansi_with_port` already took the fused form.  Gated by `slot_cache_hit_path_cost`; the
 //!   hit path is one dispatch either way, so the win is confined to the per-slot build and the
 //!   `write_ansi_hyperlink` tail.  Not taken without that row.
-//! * **Bounded LRU interning for non-canonical case variants** (`unknown("e030")`).  The
-//!   unbounded-interning rejection closed the attacker-controlled spelling class; a per-slot
-//!   N-entry, byte-budgeted LRU (evict ⇒ allocate per call, today's behavior) would bound the
-//!   duplicate-variant LSP workload without weakening that rejection.  Needs a repeated-variant
-//!   benchmark row first.
+//! * **Finite-class interning for non-canonical case variants** (`unknown("e030")`).  Not an
+//!   LRU: `code_slot` accepts exactly one spelling per slot (uppercase prefix + digits), so the
+//!   case-variant class per slot is a *single* alternative spelling, and its payload is a pure
+//!   function of the slot.  A second direct-address table
+//!   (`OTHER_LOWER_INTERN: [OnceLock<Arc<OtherCode>>; SLOT_CACHE_SLOTS]`), filled only when
+//!   `canonical.is_some() && !canonical_spelling`, is the shape the same structural argument that
+//!   justified `OTHER_INTERN` supports.  Scope: unregistered lowercase stays slot-less (making it
+//!   slot-ful would collide with `E999` in the slot-keyed URL caches); junk stays per-call.  Held
+//!   at the benchmark gate — realistic frequency may be near zero (in-tree emitters use the
+//!   `Known` constants), which is itself evidence to keep it rejected.
+//! * **The `parts()` fusion gate needs a cold-build row** before it can adjudicate: the current
+//!   harness measures warm hits only, while the fusion's win is the per-slot build / slot-less
+//!   tail.  Time `explain_url_with_port(code, Some(port))` (uncached by construction) A/B.
 //! * **Streaming `write_url`** (a writer core so an uncacheable spelling stops
 //!   allocating a `String` per render).  Real win, moderate refactor: it also
 //!   consolidates the OSC framing that `write_ansi_hyperlink` and `url_ansi_build`
@@ -907,6 +915,11 @@ struct OtherCode {
     slot: Option<u16>,
     /// Whether this spelling is the canonical one (see `is_canonical_spelling`).
     /// Precomputed for the same reason as `slot`.
+    ///
+    /// `true` also for slot-less junk (vacuously, via `is_none_or`).  That is sound only because
+    /// every cache consults `slot` first; a future consumer reading this flag without a slot gate
+    /// reintroduces the visible-text-poisoning class
+    /// `url_ansi_keeps_visible_spelling_per_instance` guards.
     canonical_spelling: bool,
     /// The three derived render surfaces, computed in one `OnceLock`.
     ///
@@ -1645,16 +1658,9 @@ impl ErrCode {
     /// Two kinds of code bypass the cache and rebuild every call:
     /// * codes with no slot at all (arbitrary bytes outside `^[EW]\d{3}$`), and
     /// * a *non-canonical* spelling of a registered code (`unknown("e030")`,
-    ///   see [`Self::ansi_cacheable`]) — its link text is the verbatim spelling,
-    ///   so caching it under slot 30 would make a later canonical `E030` render
+    ///   see the fused `cacheable` match in [`Self::url_ansi_with_port`]) — its link text is the
+    ///   verbatim spelling, so caching it under slot 30 would make a later canonical `E030` render
     ///   the wrong visible text.
-    fn ansi_cacheable(&self) -> bool {
-        // The cached string embeds the *visible* spelling, so a non-canonical
-        // spelling (`unknown("e030")`) must not populate the canonical slot —
-        // that would make a later `E030` render the wrong link text.
-        self.0.is_canonical_spelling()
-    }
-
     #[must_use]
     pub fn url_ansi(&self) -> std::borrow::Cow<'static, str> {
         self.url_ansi_with_port(explain_port())
@@ -2059,8 +2065,8 @@ const _: () = assert!(DIRECT_ADDRESS_SLOTS <= SLOT_CACHE_SLOTS);
 // slots, not only the hand-maintained count.  `code_slot` is `const`, so the
 // largest code it can encode (`W999`) must stay inside both tables; this is
 // what the `& (… - 1)` masking relies on.
-const _: () = assert!(code_slot("W999").unwrap() + 1 <= CODE_INDEX_SLOTS);
-const _: () = assert!(code_slot("W999").unwrap() + 1 <= SLOT_CACHE_SLOTS);
+const _: () = assert!(code_slot("W999").unwrap() < CODE_INDEX_SLOTS);
+const _: () = assert!(code_slot("W999").unwrap() < SLOT_CACHE_SLOTS);
 
 /// Direct-address slot (`0..DIRECT_ADDRESS_SLOTS`) for a registry code.
 ///
@@ -2376,6 +2382,10 @@ mod tests {
     /// threads within one binary. Serialize every test that mutates it or reads a
     /// URL derived from it, so a future explicit host assertion cannot flake on
     /// test ordering.
+    ///
+    /// Under `--include-ignored`, `slot_cache_hit_path_cost` may leave slot 1999 (`W999`) in both
+    /// port-set caches holding the bench port for the rest of the process.  Assert `W999`'s URL
+    /// content only under `with_explain_port`; do not add a bare content assertion on it.
     static PORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A second `set_explain_port` must be observable rather than silently
@@ -2966,6 +2976,27 @@ mod tests {
         assert!(code.code().ends_with('…'));
         // Rendering still uses the independent `MAX_CODE_CHARS` budget.
         assert_eq!(format!("{code}").chars().count(), super::MAX_CODE_CHARS + 1);
+
+        // Boundary (the exact gap `MAX_CODE_CHARS` was bitten by): at-cap stays verbatim,
+        // over-cap caps, and a multi-byte char straddling the cut lands on a boundary.
+        let at = "x".repeat(super::MAX_STORED_CODE_BYTES);
+        let code = ErrCode::unknown(at.as_str());
+        assert_eq!(code.code(), at, "at-cap spelling must be stored verbatim");
+
+        let over = "x".repeat(super::MAX_STORED_CODE_BYTES + 1);
+        let code = ErrCode::unknown(over.as_str());
+        assert_eq!(
+            code.code().len(),
+            super::MAX_STORED_CODE_BYTES + '…'.len_utf8()
+        );
+
+        let straddle = format!("{}{}", "x".repeat(super::MAX_STORED_CODE_BYTES - 1), "中");
+        let code = ErrCode::unknown(straddle.as_str());
+        assert_eq!(
+            code.code(),
+            format!("{}…", "x".repeat(super::MAX_STORED_CODE_BYTES - 1)),
+            "the cut must land on a char boundary before the straddling char"
+        );
     }
 
     #[test]

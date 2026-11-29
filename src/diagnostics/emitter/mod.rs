@@ -1097,6 +1097,18 @@ fn worker_render_dynamic<R: Renderer>(
     }
 }
 
+/// Restores the previous thread-local parallelism override on drop.
+#[must_use = "the guard restores the previous override on drop"]
+pub struct ParallelismGuard {
+    previous: Option<usize>,
+}
+
+impl Drop for ParallelismGuard {
+    fn drop(&mut self) {
+        crate::diagnostics::set_host_parallelism_override(self.previous);
+    }
+}
+
 /// Composes a renderer with a sink factory and emits batches of diagnostics.
 pub struct Emitter<R, M> {
     renderer: R,
@@ -1431,6 +1443,24 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         self.pool = std::sync::OnceLock::new();
         self.pool_token = std::sync::Mutex::new(None);
         self
+    }
+
+    /// RAII form of [`Self::with_parallelism`]: pins `workers` and restores the thread's previous
+    /// override on drop.
+    ///
+    /// `with_parallelism` deliberately leaks the thread-local (a builder has no end-of-scope);
+    /// callers that do not own the emitter for the process lifetime should hold this guard.
+    pub fn scoped_parallelism(&mut self, workers: usize) -> ParallelismGuard {
+        let previous = crate::diagnostics::host_parallelism_override();
+        let workers = workers.max(1);
+        self.parallelism = workers;
+        crate::diagnostics::set_host_parallelism_override(Some(workers));
+        // Same three count-derived knobs as the builder form; see its comment for why all three
+        // move together.
+        self.string_pools = std::sync::OnceLock::new();
+        self.pool = std::sync::OnceLock::new();
+        self.pool_token = std::sync::Mutex::new(None);
+        ParallelismGuard { previous }
     }
 
     /// The per-worker string pools, built on first parallel use.
@@ -1779,8 +1809,19 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // Verdicts, not a cloned filter: `DiagFilter` owns hash sets and memmem finders, so the old
         // `Self::screened(self.filter.clone(), ..)` re-allocated all of them per batch purely to keep
         // the borrow checker happy while `emit_ordered` took `&mut self`.
-        let verdicts: Vec<crate::diagnostics::FilterVerdict> =
-            diags.iter().map(|d| self.filter.verdict(d)).collect();
+        let verdicts: Vec<crate::diagnostics::FilterVerdict> = diags
+            .iter()
+            .map(|d| {
+                // Same tripwire the collector's Phase 1 carries: a kind-built but un-humanized
+                // diagnostic renders through `display_message`'s fallback and loses its labels in
+                // release, the failure `emit_all_mut_humanized` exists to prevent.
+                debug_assert!(
+                    d.is_humanized(),
+                    "batch entry points require humanized diagnostics — run `DiagCtxt::humanize_pending` first"
+                );
+                self.filter.verdict(d)
+            })
+            .collect();
         self.emit_all_prefiltered(diags, &verdicts)
     }
 
@@ -1884,8 +1925,16 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // Collected once so the verdicts can be built before `emit_ordered` borrows `self` mutably;
         // the alternative was cloning the whole filter (hash sets included) per batch.
         let diags: Vec<&'r Diagnostic<'src>> = diags.into_iter().collect();
-        let verdicts: Vec<crate::diagnostics::FilterVerdict> =
-            diags.iter().map(|d| self.filter.verdict(d)).collect();
+        let verdicts: Vec<crate::diagnostics::FilterVerdict> = diags
+            .iter()
+            .map(|d| {
+                debug_assert!(
+                    d.is_humanized(),
+                    "batch entry points require humanized diagnostics — run `DiagCtxt::humanize_pending` first"
+                );
+                self.filter.verdict(d)
+            })
+            .collect();
         let mut sink = self.make_sink.make();
         let iter = diags.iter().copied().zip(verdicts.iter().copied());
         self.emit_ordered(iter, &mut sink, false)
@@ -1973,6 +2022,20 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         self.emit_ordered(iter, sink, streaming)
     }
 
+    /// # Rejected / measurement-gated batch-path work
+    ///
+    /// * **Fusing the verdicts/items collections** (`emit_all` → `emit_all_prefiltered` →
+    ///   `emit_batch_iter`): one allocation and one pass per batch, but it changes 3–4 private
+    ///   signatures and the collector's shared-verdict handoff.  Gate on an LSP re-publish
+    ///   profile.
+    /// * **Byte-level owned sanitizer path** for the "i18n + one control byte" quadrant: a
+    ///   lane-exact SWAR rewrite of the `chars()` replacement arm, behind the byte-identity fuzz
+    ///   corpus first.
+    /// * **Humanize/render pipelining**: a chunk-boundary latch across the collector's frontier
+    ///   invariants; only if a 10⁵-batch profile shows humanize as a material fraction of wall
+    ///   clock after the existing chunking.
+    /// * **Generational `shared_index_shards` eviction** (clear-on-full wipes 64 warm tables):
+    ///   ~10 lines, gated on an LSP-monorepo access profile.
     fn emit_batch_iter<'r, 'src, S, I>(
         &mut self,
         iter: I,

@@ -214,11 +214,21 @@ fn x86_level_init() -> u8 {
 ///   path).  Free in principle, but aarch64 code cannot be compiled or run on the x86 dev
 ///   host, so it would ship unverified vector code — the one thing this module's test
 ///   discipline forbids.  Do it inside the `check-aarch64` / `test-aarch64` (qemu) loop.
-/// * **Wide-band gate on AVX2-less hosts** (serve `len >= 128` boolean predicates from
-///   `gate_sse2` instead of the fused classify path): the honest answer is the measure-then-
-///   decide the doc already asks for — A/B `gate_sse2` against `classify_ascii_avx2` at
-///   128..512 on a level-2 host.  Not done because this host is level 3, so any number here
-///   would be a guess.
+/// * **Wide-band gate on level-1 and level-2 hosts** (serve `len >= 128` boolean predicates
+///   from a gate kernel instead of the fused classify path).  Two designs, both runnable today
+///   with `set_x86_level_override` — the "blocked on a level-N host" blocker is gone:
+///   1. level 1: an arm after the AVX-512 gate, `s.len() >= GATE_SSE2_MAX_LEN && x86_level() < 2`
+///      → `gate_sse2`, whose kernel already handles any `len >= 16`;
+///   2. level 2: a `gate_avx2` kernel (two 32-byte loads OR-merged per 64 B, one `movemask`,
+///      masked overlap tail via `overlap_tail(.., 32)`), gated on `len >= 128 && level >= 2`.
+///   Gate on the same-run A/B the doc already requires (`ascii_dispatch`, criterion
+///   `--save-baseline`/`--baseline`); the probes are the existing `gate_band` override tests.
+/// * **2× SWAR unroll (32 B/iteration)** in `classify_swar_wide`, `next_non_ascii_byte` and
+///   `first_byte_outside_range`: load two words, OR the cheap masks before the branch, and
+///   resolve per word only on the rare path (word 0 before word 1, to keep offsets ordered).
+///   The borrow proofs are per-chunk and width-independent, so this is mechanically sound; it
+///   only pays on non-vector targets (riscv/loongarch), which cannot be measured on this host —
+///   the forced-SWAR tier approximates the shape, not the target.
 /// * **Fused `(AsciiClass, first-offender offset)` API**: every kernel already computes the
 ///   violation mask, so `trailing_zeros` on it *is* `next_non_ascii_byte`'s answer for the
 ///   sanitize-then-locate callers.  Needs a new API, tail-protocol plumbing across five
@@ -252,6 +262,10 @@ const CLASSIFY_SSE2_MIN_LEN: usize = 16;
 /// tuning knob, not a vector dispatch floor.  Keeping them separate stops a re-measurement of the
 /// vector floor from silently moving the SWAR entry (the failure `NNA_SSE2_MIN_LEN`'s doc records).
 const CLASSIFY_SWAR_MIN_LEN: usize = 16;
+// `classify_swar_wide`'s 1..=7-byte remainder loads the final 8 bytes
+// (`load_word8(&s[s.len() - 8..])`); entry below 8 wraps the index.  The
+// dispatcher's `len < CLASSIFY_SWAR_MIN_LEN` early return is the only guard.
+const _: () = assert!(CLASSIFY_SWAR_MIN_LEN >= 8);
 const CLASSIFY_AVX2_MIN_LEN: usize = 128;
 // Measured, not inherited: at `/127` the SSE2 path costs 19.19 ns against
 // `/128`'s 8.33 ns on the AVX-512 host (`cargo bench --bench ascii_dispatch --
@@ -278,10 +292,10 @@ const _: () = assert!(GATE_SSE2_MAX_LEN == CLASSIFY_AVX2_MIN_LEN);
 /// [`CLASSIFY_SSE2_MIN_LEN`] so the floor has one home and one canary.
 const NNA_SSE2_MIN_LEN: usize = 16;
 
-// Structural, not a debug assert: the AVX-512 kernel's inner loop is one 64-byte
-// chunk and its tail re-enters the dispatcher, so a threshold below 64 would
-// re-dispatch at the same length and recurse until the stack dies.  In release
-// that would be a production stack overflow; here it is a build error.
+// Structural, not a debug assert: below the kernel's 64-byte chunk width,
+// `overlap_tail(s.len(), i, 64)` computes `base = len - 64` and underflows into
+// a wild `ptr::add` — release UB.  The dispatch floor is the only guard;
+// `overlap_tail`'s debug assert is the in-kernel tripwire.
 const _: () = assert!(CLASSIFY_AVX512_MIN_LEN >= 64);
 // The NNA floor is the `tail_overlap_16` protocol's precondition (that helper subtracts 16), so a
 // value below 16 would make every SSE2/NEON/wasm tail underflow.  Same stance as the canary above:
@@ -290,18 +304,21 @@ const _: () = assert!(CLASSIFY_AVX512_MIN_LEN >= 64);
 // exist.
 const _: () = assert!(NNA_SSE2_MIN_LEN >= 16);
 const _: () = assert!(NNA_AVX512_MIN_LEN >= 64);
-// Same hazard one tier down: `classify_ascii_avx2`'s masked tail is guarded by
-// `s.len() >= 32`, so a threshold below 32 would re-enter the dispatcher at the
-// same length and recurse in release.  `NNA_AVX2_MIN_LEN` is pinned for the same
-// reason: its sub-32 termination now depends on the 32-byte overlap tail, whose
-// `base = len - 32` underflows below the threshold — a release UB only the
-// in-kernel `debug_assert` would notice.
+// Same hazard one tier down: `classify_ascii_avx2`'s masked overlap tail computes
+// `base = len - 32`, so a threshold below 32 underflows in release; the dispatch
+// floor is the only guard.  `NNA_AVX2_MIN_LEN` is pinned for the same reason: its
+// sub-32 termination depends on the 32-byte overlap tail.
 const _: () = assert!(CLASSIFY_AVX2_MIN_LEN >= 32);
 const _: () = assert!(NNA_AVX2_MIN_LEN >= 32);
 /// The classify dispatcher nests its AVX2 arm inside an AVX-512-length gate; that is only sound
 /// while the AVX2 floor is the *larger* one (no AVX2 band hides behind the outer gate).  NNA has
 /// the relation reversed, so its outer gate is the AVX2 floor — see `next_non_ascii_byte`.
 const _: () = assert!(CLASSIFY_AVX2_MIN_LEN >= CLASSIFY_AVX512_MIN_LEN);
+// NNA's nesting is the reverse of classify's: its outer gate is the AVX2 floor,
+// so this relation is what keeps the AVX-512 NNA kernel reachable.  Reversing it
+// on a re-measure is sound but silently strands the AVX-512 kernel (the 32..63
+// band would run SSE2 at every level), contradicting the recorded measurement.
+const _: () = assert!(NNA_AVX2_MIN_LEN <= NNA_AVX512_MIN_LEN);
 const _: () = assert!(CLASSIFY_SSE2_MIN_LEN >= 16);
 
 #[cfg(any(test, feature = "bench-hooks"))]
@@ -436,7 +453,9 @@ fn gate_band(s: &[u8]) -> Option<bool> {
 /// On x86_64/aarch64/wasm32 the `u128` SWAR body below is **unreachable in production**: `len <
 /// 16` takes `classify_scalar` and `len >= 16` enters a vector kernel that covers its own tail.  It
 /// is the main body only on targets with no vector backend, and on vector targets it runs only
-/// under the forced-SWAR test/bench tier.
+/// under the forced-SWAR test/bench tier.  The gate entry has one extra shape: an AVX2-only host
+/// has no gate kernel for `len >= GATE_SSE2_MAX_LEN`, so the fused `classify_ascii` (AVX2) answers
+/// those boolean predicates — `gate_band`'s doc records that band.
 #[inline]
 #[must_use]
 pub(crate) fn is_printable_ascii(s: &[u8]) -> bool {
@@ -850,7 +869,9 @@ fn classify_ascii_bounded(s: &[u8], stop_at: AsciiClass) -> AsciiClass {
                 None => return AsciiClass::Other,
             }
             i = 8;
-            if let Some(done) = reached(saw_tab, saw_newline, stop_at) {
+            if stop_at != AsciiClass::Other
+                && let Some(done) = reached(saw_tab, saw_newline, stop_at)
+            {
                 return done;
             }
         }
@@ -1320,14 +1341,8 @@ pub(crate) fn next_non_ascii(s: &[u8]) -> Option<usize> {
 /// `x86_64` uses AVX-512BW for 64-byte chunks, AVX2 for 32-byte chunks, and
 /// SSE2 for 16-byte chunks; `aarch64` uses NEON for 16-byte chunks.
 ///
-/// Every kernel processes only full chunks.  The tail deliberately avoids a
-/// masked load, and what it does instead is per family:
+/// Every kernel processes only full chunks and covers `i..len` with a masked overlap tail.
 ///
-/// * `classify_ascii_*` re-enters [`super::classify_ascii_bounded`] with the
-///   remaining bytes, so the dispatcher picks the next narrower tier (below 16
-///   bytes that is the SWAR body's `u64` step and then `classify_scalar`).  The
-///   SWAR lane proofs therefore stay the single source of truth below the vector
-///   width even though a kernel does not call SWAR directly.
 /// * **No kernel re-enters the dispatcher for its own remainder.**  Every backend covers
 ///   `i..len` with a masked overlap tail ([`tail_overlap_16`] on the 16-byte backends, the
 ///   32/64-byte forms in the AVX2/AVX-512 kernels, the SSE2 masked load in `gate_sse2`), and
@@ -1708,6 +1723,10 @@ mod x86_64 {
     pub(super) unsafe fn gate_sse2<const TAB_OK: bool, const NL_OK: bool>(s: &[u8]) -> bool {
         let sp = unsafe { _mm_set1_epi8(0x20) };
         let del = unsafe { _mm_set1_epi8(0x7F) };
+        // Hoisted for symmetry with `gate_avx512`; LLVM already folded them, so this is
+        // cosmetic rather than a measured change.
+        let tab = unsafe { _mm_set1_epi8(0x09) };
+        let nl = unsafe { _mm_set1_epi8(0x0A) };
         let mut i = 0usize;
         // 64-byte group: four loads OR-merged, so the group costs **one** `movemask` and
         // one branch instead of four.  This is the shape `classify_ascii_sse2` already uses
@@ -1722,10 +1741,10 @@ mod x86_64 {
                 let lt = unsafe { _mm_cmpgt_epi8(sp, v) };
                 let mut bad = unsafe { _mm_or_si128(lt, _mm_cmpeq_epi8(v, del)) };
                 if TAB_OK {
-                    bad = unsafe { _mm_andnot_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8(0x09)), bad) };
+                    bad = unsafe { _mm_andnot_si128(_mm_cmpeq_epi8(v, tab), bad) };
                 }
                 if NL_OK {
-                    bad = unsafe { _mm_andnot_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8(0x0A)), bad) };
+                    bad = unsafe { _mm_andnot_si128(_mm_cmpeq_epi8(v, nl), bad) };
                 }
                 acc = unsafe { _mm_or_si128(acc, bad) };
             }
@@ -1739,10 +1758,10 @@ mod x86_64 {
             let lt = unsafe { _mm_cmpgt_epi8(sp, v) };
             let mut bad = unsafe { _mm_or_si128(lt, _mm_cmpeq_epi8(v, del)) };
             if TAB_OK {
-                bad = unsafe { _mm_andnot_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8(0x09)), bad) };
+                bad = unsafe { _mm_andnot_si128(_mm_cmpeq_epi8(v, tab), bad) };
             }
             if NL_OK {
-                bad = unsafe { _mm_andnot_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8(0x0A)), bad) };
+                bad = unsafe { _mm_andnot_si128(_mm_cmpeq_epi8(v, nl), bad) };
             }
             if unsafe { _mm_movemask_epi8(bad) } != 0 {
                 return false;
