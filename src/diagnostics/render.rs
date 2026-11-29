@@ -693,6 +693,13 @@ impl<'a> RenderCtx<'a> {
         // same source stop taking the shared `RwLock` read — with more than
         // `CACHE_SLOTS` distinct sources per worker this is the difference
         // between one lock acquisition per source and one per render.
+        //
+        // One fingerprint for the shared-tier verification and both cold-path inserts.  When the
+        // shared tier was present and the stable tier disabled, the cold path used to compute it
+        // a second time (here and at `rebuilt_fingerprint`), contradicting this module's own
+        // "one content, one fingerprint" note.  Reached only after every hit tier returned, so a
+        // warm lookup pays nothing.
+        let source_fp = source_fingerprint(source);
         if let Some(shared) = &self.shared {
             // Poison is impossible-in-practice and harmless here: the guard
             // only ever spans infallible map operations, so a poisoned map's
@@ -712,7 +719,7 @@ impl<'a> RenderCtx<'a> {
                 // `lru_tables` tripwire on the entry was equally vacuous.  A mismatch is a
                 // producer bug (the batch-liveness invariant was violated); it must degrade
                 // to a fresh scan, never to wrong line numbers.
-                let fp = source_fingerprint(source);
+                let fp = source_fp;
                 debug_assert_eq!(
                     e.fingerprint, fp,
                     "SharedSources entry belongs to a different source — \
@@ -764,7 +771,7 @@ impl<'a> RenderCtx<'a> {
         // copy-edit, and the failure mode was a *release panic inside the render path* if either
         // side was ever tightened — the exact class this subsystem's containment policy forbids.
         let stable_enabled = self.line_cache.is_some() && len <= STABLE_CACHE_MAX_SOURCE;
-        let cold_fingerprint = stable_enabled.then(|| source_fingerprint(source));
+        let cold_fingerprint = stable_enabled.then_some(source_fp);
         if let Some(fingerprint) = cold_fingerprint {
             if let Some(cache_ref) = self.line_cache {
                 let mut cache = cache_ref.borrow_mut();
@@ -837,7 +844,7 @@ impl<'a> RenderCtx<'a> {
         // Debug builds used to hash the same source twice (once for the LRU entry,
         // once for the shared one); one 24-byte fingerprint per rebuild makes
         // "one content, one fingerprint" locally obvious.
-        let rebuilt_fingerprint = cold_fingerprint.unwrap_or_else(|| source_fingerprint(source));
+        let rebuilt_fingerprint = source_fp;
         let shared_entry = if let Some(shared) = &self.shared {
             let mut map = shared.map.write().unwrap_or_else(|e| e.into_inner());
             let key = SourceKey { ptr, len };
@@ -854,13 +861,19 @@ impl<'a> RenderCtx<'a> {
                 generation: idx.generation(),
                 fingerprint: rebuilt_fingerprint,
             };
-            if map
-                .get(&key)
-                .is_some_and(|e| e.fingerprint != rebuilt_fingerprint)
-            {
-                map.insert(key, fresh());
-            }
-            let e = map.entry(key).or_insert_with(fresh);
+            // One probe: an occupied entry with a matching fingerprint is adopted (a losing racer
+            // still uses the winner's `Arc`s), a mismatched one is replaced, and a vacant one is
+            // inserted.  The old get → insert → entry shape probed up to three times and kept two
+            // branches agreeing about what "mismatch" means.
+            let e = match map.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    if e.get().fingerprint != rebuilt_fingerprint {
+                        e.insert(fresh());
+                    }
+                    e.into_mut()
+                }
+                std::collections::hash_map::Entry::Vacant(e) => e.insert(fresh()),
+            };
             (
                 Arc::clone(&e.starts),
                 e.ascii,

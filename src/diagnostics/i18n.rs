@@ -220,6 +220,9 @@ fn make_bundle(lang: LanguageIdentifier, src: &'static str) -> Bundle {
         "locale {}: Fluent parse errors that `validate_locales` missed: {errors:?}",
         lang
     );
+    // Leaked on purpose: `FluentBundle::add_resource` requires `&'static`, and a bundle lives for
+    // the process.  Initialization runs once per locale, so the leak is bounded by the locale
+    // count — do not "fix" it into a lifetime fight.
     let res: &'static FluentResource = Box::leak(Box::new(res));
     let mut bundle = fluent_bundle::concurrent::FluentBundle::new_concurrent(vec![lang.clone()]);
     bundle.set_use_isolating(false);

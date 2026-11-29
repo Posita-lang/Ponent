@@ -198,11 +198,15 @@ mod tests {
         let needles: Vec<(&str, String)> =
             THEME_VARS.iter().map(|v| (*v, format!("{v}:"))).collect();
         for var in THEME_VARS {
-            for (other, needle) in &needles {
+            for (other, _) in &needles {
+                // `ends_with` is exactly "a `{other}:` needle could match this declaration's
+                // colon": the old `!var.contains(needle)` checked a CSS *name* (never containing
+                // `:`) against a needle ending in `:`, so it could not fire.  `ends_with` also
+                // permits benign prefixes (`--bgx`), which `contains(other)` would over-reject.
                 assert!(
-                    *var == *other || !var.contains(needle.as_str()),
-                    "{var} contains `{other}:` — the substring counts below become \
-                     ambiguous; rename one of them"
+                    *var == *other || !var.ends_with(*other),
+                    "{var} ends with `{other}` — its declaration would match the \
+                     `{other}:` counting needle; rename one of them"
                 );
             }
         }

@@ -123,7 +123,9 @@ fn x86_level_init() -> u8 {
 /// The two predicates cross over in opposite directions, so they get their own
 /// knobs:
 ///
-/// `classify_ascii` (dispatch vs SWAR, ns):
+/// `classify_ascii` (dispatch vs SWAR, ns) — **HISTORICAL**: this pre-masked-tail,
+/// pre-`classify_word8` table is kept only to show what the dispatch was derived from.  Do
+/// **not** move a threshold from it; the 2026-11-27 measurement below is the current one.
 ///
 /// | len | vector tier | SWAR  |
 /// |-----|-------------|-------|
@@ -244,6 +246,12 @@ fn x86_level_init() -> u8 {
 ///
 /// No correctness argument depends on any of these values; they are the knobs.
 const CLASSIFY_SSE2_MIN_LEN: usize = 16;
+/// Minimum length for the outlined SWAR body (`classify_word8` plus the two-overlap trick).
+///
+/// Same value as [`CLASSIFY_SSE2_MIN_LEN`] today, but a different concept: this is the short-path
+/// tuning knob, not a vector dispatch floor.  Keeping them separate stops a re-measurement of the
+/// vector floor from silently moving the SWAR entry (the failure `NNA_SSE2_MIN_LEN`'s doc records).
+const CLASSIFY_SWAR_MIN_LEN: usize = 16;
 const CLASSIFY_AVX2_MIN_LEN: usize = 128;
 // Measured, not inherited: at `/127` the SSE2 path costs 19.19 ns against
 // `/128`'s 8.33 ns on the AVX-512 host (`cargo bench --bench ascii_dispatch --
@@ -259,7 +267,12 @@ const NNA_AVX512_MIN_LEN: usize = 64;
 /// Named separately on purpose: the value *equals* the classify AVX2 floor today, but it is the
 /// gate's handoff point, not the classifier's.  Re-measuring `CLASSIFY_AVX2_MIN_LEN` (which the
 /// module's own threshold table says is due) must not silently move the gate band with it.
-const GATE_SSE2_MAX_LEN: usize = CLASSIFY_AVX2_MIN_LEN;
+const GATE_SSE2_MAX_LEN: usize = 128;
+// Equal to `CLASSIFY_AVX2_MIN_LEN` today, but the equality is a **conscious** one: re-measuring
+// the classify floor (which the threshold table says is due) must decide the gate handoff
+// separately, or the boolean band 64..127 silently loses `gate_sse2`.  This canary forces that
+// edit to be explicit.
+const _: () = assert!(GATE_SSE2_MAX_LEN == CLASSIFY_AVX2_MIN_LEN);
 
 /// Length floor of the 16-byte NNA kernels (SSE2/NEON/wasm), named for symmetry with
 /// [`CLASSIFY_SSE2_MIN_LEN`] so the floor has one home and one canary.
@@ -820,7 +833,7 @@ fn classify_ascii_bounded(s: &[u8], stop_at: AsciiClass) -> AsciiClass {
     // one stale survivor of the doc migration every kernel and both module headers completed, and
     // it sat at the dispatcher — the first place an editor touching thresholds reads — actively
     // authorizing the restoration of the deleted re-dispatch.)
-    if s.len() < 16 {
+    if s.len() < CLASSIFY_SWAR_MIN_LEN {
         // `8..=15` gets one u64 SWAR step before falling through to scalar.  Measured on the CI
         // mix: `printable/15` cost 13.09 ns against 6.87 ns at 16 bytes — the cliff is this entry
         // path, not the vector loop.  (The same run's `/31`, `/63`, `/127`, `/255` spikes were the
@@ -906,13 +919,13 @@ fn classify_ascii_bounded(s: &[u8], stop_at: AsciiClass) -> AsciiClass {
         return unsafe { x86_64::classify_ascii_sse2(s, stop_at) };
     }
     #[cfg(target_arch = "aarch64")]
-    if !swar_forced() && s.len() >= 16 {
+    if !swar_forced() && s.len() >= CLASSIFY_SSE2_MIN_LEN {
         // SAFETY: NEON is baseline for every aarch64 target;
         // `!swar_forced()` is the test/bench tier switch.
         return unsafe { neon::classify_ascii(s, stop_at) };
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if !swar_forced() && s.len() >= 16 {
+    if !swar_forced() && s.len() >= CLASSIFY_SSE2_MIN_LEN {
         // SAFETY: `target_feature = "simd128"` is a compile-time gate; wasm
         // has no runtime feature detection, so the module (and this arm) only
         // exist when the binary is built for a SIMD-capable engine.  A
@@ -1911,55 +1924,47 @@ mod x86_64 {
                 super::AsciiClass::Printable,
             );
         }
-        if s.len() >= 16 {
-            // Overlapping final load: re-read the last 16 bytes and mask out the
-            // lanes already consumed, so a 1..=15-byte remainder costs one vector
-            // step instead of a dispatcher round trip.  The measured cliff is
-            // 255 B at 29 ns against 256 B at 13 ns; every one of those breaks is
-            // `len % 16` priced at roughly 1.5 ns per byte by the scalar tail.
-            //
-            // Masking is exact for both outputs here: `compose_classify_tail` is
-            // `max` over the classes, so OR-ing the surviving tab/newline lanes
-            // gives the same class as visiting them one by one, and a surviving
-            // `bad` lane means the remainder holds a non-printable byte — the
-            // scalar path then settles *which* byte and the caller only needs the
-            // class.
-            let Some((base, skip)) = super::overlap_tail(s.len(), i, 16) else {
-                unreachable!("classify_ascii_sse2's tail runs only with a remainder")
-            };
-            // `_mm_movemask_epi8` yields 16 bits in an `i32`, so the keep mask is built in the
-            // same signed type; the bits above 15 are masked off by the AND anyway.
-            let keep = super::keep_from(skip) as i32;
-            let v = unsafe { _mm_loadu_si128(s.as_ptr().add(base) as *const __m128i) };
-            let tab = unsafe { _mm_cmpeq_epi8(v, tab_v) };
-            let nl = unsafe { _mm_cmpeq_epi8(v, nl_v) };
-            let lt = unsafe { _mm_cmpgt_epi8(sp, v) };
-            let off = unsafe { _mm_andnot_si128(_mm_or_si128(tab, nl), lt) };
-            let eq = unsafe { _mm_cmpeq_epi8(v, del) };
-            let bad = unsafe { _mm_movemask_epi8(_mm_or_si128(eq, off)) } & keep;
-            if bad != 0 {
-                // No re-dispatch: the first set lane *is* the first byte of the
-                // suffix, and every tier answers `Other` for a slice beginning with an
-                // offender — the argument the AVX2/AVX-512 tails record.  The re-entry
-                // cost a level load, three threshold compares and an SSE2 kernel call on
-                // the common non-ASCII tail of a diagnose line.
-                return super::AsciiClass::Other;
-            }
-            saw_tab |= unsafe { _mm_movemask_epi8(tab) } & keep != 0;
-            saw_newline |= unsafe { _mm_movemask_epi8(nl) } & keep != 0;
-            return super::compose_classify_tail(
-                saw_tab,
-                saw_newline,
-                super::AsciiClass::Printable,
-            );
+        // Overlapping final load: re-read the last 16 bytes and mask out the
+        // lanes already consumed, so a 1..=15-byte remainder costs one vector
+        // step instead of a dispatcher round trip.  The measured cliff is
+        // 255 B at 29 ns against 256 B at 13 ns; every one of those breaks is
+        // `len % 16` priced at roughly 1.5 ns per byte by the scalar tail.
+        //
+        // Run **unconditionally**, like the AVX2/AVX-512 tails: the dispatcher enters this kernel
+        // only at `len >= CLASSIFY_SSE2_MIN_LEN` (a canaried floor), and the exact-multiple case
+        // returned above, so `overlap_tail` always has a remainder.  The old `if s.len() >= 16`
+        // wrapper was unreachable, and its fall-through would have silently ignored unscanned
+        // bytes — worse than the AVX2 kernels' loud `overlap_tail` debug assert.
+        //
+        // Masking is exact for both outputs here: `compose_classify_tail` is
+        // `max` over the classes, so OR-ing the surviving tab/newline lanes
+        // gives the same class as visiting them one by one, and a surviving
+        // `bad` lane means the remainder holds a non-printable byte — the
+        // scalar path then settles *which* byte and the caller only needs the
+        // class.
+        let Some((base, skip)) = super::overlap_tail(s.len(), i, 16) else {
+            unreachable!("classify_ascii_sse2's tail runs only with a remainder")
+        };
+        // `_mm_movemask_epi8` yields 16 bits in an `i32`, so the keep mask is built in the
+        // same signed type; the bits above 15 are masked off by the AND anyway.
+        let keep = super::keep_from(skip) as i32;
+        let v = unsafe { _mm_loadu_si128(s.as_ptr().add(base) as *const __m128i) };
+        let tab = unsafe { _mm_cmpeq_epi8(v, tab_v) };
+        let nl = unsafe { _mm_cmpeq_epi8(v, nl_v) };
+        let lt = unsafe { _mm_cmpgt_epi8(sp, v) };
+        let off = unsafe { _mm_andnot_si128(_mm_or_si128(tab, nl), lt) };
+        let eq = unsafe { _mm_cmpeq_epi8(v, del) };
+        let bad = unsafe { _mm_movemask_epi8(_mm_or_si128(eq, off)) } & keep;
+        if bad != 0 {
+            // No re-dispatch: the first set lane *is* the first byte of the
+            // suffix, and every tier answers `Other` for a slice beginning with an
+            // offender — the argument the AVX2/AVX-512 tails record.  The re-entry
+            // cost a level load, three threshold compares and an SSE2 kernel call on
+            // the common non-ASCII tail of a diagnose line.
+            return super::AsciiClass::Other;
         }
-        // Deleted rather than left as a trap, the same policy the AVX2/AVX-512 kernels
-        // follow.  The dispatcher enters this kernel only at `len >= 16`
-        // (`CLASSIFY_SSE2_MIN_LEN`), and the masked tail above covers every remainder, so
-        // the fall-through is unreachable.  It used to re-enter the dispatcher, which is
-        // the ~1.5 ns/byte tax this module removed everywhere else — leaving it here kept a
-        // live-looking copy of the hazard for the next editor to copy.
-        debug_assert_eq!(i, s.len(), "the masked tail covers every remainder");
+        saw_tab |= unsafe { _mm_movemask_epi8(tab) } & keep != 0;
+        saw_newline |= unsafe { _mm_movemask_epi8(nl) } & keep != 0;
         super::compose_classify_tail(saw_tab, saw_newline, super::AsciiClass::Printable)
     }
 
@@ -3248,10 +3253,11 @@ mod tests {
                             assert!((base + at) >= i && (base + at) < len, "len {len} lane {at}");
                         }
                     }
-                    // NEON: `vcgeq_u8(lane_idx, skip)` keeps the same lanes.
-                    for at in 0..16u8 {
-                        assert_eq!((at as usize) >= skip, at >= skip as u8, "len {len}");
-                    }
+                    // NEON: `vcgeq_u8(lane_idx, skip)` keeps the same lanes.  Its lane predicate
+                    // is literally `at >= skip`, already asserted by the wasm loop above; a
+                    // second assertion would compare `at >= skip` with itself (the tautology
+                    // `stylesheet.rs` records as a past bug).  Verifying NEON itself needs the
+                    // qemu target, not a host-side restatement.
                 }
             }
         }
@@ -3354,10 +3360,15 @@ mod tests {
     #[test]
     fn forced_swar_wins_over_an_already_populated_level_cache() {
         let warm = vec![b'a'; 256];
+        // The wide band at 256 is served only by a level-3 (AVX-512) host; the call itself is
+        // what warms `LEVEL`, and the `len >= 64` conjunct runs before the `>= 3` compare, so
+        // `x86_level()` is populated on every host.  A capability-blind `Some(true)` turned this
+        // ordering test into a host lottery on any non-AVX-512 CI member.
+        let served = super::gate_band_strict(&warm);
         assert_eq!(
-            super::gate_band_strict(&warm),
-            Some(true),
-            "the unforced warm-up must be served by a vector gate"
+            served,
+            (super::x86_level() >= 3).then_some(true),
+            "the unforced warm-up must be served by the arm the host actually has"
         );
         let _ = super::x86_level();
         let _swar = ForceSwarGuard::new();

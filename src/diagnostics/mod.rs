@@ -2038,6 +2038,10 @@ pub(crate) fn set_host_parallelism_override(threads: Option<usize>) {
 /// through [`Diagnostic::humanize_contained`], so one broken diagnostic costs a placeholder
 /// instead of the batch.  Output is order-independent by construction — each call touches only
 /// its own diagnostic — so the split cannot change a byte.
+/// The `keep` predicate runs on worker threads and **must be total**: a panic in it propagates
+/// and unwinds the whole emit, unlike a render panic (which `humanize_contained` turns into a
+/// placeholder).  Wrapping it in `catch_unwind` would convert a caller bug into silent output
+/// loss, so the contract is stated rather than contained.
 /// Returns whether some diagnostic the `keep` predicate **rejected** is still un-humanized.
 ///
 /// That summary is fused into the same traversal instead of costing a second walk: the collector's
@@ -4344,6 +4348,14 @@ fn eq_byte_lanes(x: u64, byte: u8, hi: u64, ones: u64) -> u64 {
 /// Positional extraction needs the `| HI`-borrow-proofed lane masks (the ones the
 /// newline/tab scanners build), and reaching for this mask instead is exactly the
 /// bug class `line_scan_does_not_invent_newlines_after_vt` documents.
+/// Re-derives the `| HI` borrow-stopping SWAR idiom that
+/// [`ascii::classify_swar_wide`](crate::diagnostics::ascii) proves canonically.
+///
+/// The byte sets genuinely differ (control flags vs. class, plus the C1/`first_break` outputs), so
+/// folding this into `ascii.rs` would be forced — but the lane-proof doctrine applies across the
+/// file boundary too: if a mask here changes, re-check it against that canonical proof instead of
+/// re-deriving borrow semantics from scratch (two copies of one borrow-chain proof drift
+/// silently).
 fn scan_terminal_control_flags(s: &[u8]) -> ControlScan {
     const HI: u64 = 0x8080_8080_8080_8080;
     const SP: u64 = 0x2020_2020_2020_2020;
@@ -4430,6 +4442,8 @@ fn has_c1_sequence(s: &[u8]) -> bool {
 /// (`trailing_zeros`/8 still appears, but for the *C1* probe, not for this.)
 /// C1 is probed separately via [`has_c1_sequence`], only when `has_high`,
 /// because a C1 control needs a leading `0xC2`.
+/// Same `| HI` lane-proof doctrine as [`scan_terminal_control_flags`] (canonical proof:
+/// `ascii::classify_swar_wide`) — the byte set differs, the borrow argument does not.
 pub(crate) fn scan_terminal_control_flags_multiline(s: &[u8]) -> ControlScan {
     const HI: u64 = 0x8080_8080_8080_8080;
     const SP: u64 = 0x2020_2020_2020_2020;
@@ -4489,6 +4503,8 @@ pub(crate) fn scan_terminal_control_flags_multiline(s: &[u8]) -> ControlScan {
 /// keeps or consumes (`push_flattened`).  Returns `(has_high, dirty,
 /// has_c1, first_break)`, where `first_break` is the byte offset of the first
 /// `\t`/`\n`/`\r`.
+/// Same `| HI` lane-proof doctrine as [`scan_terminal_control_flags`] (canonical proof:
+/// `ascii::classify_swar_wide`) — the byte set differs, the borrow argument does not.
 fn scan_terminal_control_flags_flatten(s: &[u8]) -> ControlScan {
     const HI: u64 = 0x8080_8080_8080_8080;
     const SP: u64 = 0x2020_2020_2020_2020;
@@ -4716,7 +4732,7 @@ impl SharedSourceTables {
 /// share it across all conversions instead. `col` is a byte column within
 /// the line, exactly like `byte_to_linecol`; display-cell conversion
 /// happens later in the glyph renderer.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct LineIndex<'a> {
     /// Byte offset of the first byte of every line; always starts with 0.
     /// A trailing `'\n'` yields a final phantom entry equal to `total`.
@@ -4789,24 +4805,20 @@ pub(crate) struct LineIndex<'a> {
     /// immutability the parallel render path relies on.  `Mutex`, not `RefCell`: an index
     /// is `Arc`-shared across workers.
     ///
-    /// `Arc` (not a bare `Mutex`) because `LineIndex` is `Clone`: a clone shares one memo
-    /// for the same source, which is both cheaper and the right sharing model.  The
-    /// `OnceLock` defers the four-slot table to first use: `line_index` runs once per
-    /// diagnostic per source, and the dominant clean-ASCII path never touches this memo — the
-    /// eager form paid two allocations plus the `DisplayColumns` warm-up per diagnostic.
-    untrusted_memo: std::sync::Arc<
-        std::sync::OnceLock<std::sync::Mutex<[(usize, SmallVec<[(u32, u32); 8]>); 4]>>,
-    >,
+    /// A bare `OnceLock`, not `Arc<OnceLock<…>>`: `LineIndex` is not `Clone` (nothing in-tree
+    /// clones it), and the `Arc` shell allocated on **every** construction — including the
+    /// LRU-hit path, which runs once per diagnostic per source — for a table the dominant
+    /// clean-ASCII path never touches.  `OnceLock::new()` is const and allocation-free until
+    /// first use; the memo is a pure cache, so per-index ownership loses nothing.
+    untrusted_memo: std::sync::OnceLock<std::sync::Mutex<[(usize, SmallVec<[(u32, u32); 8]>); 4]>>,
     /// Display-column checkpoint tables, direct-mapped by `(line, tab_width)`.
     ///
     /// The last O(prefix) per-span cost in the renderers: `byte_offset_to_display` walked
     /// the line's graphemes from byte 0 for every header/label/note query.  Four slots
     /// cover a diagnostic's header + label + note rows; a slot is rebuilt only when the key
     /// changes, and a pure-ASCII tab-free line builds no checkpoints at all.
-    display_cols: std::sync::Arc<
-        std::sync::OnceLock<
-            std::sync::Mutex<[(usize, usize, crate::diagnostics::glyph::DisplayColumns); 4]>,
-        >,
+    display_cols: std::sync::OnceLock<
+        std::sync::Mutex<[(usize, usize, crate::diagnostics::glyph::DisplayColumns); 4]>,
     >,
     /// Process-wide monotonic id, assigned in [`LineIndex::new`] and carried
     /// through [`from_shared`](Self::from_shared).  Paired with the
@@ -5281,8 +5293,8 @@ impl<'a> LineIndex<'a> {
             source,
             ascii,
             char_prefixes,
-            untrusted_memo: std::sync::Arc::new(std::sync::OnceLock::new()),
-            display_cols: std::sync::Arc::new(std::sync::OnceLock::new()),
+            untrusted_memo: std::sync::OnceLock::new(),
+            display_cols: std::sync::OnceLock::new(),
             generation: LINE_INDEX_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
         (idx, content_hash)
@@ -5361,8 +5373,8 @@ impl<'a> LineIndex<'a> {
             source,
             ascii,
             char_prefixes,
-            untrusted_memo: std::sync::Arc::new(std::sync::OnceLock::new()),
-            display_cols: std::sync::Arc::new(std::sync::OnceLock::new()),
+            untrusted_memo: std::sync::OnceLock::new(),
+            display_cols: std::sync::OnceLock::new(),
             generation,
         }
     }
@@ -7562,6 +7574,10 @@ mod tests {
     ///
     /// Two `#[test]` lines on one function is the same accident's other half and is
     /// rejected too.
+    ///
+    /// The scan is a **textual heuristic**, not a parser: braces or `mod` lines inside raw
+    /// strings/string literals can corrupt its depth tracking.  It errs conservative (scans less),
+    /// so a false positive costs a puzzled reader, never a silently missed test.
     #[test]
     fn every_test_module_fn_is_collected() {
         /// Ranges of every module that *directly* contains a `#[test]`.

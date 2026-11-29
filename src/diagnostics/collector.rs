@@ -293,6 +293,12 @@ impl<'src> DiagCtxt<'src> {
     /// `can_emit_warnings` filter applies to the batch exactly as it does to
     /// single pushes.
     pub fn extend<I: IntoIterator<Item = Diagnostic<'src>>>(&mut self, diags: I) {
+        // An honest exact-hint iterator can report `(usize::MAX, Some(usize::MAX))` with pure
+        // std iterators, and `Vec::reserve` aborts the process on capacity overflow — before
+        // pulling a single item.  The subsystem clamps every other capacity entry point
+        // (`MAX_SINK_CAPACITY`, `clamp_io_capacity`), so this one must clamp too; an honest
+        // batch past the cap simply grows amortized, exactly like an inexact hint today.
+        const MAX_BATCH_RESERVE: usize = 1 << 20;
         let iter = diags.into_iter();
         // `Vec::extend` would reserve from `size_hint`; the manual `push`
         // loop below must do it explicitly or a batch of N reallocates
@@ -315,6 +321,7 @@ impl<'src> DiagCtxt<'src> {
                 (l, Some(u)) if l == u => u,
                 (l, _) => l,
             };
+            let hint = hint.min(MAX_BATCH_RESERVE);
             if hint > 0 {
                 self.diags.reserve(hint);
             }
@@ -339,6 +346,10 @@ impl<'src> DiagCtxt<'src> {
         // reserve-nothing behaviour.
         match (lower, upper) {
             (l, Some(u)) if l == u => {
+                // Clamp the optimistic reserve identically to the other branch: an unclamped
+                // `reserve(usize::MAX)` aborts before the first item, and the shrink test below
+                // must compare against the capacity actually reserved.
+                let u = u.min(MAX_BATCH_RESERVE);
                 // Reserve the optimistic `u`, let the `push` gate drop warnings,
                 // then give the slack back.  The old two-pass shape collected
                 // into a temporary `Vec` (u·|Diagnostic| written), counted over it
@@ -1657,6 +1668,33 @@ impl<'src> IntoIterator for DiagCtxt<'src> {
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use super::*;
+
+    /// An honest exact-hint iterator must not abort in `reserve` before yielding its first
+    /// item: `(0..usize::MAX).map(make_diag)` reports the same `(usize::MAX, Some(usize::MAX))`
+    /// with pure std types, and `Vec::reserve` aborts on capacity overflow.  Both the
+    /// warnings-enabled and the warnings-disabled branch must clamp.
+    #[test]
+    fn extend_clamps_an_unvalidated_size_hint() {
+        struct HugeHint;
+        impl Iterator for HugeHint {
+            type Item = Diagnostic<'static>;
+            fn next(&mut self) -> Option<Self::Item> {
+                None
+            }
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (usize::MAX, Some(usize::MAX))
+            }
+        }
+
+        let mut ctx = DiagCtxt::new();
+        ctx.extend(HugeHint);
+        assert_eq!(ctx.diags.len(), 0);
+
+        let mut ctx = DiagCtxt::new();
+        ctx.set_can_emit_warnings(false);
+        ctx.extend(HugeHint);
+        assert_eq!(ctx.diags.len(), 0);
+    }
 
     /// The same batch must credit the same number of suppressed warnings through
     /// both gate implementations.

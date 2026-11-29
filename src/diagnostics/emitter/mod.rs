@@ -1217,28 +1217,16 @@ struct Phase1Outcome<'r, 'src> {
 /// against the error budget (`is_error || promoted`) — the count the `max_errors` gate consumes.
 struct ChunkPass {
     classified: Vec<Option<Classified>>,
-    error_count: usize,
     files: FilesSeen,
 }
 
-/// One chunk's admission pass, given the budget the earlier chunks consumed.
-struct ChunkAdmitted {
-    /// Indices **within the chunk** of the admitted diagnostics, in order.
-    admitted: Vec<usize>,
-    weights: Vec<usize>,
-    errors: usize,
-    warnings: usize,
-    suppressed: usize,
-}
-
-/// Pass A for one chunk: classify, accumulate the file set, count the budget.
+/// Pass A for one chunk: classify and accumulate the file set.
 fn phase1_chunk<'r, 'src>(
     items: &[(&'r Diagnostic<'src>, crate::diagnostics::FilterVerdict)],
     warn_is_error: bool,
     track_files: bool,
 ) -> ChunkPass {
     let mut classified = Vec::with_capacity(items.len());
-    let mut error_count = 0usize;
     // `track_files` is false for a `--quiet` run: the distinct-file set feeds only the summary line,
     // which is gated on the counters, so building it there is pure waste.
     let mut files = FilesSeen::new();
@@ -1255,73 +1243,20 @@ fn phase1_chunk<'r, 'src>(
             if track_files && (class.is_error || class.is_warning) {
                 files.insert(diag.file_name(), class.first_file);
             }
-            if class.is_error || class.promoted {
-                error_count += 1;
-            }
         }
         classified.push(class);
     }
-    ChunkPass {
-        classified,
-        error_count,
-        files,
-    }
-}
-
-/// Pass B for one chunk: apply the `max_errors` gate with this chunk's starting budget.
-///
-/// Admission inside a chunk depends only on `start_emitted` (the number of admits the serial prefix
-/// sum assigned to it) plus the admits before it *in this chunk* — that is what makes the gate
-/// parallelisable at all, and why the prefix sum is the single sequential step.
-fn phase1_admit(
-    classified: &[Option<Classified>],
-    start_emitted: usize,
-    max_errors: Option<usize>,
-) -> ChunkAdmitted {
-    // Pass A's twin reserves; this path used to grow from zero (~12 reallocs per chunk at the gate).
-    let mut admitted = Vec::with_capacity(classified.len());
-    let mut weights = Vec::with_capacity(classified.len());
-    let mut errors = 0usize;
-    let mut warnings = 0usize;
-    let mut suppressed = 0usize;
-    let mut emitted = start_emitted;
-    for (i, class) in classified.iter().enumerate() {
-        let Some(class) = class else {
-            continue;
-        };
-        if class.is_error || class.promoted {
-            errors += 1;
-            if let Some(limit) = max_errors
-                && emitted >= limit
-            {
-                suppressed += 1;
-                continue;
-            }
-            emitted += 1;
-        }
-        if class.is_warning && !class.promoted {
-            warnings += 1;
-        }
-        admitted.push(i);
-        weights.push(class.weight);
-    }
-    ChunkAdmitted {
-        admitted,
-        weights,
-        errors,
-        warnings,
-        suppressed,
-    }
+    ChunkPass { classified, files }
 }
 
 /// Phase 1: classify, admit, and merge — chunked across workers above the gate.
 ///
 /// One implementation for every batch: below the gate it runs as a **single chunk**, so the serial and
 /// parallel shapes cannot drift (a hand-written serial copy beside a parallel one is how the two
-/// would eventually disagree about a counter).  What the parallel shape adds is exactly what the
-/// design record specifies: per-chunk classification and file sets, a serial O(chunks) prefix sum of
-/// the budget counts, chunk-local admission, and an order-preserving merge (concat the admitted
-/// weights, union the file sets).  The sequential part left is O(chunks), not O(diagnostics).
+/// would eventually disagree about a counter).  The parallel shape does per-chunk classification
+/// and file sets; admission and the order-preserving merge (concat the admitted weights, union the
+/// file sets) are fused into one serial walk, so the only sequential work is that merge itself —
+/// no intermediate per-chunk admission vectors and no prefix-sum pass.
 fn phase1<'r, 'src>(
     items: &[(&'r Diagnostic<'src>, crate::diagnostics::FilterVerdict)],
     warn_is_error: bool,
@@ -1363,28 +1298,10 @@ fn phase1<'r, 'src>(
         vec![phase1_chunk(items, warn_is_error, track_files)]
     };
 
-    // The only sequential step the gate needs: a prefix sum of the budget counts.
-    let mut starts = Vec::with_capacity(passes.len());
-    let mut running = 0usize;
-    for pass in &passes {
-        starts.push(running);
-        running += pass.error_count;
-    }
-
-    // Pass B: apply the gate chunk-locally against the chunk's starting budget — **serially**.
-    //
-    // This used to be a second `thread::scope` round.  `phase1_admit` is a trivial O(n) loop (~2–5 ns
-    // per diagnostic), so a 4096-item chunk costs ~10–20 µs of work against ~50 µs of spawn+join per
-    // chunk: the round was a measured net loss at *every* batch the phase-1 gate admits
-    // (≥ `PARALLEL_PHASE1_MIN` items, 2–4 chunks ⇒ ~100–150 µs spent to save ~20–40 µs).  `starts` is
-    // already the O(chunks) prefix sum the chunk would have been handed, and it is walked in pass
-    // order, so fusing admission into the merge is order- and semantics-preserving.
-    let mut admitted: Vec<ChunkAdmitted> = Vec::with_capacity(passes.len());
-    for (pass, start) in passes.iter().zip(starts.iter().copied()) {
-        admitted.push(phase1_admit(&pass.classified, start, max_errors));
-    }
-
-    // Merge: ordered concat of the admitted slices, union of the file sets, sums of the counts.
+    // Admission and the merge are fused: both walk chunks in pass order, so a running `emitted`
+    // carries exactly the start the deleted prefix-sum / `ChunkAdmitted` pair computed and then
+    // immediately consumed.  This removes two `Vec`s per chunk, the intermediate representation,
+    // and the O(chunks) prefix-sum pass; `phase1_matches_between_serial_and_chunked` is the gate.
     let mut out = Phase1Outcome {
         filtered: Vec::with_capacity(items.len()),
         weights: Vec::with_capacity(items.len()),
@@ -1402,20 +1319,32 @@ fn phase1<'r, 'src>(
         out.files = std::mem::replace(&mut passes[0].files, FilesSeen::new());
     }
     let mut base = 0usize;
-    for (pass, adm) in passes.iter().zip(&admitted) {
+    let mut emitted = 0usize;
+    for pass in &passes {
         let overlap = items.len().saturating_sub(base);
         let items_chunk = &items[base..base + overlap.min(chunk)];
-        for &i in &adm.admitted {
+        for (i, class) in pass.classified.iter().enumerate() {
+            let Some(class) = class else {
+                continue;
+            };
+            if class.is_error || class.promoted {
+                out.errors += 1;
+                if let Some(limit) = max_errors
+                    && emitted >= limit
+                {
+                    out.suppressed += 1;
+                    continue;
+                }
+                emitted += 1;
+            }
+            if class.is_warning && !class.promoted {
+                out.warnings += 1;
+            }
             out.filtered.push(items_chunk[i].0);
+            out.total_weight += class.weight;
+            out.weights.push(class.weight);
         }
-        for weight in &adm.weights {
-            out.total_weight += weight;
-        }
-        out.weights.extend_from_slice(&adm.weights);
         out.files.merge(&pass.files);
-        out.errors += adm.errors;
-        out.warnings += adm.warnings;
-        out.suppressed += adm.suppressed;
         base += items_chunk.len();
     }
     // `emitted_errors` is what `max_errors` actually let through, i.e. the budget consumed.
@@ -1475,6 +1404,10 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     pub(crate) fn with_parallelism(mut self, workers: usize) -> Self {
         let workers = workers.max(1);
         self.parallelism = workers;
+        // Actually set the override the doc above promises.  Without this the body only pinned
+        // the emitter's own phases, so a batch "forced to one worker" still spawned the host
+        // count of humanize threads — the doc's stated invariant was false.
+        crate::diagnostics::set_host_parallelism_override(Some(workers));
         // Reset **all three** count-derived knobs together.  Resetting only the string pools
         // (as this first did) left `pool` resident at the old count, so the promised rebuild
         // never happened and `render_dynamic` submitted jobs derived from the new count to a
@@ -1714,7 +1647,6 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // moved inside the render closure) because the documented policy is that
         // a `humanize` panic becomes the placeholder instead of escaping to the
         // caller on the LSP path.
-        let mut humanized = true;
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| diag.humanize())).is_err() {
             // `humanize` mutates before it can fail — it `mem::take`s the message and drains
             // the labels — so the diagnostic is left half-derived.  Poison it: the repair is
@@ -1725,16 +1657,15 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             // this doc claimed the same policy while `emit` only set a local flag, leaving the
             // caller's diagnostic in the undefined state the batch paths had already fixed.
             diag.poison_for_render();
-            humanized = false;
         }
         let mut sink = self.make_sink.make();
         self.renderer.begin(&mut sink)?;
         // Reuse the line table this emitter already built for the file, when it
         // has one: an LSP loop emits diagnostics for the same file repeatedly,
         // and the table is content-addressed, so a rebuild is pure waste.
-        // A failed `humanize` already forces the internal-error placeholder, so a
-        // line table built for it would be pure waste (the old order did exactly
-        // that).
+        // A failed `humanize` used to skip this table, but `poison_for_render` deliberately
+        // re-derives kind-derived spans ("visible degradation, never a wrong location"), so the
+        // poisoned diagnostic *does* perform line lookups.  Gate on `has_primary` alone.
         // Span-less diagnostics are never line-queried, and they cannot even enter the
         // file-keyed cache (`file_id == None`), so building their table was pure
         // O(source) waste per emit — the batch path skips them for exactly this reason.
@@ -1743,7 +1674,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // states and the batch paths in json/short already follow).
         let primary = diag.spans.primary_ref();
         let has_primary = primary.first().is_some();
-        let mut prebuilt = if humanized && has_primary {
+        let mut prebuilt = if has_primary {
             // `primary_ref()`, the same accessor the batch paths use: `spans()` is the
             // full collection, so keying the *file* cache off it could disagree with
             // the batch path for the same diagnostic and miss across the boundary.
@@ -2028,7 +1959,8 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // The iterator is materialised once: Phase 1 needs the batch as a slice (its chunked passes
         // index into it) and the render phase needs the admitted subset in order.  That is not an
         // asymptotic cost — `filtered`/`weights` already held one entry per rendered diagnostic.
-        let items: Vec<(&'r Diagnostic<'src>, crate::diagnostics::FilterVerdict)> = iter.collect();
+        let items: SmallVec<[(&'r Diagnostic<'src>, crate::diagnostics::FilterVerdict); 8]> =
+            iter.collect();
         let mut batch = std::mem::take(&mut self.batch);
         batch.weights.clear();
         batch.weights.reserve(items.len());
@@ -2444,12 +2376,15 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             };
 
         let mut out: Vec<Prebuilt> = Vec::with_capacity(built.len());
+        // One borrow for the whole merge: the per-entry `borrow_mut()`/drop pair was pure
+        // `RefCell` traffic (the same "one borrow for the batch" precedent `render_sequential`
+        // records), and nothing inside the loop touches the cache through another path.
+        let mut cache = self.file_index_cache.borrow_mut();
         for (id, _key, hash, entry) in built {
             match id {
                 // The cache takes ownership of one `Prebuilt`, so the worker list needs its own.
                 Some(id) => {
                     out.push(entry.clone());
-                    let mut cache = self.file_index_cache.borrow_mut();
                     if cache.len() >= 8 {
                         cache.pop();
                     }
@@ -2460,6 +2395,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 None => out.push(entry),
             }
         }
+        drop(cache);
         // Only `[0, PRELOAD_SLOTS)` ever reaches the workers' preload (`prebuild_sources` takes
         // that prefix and then re-sorts the whole list by `(ptr, len)` for the tier-0 search), so
         // a full weight sort computed an O(n log n) arrangement for an O(1)-sized answer.
