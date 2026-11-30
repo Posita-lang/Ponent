@@ -155,6 +155,11 @@ fn push_flattened(out: &mut String, msg: &str, first: Option<usize>) {
 /// skipped.  That is what makes "no such byte ⇒ output is byte-identical to the
 /// input" a proof rather than a hope, and it is the same argument `ascii.rs` proves
 /// for its `has_e2` gate.
+///
+/// Deferred (measurement-gated): the 8-byte SWAR form has a straight SSE2/AVX2 port — unsigned
+/// `min_epu8(v, 0x1F) == v` plus three `cmpeq` (0x7F/0xC2/0xE2), OR-merged into one `movemask`
+/// (the unsigned compare avoids mis-flagging 0x80..0x9F the way a signed `cmpgt` would).
+/// The predicate is sub-ns today, so it needs a `short/clean_message` A/B before landing.
 #[inline]
 fn needs_flatten_or_sanitize(s: &[u8]) -> bool {
     // SWAR form of `b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2`: this predicate

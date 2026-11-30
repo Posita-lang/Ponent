@@ -175,6 +175,38 @@ pub struct DiagCtxt<'src> {
 /// enough to make that a silent per-context stack cost.
 const _: () = assert!(std::mem::size_of::<DiagCtxt<'_>>() <= 1024);
 
+/// One verdict per diagnostic, chunked across `threads` workers when the caller asks for it.
+///
+/// The filter is plain data and `verdict` is a pure `&Diagnostic` read, so the pass is
+/// embarrassingly parallel; the parallel branch exists because this was the last serial stage in
+/// front of the already-parallel humanize/render pipeline.  `threads == 1` is the reference
+/// implementation (`parallel_verdict_computation_matches_the_serial_pass` pins equality).
+pub(crate) fn compute_verdicts(
+    diags: &[Diagnostic<'_>],
+    filter: &crate::diagnostics::DiagFilter,
+    threads: usize,
+) -> Vec<crate::diagnostics::FilterVerdict> {
+    let mut verdicts = vec![crate::diagnostics::FilterVerdict::KEPT; diags.len()];
+    let threads = threads.max(1);
+    if threads > 1 && diags.len() >= threads {
+        let chunk = diags.len().div_ceil(threads).max(1);
+        std::thread::scope(|scope| {
+            for (chunk_diags, chunk_out) in diags.chunks(chunk).zip(verdicts.chunks_mut(chunk)) {
+                scope.spawn(move || {
+                    for (d, v) in chunk_diags.iter().zip(chunk_out.iter_mut()) {
+                        *v = filter.verdict(d);
+                    }
+                });
+            }
+        });
+    } else {
+        for (d, v) in diags.iter().zip(verdicts.iter_mut()) {
+            *v = filter.verdict(d);
+        }
+    }
+    verdicts
+}
+
 impl<'src> DiagCtxt<'src> {
     /// Enable/disable warning emission for **subsequent** pushes.
     ///
@@ -298,7 +330,12 @@ impl<'src> DiagCtxt<'src> {
         // pulling a single item.  The subsystem clamps every other capacity entry point
         // (`MAX_SINK_CAPACITY`, `clamp_io_capacity`), so this one must clamp too; an honest
         // batch past the cap simply grows amortized, exactly like an inexact hint today.
-        const MAX_BATCH_RESERVE: usize = 1 << 20;
+        //
+        // Bound **bytes**, not elements: `Diagnostic` is ~392 B, so an element cap of 2²⁰ would
+        // commit a ~410 MB spill before pulling an item (the old constant did exactly that, and
+        // the clamp test paid it on every run).  16 MiB is ~42 K diagnostics.
+        const MAX_BATCH_RESERVE_BYTES: usize = 16 << 20;
+        let max_batch_reserve = MAX_BATCH_RESERVE_BYTES / std::mem::size_of::<Diagnostic<'src>>();
         let iter = diags.into_iter();
         // `Vec::extend` would reserve from `size_hint`; the manual `push`
         // loop below must do it explicitly or a batch of N reallocates
@@ -321,7 +358,7 @@ impl<'src> DiagCtxt<'src> {
                 (l, Some(u)) if l == u => u,
                 (l, _) => l,
             };
-            let hint = hint.min(MAX_BATCH_RESERVE);
+            let hint = hint.min(max_batch_reserve);
             if hint > 0 {
                 self.diags.reserve(hint);
             }
@@ -349,7 +386,7 @@ impl<'src> DiagCtxt<'src> {
                 // Clamp the optimistic reserve identically to the other branch: an unclamped
                 // `reserve(usize::MAX)` aborts before the first item, and the shrink test below
                 // must compare against the capacity actually reserved.
-                let u = u.min(MAX_BATCH_RESERVE);
+                let u = u.min(max_batch_reserve);
                 // Reserve the optimistic `u`, let the `push` gate drop warnings,
                 // then give the slack back.  The old two-pass shape collected
                 // into a temporary `Vec` (u·|Diagnostic| written), counted over it
@@ -385,6 +422,11 @@ impl<'src> DiagCtxt<'src> {
                 if (self.diags.len() - start_len) * 2 < u {
                     self.diags.shrink_to_fit();
                 }
+                // Residual (recorded): a mostly-warning batch against a small pre-existing prefix
+                // still pays one reserve (moving the prefix) plus this shrink, because the guard
+                // compares only this batch's survivors against `u`.  The alternative (never
+                // shrinking) trades that bounded O(prefix) move for a high-water-mark RSS; the
+                // current choice favors memory, and the move is the prefix, not the batch.
             }
             _ => {
                 for diag in iter {
@@ -528,11 +570,53 @@ impl<'src> DiagCtxt<'src> {
         let seen = self.emit_seen_len;
         assert!(
             base <= seen,
-            "verdict base {base} is past the emit frontier {seen}: the verdicts do not cover the \n                 pending suffix"
+            "verdict base {base} is past the emit frontier {seen}: the verdicts do not cover the pending suffix"
         );
-        self.humanize_pending_indexed(move |_, idx| {
-            verdicts.get(seen + idx - base).is_some_and(|v| v.keeps())
-        });
+        debug_assert!(
+            self.emit_seen_len <= self.diags.len(),
+            "emit frontier outran the vector ({} > {})",
+            self.emit_seen_len,
+            self.diags.len()
+        );
+        if self.emit_seen_len == self.diags.len() {
+            return;
+        }
+        // The verdict slice **is** the materialization: the old shape copied it into a
+        // `SmallVec<bool>` (a second O(n) pass plus an allocation) only because `keep` was an
+        // opaque closure.  Here the predicate is a slice read, so the flags buffer disappears.
+        debug_assert_eq!(
+            seen - base + (self.diags.len() - seen),
+            verdicts.len(),
+            "verdicts must cover exactly the pending suffix"
+        );
+        let pending = &verdicts[seen - base..];
+        if pending.iter().all(|v| v.keeps()) {
+            if self.dropped_unhumanized {
+                // An earlier filtered emit left an un-humanized drop below the frontier, so only
+                // the contiguous `humanized_len` frontier can be trusted.
+                self.humanize_pending();
+            } else {
+                let _ = super::humanize_slice_parallel(&mut self.diags[seen..], |_, _| true);
+                self.humanized_len = self.diags.len();
+            }
+            // Everything below the frontier is humanized now, so no un-humanized drop remains —
+            // leaving the flag set made the *next* emit take the slow path once for nothing.
+            self.dropped_unhumanized = false;
+            self.emit_seen_len = self.diags.len();
+            return;
+        }
+        self.dropped_unhumanized |=
+            super::humanize_slice_parallel(&mut self.diags[seen..], |_, i| {
+                verdicts[seen - base + i].keeps()
+            });
+        self.emit_seen_len = self.diags.len();
+        // `humanized_len` must stay a contiguous humanized prefix, so advance it only over
+        // indices that are humanized *now* — a skipped diagnostic stops it, and
+        // `humanize_pending` (inspection) covers the rest from there.
+        while self.humanized_len < self.diags.len() && self.diags[self.humanized_len].is_humanized()
+        {
+            self.humanized_len += 1;
+        }
     }
 
     fn humanize_pending_indexed<F>(&mut self, keep: F)
@@ -815,6 +899,10 @@ impl<'src> DiagCtxt<'src> {
         // source" is provably false for both regions.
         self.may_have_unsourced_prefix = false;
         self.may_have_unsourced_suffix = false;
+        // No diagnostics exist, so no filtered emit can have left an un-humanized drop below the
+        // frontier; a stale `true` would force the next emit down the slow path.
+        self.dropped_unhumanized = false;
+        self.emit_filter_epoch = u64::MAX;
         // `suppressed_warnings` is deliberately NOT reset: it is a
         // session-lifetime observation, not derived state.
         #[cfg(debug_assertions)]
@@ -835,6 +923,10 @@ impl<'src> DiagCtxt<'src> {
     /// (a partial write to a fallible sink) WILL be emitted again —
     /// callers whose sinks can partially flush should tolerate that, not
     /// assume exactly-once output.
+    /// **Framing policy.**  When nothing is unreported this returns `Ok(())` without touching the
+    /// sink: no `begin`/`end`, no document.  `crate::diagnostics::emit_collector` (the batch
+    /// convenience) keeps its always-emit-a-document contract explicitly, so a machine consumer of
+    /// that surface distinguishes "nothing new" from "empty publish" by which entry point it used.
     pub fn emit<R: Renderer, M: MakeSink>(
         &mut self,
         emitter: &mut Emitter<R, M>,
@@ -880,10 +972,23 @@ impl<'src> DiagCtxt<'src> {
             Vec::new()
         } else {
             let filter = emitter.filter();
-            self.diags[base..]
-                .iter()
-                .map(|d| filter.verdict(d))
-                .collect()
+            let pending = &self.diags[base..];
+            // The filter is pure data over pre-humanize fields, so its evaluation is a full
+            // **serial** pass sitting in front of the parallel humanize/render stages — the same
+            // "last serial stage" shape humanize itself already removed.  Chunk it like
+            // `humanize_slice_parallel`; below the floor it stays serial, so small batches are
+            // unchanged.
+            //
+            // **Follow-up (P2-10):** the verdict `Vec` is still a fresh allocation per filtered
+            // emit; reusing a collector-owned scratch is safe once the emit shape stabilizes, but
+            // it was left out of this pass to keep the parallel-verdict change reviewable.
+            const PARALLEL_VERDICT_MIN: usize = 64;
+            let threads = if pending.len() >= PARALLEL_VERDICT_MIN {
+                crate::diagnostics::host_parallelism().min(pending.len() / PARALLEL_VERDICT_MIN)
+            } else {
+                1
+            };
+            compute_verdicts(pending, filter, threads)
         };
         if filter_empty {
             self.humanize_pending();
@@ -1111,31 +1216,6 @@ impl<'src> DiagCtxt<'src> {
     #[must_use]
     pub fn unreported(&self) -> &[Diagnostic<'src>] {
         &self.diags[self.reported_len..]
-    }
-
-    /// Index of [`Self::unreported`]'s first diagnostic.
-    ///
-    /// This is also the base a verdict slice must be aligned to: it is `<= emit_seen_len`, which is
-    /// what [`Self::humanize_pending_for_verdicts`] asserts, and `diags.len() - base` is exactly the
-    /// length the emit side consumes.
-    #[must_use]
-    pub(crate) fn unreported_base(&self) -> usize {
-        self.reported_len
-    }
-
-    /// One [`FilterVerdict`] per diagnostic in [`Self::unreported`], in the same order.
-    ///
-    /// Evaluated once and shared by the humanize pass and the emit pass: the emitter's batch contract
-    /// is "one predicate evaluation per diagnostic", and the collector's convenience path used to ask
-    /// three times (its own pre-scan, the humanize pass, and `screened` inside the emitter).
-    pub(crate) fn unreported_verdicts(
-        &self,
-        filter: &crate::diagnostics::DiagFilter,
-    ) -> Vec<crate::diagnostics::FilterVerdict> {
-        self.diags[self.reported_len..]
-            .iter()
-            .map(|d| filter.verdict(d))
-            .collect()
     }
 
     /// True when there are unreported diagnostics.
@@ -1713,11 +1793,51 @@ mod tests {
         let mut ctx = DiagCtxt::new();
         ctx.extend(HugeHint);
         assert_eq!(ctx.diags.len(), 0);
+        // The reserve is byte-bounded, so the capacity this pathological hint buys is capped —
+        // the old element cap committed ~410 MB here on every run.  `SmallVec`'s growth
+        // strategy may double the requested count, so the bound is 2× the byte budget.
+        let cap_elems = 2 * (16 << 20) / std::mem::size_of::<Diagnostic<'static>>();
+        assert!(
+            ctx.diags.capacity() <= cap_elems,
+            "huge hint reserved {} elements",
+            ctx.diags.capacity()
+        );
 
         let mut ctx = DiagCtxt::new();
         ctx.set_can_emit_warnings(false);
         ctx.extend(HugeHint);
         assert_eq!(ctx.diags.len(), 0);
+        assert!(
+            ctx.diags.capacity() <= cap_elems,
+            "huge hint reserved {} elements on the warnings-disabled branch",
+            ctx.diags.capacity()
+        );
+    }
+
+    /// The parallel chunking must be byte-for-byte the serial pass: same keep/drop per index,
+    /// including boundaries (`chunks` is not `chunks_exact`, so the last chunk may be short).
+    #[test]
+    fn parallel_verdict_computation_matches_the_serial_pass() {
+        use crate::diagnostics::{DiagFilter, DiagOpts};
+
+        let mut opts = DiagOpts::default();
+        opts.only_codes = vec!["E030".into()];
+        let filter = DiagFilter::from_opts(&opts);
+        let diags: Vec<Diagnostic<'static>> = (0..512)
+            .map(|i| {
+                let code = if i % 3 == 0 { "E030" } else { "E031" };
+                Diagnostic::warning("w").with_code_str(code)
+            })
+            .collect();
+
+        let serial = super::compute_verdicts(&diags, &filter, 1);
+        for threads in [2usize, 3, 4, 7, 8, 16, 64] {
+            assert_eq!(
+                super::compute_verdicts(&diags, &filter, threads),
+                serial,
+                "parallel verdict pass disagrees at {threads} threads"
+            );
+        }
     }
 
     /// The same batch must credit the same number of suppressed warnings through

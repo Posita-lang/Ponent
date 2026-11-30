@@ -1951,8 +1951,16 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         I::IntoIter: DoubleEndedIterator,
     {
         let diags: Vec<&'r Diagnostic<'src>> = diags.into_iter().collect();
-        let verdicts: Vec<crate::diagnostics::FilterVerdict> =
-            diags.iter().map(|d| self.filter.verdict(d)).collect();
+        let verdicts: Vec<crate::diagnostics::FilterVerdict> = diags
+            .iter()
+            .map(|d| {
+                debug_assert!(
+                    d.is_humanized(),
+                    "batch entry points require humanized diagnostics — run `DiagCtxt::humanize_pending` first"
+                );
+                self.filter.verdict(d)
+            })
+            .collect();
         let mut sink = self.make_sink.make();
         let iter = diags.iter().copied().zip(verdicts.iter().copied());
         self.emit_ordered(iter, &mut sink, true)
@@ -2036,6 +2044,17 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     ///   clock after the existing chunking.
     /// * **Generational `shared_index_shards` eviction** (clear-on-full wipes 64 warm tables):
     ///   ~10 lines, gated on an LSP-monorepo access profile.
+    /// * **Batch-scratch hoisting for the parallel prologue** (`prebuild_entries`'s four
+    ///   containers, `worker_jobs`, `phase1_chunk`'s `classified`): ~5 allocations per parallel
+    ///   batch; needs the `'a` lifetime plumbing through `BatchScratch`.  Gate on an LSP
+    ///   re-publish profile.
+    /// * **Serial streaming below the parallel threshold**: `emit_all_streaming*` renders the
+    ///   batch and then writes once, so first-token latency equals total render time for small
+    ///   interactive batches.  A `force_streaming` serial path is a one-`if` addition; not taken
+    ///   because that latency has not been profiled.
+    /// * **P3 levers recorded, not taken:** an incremental `Traceback` tag set (pure recursion is
+    ///   already O(1)); `Arc`-shared `SupersededView` (footprint arithmetic first); a rolling
+    ///   source-content hash (driver-owned); the shard eviction above.
     fn emit_batch_iter<'r, 'src, S, I>(
         &mut self,
         iter: I,

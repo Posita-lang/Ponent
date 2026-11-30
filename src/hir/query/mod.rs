@@ -622,18 +622,25 @@ const WAIT_SHARDS: usize = 64;
 /// striping discipline as `active_shard`): every waiter touches exactly
 /// its own shard for insert/remove, so the two per-wait mutations never
 /// contend.
+///
+/// **High bits, not low.**  The shard map is an `FxHashMap` whose own bucket index is hashbrown's
+/// `h1` = the *low* bits of the same FxHash digest, so selecting the shard with `digest & 63` put
+/// every key of a shard into one bucket cluster (the prehash bought nothing).  Disjoint bit
+/// slices keep the two indices independent.
 #[inline]
 fn wait_shard_of(id: job::ExecId) -> usize {
     let mut h = rustc_hash::FxHasher::default();
     id.hash(&mut h);
-    h.finish() as usize & (WAIT_SHARDS - 1)
+    (h.finish() >> 58) as usize & (WAIT_SHARDS - 1)
 }
 
 /// Compute the shard index for an active key: the 64-bit hash selects
-/// the SHARD only — map lookups are exact (see [`ActiveKey`]).
+/// the SHARD only — map lookups are exact (see [`ActiveKey`]).  High bits: the shard's own
+/// open-addressing index uses `shard_hash & mask` (low bits), so sharing them made every key in
+/// one shard probe one cluster.
 #[inline(always)]
 fn active_shard(akey: &ActiveKey) -> usize {
-    akey.shard_hash as usize & (ACTIVE_SHARDS - 1)
+    (akey.shard_hash >> 58) as usize & (ACTIVE_SHARDS - 1)
 }
 
 // ── Query descriptor ──────────────────────────────────────────────
@@ -668,7 +675,7 @@ pub struct QueryDescriptor {
     /// larger should raise it — evicting a green value forces a recompute
     /// even though nothing changed, so an undersized cache defeats
     /// memoization entirely (measured: a 4096-key working set against the
-    /// 512 default spends most of its time recomputing).  Best-effort
+    /// 4096 default spends most of its time recomputing).  Best-effort
     /// bound: for a finite capacity below the shard count the effective
     /// Floor is one entry per shard, and `0` means unlimited.
     ///
@@ -1212,6 +1219,29 @@ const DEFAULT_CACHE_CAPACITY: usize = 4096;
 /// masking (see `shard_of_key`).
 const DEFAULT_CACHE_SHARDS: usize = 64;
 
+// ── Deferred optimization ledger (reviewed, verified, not taken) ─────────────────────────
+//
+// * **`Hashed<K>` key wrapper.** `CacheShard::map` hashes `K` a second time (FxHash) even though
+//   the caller already holds `hash_key`'s digest; the wrapper would write the precomputed digest
+//   in `Hash`, remove the duplicate pass, and (with `shard_of_hash` on the high bits) fix the
+//   shard/bucket bit aliasing.  Costs 8 B/entry; needs a direct `HashTable<u32>` or a keyed
+//   wrapper plus the `map.len() == slots.len()` debug audit.
+// * **Owner-indexed wait edges.** `clear_waiters_of_me`'s gate is the *global* `wait_count`, so
+//   under a wait storm every completion scans all `WAIT_SHARDS` maps.  A per-owner
+//   `[AtomicU32; WAIT_SHARDS]` (incremented before install, decremented on every removal) makes
+//   the common case one atomic load.  Not taken here: decrement bookkeeping must be exact across
+//   register/retract/sweep, and a drifted-to-zero count would miss a sweep (stale edges).
+// * **`StampSlot` packing** (`dep_graph.rs`): one `AtomicU64` (61-bit gen, 2-bit level, 1-bit
+//   finishing) instead of three atomics / 24 B per node; the in-file epoch-mask precedent applies,
+//   but `flush_stamps`' two Release stores collapse into one RMW and the independent-certificate
+//   argument must be re-derived.
+// * **Per-hit TLS consolidation**: `record_hit` and `note_access_hash` visit `LAST_STAT` back to
+//   back; a cached hit-state cell (stat slot + epoch/dirty snapshots) would remove ~2 TLS probes
+//   and one duplicate `dirty_table_cache` read.
+// * **Latch pooling**: `QueryLatch`'s `Arc` allocation runs inside the active-shard write section
+//   on every cold miss; a per-thread freelist reclaimed after `clear_waiters_of_me` would remove
+//   the last malloc from that path (shuttle coverage required).
+
 /// TinyLFU admission sketch shape: 2 rows × 2048 saturating u8
 /// counters (4 KiB per cache instance).  Rows are indexed by two
 /// independent low-bit slices of one FxHash of the key (double-hash
@@ -1267,13 +1297,17 @@ pub struct ShardDistribution {
 }
 
 /// Shared skew predicate for the shard-distribution audit: a population
-/// below `MIN_POPULATION` is statistically guaranteed to look skewed
-/// (one idle shard in a handful of keys already trips a 4× max/min
-/// ratio), so only a meaningful population is judged.
+/// below `MIN_POPULATION` is statistically guaranteed to look skewed, so only a meaningful
+/// population is judged.
+///
+/// The threshold compares `max` against the **even share**, not `min`: with the shard index taken
+/// from the digest's high bits (the low bits belong to the map's bucket index), a uniform hash can
+/// leave a shard empty by chance, which a `max > 4*min` rule misreads as degeneracy.  Real
+/// degenerate hashing shows up as concentration — one shard at many times the even share.
 #[cfg(debug_assertions)]
-pub fn distribution_flagged(total: usize, max: usize, min: usize) -> bool {
+pub fn distribution_flagged(total: usize, max: usize, shards: usize) -> bool {
     const MIN_POPULATION: usize = 64;
-    total >= MIN_POPULATION && max > 4 * min.max(1)
+    total >= MIN_POPULATION && max > 4 * (total / shards.max(1)).max(1)
 }
 
 #[derive(Debug)]
@@ -1291,7 +1325,7 @@ pub struct DefaultCache<K, V> {
     /// Raw `max_entries` this cache was constructed with (0 = unlimited).
     /// NOT derivable from `per_shard_capacity`: the `(max/shards).max(1)`
     /// rounding makes `per_shard_capacity * shards != capacity` (e.g.
-    /// capacity 10 → per-shard 1 → 16 if back-multiplied).
+    /// capacity 10 → per-shard 1 → 64 if back-multiplied).
     capacity: usize,
     /// Global staged-value count, SHARDED across `STAGED_GLOBAL_SHARDS`
     /// cache-line-padded atomics (5 of the perf pass): mirrored across every
@@ -1569,9 +1603,14 @@ where
     /// Shard selection from a precomputed `hash_key` digest — the same
     /// FxHash-of-key function the old `QueryVTable::node_shard` used for
     /// the node map, so a key's lock word is stable across the merge.
+    ///
+    /// **High bits.**  `CacheShard::map` is an `FxHashMap` keyed by the same `K`, so it re-hashes
+    /// with the same FxHash digest and hashbrown derives its bucket index from that digest's
+    /// **low** bits (`h1`).  `digest & 63` therefore made every key of a shard land in one bucket
+    /// cluster; the top 6 bits keep shard and bucket indices independent.
     #[inline]
     fn shard_of_hash(h: u64) -> usize {
-        (h as usize) & (DEFAULT_CACHE_SHARDS - 1)
+        (h >> 58) as usize & (DEFAULT_CACHE_SHARDS - 1)
     }
 
     /// Shard selection for call sites that need nothing else from the
@@ -1798,7 +1837,7 @@ where
     #[cfg(debug_assertions)]
     pub fn shard_skew_flagged(&self) -> bool {
         let d = self.shard_distribution();
-        distribution_flagged(d.total, d.max, d.min)
+        distribution_flagged(d.total, d.max, self.shards.len())
     }
 
     /// Debug-only chain-integrity validator (pins `unlink_entry`'s
@@ -2807,8 +2846,15 @@ where
                 // (today every panic source in stage/evict_one sits
                 // either before any mutation or after both increments).
                 // A debug overflow here would abort DURING unwind.
+                let before = shard.valued;
                 shard.valued = shard.valued.saturating_sub(1);
-                self.staged_add(s, -1);
+                // Gate the global decrement on the local one actually happening: an
+                // unconditional `staged_add(-1)` beside a saturating local decrement let the two
+                // sides disagree in sign (a wrapped `usize` global) in exactly the panic window
+                // the saturation exists for.
+                if shard.valued != before {
+                    self.staged_add(s, -1);
+                }
             }
             drop(shard);
             drop(_tw);
@@ -5885,7 +5931,8 @@ pub struct QuerySystem<'q, 'src: 'q, S: Scheduler> {
     /// stale count only over- or under-scans — a missing decrement can
     /// cost one empty scan, never a missed edge.
     wait_count: AtomicUsize,
-    /// Quiescence gate for world mutation: `RwLock<()>` — every
+    /// Quiescence gate for world mutation (the shipped gate is [`QuiesceGate`]; see the
+    /// second half of this field's doc for its actual protocol) — every
     /// outermost query compute holds it for READ from before it can
     /// become a job owner until its value is in the cache (panic
     /// included, via `InFlightGuard`); every mutation of the red-green
@@ -5903,12 +5950,10 @@ pub struct QuerySystem<'q, 'src: 'q, S: Scheduler> {
     /// in flight while the world changes.  Mirrors rustc, where
     /// invalidation only happens between compiler passes.
     ///
-    /// parking_lot's write-preferring policy bounds invalidation latency:
-    /// an invalidator is served after the current readers drain even under
-    /// a continuous compute stream.  Strict fairness (and thus formal
-    /// starvation-freedom for readers) is not guaranteed.  Nested gets
-    /// skip the read lock
-    /// (parking_lot RwLocks are not reentrant; see `InFlightGuard`),
+    /// Invalidation latency is bounded by the gate's writer drain: an invalidator waits for the
+    /// current read pins, and a reader that sees `mutating == false` proceeds regardless of
+    /// queued writers — no formal reader starvation-freedom is guaranteed.  Nested gets
+    /// skip the pin (`QuiesceGate` is not reentrant per frame; see `InFlightGuard`),
     /// which is sound because a nested frame cannot outlive its outer
     /// frame's publish.  The Wait branch of `get_shared` voluntarily
     /// RELEASES the guard across a latch wait (`park_wait`/`unpark`) —
@@ -7689,6 +7734,13 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
                 // Undo `commit_enter`'s TLS frame (no dep-graph task frame
                 // exists yet on this path), then publish completion.
                 vtable.leave(self.system_id(), self.epoch());
+                // Same `ActiveShard` tripwire discipline as every other site: without it the
+                // ORD row this path exercises (`ActiveShard → LatchPark`, via `job.latch.set()`)
+                // goes unenforced.
+                let _tw = sync_order::Acquired::acquire(
+                    sync_order::Fam::ActiveShard,
+                    "get_shared.dup_guard",
+                );
                 let mut active = self.active_keys[active_shard(&akey)].write();
                 if let Some(ActiveKeyStatus::Started(job)) = active.get(&akey) {
                     job.latch.set();

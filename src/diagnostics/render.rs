@@ -255,7 +255,7 @@ impl SharedSources {
             // forever — tier-0's fix was not propagated here.
             debug_assert!(
                 e.fingerprint != 0,
-                "sentinel entry passed to SharedSources::from_entries — a table built                  without source text cannot be pointer-keyed"
+                "sentinel entry passed to SharedSources::from_entries — a table built without source text cannot be pointer-keyed"
             );
             if e.fingerprint == 0 {
                 continue;

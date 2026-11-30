@@ -322,7 +322,10 @@ impl TracebackInner {
     /// cycle of distinct frames costs at most `WINDOW` = 16 compares, and a real step limit bounds
     /// total pushes well below the 10⁷-frame scale where that would matter.  If a pathological
     /// bench ever shows this, an incremental tag set rebuilt on eviction is the fix — not
-    /// pre-paid here.
+    /// pre-paid here.  That tag table must keep **per-frame counts**, not a set: the window
+    /// legitimately holds duplicates across head/tail, and a Bloom-style fingerprint is unsafe
+    /// because a false positive would elide a *distinct* frame without arming `dropped_new`,
+    /// silently breaking the marker's "omitted content" honesty invariant.
     fn window_shows(&self, frame: (ComptimeReason, Option<Span>)) -> bool {
         self.iter().any(|f| *f == frame)
     }
@@ -480,6 +483,12 @@ pub trait Humanizer<'src> {
     /// existing design, not drift: `humanize` runs immediately before render, so
     /// the window is small — but a caller that switches `Lang` in between sees
     /// the labels in the old language.
+    ///
+    /// **Deferred (P2-8):** each `label_*` accessor allocates a fresh `String`, and a
+    /// language switch re-renders every label — after warm-up, generated `*_into(slug, arg,
+    /// &mut String)` siblings plus a humanize-scoped scratch would make this take-and-refill.
+    /// Not taken yet: it is a codegen change with no correctness surface, gated on profiling
+    /// the switch path over 10⁴ diagnostics.
     fn labels(&self) -> CovariantVec<'src, Label<'src>, 1>;
 
     /// Optional help text.
@@ -797,8 +806,12 @@ fn comptime_traceback_labels<'src>(
     // whose content it does not show.  `cut` is the belt for a window larger than the cap (they are
     // equal today, so it is unreachable — kept so a future HEAD/TAIL bump cannot silently drop the
     // marker).
+    // Anchor the marker on the last **frame** span, never on `labels.last()`: when every located
+    // frame sits at the primary span (pure recursion at one site) the last label *is* the primary
+    // one, and a second label on that span duplicates the underline.  With no non-primary frame
+    // there is no marker at all — the message's own `…` carries the elision signal.
     if (cut || traceback.dropped_new())
-        && let Some(last) = labels.last().map(|l| l.span)
+        && let Some(&last) = emitted_spans.last()
     {
         labels.push(Label::secondary(
             last,
@@ -1692,7 +1705,9 @@ mod humanizer_differential_tests {
             TypeCtx::Inference,
         ];
         for lang in [Lang::En, Lang::Ru, Lang::Zh] {
-            Lang::set(lang);
+            // `LangGuard` restores on drop (including on an assertion failure): a bare
+            // `Lang::set` leaked a non-En latch into later tests when this one failed.
+            let _lang = crate::diagnostics::i18n::LangGuard::new(lang);
             for ctx in all {
                 let label = ctx.label();
                 assert!(

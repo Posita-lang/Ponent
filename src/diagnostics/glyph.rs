@@ -5521,6 +5521,11 @@ fn escape_len(bytes: &[u8]) -> usize {
             (j + 1).min(bytes.len())
         }
         b']' => {
+            // Unterminated OSC (no BEL and no `ESC \`): the loop runs to the end, so everything
+            // after it measures as zero cells.  Only malformed input reaches here (rendered text
+            // is sanitized), but the failure is a silent column/underline misalignment — stopping
+            // at the next ESC would be a behaviour change, so it is documented rather than
+            // changed.
             let mut j = 2;
             while j < bytes.len() && bytes[j] != 0x07 {
                 if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {

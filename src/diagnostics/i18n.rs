@@ -126,6 +126,19 @@ pub(crate) fn join_with_or<'a>(
     // next round instead of dropping it.
     let mut joined = first;
     let mut scratch = String::new();
+    // Presence is a property of the bundles, asserted **once per process**: inferring it from
+    // `scratch == "suggestion-or"` was a false-positive trap (a user suggestion spelled that way
+    // trips it) and paid a string compare on every pair in debug.  The English bundle is the
+    // ultimate fallback, so its presence is the contract.
+    #[cfg(debug_assertions)]
+    {
+        static PRESENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        debug_assert!(
+            *PRESENT.get_or_init(|| bundles()[0].get_message("suggestion-or").is_some()),
+            "join_with_or: `suggestion-or` is missing from the English fallback bundle — the \
+             list would render as the slug itself"
+        );
+    }
     for next in rest {
         scratch.clear();
         crate::diagnostics::i18n::render_into(
@@ -135,16 +148,6 @@ pub(crate) fn join_with_or<'a>(
                 ("next", Cow::Borrowed(next.as_ref())),
             ],
             &mut scratch,
-        );
-        // `render_into` falls back to writing the *raw slug* when no bundle carries the
-        // message, so a renamed/removed `suggestion-or` would silently replace the whole
-        // accumulated list with the literal string "suggestion-or" — user-visible
-        // corruption whose only current guard is a presence test elsewhere.
-        #[cfg(debug_assertions)]
-        debug_assert_ne!(
-            scratch, "suggestion-or",
-            "join_with_or: `suggestion-or` is missing from every bundle — the list would \
-             render as the slug itself"
         );
         joined = match joined {
             Cow::Owned(mut previous) => {
@@ -279,13 +282,8 @@ fn format_slug_into(
     out: &mut String,
 ) -> bool {
     let bundles = bundles();
-    format_slug_in_into(
-        &bundles[bundle_index_for(lang)],
-        &bundles[0],
-        slug,
-        args,
-        out,
-    )
+    let lang_idx = bundle_index_for(lang);
+    format_slug_in_into(&bundles[lang_idx], &bundles[0], lang_idx, slug, args, out)
 }
 
 /// Walk the `primary -> en` chain, retrying on the next bundle when a bundle
@@ -379,6 +377,7 @@ fn tripwire_unformatted_zero_arg(msg: &str, en: &Bundle, formatted: bool) {
 fn format_slug_in_into(
     primary: &Bundle,
     en: &Bundle,
+    lang_idx: usize,
     slug: &str,
     args: Option<&FluentArgs>,
     out: &mut String,
@@ -391,7 +390,6 @@ fn format_slug_in_into(
     // (`label_expected`, `label_declared_here`, `found`).  The memo policy used to be
     // split — memoized on the borrowed message path, live on the owned one and on
     // every label — which is the "they agreed by maintenance" drift shape.
-    let lang_idx = Lang::current().index();
     let primary_is_current = std::ptr::eq(primary, &bundles()[lang_idx]);
     // Simple slugs (literal text plus `{ $var }` string substitutions) skip Fluent
     // entirely — no argument map, no `format_pattern`, no `Cow`.  Only for the *current*
@@ -517,6 +515,12 @@ fn write_simple_pairs_into(
         match part {
             SimplePart::Text(text) => reserve += text.len(),
             SimplePart::Var(name) => {
+                // Numeric keys take `make_value`'s numeric coercion on the Fluent path; this
+                // writer substitutes raw strings, so a numeric-keyed simple pattern would render
+                // "1.0" here and "1" on retry.  Decline so the Fluent path always owns them.
+                if crate::diagnostics::i18n::fluent::is_numeric_arg_key(name) {
+                    return false;
+                }
                 let mut hits = pairs.iter().filter(|(k, _)| k == name);
                 match (hits.next(), hits.next()) {
                     (Some((_, value)), None) => {
@@ -973,9 +977,18 @@ pub fn render_into_count(msg: &str, key: &'static str, n: u64, out: &mut String)
         // nothing, and this runs once per fold marker.
         let mut built_args: Option<FluentArgs> = None;
         let mut errors = Vec::new();
+        // Mirror the siblings: the primary bundle's pattern comes from the memo.  The **simple
+        // writer is deliberately not used here** — the count must reach Fluent as a number so CLDR
+        // plural rules apply; `write_simple_into` would render it as a string.
+        let memoized = cached_primary_pattern(lang_idx, msg);
         // Same resolve-then-retry-on-format-failure policy as the `tr!` paths.
         let formatted = walk_chain(primary, en, out, |b, out| {
-            let Some(pattern) = b.get_message(msg).and_then(|m| m.value()) else {
+            let pattern = if std::ptr::eq(b, primary) {
+                memoized
+            } else {
+                b.get_message(msg).and_then(|m| m.value())
+            };
+            let Some(pattern) = pattern else {
                 return false;
             };
             let args = built_args.get_or_insert_with(|| {
@@ -1106,10 +1119,21 @@ pub fn render_into_slug_ref<'msg, 'src>(
     pairs: &[(&'static str, Cow<'src, str>)],
     out: &mut String,
 ) {
+    render_slug_ref_with(Lang::current().index(), msg, pairs, out);
+}
+
+/// [`render_into_slug_ref`] with the language already resolved; the composed (`Joined`)
+/// path calls this for every part against one `Lang::current()` load.
+pub(crate) fn render_slug_ref_with<'msg, 'src>(
+    lang_idx: usize,
+    msg: &'msg str,
+    pairs: &[(&'static str, Cow<'src, str>)],
+    out: &mut String,
+) {
     if push_zero_arg_cached(out, msg, pairs.len()) {
         return;
     }
-    if try_fluent_into(msg, pairs, out) {
+    if try_fluent_into_with(msg, pairs, out, lang_idx) {
         return;
     }
     out.push_str(msg);
@@ -1184,7 +1208,17 @@ fn try_fluent_into<'msg, 'src>(
     // index through a string match (and eagerly initialized the langid table
     // the render path never needed), so the render choice could in principle
     // disagree with `Lang::index()`.
-    let lang_idx = Lang::current().index();
+    try_fluent_into_with(msg, pairs, out, Lang::current().index())
+}
+
+/// [`try_fluent_into`] with the language already resolved — the composed (`Joined`) path
+/// resolves it once per message instead of once per part.
+fn try_fluent_into_with<'msg, 'src>(
+    msg: &'msg str,
+    pairs: &[(&'static str, Cow<'src, str>)],
+    out: &mut String,
+    lang_idx: usize,
+) -> bool {
     let bundles = bundles();
     let primary = &bundles[lang_idx];
     let en = &bundles[0];
@@ -1196,7 +1230,7 @@ fn try_fluent_into<'msg, 'src>(
         // arguments used to fall through to the raw slug in *every* profile
         // without an assert firing — the tripwire had a hole on the one path
         // most likely to hit it.
-        let ok = format_slug_in_into(primary, en, msg, None, out);
+        let ok = format_slug_in_into(primary, en, lang_idx, msg, None, out);
         // The shared tripwire, not an inline `debug_assert!`: an inline one keeps its
         // condition — here a live `en.get_message` lookup — in the release IR and trusts
         // DCE, and its message had already drifted from
@@ -1300,13 +1334,79 @@ pub fn render_into_slug<'msg, 'src>(
     pairs: SmallVec<[(&'static str, Cow<'src, str>); 4]>,
     out: &mut String,
 ) {
+    render_slug_owned_with(Lang::current().index(), msg, pairs, out);
+}
+
+/// [`render_into_slug`] with the language already resolved (see
+/// [`render_slug_ref_with`]).
+pub(crate) fn render_slug_owned_with<'msg, 'src>(
+    lang_idx: usize,
+    msg: &'msg str,
+    pairs: SmallVec<[(&'static str, Cow<'src, str>); 4]>,
+    out: &mut String,
+) {
     if push_zero_arg_cached(out, msg, pairs.len()) {
         return;
     }
-    if try_fluent_owned_into(msg, pairs, out) {
+    if try_fluent_owned_into_with(msg, pairs, out, lang_idx) {
         return;
     }
     out.push_str(msg);
+}
+
+/// Render a composed message with **one** `Lang::current()` load for the whole part list.
+///
+/// A comptime traceback is a flat `Joined` of ~88 parts; letting each part resolve the
+/// language/ bundle context cost ~4 redundant loads per parameterized part.  `joined()`
+/// flattens nested compositions to a fixpoint, so the loop is one level in practice; the
+/// `Joined` arm still recurses for a hand-built nested value.
+pub(crate) fn render_joined_into(parts: &[crate::diagnostics::DiagMessage<'_>], out: &mut String) {
+    render_joined_into_with(parts, Lang::current().index(), out);
+}
+
+fn render_joined_into_with(
+    parts: &[crate::diagnostics::DiagMessage<'_>],
+    lang_idx: usize,
+    out: &mut String,
+) {
+    for part in parts {
+        match part {
+            crate::diagnostics::DiagMessage::Static(s) => out.push_str(s),
+            crate::diagnostics::DiagMessage::Slug { slug, pairs } => {
+                render_slug_ref_with(lang_idx, slug, pairs, out);
+            }
+            crate::diagnostics::DiagMessage::Joined(inner) => {
+                render_joined_into_with(inner, lang_idx, out);
+            }
+        }
+    }
+}
+
+/// Consuming variant of [`render_joined_into`]: moves each `Slug`'s pairs instead of
+/// cloning them.
+pub(crate) fn render_joined_into_owned(
+    parts: Box<[crate::diagnostics::DiagMessage<'_>]>,
+    out: &mut String,
+) {
+    render_joined_into_owned_with(parts, Lang::current().index(), out);
+}
+
+fn render_joined_into_owned_with(
+    parts: Box<[crate::diagnostics::DiagMessage<'_>]>,
+    lang_idx: usize,
+    out: &mut String,
+) {
+    for part in parts.into_vec() {
+        match part {
+            crate::diagnostics::DiagMessage::Static(s) => out.push_str(&s),
+            crate::diagnostics::DiagMessage::Slug { slug, pairs } => {
+                render_slug_owned_with(lang_idx, slug, pairs, out);
+            }
+            crate::diagnostics::DiagMessage::Joined(inner) => {
+                render_joined_into_owned_with(inner, lang_idx, out);
+            }
+        }
+    }
 }
 
 fn try_fluent_owned_into<'msg, 'src>(
@@ -1314,12 +1414,22 @@ fn try_fluent_owned_into<'msg, 'src>(
     pairs: SmallVec<[(&'static str, Cow<'src, str>); 4]>,
     out: &mut String,
 ) -> bool {
-    let lang_idx = Lang::current().index();
+    try_fluent_owned_into_with(msg, pairs, out, Lang::current().index())
+}
+
+/// [`try_fluent_owned_into`] with the language already resolved (see
+/// [`try_fluent_into_with`]).
+fn try_fluent_owned_into_with<'msg, 'src>(
+    msg: &'msg str,
+    pairs: SmallVec<[(&'static str, Cow<'src, str>); 4]>,
+    out: &mut String,
+    lang_idx: usize,
+) -> bool {
     let bundles = bundles();
     let primary = &bundles[lang_idx];
     let en = &bundles[0];
     if pairs.is_empty() {
-        let ok = format_slug_in_into(primary, en, msg, None, out);
+        let ok = format_slug_in_into(primary, en, lang_idx, msg, None, out);
         // Mirrors `known_slug_without_required_arguments_trips_the_tripwire` on
         // the borrowed path: a slug that exists but produced no output means the
         // caller passed no arguments to a parameterized message.  Without this
@@ -1875,6 +1985,25 @@ mod tests {
         );
     }
 
+    /// The count path now reads the primary pattern from the same memo as the `tr!` siblings.
+    /// Generated bundles have no test injection surface (unlike `make_bundle`), so a
+    /// broken-translation retry cannot be exercised here; pin what is observable: the memo
+    /// resolves the slug, and the count still reaches the output.
+    #[test]
+    fn count_path_memo_resolves_and_keeps_the_number() {
+        let lang_idx = Lang::current().index();
+        assert!(
+            cached_primary_pattern(lang_idx, "fold-marker-lines").is_some(),
+            "the count slug must resolve through the pattern memo"
+        );
+        let mut out = String::new();
+        render_into_count("fold-marker-lines", "gap", 7, &mut out);
+        assert!(
+            out.contains('7'),
+            "count dropped from the fold marker: {out:?}"
+        );
+    }
+
     #[test]
     fn broken_localized_translation_retries_english() {
         let bad = make_bundle(langid!("ru"), "retry-probe = { $missing }");
@@ -1883,6 +2012,7 @@ mod tests {
         assert!(format_slug_in_into(
             &bad,
             &en,
+            Lang::current().index(),
             "retry-probe",
             None,
             &mut out
@@ -2287,7 +2417,14 @@ mod tests {
         let en = make_bundle(langid!("en"), "fallback-probe = english text");
         let mut out = String::new();
         assert!(
-            format_slug_in_into(&empty_ru, &en, "fallback-probe", None, &mut out),
+            format_slug_in_into(
+                &empty_ru,
+                &en,
+                Lang::current().index(),
+                "fallback-probe",
+                None,
+                &mut out,
+            ),
             "a message missing from the primary bundle must fall back to en"
         );
         assert_eq!(out, "english text", "fallback did not use the English text");

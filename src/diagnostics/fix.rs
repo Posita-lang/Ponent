@@ -30,6 +30,13 @@
 //! **check** and reuse the set across files, which is the shape
 //! [`FixSet::apply_for_file_counted_into`] is built for.
 //!
+//! The shape of the difficulty, recorded so it is not re-derived: the recurrence
+//! `w[i] = max(w[i−1], wt(i) + w[p[i]])` is **not invertible for deletion**, so an incremental
+//! API is either suffix-invalidate-and-recompute from the insertion point (O(k) in the suffix a
+//! new edit's `p` touches) or a balanced structure with lazy DP rebuild.  Neither beats
+//! batch-collect-per-check without a consumer that applies one diagnostic's fix at a time against
+//! a live buffer; the named trigger is an interactive fix-all keyed on editor diffs.
+//!
 //! **Cross-file resolution.**  Conflicts are resolved per file (`resolve_overlaps` groups by
 //! `FileId`), and two files' edits cannot conflict by construction — their byte offsets are in
 //! different buffers — so a global pass would add work and no correctness.
@@ -225,6 +232,11 @@ thread_local! {
     /// whether it ever hits: if emitter order is near-sorted in practice, the interesting follow-up is
     /// whether the emitter can be nudged to emit `(file, end)`-sorted and make the pre-check the common
     /// path.  Thread-local so the counter is exact under `cargo test`'s parallel runner.
+    ///
+    /// **Measurement gate:** read this counter on a real `--fix` run over the corpus.  If the hit
+    /// rate is negligible, move the check *and* the counter under `cfg(test)` and record the answer
+    /// — the pre-check is well-shaped either way (early exit is near-free on shuffled input, and it
+    /// only pays O(n) where it skips an O(n log n) sort), so the only open question is the win rate.
     static SORT_PRESORTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -927,15 +939,23 @@ impl<'src> FixSet<'src> {
 
     /// [`Self::apply_for_file`] plus the number of edits that actually spliced.
     #[must_use = "apply_for_file_counted returns the rewritten source and count"]
+    /// Contiguous `[lo, hi)` range of `edits` for `file`.
+    ///
+    /// File groups are contiguous by construction (see the type's ordering note), so the upper
+    /// search is bounded by `lo`; one home for the invariant both `apply_for_file*` entries rely
+    /// on — the duplicated pair had already drifted in comment only.
+    fn file_range(&self, file: FileId) -> (usize, usize) {
+        let lo = self.edits.partition_point(|e| e.span.file < file);
+        let hi = lo + self.edits[lo..].partition_point(|e| e.span.file <= file);
+        (lo, hi)
+    }
+
     pub fn apply_for_file_counted<'s>(
         &self,
         source: &'s str,
         file: FileId,
     ) -> (Cow<'s, str>, usize) {
-        let lo = self.edits.partition_point(|e| e.span.file < file);
-        // Bounded by `lo`: file groups are contiguous by construction, so the upper search never
-        // needs to look below the lower bound.
-        let hi = lo + self.edits[lo..].partition_point(|e| e.span.file <= file);
+        let (lo, hi) = self.file_range(file);
         self.apply_slice_count(source, &self.edits[lo..hi])
     }
 
@@ -956,10 +976,7 @@ impl<'src> FixSet<'src> {
         file: FileId,
         out: &mut String,
     ) -> usize {
-        let lo = self.edits.partition_point(|e| e.span.file < file);
-        // Bounded by `lo`: file groups are contiguous by construction, so the upper search never
-        // needs to look below the lower bound.
-        let hi = lo + self.edits[lo..].partition_point(|e| e.span.file <= file);
+        let (lo, hi) = self.file_range(file);
         self.apply_slice_count_into(source, &self.edits[lo..hi], out)
             .1
     }

@@ -370,28 +370,15 @@ fn swar_forced() -> bool {
     }
 }
 
-/// `true` when every byte is printable ASCII (`0x20..=0x7E`).
+/// Test-only oracle for the gate byte set: printable ASCII, optionally `\t` and `\n`.
 ///
-/// One gate, three consumers, and **no re-entry**: the widest available vector gate kernel serves
-/// the whole input end-to-end (masked overlap tail included), and the `u128` SWAR body below
-/// serves the whole input on targets with no vector backend — or under the forced-SWAR test tier.
-/// Nothing hands a tail back to this entry.  (This said "the remainder re-enters this entry, which
-/// re-selects a narrower tier and reaches the `u128` SWAR body", which described the pre-tail
-/// design.)
-///
-/// The lane proof is width-independent and lives in exactly one place — `classify_swar_wide`'s
-/// "SWAR lane proof (canonical)".  This doc carried a second copy of it (`# Chunk independence`:
-/// `wrapping_sub` discards the top-lane borrow-out, so lane 0 of every chunk enters with
-/// `borrow_in = 0`), which is precisely the drift hazard that proof's own doctrine names: an edit
-/// admitting a byte in one copy would pass every test that reads only the other.  The second
-/// copy was deleted rather than kept in sync: on a vector target this predicate never executes
-/// the SWAR body at all, so a divergent copy could only mislead the next editor.
-/// Byte-set membership for one gate: printable ASCII, optionally `\t` and `\n`.
-///
-/// The three gates differ only in which of the two layout controls is *accepted*;
-/// everything else is one set, so the membership rule lives here and the three
-/// entry points below are instantiations (see `gate_band`).
+/// Production gate kernels (`gate_sse2`/`gate_avx512`) implement the set in SIMD and the
+/// predicate fallbacks go through `classify_ascii_bounded`; the only consumer is
+/// `gates_agree_with_the_byte_sets_across_all_lengths`, hence the `not(test)` dead-code
+/// exemption.  This used to carry `is_printable_ascii`'s doc and claim to own the membership
+/// rule — false since the gate kernels became `duplicate_item` const-generic instantiations.
 #[inline(always)]
+#[cfg_attr(not(test), allow(dead_code))]
 const fn byte_in_gate<const TAB_OK: bool, const NL_OK: bool>(b: u8) -> bool {
     match b {
         b'\t' => TAB_OK,
@@ -426,14 +413,14 @@ const fn byte_in_gate<const TAB_OK: bool, const NL_OK: bool>(b: u8) -> bool {
 #[inline]
 fn gate_band(s: &[u8]) -> Option<bool> {
     #[cfg(target_arch = "x86_64")]
-    if !swar_forced() && s.len() >= CLASSIFY_AVX512_MIN_LEN && x86_level() >= 3 {
+    if s.len() >= CLASSIFY_AVX512_MIN_LEN && !swar_forced() && x86_level() >= 3 {
         // SAFETY: `level >= 3` iff `is_x86_feature_detected!("avx512bw")`
         // succeeded inside `x86_level_init`, and `avx512f` is implied on every
         // part implementing both (the init probes it explicitly).
         return Some(unsafe { x86_64::gate_avx512::<tab_ok, nl_ok>(s) });
     }
     #[cfg(target_arch = "x86_64")]
-    if !swar_forced() && (CLASSIFY_SSE2_MIN_LEN..GATE_SSE2_MAX_LEN).contains(&s.len()) {
+    if (CLASSIFY_SSE2_MIN_LEN..GATE_SSE2_MAX_LEN).contains(&s.len()) && !swar_forced() {
         // SAFETY: SSE2 is baseline on x86_64 — no runtime feature check needed
         // (`classify_ascii_sse2`'s threshold table documents the same fact).
         //
@@ -446,10 +433,22 @@ fn gate_band(s: &[u8]) -> Option<bool> {
         // exposed it.
         return Some(unsafe { x86_64::gate_sse2::<tab_ok, nl_ok>(s) });
     }
-    swallow_it::swallow!(s);
+    let _ = s;
     None
 }
 
+/// `true` when every byte is printable ASCII (`0x20..=0x7E`).
+///
+/// One gate, three consumers, and **no re-entry**: the widest available vector gate kernel serves
+/// the whole input end-to-end (masked overlap tail included), and the `u128` SWAR body below
+/// serves the whole input on targets with no vector backend — or under the forced-SWAR test tier.
+/// Nothing hands a tail back to this entry.
+///
+/// The lane proof is width-independent and lives in exactly one place — `classify_swar_wide`'s
+/// "SWAR lane proof (canonical)".  This doc carried a second copy of it, which was deleted
+/// rather than kept in sync: on a vector target this predicate never executes the SWAR body at
+/// all, so a divergent copy could only mislead the next editor.
+///
 /// On x86_64/aarch64/wasm32 the `u128` SWAR body below is **unreachable in production**: `len <
 /// 16` takes `classify_scalar` and `len >= 16` enters a vector kernel that covers its own tail.  It
 /// is the main body only on targets with no vector backend, and on vector targets it runs only
@@ -743,6 +742,10 @@ pub(crate) fn first_byte_outside_range(s: &[u8], lo: u8, hi: u8) -> usize {
     // is already a per-message-run SWAR walk, so the debug-only guard was
     // trading a whole class of silent wrong answers for nothing.
     assert!(lo <= hi && hi < 0x80, "ASCII range required: {lo}..={hi}");
+    // `hi == 0x7F` (and `lo == 0`) make one comparison term **vacuous**, not wrong:
+    // `rep(0x80) = 0x8080…80` and `(b | 0x80) - 0x80` never sets the high bit, so `upper_bad ≡ 0`.
+    // `0x7F` is legitimately in range and every `b >= 0x80` is caught by `word & HI`; do not
+    // "fix" this by removing the term — the generic form is exact for every other `(lo, hi)`.
     let rep128 = |b: u8| u128::from(b) * ONES128;
     let (lo128, hi128) = (rep128(lo), rep128(hi) + ONES128);
     let rep = |b: u8| u64::from(b) * 0x0101_0101_0101_0101;
@@ -775,7 +778,11 @@ pub(crate) fn first_byte_outside_range(s: &[u8], lo: u8, hi: u8) -> usize {
     // branch each, where the sequential loop paid a branch per 8 bytes and then a scalar walk for
     // the last 1..=7 — the same trick [`classify_swar_wide`]'s entry path uses, and the caller
     // (`short.rs`'s plain-run scan) is per message run.  Overlap is idempotent: both words compute
-    // the same per-lane masks, and the first offender wins by position.
+    // the same per-lane masks, and the first offender wins by position.  Ordering invariant: the
+    // word at `i` is tested first and is clean when the second is reached, so `[i, i+8)` holds no
+    // offender; the second window starts at `len - 8 <= i + 8` for this 9..=15 remainder, so its
+    // overlap with the clean prefix plus the already-scanned `[len-8, i+8)` region cannot shadow a
+    // later offender — its lowest flagged lane is the global first one.
     if s.len() - i >= 9 {
         for at in [i, s.len() - 8] {
             let word = load_word8(&s[at..]);
@@ -913,7 +920,7 @@ fn classify_ascii_bounded(s: &[u8], stop_at: AsciiClass) -> AsciiClass {
     // the 16..63 band still never touches the level cache line, and a level-3 host pays nothing
     // extra.
     #[cfg(target_arch = "x86_64")]
-    if !swar_forced() && s.len() >= CLASSIFY_AVX512_MIN_LEN {
+    if s.len() >= CLASSIFY_AVX512_MIN_LEN {
         let level = x86_level();
         if level >= 3 {
             // SAFETY: `level >= 3` iff `is_x86_feature_detected!("avx512bw")` succeeded inside
@@ -1006,6 +1013,12 @@ fn classify_ascii_bounded(s: &[u8], stop_at: AsciiClass) -> AsciiClass {
     ),
     cold
 )]
+// `inline(never)` stays unconditional, unlike `cold`.  On non-vector targets this is one call per
+// classified row, so inlining is tempting — but the body is ~100 lines and inlining it into the
+// dispatcher would trade a predictable call for I-cache pressure in the function that also hosts
+// the vector dispatch.  The non-vector case was considered and is deliberately left as-is; the
+// alternative is unmeasurable on this host, so the asymmetry with `cold` is stated rather than
+// silently half-migrated.
 #[inline(never)]
 fn classify_swar_wide(s: &[u8], stop_at: AsciiClass) -> AsciiClass {
     const HI: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
@@ -1151,11 +1164,23 @@ fn overlap_tail(len: usize, i: usize, width: usize) -> Option<(usize, usize)> {
 #[inline]
 fn keep_from(skip: usize) -> u64 {
     debug_assert!(skip < 64, "keep_from shift overflow: {skip}");
+    // `skip == 0` keeps every lane, including the already-scanned ones — the silent-wrong-tail
+    // class `first_lane_masked`'s assert exists to make impossible.  Unreachable today
+    // (`overlap_tail` yields `skip ∈ 1..width-1`), which is exactly when a debug assert is free.
+    debug_assert!(skip >= 1, "keep_from(0) keeps already-scanned lanes");
     (!0u64) << skip
 }
 
 /// 16-byte convenience wrapper over [`overlap_tail`] for the NEON/wasm backends.
 #[inline]
+#[cfg_attr(
+    not(any(
+        test,
+        target_arch = "aarch64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )),
+    allow(dead_code)
+)]
 fn tail_overlap_16(len: usize, i: usize) -> Option<(usize, usize)> {
     overlap_tail(len, i, 16)
 }
@@ -1177,6 +1202,10 @@ fn tail_overlap_16(len: usize, i: usize) -> Option<(usize, usize)> {
 /// (`1..=15`).
 #[inline]
 #[must_use]
+#[cfg_attr(
+    not(any(test, all(target_arch = "wasm32", target_feature = "simd128"))),
+    allow(dead_code)
+)]
 pub(crate) fn first_lane_masked(bits: u16, skip: u16) -> Option<usize> {
     // The contract is `1..=15` (what `tail_overlap_16` yields), not `0..=15`: with `skip == 0`
     // the mask keeps **every** lane including the already-scanned ones, which is exactly the

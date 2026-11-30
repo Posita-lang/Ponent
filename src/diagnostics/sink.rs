@@ -777,10 +777,20 @@ impl DiagnosticSink for ChannelSink {
         // A bare literal (`format_args!("…")` with no interpolation) needs no
         // `Formatter` setup at all.
         if let Some(s) = args.as_str() {
+            // "No bytes in, no frame out" — the shape `write_str` and the all-empty
+            // `write_parts` list both keep; the literal fast path used to send an empty frame.
+            if s.is_empty() {
+                return Ok(());
+            }
             return self.send_owned(s.to_owned());
         }
-        // Exactly one allocation: the formatted string sent over the channel.
-        self.send_owned(args.to_string())
+        // Exactly one allocation: the formatted string sent over the channel.  An interpolated
+        // format whose *result* is empty takes the same no-frame rule.
+        let rendered = args.to_string();
+        if rendered.is_empty() {
+            return Ok(());
+        }
+        self.send_owned(rendered)
     }
 
     fn write_parts(&mut self, parts: &[&str]) -> io::Result<()> {
@@ -1099,7 +1109,10 @@ const MAX_RECYCLED_CAPACITY: usize = 64 * 1024;
 ///
 /// All operations are lock-free (`crossbeam_queue::ArrayQueue`), so a pool can be
 /// shared across the parallel emitter's worker threads.  A full or empty pool is
-/// never an error: `recycle` drops the buffer, `take` allocates.
+/// never an error: `recycle` drops the buffer, `take` allocates.  The one benign race:
+/// an oversize `recycle` concurrent with the occupant's `take` can set the drop flag after
+/// the occupant decided to keep, dropping one recyclable buffer — bounded and self-healing
+/// (the pool refills on the next drop), so no synchronization is warranted.
 pub struct BufferPool {
     /// Bounded MPMC **FIFO queue** (not a stack — `ArrayQueue` appends at the tail and pops from
     /// the head, so `take` returns the oldest recycled buffer).  `push` fails when full, `pop`

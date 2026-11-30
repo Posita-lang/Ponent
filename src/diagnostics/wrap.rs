@@ -653,6 +653,18 @@ pub(crate) fn wrap_optimal_reserved<'a>(
     if last_reserve == 0 || max_width == 0 || text.len() > u32::MAX as usize {
         return wrap_optimal(text, max_width, tab_width);
     }
+    // `reserved_ranges` feeds `wrap_dp` directly, so this path needs the state-index bound the
+    // `wrap_optimal` entry applies (u32 backtrack pointers): a paragraph at or above
+    // `u32::MAX / N_FITNESS` bytes would truncate them.  The fallback is the same always-valid
+    // line-preserving layout `wrap_dp` uses on overflow; the reserve is a nicety at that size.
+    // Deferred (measured design): `greedy_line_starts` and `slack_candidates` recompute
+    // `span_width` from scratch per probe, so each is O(w²)/O(n); a hoisted prefix-width array
+    // (`pws[m] = Σ width_k + trailing_space_k`, the `wrap_dp` model) makes both O(1)/step with
+    // identical arithmetic.  Gate on a `perf_wrap_reserved` shape first — no bench covers this
+    // path today.
+    if text.len() >= u32::MAX as usize / N_FITNESS {
+        return width_bounded_fallback(text, max_width);
+    }
     // A trailing `\n` is not a paragraph (`wrap_optimal("a\n") == ["a"]`), so
     // the reserve belongs to the last *real* paragraph.
     let core = text.strip_suffix('\n').unwrap_or(text);

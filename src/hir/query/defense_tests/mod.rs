@@ -3901,7 +3901,7 @@ fn d25_shard_distribution_flags_degenerate_hash() {
     let min = *buckets.iter().min().expect("non-empty bucket set");
     assert_eq!(max, 500, "all keys share one active_keys bucket");
     assert!(
-        distribution_flagged(total, max, min),
+        distribution_flagged(total, max, ACTIVE_SHARDS),
         "query_key_hash collapse must be flagged: {buckets:?}"
     );
 }

@@ -827,9 +827,10 @@ impl<'src> DiagMessage<'src> {
                 crate::diagnostics::i18n::render_into_slug_ref(slug, pairs, out);
             }
             DiagMessage::Joined(parts) => {
-                for part in parts.iter() {
-                    part.render_into(out);
-                }
+                // One `Lang::current()` load for the whole composition: a comptime traceback is
+                // a flat ~88-part list, and per-part resolution was ~4 redundant context loads
+                // per parameterized part.
+                crate::diagnostics::i18n::render_joined_into(parts, out);
             }
         }
     }
@@ -846,10 +847,9 @@ impl<'src> DiagMessage<'src> {
             }
             DiagMessage::Joined(parts) => {
                 // `Box<[T]>` → `Vec<T>` moves the slice out, so the parts are
-                // consumed rather than cloned (the point of the owned variant).
-                for part in parts.into_vec() {
-                    part.render_into_owned(out);
-                }
+                // consumed rather than cloned (the point of the owned variant); the
+                // language is resolved once for the whole composition.
+                crate::diagnostics::i18n::render_joined_into_owned(parts, out);
             }
         }
     }
@@ -908,10 +908,11 @@ impl<'a> std::fmt::Display for DiagMessage<'a> {
                 f.write_str(&crate::diagnostics::i18n::render_slug(slug, pairs))
             }
             DiagMessage::Joined(parts) => {
-                for part in parts.iter() {
-                    write!(f, "{part}")?;
-                }
-                Ok(())
+                // Same one-language-resolution helper as `render_into`; writing `{part}` per part
+                // re-resolved `Lang::current()` for every element of a comptime traceback.
+                let mut buf = String::new();
+                crate::diagnostics::i18n::render_joined_into(parts, &mut buf);
+                f.write_str(&buf)
             }
         }
     }
@@ -1064,6 +1065,11 @@ impl MultiSpan {
     /// sorted + deduped `Vec` (which is then cached, so subsequent dirty
     /// reads borrow too).  Callers that only iterate or read `len`/`first`
     /// pay no clone on the fast path.
+    ///
+    /// **Not yet pinned:** the lost-`set` race fallback below returns an owned identical view;
+    /// a two-thread race test on a dirty `MultiSpan` would pin that claim.  It is correct by
+    /// construction (both threads sort the same spans into the same order), so this is a
+    /// coverage gap, not a known defect.
     pub fn primary_ref(&self) -> Cow<'_, [Span]> {
         if !self.dirty {
             Cow::Borrowed(self.primary.as_ref())
@@ -1806,6 +1812,11 @@ impl<'src> Diagnostic<'src> {
             // The variant tags (`0`/`1`/`2`) and the length prefixes are exactly the ones the
             // inline arms used, so this refactors the walk, not the encoding.  Parts are
             // pushed reversed so they are fed in order.
+            // **Open (recorded):** `kind.message()` for a `Comptime` with a traceback builds the
+            // whole `Joined` (`Vec` + boxed slice) on every `compute_stable_id` call, and the walk
+            // hashes the locale-owned bullet `Static` — so a locale that changed the bullet would
+            // change the id for the same finding.  All three locales use "·" today; a borrowed
+            // identity visitor plus a locale-independent marker closes both.
             let msg = kind.message();
             // A **frame** stack, not a per-part stack.  `joined()` flattens nesting
             // *depth* to 1 but does nothing to bound *width*, so the previous
@@ -2082,6 +2093,13 @@ where
 }
 
 /// [`humanize_slice_parallel`] with the worker count passed in.
+///
+/// **Deferred (P2-6):** every batch still pays `threads × (spawn + scope teardown)`
+/// (~50 µs/thread, per this function's own pricing).  A process-global parked worker pool
+/// would remove that floor and let `PARALLEL_HUMANIZE_MIN` drop, but it is a lifecycle
+/// rewrite (park/shutdown, per-job panic capture, a wedged `keep` predicate must degrade to
+/// this scoped path, not stall future batches) and compounds with the verdict parallelization.
+/// Scheduled as its own effort; `thread::scope` stays the fallback under `shuttle`.
 ///
 /// The emitter's parallel batch knows the count it is using (`Emitter::parallelism`), and reading it
 /// back through a thread-local override leaked that pin into every later batch on the thread.  Taking
@@ -2629,9 +2647,12 @@ impl<'src> Diagnostic<'src> {
             // Switch **back** to a view we still hold: restore it instead of re-running Fluent.  The
             // guards are structural (see `can_swap_views`), so a stored view can never be served for
             // a diagnostic whose overlays changed since it was taken.
+            // Test the stored view's language **before** taking it: `take()` ran on a mismatch too,
+            // dropping the memo and then re-storing a fresh clone — one Box alloc + full
+            // message/label clone per mismatched switch on En→Ru→Zh cycling.
             if self.can_swap_views()
+                && self.superseded.as_ref().is_some_and(|c| c.lang == lang)
                 && let Some(cached) = self.superseded.take()
-                && cached.lang == lang
             {
                 self.message = cached.message;
                 self.labels = cached.labels;
@@ -3635,6 +3656,14 @@ fn is_shaped_needle(nb: &[u8]) -> bool {
         && nb[1..].iter().all(u8::is_ascii_digit)
 }
 
+/// A 3-char shaped needle (`E03`): distance ≤ 1 to a 4-char code is exactly one inserted
+/// digit, so its neighbourhood is enumerable like the 4/5-char shapes.
+fn is_shaped_three(nb: &[u8]) -> bool {
+    nb.len() == 3
+        && matches!(nb.first(), Some(b'E' | b'W'))
+        && nb[1..].iter().all(u8::is_ascii_digit)
+}
+
 /// Generate a "did you mean?" suggestion for an unknown error code.
 ///
 /// Uses OSA (Damerau-Levenshtein) edit distance against every entry in `CODE_TABLE`
@@ -3657,7 +3686,7 @@ fn suggest_code(input: &str, use_color: bool) -> CompactString {
     // Top-3 by (dist asc, prefix desc, code asc) via fixed-size insertion
     // sort — avoids the `Vec` + `O(n log n)` sort for a 3-element result.
     let nb = needle.as_bytes();
-    let bucketed = is_shaped_needle(nb);
+    let bucketed = is_shaped_needle(nb) || is_shaped_three(nb);
     let top = if bucketed {
         suggest_top3_direct(&needle)
     } else {
@@ -3687,7 +3716,9 @@ fn suggest_code(input: &str, use_color: bool) -> CompactString {
         let help_label = DiagnosticLevel::Help.label();
         let did_you_mean = crate::diagnostics::i18n::fluent::did_you_mean({
             // Each candidate is quoted individually and the *conjunction* is
-            // localized; `join("` or `")` baked English "or" in.
+            // localized; `join("` or `")` baked English "or" in.  The missing-bundle guard
+            // lives once in `join_with_or` (presence assert), so this composition site and
+            // `join_with_or`'s own callers share one check instead of output-equality tests.
             let mut it = candidates.iter();
             let first = Cow::Owned(format!("`{}`", it.next().expect("non-empty")));
             crate::diagnostics::i18n::join_with_or(first, it.map(|c| Cow::Owned(format!("`{c}`"))))
@@ -3858,7 +3889,7 @@ fn suggest_top3_direct(needle: &str) -> ArrayVec<(usize, usize, &'static str), 3
     // exactly such inputs).  Production callers route shaped needles here
     // and unshaped ones straight to the scan, so this branch is cold.
     let nb = needle.as_bytes();
-    let shaped = is_shaped_needle(nb);
+    let shaped = is_shaped_needle(nb) || is_shaped_three(nb);
     if !shaped {
         // Character count, matching `suggest_code`'s own radius derivation.
         // Using the *byte* length here made an unshaped multi-byte needle
@@ -3898,6 +3929,29 @@ fn suggest_top3_direct(needle: &str) -> ArrayVec<(usize, usize, &'static str), 3
     let prefix = nb[0];
     let digits = &nb[1..];
     let mut top: ArrayVec<(usize, usize, &'static str), 3> = ArrayVec::new();
+
+    if nb.len() == 3 {
+        // `E03`: one insertion of a digit at each of the three interior positions is the
+        // complete distance-≤1 neighbourhood — a prefix substitution plus an insertion costs 2,
+        // and a transposition preserves length.  `consider` dedups the codes that two adjacent
+        // equal digits produce twice.
+        for pos in 1..=3 {
+            for d in b'0'..=b'9' {
+                let mut cand = [0u8; 4];
+                let mut src = 0usize;
+                for (i, slot) in cand.iter_mut().enumerate() {
+                    if i == pos {
+                        *slot = d;
+                    } else {
+                        *slot = nb[src];
+                        src += 1;
+                    }
+                }
+                consider(&mut top, needle, &cand, 1);
+            }
+        }
+        return top;
+    }
 
     if digits.len() == 3 {
         // Identity (distance 0) — the table lookup simply confirms presence.
@@ -4033,45 +4087,20 @@ pub fn emit_collector(collector: &mut DiagCtxt<'_>, use_color: bool) {
     opts.use_color = use_color;
     let renderer = HumanRenderer::with_opts(use_color, Some(&opts));
     let mut emitter = Emitter::new(renderer, sink::stderr_buffered(), opts);
-    // Humanize first, then hand out read-only references: the emitter's batch
-    // paths take `&Diagnostic`, so nothing downstream can mutate a diagnostic
-    // (and therefore nothing can desynchronise the collector's tallies).
-    // Humanize only what the filter keeps, and emit only the unreported tail — the
-    // same partition discipline `DiagCtxt::emit` uses (emit `diags[reported_len..]`,
-    // advance the split only after a successful write, which is what makes `emit`
-    // retry-safe).  Emitting `collector.iter()` re-rendered the *reported* prefix
-    // whenever a caller mixed the two surfaces, called this twice, or ran it per
-    // module over a shared context, and it paid full Fluent humanization for every
-    // diagnostic the filter then dropped.
-    //
-    // Filtering first is sound because the emitter drops filtered diagnostics
-    // *before* its `is_humanized` assertion (see `emit_ordered`), so a dropped
-    // diagnostic is never handed to a renderer, humanized or not.
-    //
-    // The source-attachment audit belongs on **every** path that pushes diagnostics into emission,
-    // not only on `DiagCtxt::emit`: without this line a sourceless diagnostic emitted here bypassed
-    // the "reached emission without a source" invariant that `collector.rs` documents as terminal,
-    // and `internal_bug_count()` silently depended on which surface the caller used.  O(1) unless
-    // the unsourced suffix flag is armed.
-    collector.audit_source_attachment();
-    // Bound the filter outside the closure: `humanize_pending_for` now requires `F: … + Sync`, and a
-    // closure capturing `&Emitter` is not `Sync` (the emitter owns `RefCell` scratch).  The
-    // predicate itself is `Sync`, which is the honest requirement — the filter is the only state the
-    // parallel chunks share.
-    let filter = emitter.filter();
-    // One predicate evaluation per diagnostic: the verdicts serve both the humanize pass and the
-    // emit pass.  The old shape asked three times — the collector's own pre-scan inside
-    // `humanize_pending_for`, its parallel humanize pass, and `screened` inside the emitter.
-    let verdicts = collector.unreported_verdicts(filter);
-    collector.humanize_pending_for_verdicts(collector.unreported_base(), &verdicts);
-    let pending = collector.unreported();
-    assert_eq!(
-        pending.len(),
-        verdicts.len(),
-        "the verdict slice must cover exactly the unreported suffix"
-    );
-    if emitter.emit_all_prefiltered(pending, &verdicts).is_ok() {
-        collector.mark_all_reported();
+    // One implementation of the audit → filter → verdicts → humanize → prefiltered-emit →
+    // mark-all-reported protocol: `DiagCtxt::emit`.  The copy this function used to carry passed
+    // `unreported_base()` (= `reported_len`) straight into `humanize_pending_for_verdicts`, whose
+    // assert requires `base <= emit_seen_len`.  `mark_all_reported` advances `reported_len`
+    // without touching `emit_seen_len` (the moved diagnostics were never filtered/humanized), so
+    // `push`/`emit`/`push`/`mark_all_reported`/`emit_collector` panicked in **every** profile —
+    // and the "relax the assert" alternative would have silently skipped humanization instead.
+    let was_empty = collector.unreported_len() == 0;
+    let result = collector.emit(&mut emitter);
+    // Policy (see `DiagCtxt::emit`'s doc): `emit` is frame-free when nothing is unreported, so a
+    // machine consumer sees no document.  This batch convenience path has always emitted a
+    // document even for an empty set; keep that contract explicit rather than incidental.
+    if was_empty && result.is_ok() {
+        swallow_it::swallow!(emitter.emit_all_prefiltered(&[], &[]));
     }
     // The tallies can no longer drift through the emitter; this stays as the
     // repair path for an external checkpoint consumer that mutated and did not
@@ -4079,6 +4108,7 @@ pub fn emit_collector(collector: &mut DiagCtxt<'_>, use_color: bool) {
     collector.recount_derived_state();
     #[cfg(debug_assertions)]
     swallow_it::swallow!(collector.summary());
+    swallow_it::swallow!(result);
 }
 
 /// Emit an iterator of diagnostics through a fresh sink.
@@ -5650,7 +5680,10 @@ impl<'a> LineIndex<'a> {
         // In-range and EOF-exact ends are unchanged (`end == len` already lands correctly).
         let end = span.end_as_usize().min(self.source.len());
         let start_line = self.line_of(floor_char_boundary(self.source, start));
-        let end_offset = if end > start { end - 1 } else { end };
+        // Normalize a malformed end (< start, constructible via `Span::new`): `end - 1` would put the
+        // end line *before* the start line and renderers iterating `first..=last` would silently
+        // draw nothing.  For well-formed and zero-width spans this is identical to the old form.
+        let end_offset = end.saturating_sub(1).max(start);
         // The end is almost always on `start_line` or the next one, so this
         // second lookup gallops from the first answer instead of running an
         // independent `O(log L)` search (`line_of_from` re-anchors when the
@@ -5806,6 +5839,29 @@ mod tests {
             labels: CovariantVec::new(),
         };
         assert_eq!(child.plain_message(), "alphabeta");
+    }
+
+    /// `mark_all_reported` advances `reported_len` without moving `emit_seen_len`; the protocol both
+    /// `emit` and `emit_collector` share must clamp the verdict base, or the frontier assert panics
+    /// in release (and the "relax the assert" alternative would silently skip humanization).
+    #[test]
+    fn emit_survives_mark_all_reported_advancing_the_reported_frontier() {
+        use crate::diagnostics::collector::DiagCtxt;
+        use crate::diagnostics::emitter::Emitter;
+        use crate::diagnostics::renderers::human::HumanRenderer;
+        use crate::diagnostics::sink::StringSink;
+
+        let mut c = DiagCtxt::new();
+        let mut emitter = Emitter::new(
+            HumanRenderer::plain(),
+            || StringSink::new(),
+            crate::diagnostics::DiagOpts::default(),
+        );
+        c.push(Diagnostic::warning("w1"));
+        c.emit(&mut emitter).unwrap();
+        c.push(Diagnostic::warning("w2"));
+        c.mark_all_reported();
+        c.emit(&mut emitter).unwrap();
     }
 
     /// A panic mid-`humanize` must leave a *renderable* diagnostic, not half-derived state.
@@ -8280,6 +8336,21 @@ mod tests {
         inputs.push("????".into());
         inputs.push("E".into());
         inputs.push("ERR0123".into());
+        // 3-char shaped needles (the missing-digit typo): every one-deletion form of a sample
+        // of codes, so the new insertion enumeration is differentially pinned against the scan.
+        for c in table_codes.iter().step_by(7) {
+            for skip in 1..4 {
+                let t: String = c
+                    .char_indices()
+                    .filter(|(i, _)| *i != skip)
+                    .map(|(_, ch)| ch)
+                    .collect();
+                inputs.push(t);
+            }
+        }
+        for c in ["E03", "W99", "E00", "W12"] {
+            inputs.push(c.to_string());
+        }
         for input in &inputs {
             // The scan reference needs the same uppercased needle.
             let mut needle = input.as_str().to_owned();
@@ -8784,5 +8855,37 @@ mod tests {
             "the prior diagnostic's span must be untouched"
         );
         assert_eq!(prior.source, None);
+    }
+
+    /// `Joined` rendering hoists one `Lang::current()` load for the whole composition; the
+    /// differential is that this stays byte-identical to rendering each part in order.
+    #[test]
+    fn joined_render_matches_per_part_render() {
+        let mut pairs = crate::smallvec::SmallVec::new();
+        pairs.push(("first", std::borrow::Cow::Borrowed("A")));
+        pairs.push(("next", std::borrow::Cow::Borrowed("B")));
+        let msg = DiagMessage::joined(vec![
+            DiagMessage::static_str("hdr: "),
+            DiagMessage::slug("suggestion-or", pairs),
+            DiagMessage::static_str(" tail"),
+        ]);
+
+        let mut hoisted = String::new();
+        msg.render_into(&mut hoisted);
+
+        let mut per_part = String::new();
+        match &msg {
+            DiagMessage::Joined(parts) => {
+                for p in parts.iter() {
+                    p.render_into(&mut per_part);
+                }
+            }
+            _ => unreachable!("joined() returns Joined"),
+        }
+        assert_eq!(hoisted, per_part);
+
+        let mut owned = String::new();
+        msg.render_into_owned(&mut owned);
+        assert_eq!(owned, per_part);
     }
 }

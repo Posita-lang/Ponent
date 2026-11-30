@@ -617,17 +617,9 @@ impl ErrorCategory {
     /// the file already made the same move for code filters (`SlotSet`: "no hasher,
     /// no probe, one cache line"), so the mask is the consistent shape.
     pub(crate) const fn mask_bit(&self) -> u16 {
-        let idx = match self {
-            ErrorCategory::Parse => 0,
-            ErrorCategory::Resolution => 1,
-            ErrorCategory::Type => 2,
-            ErrorCategory::Contract => 3,
-            ErrorCategory::Trait => 4,
-            ErrorCategory::Inference => 5,
-            ErrorCategory::Internal => 6,
-            ErrorCategory::Generic => 7,
-        };
-        1u16 << idx
+        // Derive from `index()` rather than restating the variant table: two exhaustive matches
+        // must agree on the bit position, and nothing pinned that agreement.
+        1u16 << self.index()
     }
 
     pub const fn key(&self) -> &'static str {
@@ -951,6 +943,26 @@ struct OtherCode {
 /// within that bound matters).  Two distinct over-cap
 /// spellings therefore render identically, which is acceptable for junk input and is
 /// stated here rather than left implicit.
+/// Cap an untrusted spelling's **storage** (identity) surface.
+///
+/// Rendering has its own budget (`MAX_CODE_CHARS`); this bounds the payload allocation and the
+/// O(len) `Hash`/`Eq` that a megabyte-sized spelling would otherwise drive.  Applied by both
+/// [`ErrCode::new`] and [`ErrCode::unknown`] — `new`'s own doc names CLI/`with_code_str` callers,
+/// so the same threat model applies to its unknown fallback.
+fn bounded_code(raw: CompactString) -> CompactString {
+    if raw.len() <= MAX_STORED_CODE_BYTES {
+        return raw;
+    }
+    let mut cut = MAX_STORED_CODE_BYTES;
+    while !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut capped = String::with_capacity(cut + '…'.len_utf8());
+    capped.push_str(&raw[..cut]);
+    capped.push('…');
+    CompactString::from(capped)
+}
+
 const MAX_CODE_CHARS: usize = 128;
 
 /// Storage cap for untrusted spellings (bytes).
@@ -972,19 +984,34 @@ const MAX_STORED_CODE_BYTES: usize = 512;
 /// returned for raw CLI/LSP input — is the surface this was missing: its `Display` printed the
 /// spelling verbatim, so a megabyte of junk that failed validation printed a megabyte.
 fn capped_render(s: &str) -> std::borrow::Cow<'_, str> {
-    let capped: std::borrow::Cow<'_, str> = match s.char_indices().nth(MAX_CODE_CHARS) {
-        Some((off, _)) => {
-            let mut out = String::with_capacity(off + '…'.len_utf8());
-            out.push_str(&s[..off]);
-            out.push('…');
-            std::borrow::Cow::Owned(out)
+    // Byte-length fast path: `MAX_CODE_CHARS + 1` chars need at least that many bytes, so a
+    // spelling at or below the budget cannot need a cut and skips the per-char decode walk.
+    let capped: std::borrow::Cow<'_, str> = if s.len() <= MAX_CODE_CHARS {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        match cut_at_render_budget(s) {
+            Some(out) => std::borrow::Cow::Owned(out),
+            None => std::borrow::Cow::Borrowed(s),
         }
-        None => std::borrow::Cow::Borrowed(s),
     };
     match super::sanitize_for_terminal(&capped) {
         std::borrow::Cow::Borrowed(_) => capped,
         std::borrow::Cow::Owned(clean) => std::borrow::Cow::Owned(clean),
     }
+}
+
+/// Cut `s` at the render budget, or `None` if it already fits.
+///
+/// One home for the algorithm: [`capped_render`] (borrowed result) and
+/// [`OtherMemos::memos`] (boxed) both call it, so a budget change cannot split the two render
+/// surfaces — the drift class this module's ledger exists to stop.
+fn cut_at_render_budget(s: &str) -> Option<String> {
+    s.char_indices().nth(MAX_CODE_CHARS).map(|(off, _)| {
+        let mut out = String::with_capacity(off + '…'.len_utf8());
+        out.push_str(&s[..off]);
+        out.push('…');
+        out
+    })
 }
 
 /// The three derived render surfaces of one [`OtherCode`] payload.
@@ -1007,18 +1034,9 @@ impl OtherCode {
     /// Nothing here calls back into an accessor, so the single lock is never re-entered.
     fn memos(&self) -> &OtherMemos {
         self.memos.get_or_init(|| {
-            // `char_indices().nth(MAX_CODE_CHARS)` is the single-pass cap: `None` proves the
-            // spelling fits, and `Some((off, _))` cuts exactly `MAX_CODE_CHARS` chars on a char
-            // boundary, so the reservation is exact and `into_boxed_str` has nothing to shrink.
-            // The old shape counted every char first (a 100 KB junk spelling paid a full decode
-            // walk although the cap trips at 129) and then `collect`ed with a size hint it shrank
-            // away.  Same pattern as `kind.rs::capped_payload`.
-            let capped = self.raw.char_indices().nth(MAX_CODE_CHARS).map(|(off, _)| {
-                let mut out = String::with_capacity(off + '…'.len_utf8());
-                out.push_str(&self.raw[..off]);
-                out.push('…');
-                out.into_boxed_str()
-            });
+            // One shared cut (`cut_at_render_budget`); `None` proves the spelling fits, and the
+            // reservation is exact, so `into_boxed_str` has nothing to shrink.
+            let capped = cut_at_render_budget(&self.raw).map(String::into_boxed_str);
             let rendered: &str = capped.as_deref().unwrap_or(&self.raw);
             let sanitized = match super::sanitize_for_terminal(rendered) {
                 std::borrow::Cow::Borrowed(_) => None,
@@ -1343,10 +1361,10 @@ impl ErrCode {
         if let Some(inner) = resolve(code) {
             return ErrCode(ErrCodeRepr::Known(inner));
         }
-        // Unknown: stored verbatim — never invent case for arbitrary
-        // strings that are not error codes.  `resolve` already failed, so the
+        // Unknown: stored verbatim up to `MAX_STORED_CODE_BYTES` — never invent case for
+        // arbitrary strings that are not error codes.  `resolve` already failed, so the
         // cached canonical resolution is `None`.
-        other_repr(CompactString::from(code), None)
+        other_repr(bounded_code(CompactString::from(code)), None)
     }
 
     /// Validate that `code` exists in the lookup table, returning
@@ -1373,23 +1391,7 @@ impl ErrCode {
     /// This is the escape hatch for callers that may receive untrusted or
     /// dynamically-constructed code strings (e.g. `Diagnostic::with_code_str`).
     pub(crate) fn unknown(code: impl Into<CompactString>) -> Self {
-        let raw = code.into();
-        // Bound the *identity* surface, not just rendering: storage used to stay verbatim for
-        // echo fidelity, but that let untrusted LSP text drive a megabyte-sized `CompactString`
-        // per diagnostic plus full-length hashing/comparison.  No real code exceeds a handful of
-        // bytes, so only the absurd class is cut, and it is marked.
-        let raw = if raw.len() > MAX_STORED_CODE_BYTES {
-            let mut cut = MAX_STORED_CODE_BYTES;
-            while !raw.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            let mut capped = String::with_capacity(cut + '…'.len_utf8());
-            capped.push_str(&raw[..cut]);
-            capped.push('…');
-            CompactString::from(capped)
-        } else {
-            raw
-        };
+        let raw = bounded_code(code.into());
         // One table read: `resolve` covers both the exact and the uppercased
         // spelling, and comparing the entry's canonical `code` against `raw`
         // decides `Known` vs `Other` without a second lookup.  Exact canonical
@@ -2999,6 +3001,22 @@ mod tests {
         );
     }
 
+    /// `new`'s unknown fallback shares `unknown`'s storage cap: its doc names CLI and
+    /// `with_code_str` callers, so the untrusted-input threat model applies there too.
+    #[test]
+    fn new_spelling_storage_is_bounded() {
+        let at = "x".repeat(super::MAX_STORED_CODE_BYTES);
+        let code = ErrCode::new(at.as_str());
+        assert_eq!(code.code(), at, "at-cap spelling must be stored verbatim");
+        let over = "x".repeat(super::MAX_STORED_CODE_BYTES + 1);
+        let code = ErrCode::new(over.as_str());
+        assert_eq!(
+            code.code().len(),
+            super::MAX_STORED_CODE_BYTES + '…'.len_utf8()
+        );
+        assert!(code.code().ends_with('…'));
+    }
+
     #[test]
     fn encode_url_path_segment_contract() {
         assert_eq!(encode_url_path_segment("E030"), "E030");
@@ -3312,6 +3330,9 @@ mod tests {
                 // inline copy.  The file's own doctrine is stated twice above ("three scanners
                 // agree by maintenance only, and the failure mode is silent") — the same reason
                 // `skip_block_comment` is shared.
+                // Plain `"`: no `opener_boundary_ok` — `ident"…"` is not valid Rust, so the
+                // guard would be defence-in-depth here only; `raw_string_opener` documents why it
+                // carries one anyway.
                 b'"' => {
                     i = skip_string_literal(bytes, i);
                     continue;
@@ -3405,6 +3426,8 @@ mod tests {
                 {
                     i = skip_string_literal(bytes, i + 1);
                 }
+                // Plain `"`: see `argument_span`'s arm — no `opener_boundary_ok`, because
+                // `ident"…"` is not valid Rust; the raw-string opener keeps its guard.
                 b'"' => {
                     let start = i + 1;
                     let mut j = start;
