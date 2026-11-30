@@ -1671,6 +1671,13 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         err: io::Error,
     ) -> io::Result<()> {
         let _ = self.renderer.end(&mut *sink);
+        // Best-effort flush: `sink.rs`'s partial-write contract promises the emitter flushes before
+        // propagating a mid-batch error, so a sink whose `Drop` does not flush (any third-party
+        // `io::Write`, which the blanket impl admits) still yields the bytes already buffered.
+        // `try_flush`, not `flush`: the sink is already failing, and a blocking flush on a full
+        // channel would hang the error path.  Both verdicts are swallowed — `err` is what the
+        // caller must see.
+        let _ = sink.try_flush();
         Err(err)
     }
 
@@ -3125,6 +3132,7 @@ mod tests {
         struct FailAfter {
             budget: usize,
             writes: usize,
+            flushes: usize,
             out: String,
         }
         impl std::io::Write for FailAfter {
@@ -3142,6 +3150,7 @@ mod tests {
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
                 Ok(())
             }
         }
@@ -3151,6 +3160,7 @@ mod tests {
         let mut sink = FailAfter {
             budget: 1,
             writes: 0,
+            flushes: 0,
             out: String::new(),
         };
         let mut emitter = Emitter::new(
@@ -3170,6 +3180,11 @@ mod tests {
                 .pool_retired
                 .load(std::sync::atomic::Ordering::Relaxed),
             "a sink failure must not retire the pool for the emitter's lifetime"
+        );
+        assert!(
+            sink.flushes > 0,
+            "the mid-batch error path must flush: a sink whose Drop does not flush (any \
+             third-party io::Write) would otherwise lose the bytes already written"
         );
     }
 

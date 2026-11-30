@@ -864,14 +864,16 @@ impl DiagnosticSink for ChannelSink {
             }
             return self.send_owned(s.to_owned());
         }
-        if self.disconnected {
-            return Err(broken_pipe());
-        }
         // Exactly one allocation: the formatted string sent over the channel.  An interpolated
-        // format whose *result* is empty takes the same no-frame rule.
+        // format whose *result* is empty takes the same no-frame rule as `write_str` — including
+        // after a disconnect, where an empty write stays `Ok`.  The disconnect check therefore
+        // comes after the emptiness test; testing it first reported a no-op as `BrokenPipe`.
         let rendered = args.to_string();
         if rendered.is_empty() {
             return Ok(());
+        }
+        if self.disconnected {
+            return Err(broken_pipe());
         }
         self.send_owned(rendered)
     }
@@ -2152,6 +2154,18 @@ mod tests {
             "an empty write carries no frame"
         );
         assert!(sink.write_parts(&["", ""]).is_ok());
+        // `write_fmt`'s interpolated branch formats before it tests disconnect, so an empty
+        // *result* keeps the no-op rule the literal fast path already had; a non-empty result
+        // still reports the disconnect.
+        assert!(
+            sink.write_fmt(format_args!("{}", "")).is_ok(),
+            "an empty formatted result is a no-op even after disconnect"
+        );
+        assert_eq!(
+            sink.write_fmt(format_args!("{}", "x")).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(sink.write_fmt(format_args!("{}", "")).is_ok());
     }
 
     #[test]

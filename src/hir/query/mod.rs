@@ -967,8 +967,10 @@ where
     /// per-shard FLOOR, so a finite `capacity` below the shard count is
     /// effectively rounded UP to the shard count (`DefaultCache`: 64);
     /// `0` = unlimited.  Caches with no meaningful notion of capacity
-    /// (single-entry, `Vec`-indexed) ignore the argument; only
-    /// [`DefaultCache`] honors it.
+    /// (single-entry, `Vec`-indexed) ignore the argument, with one nuance:
+    /// [`DefaultCache`] honors it fully, while `DefIdCache` applies it to the
+    /// **overflow tier** only — its dense tier is bounded separately by
+    /// `DEFID_DENSE_LIMIT` (≤65536 slots).
     fn from_capacity(capacity: usize) -> Self;
     /// Return cache statistics.  Default implementation returns empty stats.
     fn stats(&self) -> CacheStats {
@@ -1063,6 +1065,12 @@ thread_local! {
     /// compare instead of a TLS borrow + FxHash probe.
     static LAST_STAT: std::cell::RefCell<Option<(usize, Arc<ThreadStats>)>> =
         std::cell::RefCell::new(None);
+}
+
+/// Test hook: number of per-(thread, cache) stat slots this thread still holds.
+#[cfg(test)]
+fn stat_slot_count() -> usize {
+    STAT_SLOTS.with(|m| m.borrow().len())
 }
 
 /// Nesting depth inside untracked computations.  Nonzero while an
@@ -1279,6 +1287,14 @@ const DEFAULT_CACHE_SHARDS: usize = 64;
 // * **Per-hit TLS consolidation**: `record_hit` and `note_access_hash` visit `LAST_STAT` back to
 //   back; a cached hit-state cell (stat slot + epoch/dirty snapshots) would remove ~2 TLS probes
 //   and one duplicate `dirty_table_cache` read.
+// * **Borrow-style vtable resolution** (rustc's arena-retirement shape): `resolve_vtable`'s hit
+//   path takes one `Arc` clone of the shared vtable registry entry, i.e. one RMW on a
+//   cross-thread cache line per request (`VtableResolve::Cached`).  Removing it requires the
+//   registry to own the vtable for the whole system lifetime and the resolve cache to hold a
+//   `NonNull` + epoch, with replaced `Arc`s retired until the thread's outermost frame ends —
+//   `unsafe`, and touching the d18 wait/re-resolve path.  Gate: a 1/8/32/64-thread hit-path bench
+//   (`bench_hit_path_parallel` extended) showing the shared line matters; the doc no longer claims
+//   "no refcount bump" (it was false).
 // * **Latch pooling**: `QueryLatch`'s `Arc` allocation runs inside the active-shard write section
 //   on every cold miss; a per-thread freelist reclaimed after `clear_waiters_of_me` would remove
 //   the last malloc from that path (shuttle coverage required).
@@ -1608,7 +1624,9 @@ where
             let slot = Arc::new(ThreadStats::default());
             self.stat_shards.lock().push(Arc::clone(&slot));
             bump_n(&slot, f, n);
-            m.borrow_mut().insert(self.arena_id, Arc::clone(&slot));
+            let mut slots = m.borrow_mut();
+            Self::prune_dead_stat_slots(&mut slots);
+            slots.insert(self.arena_id, Arc::clone(&slot));
             self.remember_stat_slot(&slot);
         });
     }
@@ -1644,9 +1662,28 @@ where
             let slot = Arc::new(ThreadStats::default());
             self.stat_shards.lock().push(Arc::clone(&slot));
             bump(&slot, f);
-            m.borrow_mut().insert(self.arena_id, Arc::clone(&slot));
+            let mut slots = m.borrow_mut();
+            Self::prune_dead_stat_slots(&mut slots);
+            slots.insert(self.arena_id, Arc::clone(&slot));
             self.remember_stat_slot(&slot);
         });
+    }
+
+    /// Reclaim this thread's slots for caches that no longer exist.
+    ///
+    /// `arena_id`s are monotonic and never reused (`NEXT_STAT_ARENA_ID`), and the owning cache's
+    /// `stat_shards` registry holds one `Arc` per slot, so an entry whose `strong_count` here is
+    /// exactly 1 has no owner left: the registry reference died with the cache.  (`LAST_STAT`, a
+    /// second holder, or another live cache sharing the slot all keep the count above 1 — kept,
+    /// harmlessly.)  Without this, every dropped cache generation — `clear_all`, a new session, a
+    /// fresh `QuerySystem` — left one ~100-byte TLS entry per (thread, query type) resident for
+    /// the life of the thread.
+    ///
+    /// Runs only on first touch of a NEW arena id (the cold registration path), so the hot path is
+    /// untouched; the `strong_count` read is a benign race — the answer can only be "not yet",
+    /// and the `Arc` we drop is our own map handle, never someone else's.
+    fn prune_dead_stat_slots(slots: &mut FxHashMap<usize, Arc<ThreadStats>>) {
+        slots.retain(|_, slot| Arc::strong_count(slot) > 1);
     }
 
     /// ONE FxHash pass over `key` — the single source for the shard index
@@ -1823,6 +1860,14 @@ where
         // decision keeps the gate's semantics identical to the pre-batching shape.  The hit path
         // still avoids the shared-row RMW — the cost moved here, off the hit critical path.
         self.flush_admit_pending();
+        self.estimate_hash_no_flush(h)
+    }
+
+    /// [`Self::estimate_hash`] without the TLS flush — for callers already inside a cache write
+    /// lock, where `flush_admit_pending`'s CAS loop would stretch the critical section (the
+    /// invariant `flush_admit_pending`'s doc states).  `stage_inner` flushes via `admit_tick`
+    /// *before* taking the shard lock, so the only pending samples at that point are none.
+    fn estimate_hash_no_flush(&self, h: u64) -> u8 {
         let mut m = u8::MAX;
         for (r, i) in Self::admit_rows_of_hash(h).into_iter().enumerate() {
             m = m.min(self.admit[r * ADMIT_SKETCH_WIDTH + i].load(Ordering::Relaxed));
@@ -2248,11 +2293,13 @@ where
             // sketch rows between iterations.  Cost: two sketch row loads per eviction iteration,
             // acceptable because the estimate is sampled (`ADMIT_SAMPLE_PERIOD`).
             let newcomer_est = if fresh {
-                self.estimate_hash(key_hash)
+                // Inside the shard write lock: `_no_flush` is required here (`stage_inner`
+                // already flushed via `admit_tick` before taking it).
+                self.estimate_hash_no_flush(key_hash)
             } else {
                 0
             };
-            if fresh && newcomer_est < self.estimate_hash(victim_hash) {
+            if fresh && newcomer_est < self.estimate_hash_no_flush(victim_hash) {
                 // Reuse the outer `victim_hot`: shadowing it
                 // with an identical value only obscured the accounting
                 // pairing below.
@@ -6054,7 +6101,13 @@ pub struct QuerySystem<'q, 'src: 'q, S: Scheduler> {
     /// so no system id is needed).  The linear scan IS the registry
     /// lookup — the manifest holds a handful of queries — and the hit
     /// path is one `ThreadLocal` slot fetch + one epoch compare: no
-    /// atomic load, no hash probe, no `Arc` refcount bump.  Entries are
+    /// atomic load, no hash probe.  It does take **one** `Arc` refcount
+    /// bump per resolution (`VtableResolve::Cached` owns a clone), and that
+    /// count is a single shared cache line across all threads.  An earlier
+    /// version of this paragraph claimed "no `Arc` refcount bump", which the
+    /// implementation contradicted; the borrow-style alternative (rustc's
+    /// arena-retirement shape, needing `unsafe`) is recorded in the review
+    /// ledger and is measurement-gated.  Entries are
     /// validated against the generation stamp (`epoch`, bumped by
     /// `clear_all_impl` before the registry is emptied); a stale entry is
     /// replaced, never served, so a waiter re-resolving after a
@@ -11282,6 +11335,25 @@ mod tests {
     /// `probe(H)` is still avoided between (3) and (4): it would inflate
     /// H's sketch lead (the victim is H either way now that a fresh entry
     /// carries its own bit, but the estimates are the point of the test).
+    /// A dropped cache generation must not leave its TLS stat slots behind: `arena_id`s are
+    /// monotonic and never reused, so without the cold-path prune every `clear_all` / new session
+    /// left one ~100-byte entry per (thread, query type) resident for the thread's lifetime.
+    #[test]
+    fn dropped_caches_reclaim_their_stat_slots() {
+        let before = super::stat_slot_count();
+        for _ in 0..32 {
+            let cache = DefaultCache::<TestKey, TestValue>::with_capacity(64);
+            for _ in 0..3 {
+                cache.stat_bump(super::StatField::Hit);
+            }
+        }
+        let after = super::stat_slot_count();
+        assert!(
+            after <= before + 2,
+            "stat slots must not grow with dropped cache generations: before={before} after={after}"
+        );
+    }
+
     #[test]
     fn test_default_cache_tinylfu_admission_rejects_cold_newcomer() {
         let cache = DefaultCache::with_capacity(1);

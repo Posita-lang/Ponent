@@ -223,6 +223,23 @@ fn x86_level_init() -> u8 {
 ///      masked overlap tail via `overlap_tail(.., 32)`), gated on `len >= 128 && level >= 2`.
 ///   Gate on the same-run A/B the doc already requires (`ascii_dispatch`, criterion
 ///   `--save-baseline`/`--baseline`); the probes are the existing `gate_band` override tests.
+/// * **3 → 2 `movemask`s per classify chunk group** (SSE2/AVX2): `layout = tab | nl` is already
+///   computed for `off`, so accumulating/reducing `layout` and `nl` instead of `tab` and `nl`
+///   preserves the three-arm mapping exactly (`layout ∧ ¬nl ⇔ tab`), including the bounded-mode
+///   early exits.  It deletes one port-5 `vpmovmskb` (and one accumulator OR in the SSE2 group)
+///   per chunk on the hottest diagnose-line band, but it rewrites the `reached` bookkeeping in
+///   three kernels — so it goes in only behind the same-run A/B this module requires for every
+///   dispatch change, not on inspection.  AVX-512 (`kor`/`kand`) and NEON (see the reduction
+///   item) have their own shapes.
+/// * **SIMD kernels for the two per-message scans** (`first_special`, `first_byte_outside_range`):
+///   both are SWAR-only even on an AVX-512 host while `classify`/NNA have five backends, and both
+///   run per rendered message.  A 2-compare `_mm_cmpgt_epi8` kernel (exact because `hi < 0x80`
+///   makes `lo ≤ b ≤ hi` the whole domain) and a `cmpeq`-selector kernel are straightforward on
+///   x86 and host-testable with the lane sweeps above; what blocks them is this module's rule
+///   that a new kernel family lands with a per-tier lane-exhaustive differential *and* a
+///   same-run A/B (the ROI is asserted, not measured, until then), and the NEON/wasm halves need
+///   the qemu loop.  The fused `(class, offset)` item below should be designed together with
+///   them, not retrofitted.
 /// * **2× SWAR unroll (32 B/iteration)** in `classify_swar_wide`, `next_non_ascii_byte` and
 ///   `first_byte_outside_range`: load two words, OR the cheap masks before the branch, and
 ///   resolve per word only on the rare path (word 0 before word 1, to keep offsets ordered).
@@ -383,7 +400,9 @@ const fn byte_in_gate<const TAB_OK: bool, const NL_OK: bool>(b: u8) -> bool {
     match b {
         b'\t' => TAB_OK,
         b'\n' => NL_OK,
-        _ => b >= 0x20 && b < 0x7F,
+        // One home for the printable rule: a future widening (admitting `\r`, say) must not
+        // have to find this second copy.
+        _ => is_printable_byte(b),
     }
 }
 
@@ -392,11 +411,12 @@ const fn byte_in_gate<const TAB_OK: bool, const NL_OK: bool>(b: u8) -> bool {
 /// (short inputs, the 128+ band on a host without AVX-512, and every non-x86
 /// target).
 ///
-/// Two bands are served: 16..127 by the SSE2 kernel on every x86_64, and
-/// `>= CLASSIFY_AVX512_MIN_LEN` by the AVX-512 kernel where available.  An
-/// AVX2-only host keeps the fused path for the wide band on purpose — there is no
-/// AVX2 gate kernel, and adding one would need its own measurement before it can
-/// claim to beat `classify_ascii_avx2`'s already-merged four-chunk form.
+/// Bands, stated per level so this doc matches the arm order: `16..64` is served by the SSE2
+/// kernel on every x86_64; `64..128` by `gate_avx512` on a level-3 host and by SSE2 otherwise;
+/// `>= 128` by `gate_avx512` on a level-3 host.  An AVX2-only host (level 2) keeps the fused
+/// path for `>= 128` on purpose — there is no AVX2 gate kernel, and adding one would need its own
+/// measurement before it can claim to beat `classify_ascii_avx2`'s already-merged four-chunk
+/// form.  (`swar_forced()` disables both arms.)
 ///
 /// This band is the hot one for diagnostic rows (16..127 bytes) and it is where
 /// `classify_ascii_sse2` computes three masks plus flag bookkeeping to answer a
@@ -845,27 +865,31 @@ pub(crate) fn first_byte_outside_range(s: &[u8], lo: u8, hi: u8) -> usize {
 /// flag plain spaces.
 #[inline]
 fn first_special_impl<const SPACE: bool>(s: &[u8]) -> usize {
-    const HI: u64 = 0x8080_8080_8080_8080;
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    // `u128`, not `u64`: every sibling SWAR walk in this module steps 16 bytes per iteration,
+    // and this is a per-message scan.  The mask algebra is width-independent (all minuends are
+    // `| HI`-forced, the `& high`/`& !high` selectors are per-lane), so the only change is the
+    // constants' width — pinned lane-exhaustively by the `first_special_*` tests below.
+    const HI: u128 = 0x8080_8080_8080_8080_8080_8080_8080_8080;
+    const ONES: u128 = 0x0101_0101_0101_0101_0101_0101_0101_0101;
+    const LOW7: u128 = 0x7F7F_7F7F_7F7F_7F7F_7F7F_7F7F_7F7F_7F7F;
     #[inline]
-    fn rep(b: u8) -> u64 {
-        u64::from(b) * ONES
+    fn rep(b: u8) -> u128 {
+        u128::from(b) * ONES
     }
     /// High bit set in exactly the lanes equal to `k` given every lane is 7-bit-clean; the
     /// `| HI` before the subtraction stops borrows crossing lanes.
     #[inline]
-    fn eq7(x: u64, k: u8) -> u64 {
+    fn eq7(x: u128, k: u8) -> u128 {
         let d = (x & LOW7) ^ rep(k & 0x7F);
         !((d | HI).wrapping_sub(ONES)) & HI
     }
     #[inline]
-    fn below_20(x: u64) -> u64 {
+    fn below_20(x: u128) -> u128 {
         !((x | HI).wrapping_sub(rep(0x20))) & !x & HI
     }
     let mut i = 0usize;
-    while i + 8 <= s.len() {
-        let x = u64::from_le_bytes(s[i..i + 8].try_into().expect("8 bytes"));
+    while i + 16 <= s.len() {
+        let x = u128::from_le_bytes(s[i..i + 16].try_into().expect("16 bytes"));
         let high = x & HI;
         // `0x7F` is the only high-bit-clear lane among these, so it takes `!high`; the two lead
         // bytes take `high`.  Exact because the low-7 pattern plus that bit is unique.
@@ -877,8 +901,11 @@ fn first_special_impl<const SPACE: bool>(s: &[u8]) -> usize {
         if bad != 0 {
             return i + (bad.trailing_zeros() / 8) as usize;
         }
-        i += 8;
+        i += 16;
     }
+    // `< 16` remainder, the same rule as the vector kernels' scalar fallback.  A scalar loop
+    // (rather than an overlapping word) keeps the offset trivially correct here; the remainder is
+    // at most 15 bytes on a per-message scan.
     while i < s.len() {
         let b = s[i];
         if b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2 || (SPACE && b == 0x20) {
@@ -3998,6 +4025,125 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The `first_special` scans had no test coverage in this module: they carry bespoke SWAR
+    /// selectors (`below_20`'s `& !x` band, `eq7`'s low-7-bit trick where `0x7F` also matches
+    /// `0xFF`, `0x42` matches `0xC2`, `0x62` matches `0xE2`, disambiguated by `& high`/`& !high`)
+    /// and are a per-message hot path.  Differential sweep against the byte rule, at every length
+    /// that crosses the 16-byte chunk, for both `SPACE` instantiations.
+    #[test]
+    fn first_special_matches_the_byte_rule_at_every_length() {
+        const ALPHABET: &[u8] = &[
+            b'a', b'Z', b'0', b' ', b'\t', b'\n', b'\r', 0x00, 0x01, 0x1F, 0x7F, 0x80, 0xA0, 0xC2,
+            0xE2, 0xFF, 0x42, 0x62,
+        ];
+        let mut seed: u64 = 0x5EED_1234_ABCD_0001;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed & 0xFFFF) as usize
+        };
+        for len in 0..=40usize {
+            for case in 0..8 {
+                let mut buf: Vec<u8> = (0..len)
+                    .map(|_| ALPHABET[next() % ALPHABET.len()])
+                    .collect();
+                // Place a known offender at a boundary-derived position in some cases, so the
+                // sweep cannot pass on filler alone.
+                if case % 2 == 0 && len > 0 {
+                    let at = (next() + case) % len;
+                    buf[at] = ALPHABET[next() % ALPHABET.len()];
+                }
+                let want_gate = ref_first_special(&buf, false);
+                assert_eq!(
+                    super::first_special(&buf),
+                    want_gate,
+                    "gate len={len} case={case} buf={buf:?}"
+                );
+                let want_space = ref_first_special(&buf, true);
+                assert_eq!(
+                    super::first_special_or_space(&buf),
+                    want_space,
+                    "space len={len} case={case} buf={buf:?}"
+                );
+            }
+        }
+    }
+
+    /// Every byte value in every lane of an 8/16/24-byte buffer: pins the per-lane masks and the
+    /// `trailing_zeros() / 8` lane mapping (a byte index, not a lane index, in the u128 body).
+    #[test]
+    fn first_special_is_lane_exact_for_every_byte_value() {
+        for len in [8usize, 16, 24] {
+            for lane in 0..len {
+                for b in 0u8..=0xFF {
+                    let mut v = vec![b'a'; len];
+                    v[lane] = b;
+                    assert_eq!(
+                        super::first_special(&v),
+                        ref_first_special(&v, false),
+                        "gate len={len} lane={lane} b={b:#04x}"
+                    );
+                    assert_eq!(
+                        super::first_special_or_space(&v),
+                        ref_first_special(&v, true),
+                        "space len={len} lane={lane} b={b:#04x}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The two high-bit twins the `eq7` selectors disambiguate: `0xC2`/`0x42`, `0xE2`/`0x62`,
+    /// `0x7F`/`0xFF`.  Adjacent placement, because a borrow or a selector leaking into the
+    /// neighbouring lane is exactly the failure mode, and the low-byte twins must stay unflagged.
+    #[test]
+    fn first_special_selectors_separate_high_bit_twins() {
+        for (hi, lo) in [(0xC2u8, 0x42u8), (0xE2, 0x62), (0x7F, 0xFF)] {
+            for pair in [[hi, lo], [lo, hi]] {
+                let mut v = vec![b'a'; 16];
+                v[6] = pair[0];
+                v[7] = pair[1];
+                assert_eq!(
+                    super::first_special(&v),
+                    ref_first_special(&v, false),
+                    "pair {pair:?}"
+                );
+            }
+            // The low-byte twin alone is printable and must scan past it.
+            let mut only_lo = vec![b'a'; 16];
+            only_lo[7] = lo;
+            assert_eq!(super::first_special(&only_lo), usize::MAX, "twin {lo:#04x}");
+        }
+    }
+
+    /// A single space at every lane of a 16-byte buffer: the `SPACE` selector's own pin.  (The
+    /// sweep below covers this too; this focused case exists so a failure names the lane directly.)
+    #[test]
+    fn first_special_or_space_flags_a_space_in_every_lane() {
+        for lane in 0..16 {
+            let mut v = [b'a'; 16];
+            v[lane] = b' ';
+            assert_eq!(
+                super::first_special_or_space(&v),
+                lane,
+                "space at lane {lane}"
+            );
+            assert_eq!(
+                super::first_special(&v),
+                usize::MAX,
+                "a space is not a gate hit at lane {lane}"
+            );
+        }
+    }
+
+    /// Scalar oracle for [`first_special_impl`]'s byte rule (the implementation's tail loop).
+    fn ref_first_special(s: &[u8], space: bool) -> usize {
+        s.iter()
+            .position(|&b| b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2 || (space && b == 0x20))
+            .unwrap_or(usize::MAX)
     }
 
     /// The implication lattice the callers rely on: printable implies

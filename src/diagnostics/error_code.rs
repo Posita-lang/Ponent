@@ -85,6 +85,20 @@
 //!   currently duplicate.  Precondition is measurement on a profile that shows
 //!   uncacheable spellings rendering repeatedly — today only junk shapes and
 //!   non-canonical `unknown("e030")` do.
+//! * **Generator-emitted `CODE_TABLE_BY_CATEGORY`.** Category grouping is a pure function of
+//!   build-time data, so emitting it from the generator would delete the last runtime-derived
+//!   table (a `OnceLock` plus eight `Vec`s on the first `--list-codes` / index-page call).  Cold
+//!   path, so the honest payoff is consistency, not latency; it needs generator + const-pinning
+//!   churn (total length == `CODE_TABLE.len()`, every slot present once, order defined at the
+//!   source).  Deferred until the generator is touched for another reason.
+//! * **Hybrid dedup for code sets (bitmap over slots + exact set for the slot-less class).**  This
+//!   is `SlotSet`'s shape keyed on `slot()` — a lookup key, not an identity substitute — so a
+//!   slot-ful code becomes one test-and-set and only junk keeps hashing.  It lives in the
+//!   *consumer* modules (diagnostics filters and dedup sets), not here, and needs a call-site
+//!   audit plus the injectivity argument this module already pins.  Not taken in this pass.
+//! * **Cached port-set origin string.**  Moot after `explain_server_url_into` stopped using
+//!   `write!`: the origin is one 17-byte `write_str` plus at most five digit pushes, so a
+//!   `OnceLock<String>` would trade a memcpy for a pointer chase (and another global).
 //! * **One `Memo` struct instead of three `OnceLock<Option<Box<str>>>`** in `OtherCode`
 //!   (~24-32 B per unknown code, plus two lock round-trips).  **Adopted — shipped as
 //!   `OtherMemos`.**  The merge carries the invariant the C1 fix documents ("`None` ⇒ borrow
@@ -184,11 +198,10 @@ const CODE_INDEX_ABSENT: u16 = u16::MAX;
 ///
 /// `ErrCode::slot()` is unaffected — it reads `ErrCodeInner::slot`, which the generator emits.
 static CODE_INDEX: [u16; CODE_INDEX_SLOTS] = build_code_index(CODE_INNER);
-/// The registry must stay indexable by a `u16` *slot* (see `slot()`): fail the
-/// build, not a lookup, if it ever outgrows that.  (This was documented as "the
-/// index stores table positions as `u16`" — the index holds
-/// `Option<&'static ErrCodeInner>` now, so the note described a shape that no longer
-/// existed while the assert itself stayed load-bearing.)
+/// The registry must stay indexable by a `u16` *position*: [`CODE_INDEX`] stores positions as
+/// `u16` with `u16::MAX` meaning "no code at this slot", so a real position at or past the
+/// sentinel would read back as absent.  `CODE_TABLE` and `CODE_INNER` are parallel (pinned
+/// below), so this guards both.  Fail the build, not a lookup.
 const _: () = assert!(CODE_TABLE.len() < u16::MAX as usize);
 // The index stores **positions** as `u16` with `u16::MAX` as the absent sentinel, so the payload table
 // must stay strictly below the sentinel — otherwise a real position would read as "absent".
@@ -214,6 +227,11 @@ const fn code_slot_parts(prefix: u8, d1: u8, d2: u8, d3: u8) -> Option<usize> {
         b'W' => 1,
         _ => return None,
     };
+    // Three range checks, deliberately NOT the "one OR + one compare" branchless form a review
+    // proposed: `(d1 - b'0') | (d2 - b'0') | (d3 - b'0') > 9` is wrong, because ORing two digit
+    // values can exceed 9 (`7 | 8 == 15`) — it fired on the registry's own codes during const
+    // evaluation.  A correct branchless form would need a mask/compare pair per byte, i.e. the
+    // same op count as these three predicated compares.
     if !(d1.is_ascii_digit() && d2.is_ascii_digit() && d3.is_ascii_digit()) {
         return None;
     }
@@ -467,10 +485,26 @@ fn explain_server_url_into<W: std::fmt::Write>(
     out: &mut W,
 ) -> std::fmt::Result {
     use std::fmt::Write as _;
-    // Returns the sink's verdict instead of swallowing it: `write_ansi_hyperlink` already
-    // propagates, and the generic bound admits fallible sinks.  `String`/`CompactString`
-    // cannot fail, so those call sites discard it explicitly.
-    write!(out, "http://127.0.0.1:{port}/{encoded}")
+    // Direct pushes instead of `write!(...)`: the formatter machinery (a `fmt::Arguments` setup
+    // plus `Display for u16`) costs more than the five digit pushes it produces, and this is the
+    // single format site for every localhost URL build.  The generic sink keeps its fallibility.
+    out.write_str("http://127.0.0.1:")?;
+    // At most five digits (`u16`); emit into a fixed buffer and hand the used tail to the sink.
+    let mut digits = [0u8; MAX_PORT_DIGITS];
+    let mut at = MAX_PORT_DIGITS;
+    let mut n = port;
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // ASCII digits are always valid UTF-8.
+    out.write_str(std::str::from_utf8(&digits[at..]).unwrap_or_default())?;
+    out.write_char('/')?;
+    out.write_str(encoded)
 }
 
 /// `"http://127.0.0.1:"` — the fixed prefix every localhost explain URL starts
@@ -963,6 +997,13 @@ fn bounded_code(raw: CompactString) -> CompactString {
     CompactString::from(capped)
 }
 
+/// Render budget for an untrusted spelling, counted in **`char`s** — not bytes.
+///
+/// [`cut_at_render_budget`] cuts at the `MAX_CODE_CHARS`-th char, and [`capped_render`]'s
+/// `s.len() <= MAX_CODE_CHARS` byte fast path is the sound implication (every char is at least one
+/// byte), so a short-byte spelling is never cut.  Consequence, pinned by the boundary tests: a
+/// 200-byte / 66-char spelling renders **whole**, while a 129-byte ASCII one is elided.  Do not
+/// "fix" the fast path to a byte budget — that would silently change multibyte rendering.
 const MAX_CODE_CHARS: usize = 128;
 
 /// Storage cap for untrusted spellings (bytes).
@@ -2468,6 +2509,54 @@ mod tests {
         );
     }
 
+    /// The port-set `URL_CACHE` is shared across representations: `unknown("e030")` and
+    /// `new("E030")` must hit the **same** cache entry and produce the canonical URL.  The
+    /// no-port quadrant was pinned; the port-set one — the one the whole "URL is a pure function
+    /// of the canonical spelling" architecture rests on — was prose only.
+    #[test]
+    fn url_cache_is_shared_across_representations_with_a_port() {
+        let _port = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let port = Some(41235u16);
+        let known = with_explain_port(port, || {
+            ErrCode::new("E030")
+                .url_for_slot_with_port(port)
+                .into_owned()
+        });
+        let verbatim = with_explain_port(port, || {
+            ErrCode::unknown("e030")
+                .url_for_slot_with_port(port)
+                .into_owned()
+        });
+        assert_eq!(known, verbatim);
+        assert!(
+            known.starts_with("http://127.0.0.1:41235/") && known.ends_with("/E030"),
+            "{known}"
+        );
+    }
+
+    /// `OTHER_INTERN`'s derived spelling (`E{slot:03}` / `W{slot-1000:03}`) must equal the
+    /// caller's raw for **every** slot corner, not just `E999`: the interning key is the slot, so
+    /// a mismatch at a boundary would hand back a payload whose `code()` differs from the input.
+    #[test]
+    fn interned_derived_spellings_match_every_shape_corner() {
+        fn payload(code: &ErrCode) -> std::sync::Arc<super::OtherCode> {
+            match &code.0 {
+                super::ErrCodeRepr::Other(arc) => std::sync::Arc::clone(arc),
+                super::ErrCodeRepr::Known(_) => panic!("expected an `Other` payload"),
+            }
+        }
+        for spelling in ["E000", "E999", "W000", "W999"] {
+            let a = ErrCode::unknown(spelling);
+            let b = ErrCode::unknown(spelling);
+            assert_eq!(a.code(), spelling);
+            assert_eq!(b.code(), spelling);
+            assert!(
+                std::sync::Arc::ptr_eq(&payload(&a), &payload(&b)),
+                "{spelling} must intern to one payload"
+            );
+        }
+    }
+
     /// `ptr::eq` ignores fat-pointer metadata, so the `PartialEq` fast path is sound **only**
     /// because `canonical()` returns whole allocations.
     ///
@@ -3153,6 +3242,10 @@ mod tests {
             }
         }
         match bytes[i] {
+            // Unconditional on the **next** byte: `r#type` (raw identifier) and `reason` match
+            // here too.  Correctness rests on `skip_raw_string` returning `None` when no `"…"`
+            // follows, plus the caller's `let Some(r) = … && let Some(end) = …` fall-through.
+            // Do not add a "looks like a raw string" pre-check here.
             b'r' => Some(i),
             // Byte (`br#"…"#`) and C (`cr#"…"#`) raw-string prefixes: the `r` index is
             // what `skip_raw_string` expects, and `skip_raw_string` itself is unchanged.
@@ -3166,6 +3259,10 @@ mod tests {
     }
 
     fn skip_raw_string(bytes: &[u8], r: usize) -> Option<usize> {
+        // Terminates at the **first** `"` followed by exactly `hashes` `#`s.  That is
+        // Rust-exact rather than an approximation: a raw-string body can never contain a `"` +
+        // same-hash-count sequence, because that sequence *is* the terminator.  A future
+        // "handle nested delimiters" refinement would be wrong, not more right.
         let mut h = r + 1;
         while h < bytes.len() && bytes[h] == b'#' {
             h += 1;
@@ -4099,6 +4196,20 @@ mod tests {
             assert!(
                 lookup(&lower).is_none(),
                 "verbatim lookup must stay case-sensitive for {lower:?}"
+            );
+            // The `unknown` path is the one `DiagFilter::code_matches` depends on, and it was
+            // pinned for `"e030"` only: sweep the whole registry so a canonicalization change
+            // cannot silently degrade `-A e030`.
+            let unknown = ErrCode::unknown(&lower);
+            assert_eq!(
+                unknown.entry().map(|entry| entry.slot),
+                Some(e.slot),
+                "unknown({lower:?}) must resolve the registry slot"
+            );
+            assert_eq!(
+                unknown.canonical(),
+                e.code,
+                "unknown({lower:?}) must canonicalize to the table spelling"
             );
         }
     }

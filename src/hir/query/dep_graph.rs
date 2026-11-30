@@ -4324,13 +4324,10 @@ impl<S: Scheduler> DepGraph<S> {
                         //    the new fingerprint is visible but the node's
                         //    epoch is still the old one.
                         //
-                        // The reader list itself is NOT touched here
-                        // anymore: `fanout_readers` was
-                        // collected BEFORE the section, and copying it
-                        // into a pooled buffer under the write lock was a
-                        // vestigial memcpy from the era when collection
-                        // ran in-lock. The marks below consume
-                        // `fanout_readers` directly.
+                        // The reader list itself is NOT touched here: it is collected
+                        // only after this section releases (see the collect site below),
+                        // and the earlier pre-lock `FanoutBuf`/`fanout_readers` shape is
+                        // gone — do not reintroduce an in-section collect or copy.
                     }
                     changed
                 } else {
@@ -4359,13 +4356,11 @@ impl<S: Scheduler> DepGraph<S> {
         // lock-free `mark_dirty` per direct reader of this node.  Same
         // marks, same order as before the deferral (perf item 1).
         //
-        // GATED on `changed_in_section`: the old
+        // GATED on `changed_in_section`: the old in-lock
         // `FanoutBuf` was filled ONLY inside the `if changed` arm, so an
-        // unchanged-fingerprint republish fanned out to nobody. The
-        // pre-lock `fanout_readers` list is collected whenever `fp` is
-        // present, so feeding it to `mark_dirty_batch` unconditionally
-        // would dirty every reader of every clean republish (g1's exact
-        // contract).
+        // unchanged-fingerprint republish fanned out to nobody.  Collecting the
+        // list unconditionally here and feeding it to `mark_dirty_batch` would
+        // dirty every reader of every clean republish (g1's exact contract).
         //
         // Batched marks: one snapshot, per-level rev adds, ONE generation
         // bump for the whole fan-out (see `mark_dirty_batch` — the same

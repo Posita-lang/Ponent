@@ -845,7 +845,7 @@ impl<'a> RenderCtx<'a> {
                             },
                         );
                     }
-                    return LineIndex::from_shared(
+                    return LineIndex::from_shared_with_fp(
                         source,
                         SharedSourceTables::from_cache(
                             starts,
@@ -855,6 +855,11 @@ impl<'a> RenderCtx<'a> {
                             len,
                             fingerprint,
                         ),
+                        // The fingerprint is already computed and content-verified above
+                        // (`entry.fingerprint == fingerprint` && `entry.text == source`).
+                        // Calling `from_shared` here re-derived it, contradicting the
+                        // "one content, one fingerprint" invariant this function documents.
+                        fingerprint,
                     );
                 }
             }
