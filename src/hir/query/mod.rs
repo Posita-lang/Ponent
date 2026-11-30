@@ -385,16 +385,13 @@ impl Clone for ActiveKey {
 
 impl Hash for ActiveKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // PREHASH: `shard_hash` is already the full FxHash digest of
-        // (TypeId, key) — `query_key_hash` computed it once at
-        // construction, and the active_keys map is itself an FxHashMap.
-        // Writing the precomputed digest instead of re-hashing type_id +
-        // key through the erased vtable (`hash_dyn` costs a dyn call per
-        // field) halves the hashing on the miss path: one hash per key
-        // instead of two.  Collisions on the digest still fall through to
-        // the EXACT `PartialEq` below, so a 64-bit collision can never
-        // alias two distinct keys — the same contract the shard-index use
-        // of this digest already relies on.
+        // PREHASH: `shard_hash` is already the full FxHash digest of (TypeId, key) —
+        // `query_key_hash` computed it once at construction.  The active table is the
+        // open-addressing `ActiveShard`, which consumes `shard_hash` directly and never routes
+        // `ActiveKey` through `Hash`; this impl remains for any `Hash`-keyed container and writes
+        // the precomputed digest instead of re-hashing type_id + key through the erased vtable
+        // (`hash_dyn` costs a dyn call per field).  Collisions fall through to the exact
+        // `PartialEq` below, so a 64-bit digest collision can never alias two distinct keys.
         state.write_u64(self.shard_hash);
     }
 }
@@ -514,8 +511,12 @@ impl ActiveShard {
     /// Insert or replace.  Moves an already-owned key, so the rehash path
     /// does not clone.
     fn insert(&mut self, akey: ActiveKey, status: ActiveKeyStatus) {
-        // Keep the load factor (live + tombstones) below 70%.
-        if self.slots.is_empty() || (self.len + self.tombstones + 1) * 10 >= self.slots.len() * 7 {
+        // Probe BEFORE deciding to grow.  The replace path must not trigger a spurious
+        // `grow()` — and `rehash` re-inserts moved entries through this function, so with the
+        // old check-first order a table already at the load-factor threshold could immediately
+        // re-double the capacity it had just chosen.  Growth happens only in the `Vacant` arm
+        // (before the insertion), which keeps the "always a vacant slot" invariant.
+        if self.slots.is_empty() {
             self.grow();
         }
         let mut i = akey.shard_hash as usize & self.mask();
@@ -534,6 +535,15 @@ impl ActiveShard {
                     }
                 }
                 ActiveSlot::Vacant => {
+                    // Keep the load factor (live + tombstones) below 70%, counting the slot about
+                    // to be filled.  Grow, then restart the probe on the new table: `akey` is
+                    // still owned here, and one doubling makes the condition false, so the
+                    // recursion terminates after one level.
+                    if (self.len + self.tombstones + 1) * 10 >= self.slots.len() * 7 {
+                        self.grow();
+                        self.insert(akey, status);
+                        return;
+                    }
                     let at = reuse.unwrap_or(i);
                     if reuse.is_some() {
                         self.tombstones = self.tombstones.saturating_sub(1);
@@ -946,6 +956,11 @@ where
     }
     /// Visit the staged values.  One shard lock at a time, mirroring
     /// `DepGraph::reset`'s discipline.
+    ///
+    /// Contract: `f` MUST NOT re-enter this cache.  It runs under a shard read lock; a
+    /// `lookup`/`node_of` on the same shard re-acquires that read lock, which parking_lot permits
+    /// only until a writer queues — then it deadlocks.  (Same contract `clone_out_grouped`
+    /// documents for its callback.)  Collect anything the callback needs and act after it returns.
     fn for_each(&self, f: impl FnMut(&K, &V));
     /// Construct the cache with the capacity declared by the query's
     /// descriptor.  Sharded impls split it across shards with a one-entry
@@ -1130,10 +1145,17 @@ const NONE: u32 = u32::MAX;
 /// did before.
 #[derive(Debug)]
 struct CacheShard<K, V> {
-    /// key → slab slot.  A missing entry means "never registered"
-    /// (`probe` allocates the node and inserts it); the entry survives
-    /// value eviction, `unstage` and `clear` (trait contract 1).
-    map: FxHashMap<K, u32>,
+    /// `key_hash -> slot indices` sharing that digest.  A missing entry means "never
+    /// registered" (`probe` allocates the node and inserts it); the entry survives value
+    /// eviction, `unstage` and `clear` (trait contract 1).
+    ///
+    /// Keyed by the digest rather than by `K`: the key already lives in its slot (needed by the
+    /// LRU chain), so this removes the duplicate key storage AND the second FxHash pass every
+    /// `get`/`insert` paid.  A digest collision lands in one bucket and is resolved by the exact
+    /// `slot.key == *key` comparison, so 64-bit collisions can never alias distinct keys.
+    map: FxHashMap<u64, SmallVec<[u32; 2]>>,
+    /// Number of distinct registered keys (bucket members), maintained on link/unlink.
+    keys: usize,
     /// Append-only slab; one slot per distinct key ever registered.
     slots: Vec<Slot<K, V>>,
     /// Persistent CLOCK hand: where the previous sweep stopped.
@@ -1144,6 +1166,25 @@ struct CacheShard<K, V> {
     /// Staged-entry count == chain length, maintained by stage/unstage/
     /// evict; `len()` sums it across shards instead of walking the maps.
     valued: usize,
+}
+
+impl<K: Eq, V> CacheShard<K, V> {
+    /// Slot index for `(key, digest)`, resolving digest-bucket collisions by exact key equality.
+    #[inline]
+    fn find(&self, h: u64, key: &K) -> Option<u32> {
+        self.map
+            .get(&h)?
+            .iter()
+            .copied()
+            .find(|&i| self.slots[i as usize].key == *key)
+    }
+
+    /// Index a freshly pushed slot under its digest (the key itself is already in the slot).
+    #[inline]
+    fn link_key(&mut self, h: u64, idx: u32) {
+        self.map.entry(h).or_default().push(idx);
+        self.keys += 1;
+    }
 }
 
 /// One slab slot of the merged cache.  The key lives HERE (not only in
@@ -1252,6 +1293,13 @@ const DEFAULT_CACHE_SHARDS: usize = 64;
 /// the shard maps, and the sketch is lock-free (Relaxed atomics, no
 /// mutex), so the admission check costs two loads on the eviction
 /// path only — the hit path pays just the increment.
+///
+/// **Considered and rejected (A2): W-TinyLFU / CLOCK-Pro.** The current CLOCK + TinyLFU-admission
+/// + sampling design is scan-resistant and was bench-adjudicated; W-TinyLFU's two-level window
+/// typically beats it by a few percent on skewed traces at real complexity cost, and its reject
+/// path would have to stay budget-neutral through the rewrite. Do not take it speculatively:
+/// build a trace-replay harness from `CacheStats`/`shard_distribution` first and only pursue it if
+/// real workloads show admission thrash the aging pass cannot absorb.
 const ADMIT_SKETCH_WIDTH: usize = 2048;
 const ADMIT_SKETCH_ROWS: usize = 2;
 const ADMIT_SKETCH_SIZE: usize = ADMIT_SKETCH_WIDTH * ADMIT_SKETCH_ROWS;
@@ -1265,6 +1313,19 @@ const ADMIT_SAMPLE_PERIOD: u32 = 4;
 /// Per-thread access counter driving the sampling gate.
 thread_local! {
     static ADMIT_SAMPLE_COUNTER: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Cap on a thread's deferred TinyLFU samples (see `note_access_hash`/`flush_admit_pending`).
+///
+/// 32 sampled hits is far more than one stage's worth (one sample per 4 accesses), so a stage
+/// tick drains the common case completely; the cap only bounds a cache that is read but never
+/// staged (its entries are dropped — such a cache never evicts, so its sketch is irrelevant).
+const ADMIT_PENDING_CAP: usize = 32;
+
+/// Deferred TinyLFU bumps: `(arena id, sampled digest)`, drained by `admit_tick`.
+thread_local! {
+    static ADMIT_PENDING: std::cell::RefCell<Vec<(usize, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Counters an aging pass drains per `admit_tick` (see `admit_tick`): a
@@ -1430,6 +1491,7 @@ where
                 .map(|_| {
                     CachePadded(RwLock::new(CacheShard {
                         map: FxHashMap::default(),
+                        keys: 0,
                         slots: Vec::new(),
                         head: NONE,
                         tail: NONE,
@@ -1687,10 +1749,45 @@ where
         if n % ADMIT_SAMPLE_PERIOD != 0 {
             return;
         }
-        for (r, i) in Self::admit_rows_of_hash(h).into_iter().enumerate() {
-            let c = &self.admit[r * ADMIT_SKETCH_WIDTH + i];
-            let _ = c.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| x.checked_add(1));
-        }
+        // Defer the two shared-row RMWs to a thread-private batch that `admit_tick` drains before
+        // any shard write lock.  The hit path then touches only the thread's own `ThreadStats`
+        // line and a TLS `Vec` (no shared sketch line under a multi-core hit storm).  The
+        // estimate is at most one stage stale — direction-safe, since a colder estimate only
+        // makes admission stricter.  The batch is capped: a cache that never stages never ticks,
+        // and its entries are dropped rather than growing the buffer without bound (a read-only
+        // cache never evicts, so its sketch is irrelevant).
+        ADMIT_PENDING.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.len() >= ADMIT_PENDING_CAP {
+                p.remove(0);
+            }
+            p.push((self.arena_id, h));
+        });
+    }
+
+    /// Apply this cache's deferred TinyLFU bumps (`note_access_hash` batches them).
+    ///
+    /// Runs from `admit_tick`, i.e. once per stage *before* the shard write lock, so the sketch
+    /// RMWs never stretch a cache critical section.  Entries for other caches stay queued for
+    /// their own tick (`swap_remove` keeps the drain linear in this cache's share).
+    fn flush_admit_pending(&self) {
+        ADMIT_PENDING.with(|p| {
+            let mut p = p.borrow_mut();
+            let mut i = 0;
+            while i < p.len() {
+                if p[i].0 == self.arena_id {
+                    let (_, h) = p.swap_remove(i);
+                    for (r, j) in Self::admit_rows_of_hash(h).into_iter().enumerate() {
+                        let c = &self.admit[r * ADMIT_SKETCH_WIDTH + j];
+                        let _ = c.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
+                            x.checked_add(1)
+                        });
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        });
     }
 
     /// The sharded `staged_global` counter line for a mutation happening
@@ -1721,6 +1818,11 @@ where
     /// Count-Min style.
     #[inline]
     fn estimate_hash(&self, h: u64) -> u8 {
+        // Apply the thread's deferred samples for this cache first: the admission gate is a cold
+        // path (one stage per compute), and making the estimate see every sample taken before this
+        // decision keeps the gate's semantics identical to the pre-batching shape.  The hit path
+        // still avoids the shared-row RMW — the cost moved here, off the hit critical path.
+        self.flush_admit_pending();
         let mut m = u8::MAX;
         for (r, i) in Self::admit_rows_of_hash(h).into_iter().enumerate() {
             m = m.min(self.admit[r * ADMIT_SKETCH_WIDTH + i].load(Ordering::Relaxed));
@@ -1728,35 +1830,22 @@ where
         m
     }
 
-    /// TinyLFU aging: every `capacity.max(64)` stages a halving pass over
-    /// all counters becomes due, so decayed hot keys stop vetoing
-    /// newcomers.  AMORTIZED: the pass is not run as one full scan — that
-    /// touched all 4096 counters in a single tick — but drained in chunks
-    /// of `ADMIT_AGING_CHUNK` per stage/insert from a rotating cursor
-    /// (`admit_aging_cursor`), with `admit_aging_left` tracking how much
-    /// of the current pass is still owed.  A full pass completes within
-    /// `ADMIT_SKETCH_SIZE / ADMIT_AGING_CHUNK` ticks after the boundary —
-    /// negligible skew next to the `capacity.max(64)`-tick period.  Races
-    /// with concurrent increments, or two threads draining the same pass,
-    /// only blur frequencies (the same contract as the sketch itself).
-    #[inline]
-    /// TinyLFU aging: every `capacity.max(ADMIT_SKETCH_SIZE /
-    /// ADMIT_AGING_CHUNK)` stages a halving pass over all counters becomes
-    /// due, so decayed hot keys stop vetoing newcomers.  AMORTIZED: the
-    /// pass is not run as one full scan — that touched all 4096 counters
-    /// in a single tick — but drained in chunks of `ADMIT_AGING_CHUNK`
-    /// per stage/insert from a rotating cursor (`admit_aging_cursor`),
-    /// with `admit_aging_left` tracking how much of the current pass is
-    /// still owed.  A full pass completes within
-    /// `ADMIT_SKETCH_SIZE / ADMIT_AGING_CHUNK` ticks after the boundary,
-    /// and the period is floored at exactly that many ticks, so the pass
-    /// ALWAYS completes before the next boundary resets
-    /// `admit_aging_left` — for every capacity, ≤ 1 chunk (32 counter
-    /// RMWs) of aging work per stage.  Races with concurrent increments,
-    /// or two threads draining the same pass, only blur frequencies (the
-    /// same contract as the sketch itself).
+    /// TinyLFU aging: every `capacity.max(ADMIT_SKETCH_SIZE / ADMIT_AGING_CHUNK)` stages a
+    /// halving pass over all counters becomes due, so decayed hot keys stop vetoing newcomers.
+    /// AMORTIZED: the pass is not run as one full scan — that touched all 4096 counters in a
+    /// single tick — but drained in chunks of `ADMIT_AGING_CHUNK` per stage/insert from a rotating
+    /// cursor (`admit_aging_cursor`), with `admit_aging_left` tracking how much of the current
+    /// pass is still owed.  A full pass completes within `ADMIT_SKETCH_SIZE / ADMIT_AGING_CHUNK`
+    /// ticks after the boundary, and the period is floored at exactly that many ticks, so the pass
+    /// ALWAYS completes before the next boundary resets `admit_aging_left` — for every capacity,
+    /// ≤ 1 chunk (32 counter RMWs) of aging work per stage.  Races with concurrent increments, or
+    /// two threads draining the same pass, only blur frequencies (the same contract as the sketch
+    /// itself).
     #[inline]
     fn admit_tick(&self) {
+        // Apply this cache's deferred hit samples first: they need no shard lock, and draining
+        // here keeps the estimate current for the admission decision this stage is about to make.
+        self.flush_admit_pending();
         let n = self.admit_clock.0.fetch_add(1, Ordering::Relaxed);
         if n % self.admit_period == 0 {
             // `fetch_max`, not `store`: a concurrent chunk claim
@@ -1820,7 +1909,7 @@ where
         for lock in &self.shards {
             let shard = lock.read();
             valued.push(shard.valued);
-            map_sizes.push(shard.map.len());
+            map_sizes.push(shard.keys);
         }
         let total = valued.iter().sum();
         ShardDistribution {
@@ -1857,7 +1946,7 @@ where
         let mut guard = 0usize;
         while cur != NONE {
             guard += 1;
-            if guard > shard.map.len() {
+            if guard > shard.keys {
                 return false; // cycle
             }
             let Some(slot) = shard.slots.get(cur as usize) else {
@@ -2152,22 +2241,12 @@ where
             if victim_hot {
                 over_budget = self.staged_total() > self.capacity;
             }
-            // The newcomer's admission estimate is FIXED for this call (the
-            // doc above calls the newcomer "colder than the victim" as a
-            // property of the STAGE, not of the loop): hoisting it out of
-            // the loop is pure — WRONG, and the comment used to say so on a
-            // false premise.  `note_access_hash` runs on the HIT path
-            // WITHOUT any shard write lock, so a concurrent hit on the
-            // newcomer's key CAN bump its sketch rows between loop
-            // iterations; re-reading per iteration (the code below) is the
-            // safe shape.  Do not "hoist" this load based on the shard lock.
-            // Cost note: the read is two sketch row loads per eviction
-            // iteration and CAN be contended under a publish storm —
-            // accepted because the estimate is SAMPLED
-            // (`ADMIT_SAMPLE_PERIOD`), so a hoisted stale read would only
-            // make admission stricter or looser by one sample bucket; if
-            // that slack ever matters, the rejection argument above (hit
-            // path has no shard lock) is what to revisit, not this load.
+            // The newcomer's admission estimate is FIXED for this call (the doc above calls the
+            // newcomer "colder than the victim" as a property of the STAGE, not of the loop).
+            // Do NOT hoist this load out of the loop: `note_access_hash` runs on the HIT path
+            // without any shard write lock, so a concurrent hit on the newcomer's key can bump its
+            // sketch rows between iterations.  Cost: two sketch row loads per eviction iteration,
+            // acceptable because the estimate is sampled (`ADMIT_SAMPLE_PERIOD`).
             let newcomer_est = if fresh {
                 self.estimate_hash(key_hash)
             } else {
@@ -2273,7 +2352,7 @@ where
         // heuristic, and a miss still skips it (same as before).
         let out = {
             let shard = self.shards[Self::shard_of_hash(h)].read();
-            let idx = shard.map.get(key).copied()?;
+            let idx = shard.find(h, key)?;
             let slot = &shard.slots[idx as usize];
             let v = slot.value.as_ref()?;
             // R-W reference-bit idiom (same as `probe_with_epoch`): after
@@ -2361,11 +2440,9 @@ where
         // slot; a wider sweep spills to the heap like `Vec`.
         let mut dropped: SmallVec<[V; 1]> = SmallVec::new();
         let mut evictions: usize = 0;
-        // Fresh-registration keys are cloned before the shard write lock so
-        // the exclusive section only moves them (stage is a cold path: one
-        // call per fresh compute).
-        let fresh_slot_key = key.clone();
-        let fresh_map_key = key.clone();
+        // Fresh-registration keys are cloned only in the defensive `None` arm below: the common
+        // existing-entry path has no use for them, so cloning before the lock made every `insert`
+        // pay two key clones (two heap allocations for path-shaped keys) for nothing.
         // The raw shard write lock below is registered under
         // `Fam::CacheShard` so the tripwire sees it (the §0 #8 edge
         // CacheShard→StatRegistry is still exercised by
@@ -2376,7 +2453,7 @@ where
         {
             let mut shard = self.shards[s].write();
             let valued_before = shard.valued;
-            let idx = match shard.map.get(key).copied() {
+            let idx = match shard.find(h, key) {
                 Some(idx) => {
                     let (old_value, was_staged) = {
                         let slot = &mut shard.slots[idx as usize];
@@ -2425,7 +2502,7 @@ where
                     // so the map stays consistent.
                     let idx = shard.slots.len() as u32;
                     shard.slots.push(Slot {
-                        key: fresh_slot_key,
+                        key: key.clone(),
                         node,
                         value: Some(value),
                         referenced: AtomicBool::new(false),
@@ -2433,7 +2510,7 @@ where
                         next: NONE,
                         hash: h,
                     });
-                    shard.map.insert(fresh_map_key, idx);
+                    shard.link_key(h, idx);
                     Self::link_head_fresh(&mut shard, idx);
                     shard.valued += 1;
                     self.staged_add(s, 1);
@@ -2666,7 +2743,7 @@ where
         // caller-side capture was unsound.
         let hit = {
             let (shard, t1) = self.take_cache_shard_r(s, ticket::Held::fresh());
-            let out = match shard.map.get(key).copied() {
+            let out = match shard.find(h, key) {
                 Some(idx) => {
                     let slot = &shard.slots[idx as usize];
                     assert_ne!(
@@ -2728,9 +2805,8 @@ where
         // Clone the two owned keys before the exclusive section; the write lock
         // only moves them.  A race loser wastes two cheap identity-key clones.
         let fresh_slot_key = key.clone();
-        let fresh_map_key = key.clone();
         let (mut shard, t2) = self.take_cache_shard_w(s, ticket::Held::fresh());
-        if let Some(&idx) = shard.map.get(key) {
+        if let Some(idx) = shard.find(h, key) {
             // Race loser: the winner registered first.  Discard our
             // allocated index (an orphan node — the same harmless class
             // as the pre-merge two-phase loser) and return the winner's
@@ -2799,7 +2875,7 @@ where
             next: NONE,
             hash: h,
         });
-        shard.map.insert(fresh_map_key, idx);
+        shard.link_key(h, idx);
         let _ = Self::release_cache_shard_w(shard, t2);
         // Fresh registration: the caller's `cached` is `None`, so the C1
         // serve re-check is never consulted — return a zero epoch instead of
@@ -2816,7 +2892,8 @@ where
     }
 
     fn unstage(&self, key: &K) -> Option<dep_graph::DepNodeIndex> {
-        let s = Self::shard_of_key(key);
+        let h = Self::hash_key(key);
+        let s = Self::shard_of_hash(h);
         let mut dropped: Option<V> = None;
         let node = {
             // Drop-order discipline: the
@@ -2826,7 +2903,7 @@ where
             // order is shard → `_tw` → payload.
             let _tw = sync_order::Acquired::acquire(sync_order::Fam::CacheShard, "cache.unstage");
             let mut shard = self.shards[s].write();
-            let idx = *shard.map.get(key)?;
+            let idx = shard.find(h, key)?;
             let (node, old, prev, next) = {
                 let slot = &mut shard.slots[idx as usize];
                 let node = slot.node;
@@ -2867,8 +2944,9 @@ where
 
     fn node_of(&self, key: &K) -> Option<dep_graph::DepNodeIndex> {
         let _tw = sync_order::Acquired::acquire(sync_order::Fam::CacheShard, "cache.node_of");
-        let shard = self.shards[Self::shard_of_key(key)].read();
-        let idx = shard.map.get(key).copied()?;
+        let h = Self::hash_key(key);
+        let shard = self.shards[Self::shard_of_hash(h)].read();
+        let idx = shard.find(h, key)?;
         Some(shard.slots[idx as usize].node)
     }
 
@@ -2892,6 +2970,10 @@ where
             let mut shard = shard_lock.write();
             for slot in shard.slots.iter_mut() {
                 if let Some(old) = slot.value.take() {
+                    // Note: the *move* into the collection happens here, under the shard write
+                    // lock (only the payload `Drop` is deferred to after all locks release, per
+                    // contract 4).  That is bounded by this shard's population and accepted; a
+                    // fat `V` makes it a bitwise memcpy in-section, not a destructor call.
                     dropped.push(old);
                 }
                 slot.prev = NONE;
@@ -3090,6 +3172,9 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<(), V> for SingleCache<V> {
         if let Some(e) = entry.as_ref() {
             // Race loser: discard our allocated index, return the
             // winner's slot.  Same None-value epoch rule as phase 1.
+            // Observability note: the orphaned-index gauge is `DefaultCache`-only
+            // (`orphan_nodes` and its debug note); this single-lock cache discards the index
+            // silently, which is sound (the index is never published) but invisible.
             let epoch = if e.value.is_some() {
                 capture(e.node)
             } else {
@@ -3243,9 +3328,15 @@ impl<V: Clone + std::fmt::Debug> Default for SingleCache<V> {
 #[derive(Debug)]
 pub struct DefIdCache<V> {
     entries: RwLock<Vec<Option<DefIdEntry<V>>>>,
-    overflow: RwLock<FxHashMap<usize, DefIdEntry<V>>>,
+    overflow: RwLock<OverflowTier<V>>,
     stats_hits: AtomicU64,
     stats_misses: AtomicU64,
+    /// Maximum staged values in the **overflow tier** (`0` = unlimited), from
+    /// [`QueryDescriptor::cache_capacity`](crate::hir::query::QueryDescriptor).  The dense tier
+    /// is already bounded by `DEFID_DENSE_LIMIT` slots; the overflow map previously had no value
+    /// bound at all, so a >64K-def program's memory grew monotonically with distinct keys.  Only
+    /// values are evicted (nodes persist — trait contract 1), so a later get recomputes.
+    capacity: usize,
     /// Mirror of "entries with a staged value" — the None→Some (stage) and
     /// Some→None (unstage) transitions maintain it, so `len()` is one
     /// atomic load instead of a walk over up to `DEFID_DENSE_LIMIT` slots
@@ -3253,6 +3344,31 @@ pub struct DefIdCache<V> {
     /// O(65536) regardless of population).  Relaxed: the same transient-
     /// skew contract as `DefaultCache`'s `staged_global`.
     staged: AtomicUsize,
+}
+
+/// The overflow tier: hash map plus the FIFO clock that bounds its staged values.
+///
+/// `valued`/`clock` live behind the same `RwLock` as the map, so the eviction loop needs no
+/// second lock and can never take the dense tier's lock while holding this one (the two tiers
+/// are deliberately never co-held — see `probe_with_epoch`'s doc).
+#[derive(Debug)]
+struct OverflowTier<V> {
+    map: FxHashMap<usize, DefIdEntry<V>>,
+    /// Values currently staged here (the budget the eviction loop enforces).
+    valued: usize,
+    /// Ids staged here in first-stage order; a stale id (value already taken) is skipped at pop
+    /// time.  A re-stage of a still-valued id does not extend its FIFO position.
+    clock: std::collections::VecDeque<usize>,
+}
+
+impl<V> Default for OverflowTier<V> {
+    fn default() -> Self {
+        OverflowTier {
+            map: FxHashMap::default(),
+            valued: 0,
+            clock: std::collections::VecDeque::new(),
+        }
+    }
 }
 
 /// One merged slot: node half (registration-once) + value half.
@@ -3298,6 +3414,11 @@ const DEFID_DENSE_LIMIT: usize = 1 << 16;
 
 impl<V: Clone + std::fmt::Debug> DefIdCache<V> {
     pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    /// `capacity` bounds the overflow tier's staged values (`0` = unlimited).
+    pub fn with_capacity(capacity: usize) -> Self {
         // Start with a modest slab and grow geometrically.
         // A full pre-size cost ~1 MiB per instance even for a system that
         // touches a handful of DefIds; geometric growth keeps a first
@@ -3309,17 +3430,18 @@ impl<V: Clone + std::fmt::Debug> DefIdCache<V> {
         entries.resize_with(DEFID_DENSE_INIT, || None);
         DefIdCache {
             entries: RwLock::new(entries),
-            overflow: RwLock::new(FxHashMap::default()),
+            overflow: RwLock::new(OverflowTier::default()),
             stats_hits: AtomicU64::new(0),
             stats_misses: AtomicU64::new(0),
+            capacity,
             staged: AtomicUsize::new(0),
         }
     }
 }
 
 impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for DefIdCache<V> {
-    fn from_capacity(_capacity: usize) -> Self {
-        Self::new()
+    fn from_capacity(capacity: usize) -> Self {
+        Self::with_capacity(capacity)
     }
     fn probe_with_epoch(
         &self,
@@ -3368,7 +3490,9 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
             let mut entries = self.entries.write();
             if let Some(entry) = entries.get(idx).and_then(|e| e.as_ref()) {
                 // Race loser: discard our index, return the winner's slot.
-                // Same None-value epoch rule as phase 1.
+                // Same None-value epoch rule as phase 1.  The orphaned-index gauge is
+                // `DefaultCache`-only (`orphan_nodes`); this cache discards it silently, which is
+                // sound but invisible.
                 let epoch = if entry.value.is_some() {
                     capture(entry.node)
                 } else {
@@ -3400,7 +3524,7 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
         {
             let _tw = sync_order::Acquired::acquire(sync_order::Fam::CacheShard, "defid.probe");
             let overflow = self.overflow.read();
-            if let Some(entry) = overflow.get(&idx) {
+            if let Some(entry) = overflow.map.get(&idx) {
                 // Same None-value epoch rule as the dense arm.
                 let epoch = if entry.value.is_some() {
                     capture(entry.node)
@@ -3421,7 +3545,7 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
         };
         let _tw = sync_order::Acquired::acquire(sync_order::Fam::CacheShard, "defid.probe");
         let mut overflow = self.overflow.write();
-        if let Some(entry) = overflow.get(&idx) {
+        if let Some(entry) = overflow.map.get(&idx) {
             // Race loser.
             let epoch = if entry.value.is_some() {
                 capture(entry.node)
@@ -3435,7 +3559,7 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
             };
             return (entry.node, cached, false, epoch);
         }
-        overflow.insert(
+        overflow.map.insert(
             idx,
             DefIdEntry {
                 node: fresh_node,
@@ -3452,6 +3576,8 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
         // so a fat value's recursive drop can never re-enter the
         // cache-shard family.  `old` is returned from the critical section
         // and dropped below, after `_tw` is gone.
+        // Evicted overflow values, dropped after the write lock releases (contract 4).
+        let mut dropped: Vec<V> = Vec::new();
         let old = {
             let _tw = sync_order::Acquired::acquire(sync_order::Fam::CacheShard, "defid.stage");
             let idx = key.0;
@@ -3491,7 +3617,8 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
                 }
             } else {
                 let mut overflow = self.overflow.write();
-                match overflow.get_mut(&idx) {
+                let tier = &mut *overflow;
+                let old = match tier.map.get_mut(&idx) {
                     Some(entry) => {
                         // Unconditional (not debug-only) — same justification
                         // as the dense branch above.
@@ -3500,25 +3627,58 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
                             "stage: node must match the probe-registered slot"
                         );
                         let old = std::mem::replace(&mut entry.value, Some(v));
-                        // None→Some transition: one more staged value.
+                        // None→Some transition: one more staged value, and (re)enter the FIFO.
                         if old.is_none() {
+                            tier.valued += 1;
                             self.staged.fetch_add(1, Ordering::Relaxed);
+                            tier.clock.push_back(idx);
                         }
                         old
                     }
                     // Defensive totality: stage without a prior probe.
                     None => {
-                        overflow.insert(
+                        tier.map.insert(
                             idx,
                             DefIdEntry {
                                 node,
                                 value: Some(v),
                             },
                         );
+                        tier.valued += 1;
                         self.staged.fetch_add(1, Ordering::Relaxed);
+                        tier.clock.push_back(idx);
                         None
                     }
+                };
+                // Enforce the overflow tier's budget.  Values only — nodes persist (trait
+                // contract 1), so a later get recomputes.  Runs inside this tier's write lock and
+                // never touches the dense tier (the two are ours alone here; taking the dense lock
+                // would break the never-co-held rule).  A `0` capacity means unlimited.
+                while self.capacity > 0 && tier.valued > self.capacity {
+                    let Some(victim) = tier.clock.pop_front() else {
+                        break;
+                    };
+                    if let Some(entry) = tier.map.get_mut(&victim)
+                        && let Some(v) = entry.value.take()
+                    {
+                        tier.valued -= 1;
+                        let _ =
+                            self.staged
+                                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                                    n.checked_sub(1)
+                                });
+                        dropped.push(v);
+                    }
                 }
+                // Bound the clock's metadata: a repeated stage/unstage cycle pushes one id per
+                // re-stage, so the queue can outgrow the live set.  Rebuilding from the map's
+                // keys restores ≈one entry per distinct overflow id (FIFO order becomes
+                // approximately first-stage order, documented on the field).
+                if tier.clock.len() > 2 * tier.map.len() + 64 {
+                    tier.clock.clear();
+                    tier.clock.extend(tier.map.keys().copied());
+                }
+                old
             };
             old
         };
@@ -3526,6 +3686,7 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
         // tripwire `_tw` was scoped inside the block above, so it is already
         // released here.
         drop(old);
+        drop(dropped);
     }
 
     fn unstage(&self, key: &crate::hir::types::DefId) -> Option<dep_graph::DepNodeIndex> {
@@ -3542,8 +3703,14 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
                 // The overflow ENTRY stays (node preserved — trait contract
                 // 1); only its value leaves.
                 let mut overflow = self.overflow.write();
-                let entry = overflow.get_mut(&idx)?;
-                (entry.value.take(), entry.node)
+                let (old, node) = {
+                    let entry = overflow.map.get_mut(&idx)?;
+                    (entry.value.take(), entry.node)
+                };
+                if old.is_some() {
+                    overflow.valued = overflow.valued.saturating_sub(1);
+                }
+                (old, node)
             }
         };
         // Some→None transition: one fewer staged value (checked_sub via
@@ -3568,7 +3735,7 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
                 .and_then(|e| e.as_ref())
                 .map(|e| e.node)
         } else {
-            self.overflow.read().get(&idx).map(|e| e.node)
+            self.overflow.read().map.get(&idx).map(|e| e.node)
         }
     }
 
@@ -3586,10 +3753,14 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
         let over_dropped: Vec<V> = {
             let _tw = sync_order::Acquired::acquire(sync_order::Fam::CacheShard, "defid.clear");
             let mut overflow = self.overflow.write();
-            overflow
+            let dropped: Vec<V> = overflow
+                .map
                 .values_mut()
                 .filter_map(|e| e.value.take())
-                .collect()
+                .collect();
+            overflow.valued = 0;
+            overflow.clock.clear();
+            dropped
         };
         drop(dense_dropped);
         drop(over_dropped);
@@ -3622,7 +3793,7 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
                 }
             }
         }
-        for (idx, entry) in self.overflow.read().iter() {
+        for (idx, entry) in self.overflow.read().map.iter() {
             if let Some(v) = &entry.value {
                 f(&crate::hir::types::DefId(*idx), v);
             }
@@ -4059,6 +4230,23 @@ fn downcast_vtable<'a, 'src, 'q, Q: Query<'q, 'src>, S: Scheduler>(
         // SAFETY: the TypeId check above guarantees the concrete
         // type; vtables are Sized so the pointer is thin.
         Some(unsafe { &*(erased.as_concrete_ptr() as *const QueryVTable<'q, 'src, Q>) })
+    } else {
+        None
+    }
+}
+
+/// [`downcast_vtable`] for a shared `Arc`: the resolve cache stores trait objects, and the `Cached`
+/// arm keeps the concrete `Arc` (one refcount bump) rather than a `RefCell` borrow.
+fn downcast_vtable_arc<'q, 'src, Q: Query<'q, 'src>, S: Scheduler>(
+    erased: &Arc<dyn QueryVTableDyn<'q, 'src, S> + 'q>,
+) -> Option<Arc<QueryVTable<'q, 'src, Q>>> {
+    if erased.query_type_id() == TypeId::of::<Q>() {
+        // SAFETY: the TypeId check guarantees the concrete type; the allocation was built as
+        // `QueryVTable<Q>` (the registry only inserts that type).  `into_raw`/`from_raw` on the
+        // same allocation transfers the clone's refcount unchanged — the same idiom as
+        // `find_vtable`/`serve_reprobed`.
+        let raw = Arc::into_raw(Arc::clone(erased));
+        Some(unsafe { Arc::from_raw(raw as *const QueryVTable<'q, 'src, Q>) })
     } else {
         None
     }
@@ -4602,17 +4790,19 @@ fn probe<'src, 'q, Q: Query<'q, 'src>, S: Scheduler>(
         // once instead of being invisible.
         return (node, None, fresh, capture_epoch);
     }
-    if probed_green.unwrap_or_else(|| dep_graph.is_green(node)) {
-        // Green with a staged value: return it — the serve verdict
-        // (`serve_cached_verified`) records the hit or miss exactly once.
-        if let Some(value) = cached {
+    if let Some(value) = cached {
+        // `probed_green` is `Some` whenever a value was staged (every probe impl consults green
+        // before cloning), so the fallback load only exists for an impl that stages without a
+        // green verdict.  Evaluating it inside this arm keeps the valueless/fresh path free of a
+        // dep-graph load whose result was previously discarded anyway.
+        if probed_green.unwrap_or_else(|| dep_graph.is_green(node)) {
+            // Green with a staged value: return it — the serve verdict
+            // (`serve_cached_verified`) records the hit or miss exactly once.
             return (node, Some(value), false, capture_epoch);
         }
-        // Green with NO staged value: fall through — counted at the
-        // unified fall-through (see the eval_always note above).
     }
-    // Red node, eval_always, or a fresh registration (which cannot have
-    // a cached value) — `None` is exact here.
+    // Green with NO staged value, a red node, eval_always, or a fresh registration — `None` is
+    // exact here.  Counted at the unified fall-through (see the eval_always note above).
     (node, None, fresh, capture_epoch)
     //
     // Hit accounting is the SERVE VERDICT's job, not this probe's.  A green
@@ -6089,46 +6279,38 @@ impl<'src, 'q, S: Scheduler> ResolveCache<'src, 'q, S> {
     }
 }
 
-/// A resolved vtable whose lifetime is fenced by a borrow, not a refcount.
+/// A resolved vtable.
 ///
-/// - `Cached` keeps the `RefCell` shared borrow open for the guard's
-///   lifetime (`Ref::filter_map`): the borrow tracker — not convention —
-///   forbids a nested refill from reallocating the slot vector under us.
-/// - `Owned` is the slow path (miss, stale epoch, contended refill): a
-///   plain `Arc` holding no borrow, so nesting freely refills.
-///
-/// Reassignment drops the old guard after the new one resolves; the
-/// re-resolve fast path takes a second *shared* borrow, which legally
-/// overlaps, so the wait-branch refresh never trips the owned fallback
-/// on its own account.
-enum VtableResolve<'q, 'a, 'src, Q: Query<'q, 'src>> {
-    Cached(std::cell::Ref<'a, QueryVTable<'q, 'src, Q>>),
+/// Both arms hold an `Arc`: the per-thread resolve cache stores trait objects, and the fast path
+/// clones the concrete `Arc` (one uncontended refcount bump).  The earlier `Cached` arm held a
+/// `RefCell` shared borrow for the **whole outermost frame**, which froze the cache: a nested
+/// resolve that *missed* failed `try_borrow_mut`, so it could neither insert nor read the entry it
+/// had just minted, and paid `vtable_or_init` on every nested frame for that type until the
+/// outermost guard dropped.  The refcount bump is strictly cheaper than that O(depth) degradation.
+enum VtableResolve<'q, 'src, Q: Query<'q, 'src>> {
+    Cached(Arc<QueryVTable<'q, 'src, Q>>),
     Owned(Arc<QueryVTable<'q, 'src, Q>>),
     /// Transient placeholder written by [`Self::release_borrow`] and
-    /// immediately replaced by the next `resolve_vtable`.
-    /// It is never dereferenced: the wake path only needs the old `Cached`
-    /// `Ref` dropped before `resolve_vtable` may `try_borrow_mut`, and the
-    /// previous shape dropped it by assigning a freshly cloned `Owned`
-    /// `Arc` that was overwritten on the very next line.  `Deref` panics
-    /// on this arm so any future use outside that two-statement window is
-    /// loud rather than silent.
+    /// immediately replaced by the next `resolve_vtable`.  It is never
+    /// dereferenced: the wake path only needs the old view dropped before
+    /// re-resolving.  `Deref` panics on this arm so any future use outside
+    /// that two-statement window is loud rather than silent.
     Vacant,
 }
 
-impl<'src, 'a, 'q, Q: Query<'q, 'src>> VtableResolve<'q, 'a, 'src, Q> {
-    /// Drop a held `Cached` borrow in place, without cloning an `Arc`.
+impl<'src, 'q, Q: Query<'q, 'src>> VtableResolve<'q, 'src, Q> {
+    /// Drop the held `Arc` in place, without cloning one.
     #[inline]
     fn release_borrow(&mut self) {
         *self = VtableResolve::Vacant;
     }
 }
 
-impl<'src, 'a, 'q, Q: Query<'q, 'src>> std::ops::Deref for VtableResolve<'q, 'a, 'src, Q> {
+impl<'src, 'q, Q: Query<'q, 'src>> std::ops::Deref for VtableResolve<'q, 'src, Q> {
     type Target = QueryVTable<'q, 'src, Q>;
     fn deref(&self) -> &QueryVTable<'q, 'src, Q> {
         match self {
-            VtableResolve::Cached(r) => r,
-            VtableResolve::Owned(a) => a,
+            VtableResolve::Cached(a) | VtableResolve::Owned(a) => a,
             VtableResolve::Vacant => {
                 unreachable!("VtableResolve::Vacant dereferenced outside its release window")
             }
@@ -6656,48 +6838,38 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
     }
 
     /// Resolve `Q`'s vtable through the per-thread cache ([`resolve_cache`]).
-    /// Hot-path twin of `vtable_or_init`: the hit path serves a borrow out
-    /// of the cached `Arc` — one `ThreadLocal` slot fetch, one epoch
-    /// compare, one `TypeId` compare — with no atomic load, no hash probe,
-    /// and no `Arc` refcount bump.  Takes no lock in any family, so no
-    /// tripwire registration.
+    /// Hot-path twin of `vtable_or_init`: the hit path serves an `Arc` clone from the cached
+    /// entry — one `ThreadLocal` slot fetch, one epoch compare, one `TypeId` compare, and one
+    /// uncontended refcount bump.  Takes no lock in any family, so no tripwire registration.
     ///
-    /// The returned guard fences the borrow with the `RefCell` tracker
-    /// itself (see `VtableResolve::Cached`): a nested first-ever-use of
-    /// another query type fails `try_borrow_mut` and falls back to the
-    /// owned path instead of reallocating under a live borrow.  The slow
-    /// path (miss, stale epoch, contended refill) holds no borrow at all.
-    fn resolve_vtable<Q: Query<'q, 'src>>(&self) -> VtableResolve<'q, '_, 'src, Q> {
+    /// The cache borrow is held only for the lookup statement, so a nested resolve — including
+    /// one that *misses* — can `try_borrow_mut` and insert.  (The earlier `Cached(Ref)` design
+    /// held the borrow for the whole frame and starved every nested miss; see
+    /// [`VtableResolve`].)
+    fn resolve_vtable<Q: Query<'q, 'src>>(&self) -> VtableResolve<'q, 'src, Q> {
         let ty = TypeId::of::<Q>();
         let epoch = self.epoch();
         let slot = self
             .resolve_cache
             .get_or(|| std::cell::RefCell::new(ResolveCache::Linear(Vec::new())));
-        // Fast path: shared borrow only.  `filter_map` hands the borrow
-        // back on miss so the slow path starts unborrowed.
-        match std::cell::Ref::filter_map(slot.borrow(), |cache| {
-            // Linear while the manifest is small, hashed past
-            // `RESOLVE_LINEAR_MAX`: the per-thread cache is
-            // otherwise O(registered query types) on every slow-path
-            // resolve.  A thread legitimately touching many query types
-            // (function-local test queries) is NOT an error — no assert.
-            cache
-                .get(ty, epoch)
-                .and_then(|e| downcast_vtable::<Q, S>(e.as_ref()))
-        }) {
-            Ok(hit) => return VtableResolve::Cached(hit),
-            Err(_borrow) => {}
+        // Fast path: the shared borrow ends at the end of this statement (the clone is owned).
+        // Linear while the manifest is small, hashed past `RESOLVE_LINEAR_MAX`: the per-thread
+        // cache is otherwise O(registered query types) on every slow-path resolve.  A thread
+        // legitimately touching many query types (function-local test queries) is NOT an error —
+        // no assert.
+        let hit = slot
+            .borrow()
+            .get(ty, epoch)
+            .and_then(|e| downcast_vtable_arc::<Q, S>(e));
+        if let Some(cached) = hit {
+            return VtableResolve::Cached(cached);
         }
-        // Slow path holds NO borrow (the miss handed it back), so nested
-        // resolves refill freely.  Registration still serializes on
-        // `init_lock` inside.
+        // Slow path holds NO borrow, so nested resolves refill freely.  Registration still
+        // serializes on `init_lock` inside.
         let owned = self.vtable_or_init::<Q>();
-        // Best-effort caching: `try_borrow_mut` fails only when an outer
-        // frame's `Cached` guard holds the shared borrow (a nested
-        // first-ever-use) — then skip caching and serve owned.  Replacing
-        // a stale-epoch entry is safe: only this thread ever touches its
-        // slot, and a live outer guard would fail the `try` above instead
-        // of letting us swap under it.
+        // Best-effort caching: on this thread only the outermost frame can hold the borrow, and
+        // that frame already returned early on a hit — a miss therefore always inserts.  Keep the
+        // `if let` so a future borrow-taking frame cannot panic here.
         if let Ok(mut cache) = slot.try_borrow_mut() {
             cache.insert(ty, epoch, owned.clone());
         }
@@ -7049,6 +7221,12 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
     /// lock held on return), or `KeySlot::Wait(job)` when another thread
     /// owns the computation — in which case the current thread's stack is
     /// untouched (no speculative enter/leave needed).
+    ///
+    /// **Considered and rejected (A4): fusing `probe`'s miss decision with this lookup.** The two
+    /// live in different `sync_order` families (CacheShard vs ActiveShard), and nesting them is
+    /// forbidden by design — a fused acquisition would invert the lock order. The existing shape
+    /// already shares one acquisition per family, so there is nothing to fuse without breaking
+    /// the ordering contract.
     #[inline(always)]
     fn acquire_key_slot<Q: Query<'q, 'src>>(
         &self,
@@ -7435,12 +7613,17 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
             if !replaced {
                 queue.push_back(key);
             }
-            // Queue-length doc note: `queue` retains one slot
-            // per DISTINCT key ever inserted until `invalidate` prunes it or
-            // eviction pops it, so under a workload touching N distinct keys
-            // with a small cap the queue holds O(N) slots against a map of
-            // `cap` entries.  Stale slots are skipped lazily at pop time;
-            // memory is bounded by distinct-keys-touched, not by capacity.
+            // Bound the metadata: `queue` otherwise retains one slot per DISTINCT key ever
+            // inserted, so a workload touching N keys with a small cap holds O(N) slots against
+            // a map of `cap` entries.  Stale slots are skipped lazily at pop time, but the memory
+            // is still unbounded in distinct keys.  Rebuilding from the live map when the queue
+            // exceeds twice its size is amortized O(n) and restores queue ≈ live entries; FIFO
+            // order becomes map-iteration order after a rebuild (approximately first-insertion),
+            // which the field doc records.
+            if queue.len() > 2 * map.len() {
+                queue.clear();
+                queue.extend(map.keys().cloned());
+            }
         }
         Ok(value)
     }
@@ -8106,11 +8289,10 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
     ///   its read lock, the write lock is granted — before our `unpark`
     ///   re-acquires the read lock).
     /// - `'a` binds `&self`, `vtable`, and `in_flight` to one region — the
-    ///   caller's world snapshot. This binding is essential: writing the
-    ///   newly resolved `VtableResolve<'q, 'a, 'src, Q>` (whose `Cached` arm holds a
-    ///   `Ref` borrow of `self.resolve_cache`) back through an out-param only
-    ///   type-checks if it is for the same `'a`; with independent elided
-    ///   lifetimes it will not compile.
+    ///   caller's world snapshot.  Writing the newly resolved
+    ///   `VtableResolve<'q, 'src, Q>` (an owned `Arc`, no borrow of
+    ///   `self.resolve_cache`) back through an out-param still keeps the
+    ///   snapshot coherent with `&self`.
     /// - `WaitOutcome::Retry` = "loop back through the attempt loop";
     ///   `WaitOutcome::Done` = "return this result as-is".
     ///
@@ -8120,7 +8302,7 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
     /// everything above.
     fn wait_for_owner<'a, Q: Query<'q, 'src>>(
         &'a self,
-        vtable: &mut VtableResolve<'q, 'a, 'src, Q>,
+        vtable: &mut VtableResolve<'q, 'src, Q>,
         node_index: &mut dep_graph::DepNodeIndex,
         key: &Q::Key,
         akey: &ActiveKey,
@@ -8282,7 +8464,7 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
     /// path.  Runs with no query lock held, so nested gets stay safe.
     fn resume_suspended_cycle<Q: Query<'q, 'src>>(
         &self,
-        vtable: &VtableResolve<'q, '_, 'src, Q>,
+        vtable: &VtableResolve<'q, 'src, Q>,
         node_index: dep_graph::DepNodeIndex,
         suspended: SuspendedCycle<'q, 'src, Q>,
     ) -> WaitOutcome<'q, 'src, Q> {
@@ -10008,6 +10190,39 @@ mod tests {
         assert!(cache.node_of(&key).is_some(), "node survives unstage");
         let (_, cached3, _) = cache.probe(&key, |_| unreachable!());
         assert!(cached3.is_none());
+    }
+
+    /// C7: overflow-tier staged values are bounded by the descriptor's `cache_capacity`; values may
+    /// be evicted, but nodes stay registered (contract 1), so a later get recomputes.
+    #[test]
+    fn defid_cache_overflow_values_respect_capacity() {
+        let cache: DefIdCache<TestValue> = DefIdCache::with_capacity(2);
+        let keys: Vec<_> = (0..5usize)
+            .map(|i| crate::hir::types::DefId(DEFID_DENSE_LIMIT + i))
+            .collect();
+        for (i, key) in keys.iter().enumerate() {
+            let (node, _, _) = cache.probe(key, |_| dep_graph::DepNodeIndex(100 + i as u32));
+            cache.stage(key.clone(), node, TestValue(format!("v{i}").into()));
+        }
+        assert!(
+            cache.len() <= 2,
+            "overflow values must honor capacity, got {}",
+            cache.len()
+        );
+        for (i, key) in keys.iter().enumerate() {
+            assert_eq!(
+                cache.node_of(key),
+                Some(dep_graph::DepNodeIndex(100 + i as u32)),
+                "node half must survive value eviction"
+            );
+        }
+        // Capacity 0 is unlimited: every value is retained.
+        let unlimited: DefIdCache<TestValue> = DefIdCache::new();
+        for (i, key) in keys.iter().enumerate() {
+            let (node, _, _) = unlimited.probe(key, |_| dep_graph::DepNodeIndex(200 + i as u32));
+            unlimited.stage(key.clone(), node, TestValue(format!("u{i}").into()));
+        }
+        assert_eq!(unlimited.len(), keys.len());
     }
 
     #[test]

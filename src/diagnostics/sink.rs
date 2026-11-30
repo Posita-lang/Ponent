@@ -137,6 +137,22 @@ pub trait DiagnosticSink: sealed::Sealed {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+
+    /// Best-effort, non-blocking [`write_str`](Self::write_str) for use while unwinding.
+    ///
+    /// Only sinks whose `write_str` can block (the channel sinks) need to override this.  A sink
+    /// may drop the bytes when it cannot accept them promptly: that is the documented panic-time
+    /// trade (`BufferedChannelSink::try_flush`).  The default keeps every existing sink identical.
+    fn try_write_str(&mut self, s: &str) -> io::Result<()> {
+        self.write_str(s)
+    }
+
+    /// Best-effort, non-blocking [`flush`](Self::flush) for use while unwinding.
+    ///
+    /// Defaults to `flush`; a sink whose flush can block overrides it (see the channel sinks).
+    fn try_flush(&mut self) -> io::Result<()> {
+        self.flush()
+    }
 }
 
 impl<W: Write> sealed::Sealed for W {}
@@ -184,11 +200,21 @@ impl<W: Write> DiagnosticSink for W {
             smallvec::SmallVec::new();
         for chunk in parts.chunks(MAX_IOV) {
             slices.clear();
-            slices.extend(chunk.iter().map(|p| io::IoSlice::new(p.as_bytes())));
-            // An empty slice carries no progress and would make `advance_slices`
-            // a no-op; drop them so the loop can never stall on one.
-            slices.retain(|s| !s.is_empty());
+            // Filter empty pieces as they are built: `retain` would be a second O(n) pass with
+            // element shifting.  An empty slice carries no progress and would make
+            // `advance_slices` a no-op, so dropping them keeps the loop from stalling.
+            slices.extend(
+                chunk
+                    .iter()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| io::IoSlice::new(p.as_bytes())),
+            );
             let mut pending = slices.as_mut_slice();
+            // Summed once per chunk.  Recomputing it each iteration made the over-report guard
+            // O(n²) against a sink that consumes one byte per call (a trickle `Write`, a
+            // non-blocking socket); `advance_slices` consumes exactly `n`, so decrementing is
+            // exact and the guard is unchanged.
+            let mut handed: usize = pending.iter().map(|s| s.len()).sum();
             while !pending.is_empty() {
                 match self.write_vectored(pending) {
                     Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
@@ -202,13 +228,13 @@ impl<W: Write> DiagnosticSink for W {
                         // `write_vectored` is all it takes.  Clamping instead of erroring would be
                         // wrong: a consistently over-reporting sink with the same full `pending`
                         // would spin forever.
-                        let handed: usize = pending.iter().map(|s| s.len()).sum();
                         if n > handed {
                             return Err(io::Error::other(format!(
                                 "write_vectored over-reported {n} bytes of a {handed}-byte iov"
                             )));
                         }
                         io::IoSlice::advance_slices(&mut pending, n);
+                        handed -= n;
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) => return Err(e),
@@ -231,6 +257,7 @@ pub struct StringSink {
 impl sealed::Sealed for StringSink {}
 
 impl StringSink {
+    #[must_use]
     pub fn new() -> Self {
         StringSink { buf: String::new() }
     }
@@ -238,6 +265,7 @@ impl StringSink {
     /// Start with `capacity` bytes reserved — one allocation for a
     /// few-KB diagnostic instead of the 2–3 amortized doublings a fresh
     /// `String` pays.
+    #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         // Clamped here like every other capacity entry point in this module
         // (`string_with_capacity`, `clamp_io_capacity`, `clamp_capacity`): `String::with_capacity`
@@ -432,11 +460,25 @@ impl<S: DiagnosticSink> CoalescingSink<S> {
         // and an absurd value could abort in `String` growth.  One binding so the reserved capacity
         // and the threshold cannot disagree.
         let capacity = clamp_io_capacity(capacity);
+        Self::with_buffer(inner, String::with_capacity(capacity), capacity, None)
+    }
+
+    /// Single place that owns the `capacity` threshold and the optional pool.
+    ///
+    /// Both public constructors go through this so `capacity` can never disagree with the reserved
+    /// buffer and the pool slot; `with_pool` must not route through `with_capacity`, which would
+    /// allocate a buffer only to drop it immediately.
+    fn with_buffer(
+        inner: S,
+        buf: String,
+        capacity: usize,
+        pool: Option<&'static BufferPool>,
+    ) -> Self {
         CoalescingSink {
             inner,
-            buf: String::with_capacity(capacity),
+            buf,
             capacity,
-            pool: None,
+            pool,
         }
     }
 
@@ -459,10 +501,11 @@ impl<S: DiagnosticSink> CoalescingSink<S> {
     /// pool) is worth growing, and the drop path refuses to recycle it.
     #[must_use]
     pub fn with_pool(inner: S, capacity: usize, pool: &'static BufferPool) -> Self {
-        let mut sink = Self::with_capacity(inner, capacity);
-        sink.buf = pool.take(sink.capacity);
-        sink.pool = Some(pool);
-        sink
+        let capacity = clamp_io_capacity(capacity);
+        // Direct construction: going through `with_capacity` allocated a buffer here and then
+        // dropped it in favour of the pool's, so the pooled path paid exactly the allocation the
+        // pool exists to eliminate.
+        Self::with_buffer(inner, pool.take(capacity), capacity, Some(pool))
     }
 
     fn drain(&mut self) -> io::Result<()> {
@@ -486,7 +529,15 @@ impl<S: DiagnosticSink> Drop for CoalescingSink<S> {
         // (and the non-pooled case — the default — used to return here and throw
         // the bytes away).  The aliasing with panic-time emission and the
         // blocking trade are argued on the struct's "Dropping without `flush`".
-        swallow_it::swallow!(self.drain());
+        //
+        // While unwinding, use the non-blocking form: a blocking `send` into a
+        // full bounded channel inside a destructor can deadlock (the receiver may
+        // be waiting on the panicking thread).
+        swallow_it::swallow!(if std::thread::panicking() {
+            DiagnosticSink::try_flush(self)
+        } else {
+            self.drain()
+        });
         let Some(pool) = self.pool else {
             return;
         };
@@ -544,6 +595,42 @@ impl<S: DiagnosticSink> DiagnosticSink for CoalescingSink<S> {
         Ok(())
     }
 
+    fn write_parts(&mut self, parts: &[&str]) -> io::Result<()> {
+        // Batch fast path: when the whole piece list provably fits, one sum and one comparison
+        // replace the per-piece capacity checks.  `total < capacity` also implies every piece is
+        // smaller than `capacity`, so `write_str`'s oversized-bypass branch is unreachable here;
+        // `total >= capacity` falls through to the sequential path, which owns oversized pieces
+        // and multi-drain.  `total` is bounded by the address space of the slices themselves, and
+        // the guard runs before it is added to `buf.len()`.
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        if total < self.capacity {
+            if self.buf.len() + total > self.capacity {
+                self.drain()?;
+            }
+            for p in parts {
+                self.buf.push_str(p);
+            }
+            return Ok(());
+        }
+        for p in parts {
+            self.write_str(p)?;
+        }
+        Ok(())
+    }
+
+    fn try_flush(&mut self) -> io::Result<()> {
+        // While unwinding, the buffered tail must reach the inner sink without the blocking
+        // `send` a channel sink's `write_str` performs.  `try_write_str` is the trait's
+        // non-blocking form (the default is `write_str`, so a sink without one keeps today's
+        // behaviour); the inner `try_flush` then applies its own policy.
+        if !self.buf.is_empty() {
+            let result = self.inner.try_write_str(&self.buf);
+            self.buf.clear();
+            result?;
+        }
+        self.inner.try_flush()
+    }
+
     fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> io::Result<()> {
         use fmt::Write as _;
         // Route a bare literal through `write_str`.  Gutters, headers and newlines
@@ -578,15 +665,6 @@ impl<S: DiagnosticSink> DiagnosticSink for CoalescingSink<S> {
                 .map_or_else(|| io::Error::other("formatter error"), io::Error::from)),
             Ok(()) => Ok(()),
         }
-    }
-
-    fn write_parts(&mut self, parts: &[&str]) -> io::Result<()> {
-        // Deliberately the sequential path: the inner sink sees one coalesced
-        // `write_str`, so vectorising here would only add a branch per call.
-        for p in parts {
-            self.write_str(p)?;
-        }
-        Ok(())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -759,30 +837,35 @@ impl ChannelSink {
 
 impl DiagnosticSink for ChannelSink {
     fn write_str(&mut self, s: &str) -> io::Result<()> {
-        if self.disconnected {
-            return Err(broken_pipe());
-        }
-        // No bytes in, no frame out — the shape `write_parts` documents for an all-empty
-        // list.  Without this the same call through `write_str` sent an empty message.
+        // No bytes in, no frame out — and no error either: `write_all(&[])` on a generic
+        // `io::Write` short-circuits without touching the writer, so an empty write must not
+        // surface a dead channel ahead of real writes.  Checked before the sticky flag.
         if s.is_empty() {
             return Ok(());
+        }
+        if self.disconnected {
+            return Err(broken_pipe());
         }
         self.send_owned(s.to_owned())
     }
 
     fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> io::Result<()> {
-        if self.disconnected {
-            return Err(broken_pipe());
-        }
         // A bare literal (`format_args!("…")` with no interpolation) needs no
         // `Formatter` setup at all.
         if let Some(s) = args.as_str() {
             // "No bytes in, no frame out" — the shape `write_str` and the all-empty
-            // `write_parts` list both keep; the literal fast path used to send an empty frame.
+            // `write_parts` list both keep; the literal fast path used to send an empty frame,
+            // and an empty write stays `Ok` even after disconnect (see `write_str`).
             if s.is_empty() {
                 return Ok(());
             }
+            if self.disconnected {
+                return Err(broken_pipe());
+            }
             return self.send_owned(s.to_owned());
+        }
+        if self.disconnected {
+            return Err(broken_pipe());
         }
         // Exactly one allocation: the formatted string sent over the channel.  An interpolated
         // format whose *result* is empty takes the same no-frame rule.
@@ -793,7 +876,34 @@ impl DiagnosticSink for ChannelSink {
         self.send_owned(rendered)
     }
 
+    fn try_write_str(&mut self, s: &str) -> io::Result<()> {
+        if s.is_empty() {
+            return Ok(());
+        }
+        if self.disconnected {
+            return Err(broken_pipe());
+        }
+        match self.tx.try_send(s.to_owned()) {
+            Ok(()) => Ok(()),
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                self.disconnected = true;
+                Err(broken_pipe())
+            }
+            // Full: drop the bytes.  Only reached from the panic-time path, where the documented
+            // trade is losing the tail rather than deadlocking.
+            Err(crossbeam_channel::TrySendError::Full(_)) => Ok(()),
+        }
+    }
+
     fn write_parts(&mut self, parts: &[&str]) -> io::Result<()> {
+        // The sequential default performs zero sends for an all-empty part list (`write_all(&[])`
+        // is a no-op), so matching it costs one compare and avoids an empty frame at the receiver.
+        // Per-`write_str` framing is explicitly not a contract, but "no bytes in, no frame out" is
+        // the shape a consumer can reason about.  Checked before the sticky flag, matching
+        // `write_str`.
+        if parts.iter().all(|p| p.is_empty()) {
+            return Ok(());
+        }
         if self.disconnected {
             return Err(broken_pipe());
         }
@@ -809,13 +919,6 @@ impl DiagnosticSink for ChannelSink {
             return Ok(());
         }
         let total: usize = parts.iter().map(|p| p.len()).sum();
-        // The sequential default performs zero sends for an all-empty part list (`write_all(&[])`
-        // is a no-op), so matching it costs one compare and avoids an empty frame at the receiver.
-        // Per-`write_str` framing is explicitly not a contract, but "no bytes in, no frame out" is
-        // the shape a consumer can reason about.
-        if total == 0 {
-            return Ok(());
-        }
         let mut payload = String::with_capacity(total);
         for p in parts {
             payload.push_str(p);
@@ -1031,8 +1134,28 @@ impl DiagnosticSink for BufferedChannelSink {
         }
     }
 
+    fn write_parts(&mut self, parts: &[&str]) -> io::Result<()> {
+        // `write_str` never mutates `disconnected` (only `send_buffered`/`try_flush` do), so the
+        // sticky check is stable across the whole call and hoisting it is equivalent.  Keep this
+        // override in step with that invariant: if `write_str` ever learns to disconnect, this
+        // must re-check per piece.
+        if self.disconnected {
+            return Err(broken_pipe());
+        }
+        for p in parts {
+            self.buf.push_str(p);
+        }
+        Ok(())
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         self.send_buffered()
+    }
+
+    fn try_flush(&mut self) -> io::Result<()> {
+        // The inherent non-blocking flush: `try_send` instead of `send`, so a destructor running
+        // while the receiver is stalled cannot deadlock.
+        BufferedChannelSink::try_flush(self)
     }
 }
 
@@ -1231,7 +1354,7 @@ impl BufferPool {
                 }
                 buf
             }
-            None => String::with_capacity(capacity),
+            None => String::with_capacity(capacity.min(MAX_SINK_CAPACITY)),
         };
         // A recycled buffer is already empty; the clear keeps the invariant
         // independent of the recycle path.
@@ -1948,6 +2071,106 @@ mod tests {
             stuck.write_parts(&["a", "b"]).unwrap_err().kind(),
             io::ErrorKind::WriteZero
         );
+    }
+
+    #[test]
+    fn write_parts_rejects_an_over_reporting_vectored_write() {
+        use std::io::{IoSlice, Write};
+        struct OverReport;
+        impl Write for OverReport {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+                // One more than it was handed: `advance_slices` would empty `pending` and
+                // report a successful full write for bytes nobody wrote.
+                Ok(bufs.iter().map(|b| b.len()).sum::<usize>() + 1)
+            }
+        }
+        let err = OverReport.write_parts(&["a", "bb"]).unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::WriteZero);
+        assert!(err.to_string().contains("over-reported"), "{err}");
+    }
+
+    #[test]
+    fn write_parts_advances_across_the_iov_chunk_boundary() {
+        use std::io::{IoSlice, Write};
+        struct OneByte(usize);
+        impl Write for OneByte {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0 += 1;
+                Ok(1)
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+                if bufs.iter().all(|b| b.is_empty()) {
+                    return Ok(0);
+                }
+                self.0 += 1;
+                Ok(1)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        // 1025 one-byte pieces = one full `MAX_IOV` chunk plus a one-piece tail; the one-byte
+        // trickle exercises `advance_slices` across the chunk boundary and the O(n) guard.
+        let parts: Vec<&str> = vec!["x"; 1025];
+        let mut sink = OneByte(0);
+        sink.write_parts(&parts).unwrap();
+        assert_eq!(sink.0, 1025);
+    }
+
+    #[test]
+    fn buffer_pool_take_clamps_the_public_capacity() {
+        let pool = BufferPool::new(1);
+        let buf = pool.take(usize::MAX);
+        assert!(
+            buf.capacity() <= MAX_SINK_CAPACITY,
+            "take() must not hand String::with_capacity an unbounded hint"
+        );
+    }
+
+    #[test]
+    fn empty_write_is_ok_before_and_after_disconnect() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        drop(rx);
+        let mut sink = ChannelSink {
+            tx,
+            disconnected: false,
+        };
+        // `write_all(&[])` on a generic `Write` never touches the writer.
+        assert!(sink.write_str("").is_ok());
+        assert_eq!(
+            sink.write_str("x").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(
+            sink.write_str("").is_ok(),
+            "an empty write carries no frame"
+        );
+        assert!(sink.write_parts(&["", ""]).is_ok());
+    }
+
+    #[test]
+    fn coalescing_try_flush_does_not_block_on_a_full_channel() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send("occupant".to_owned()).unwrap();
+        let mut sink = CoalescingSink::with_capacity(
+            ChannelSink {
+                tx,
+                disconnected: false,
+            },
+            1024,
+        );
+        sink.write_str("tail").unwrap();
+        // Must return promptly (try_send reports Full, the panic-time trade drops the tail)
+        // rather than parking on a blocking `send`.
+        sink.try_flush().unwrap();
+        assert!(sink.buf.is_empty(), "the buffered tail was handed off");
+        assert_eq!(rx.try_recv().unwrap(), "occupant");
     }
 
     #[test]

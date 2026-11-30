@@ -1920,7 +1920,6 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     where
         'src: 'r,
         I: IntoIterator<Item = &'r Diagnostic<'src>>,
-        I::IntoIter: DoubleEndedIterator,
     {
         // Collected once so the verdicts can be built before `emit_ordered` borrows `self` mutably;
         // the alternative was cloning the whole filter (hash sets included) per batch.
@@ -1948,7 +1947,6 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     where
         'src: 'r,
         I: IntoIterator<Item = &'r Diagnostic<'src>>,
-        I::IntoIter: DoubleEndedIterator,
     {
         let diags: Vec<&'r Diagnostic<'src>> = diags.into_iter().collect();
         let verdicts: Vec<crate::diagnostics::FilterVerdict> = diags

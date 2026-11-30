@@ -368,6 +368,22 @@ pub enum ComptimeReason {
 }
 
 impl ComptimeReason {
+    /// Stable discriminant for identity hashing.
+    ///
+    /// Deliberately NOT [`Self::as_str`]: that resolves a Fluent table in the active language, and
+    /// hashing localized text would make `stable_id` change with `Lang::set` for the same finding.
+    pub(crate) fn identity_index(&self) -> u8 {
+        match self {
+            ComptimeReason::ComptimeBlock => 0,
+            ComptimeReason::ComptimeFnDef => 1,
+            ComptimeReason::ComptimeFnCall => 2,
+            ComptimeReason::ComptimeTest => 3,
+            ComptimeReason::Assertion => 4,
+            ComptimeReason::TypeInfo => 5,
+            ComptimeReason::LayoutOf => 6,
+        }
+    }
+
     /// Human-readable description of this comptime context frame, resolved
     /// through Fluent so it follows the active
     /// [`Lang`](super::i18n::Lang).
@@ -943,6 +959,121 @@ fn comptime_message_with_traceback<'src>(
         parts.push(DiagMessage::Static(Cow::Borrowed(" …")));
     }
     DiagMessage::joined(parts)
+}
+
+/// Feed a `DiagMessage`'s *identity* — structural tags plus length-prefixed slug/fields.
+///
+/// The single walker for both `DiagnosticKind::feed_identity`'s default arm and any caller that
+/// has a materialized message.  `Static` text is hashed because it *is* the identity of a
+/// hand-built message; a kind-built message's layout statics are constants, so this stays stable.
+/// The tags (`0`/`1`/`2`) and the length prefixes are the encoding `stable_id` used before this
+/// helper existed, so extracting it changes no id.
+pub(crate) fn feed_message_identity(msg: &DiagMessage<'_>, feed: &mut impl FnMut(&[u8])) {
+    fn field(feed: &mut impl FnMut(&[u8]), s: &str) {
+        feed(&(s.len() as u64).to_le_bytes());
+        feed(s.as_bytes());
+    }
+    // A **frame** stack, not a per-part stack: `joined()` bounds depth but not width, and a
+    // comptime message is a flat `Joined` of `8 + 5 * frames` parts.  Each frame is
+    // `(remaining slice, cursor)`; `SmallVec` keeps the one-frame case allocation-free.
+    let mut frames: smallvec::SmallVec<[(&[DiagMessage<'_>], usize); 4]> =
+        smallvec::SmallVec::new();
+    frames.push((std::slice::from_ref(msg), 0));
+    loop {
+        let Some(frame) = frames.last_mut() else {
+            break;
+        };
+        let (slice, cursor) = (frame.0, frame.1);
+        if cursor == slice.len() {
+            frames.pop();
+            continue;
+        }
+        frame.1 = cursor + 1;
+        match &slice[cursor] {
+            DiagMessage::Static(text) => {
+                feed(&[0u8]);
+                field(feed, text.as_ref());
+            }
+            DiagMessage::Slug { slug, pairs } => {
+                feed(&[1u8]);
+                field(feed, slug);
+                for (key, value) in pairs {
+                    field(feed, key);
+                    field(feed, value.as_ref());
+                }
+            }
+            DiagMessage::Joined(parts) => {
+                feed(&[2u8]);
+                frames.push((parts.as_ref(), 0));
+            }
+        }
+    }
+}
+
+impl<'src> DiagnosticKind<'src> {
+    /// Feed this kind's message identity without materializing a `DiagMessage` where the kind can
+    /// derive it structurally.
+    ///
+    /// The `Comptime` arm is the reason this exists: its `message()` builds a whole `Joined`
+    /// (`Vec` + boxed slice) per `stable_id` miss and hashes the locale-owned bullet `Static`.
+    /// Every other variant's message is a single small `Slug`, so the generic walk is exact and
+    /// cheap there.
+    pub(crate) fn feed_identity(&self, feed: &mut impl FnMut(&[u8])) {
+        match self {
+            DiagnosticKind::Comptime {
+                kind, traceback, ..
+            } => feed_comptime_identity(kind, traceback, feed),
+            _ => feed_message_identity(&self.message(), feed),
+        }
+    }
+}
+
+/// Identity of a Comptime diagnostic: base message + frame list, without the `Joined`
+/// materialization and without the locale-owned bullet.
+///
+/// The emitted-frame sequence (dedup by `(reason, span)`, `MAX_TRACEBACK_FRAMES` cap, truncation
+/// marker) mirrors `comptime_message_with_traceback`.  A drift between the two changes ids only —
+/// never rendering — and `comptime_traceback_stable_id_is_locale_independent` pins the bullet and
+/// the base/frame distinction.  Span `start` (what `comptime-frame-offset` renders) is hashed, not
+/// the localized frame text; the reason's stable [`ComptimeReason::identity_index`] replaces
+/// `as_str()`.
+fn feed_comptime_identity(
+    kind: &ComptimeErrorKind,
+    traceback: &Traceback,
+    feed: &mut impl FnMut(&[u8]),
+) {
+    feed(&[2u8]); // same Joined tag the generic walk uses
+    feed_message_identity(&comptime_message(kind), feed);
+    if traceback.is_empty() {
+        return;
+    }
+    // Identity-only marker for the frame list (the generic walk would feed the header/layout
+    // statics; they are constants, so one tag is enough and keeps the bullet out of the id).
+    feed(&[3u8]);
+    let mut emitted = 0usize;
+    let mut prev: Option<(ComptimeReason, Option<Span>)> = None;
+    let mut truncated = traceback.dropped_new();
+    for (reason, span) in traceback.iter() {
+        if prev == Some((*reason, *span)) {
+            continue;
+        }
+        if emitted == MAX_TRACEBACK_FRAMES {
+            truncated = true;
+            break;
+        }
+        prev = Some((*reason, *span));
+        emitted += 1;
+        feed(&[4u8]);
+        feed(&[reason.identity_index()]);
+        match span {
+            Some(span) => {
+                feed(&[1u8]);
+                feed(&span.start.to_le_bytes());
+            }
+            None => feed(&[0u8]),
+        }
+    }
+    feed(&[u8::from(truncated)]);
 }
 
 impl<'src> Humanizer<'src> for DiagnosticKind<'src> {
