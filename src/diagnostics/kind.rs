@@ -576,10 +576,6 @@ fn comptime_message<'a>(kind: &ComptimeErrorKind) -> DiagMessage<'a> {
 
 /// [`name_not_found_help`] for the **consuming** path.
 ///
-/// `humanize_into` owns the `SmallVec` and has no other consumer for it, yet it
-/// passed `&suggestions`, so `join_with_or` deep-cloned every `String` — on the
-/// emitter path, in the same function whose doc promises "one clone instead of
-/// two".  Taking the vec by value lets `join_with_or` move them.
 /// How many "did you mean" candidates reach the help line.
 ///
 /// Suggestion *count* and suggestion *length* were both unbounded: N suggestions
@@ -595,6 +591,10 @@ fn comptime_message<'a>(kind: &ComptimeErrorKind) -> DiagMessage<'a> {
 /// structured suggestion list, not in this sentence.
 const MAX_SUGGESTIONS_SHOWN: usize = 3;
 
+/// `humanize_into` owns the `SmallVec` and has no other consumer for it, yet it
+/// passed `&suggestions`, so `join_with_or` deep-cloned every `String` — on the
+/// emitter path, in the same function whose doc promises "one clone instead of
+/// two".  Taking the vec by value lets `join_with_or` move them.
 fn name_not_found_help_owned<'src>(
     suggestions: SmallVec<[Cow<'src, str>; 2]>,
 ) -> Option<Cow<'src, str>> {

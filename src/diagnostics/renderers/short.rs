@@ -162,64 +162,20 @@ fn push_flattened(out: &mut String, msg: &str, first: Option<usize>) {
 /// The predicate is sub-ns today, so it needs a `short/clean_message` A/B before landing.
 #[inline]
 fn needs_flatten_or_sanitize(s: &[u8]) -> bool {
-    // SWAR form of `b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2`: this predicate
-    // gates the dominant per-message fast path (message, file name, code — three
-    // scans per diagnostic), and the scalar `iter().any()` runs four comparisons per
-    // byte.
+    // The mask has **one home**: `ascii::first_special` (per-lane-exact SWAR over
+    // `< 0x20 || 0x7F || 0xC2 || 0xE2`, with `below_20` masked by `!x` so continuation bytes are
+    // not misread as controls).  This predicate is its dirty-gate form — space is not an event
+    // for the gate, because a space run is emitted byte-identically and need not pay the machine.
     //
-    // Every mask is per-lane exact, using the "OR the high bit in, then subtract"
-    // trick so no borrow crosses lanes:
-    //   * `below20` is masked with `!x` so only high-bit-clear lanes can be flagged —
-    //     without that, bytes 0x80..0x9F (UTF-8 continuation) would look like
-    //     controls and send every non-ASCII message down the slow path;
-    //   * the three equality masks are exact for any byte value.
-    // A false *positive* would only be slower, but a false negative would leak a
-    // break/control/bidi character into the "one physical line" output, so the
-    // differential test below asserts equality with the scalar predicate over all
-    // 256 bytes and a random corpus.
-    const HI: u64 = 0x8080_8080_8080_8080;
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-    #[inline]
-    fn rep(b: u8) -> u64 {
-        u64::from(b) * ONES
-    }
-    /// High bit set in exactly the lanes equal to `k` **given every lane < 0x80**.
-    ///
-    /// Exact for 7-bit lanes: `(d | 0x80) - 1` keeps the high bit iff `d != 0`, and
-    /// OR-ing `0x80` in first is what stops borrows from crossing lanes.
-    #[inline]
-    fn eq7(x: u64, k: u8) -> u64 {
-        let d = (x & LOW7) ^ rep(k & 0x7F);
-        !((d | HI).wrapping_sub(ONES)) & HI
-    }
-    /// High bit set in exactly the lanes below `0x20` (high-bit-clear lanes only).
-    #[inline]
-    fn below_20(x: u64) -> u64 {
-        !((x | HI).wrapping_sub(rep(0x20))) & !x & HI
-    }
-    let mut i = 0usize;
-    while i + 8 <= s.len() {
-        let x = u64::from_le_bytes(s[i..i + 8].try_into().expect("8 bytes"));
-        let high = x & HI;
-        // 0x7F and the two UTF-8 lead bytes are matched on the low 7 bits *plus* the
-        // high bit, which is exact: 0x7F has it clear while 0xC2/0xE2 have it set, and
-        // no other byte shares those low-7 patterns with that high bit.  (Matching them
-        // on all 8 bits was the bug: `x ^ 0xC2` can produce a lane of 0x80, whose
-        // `(d|0x80)-1` of 0x7F looked exactly like a zero lane.)
-        let del = eq7(x, 0x7F) & !high;
-        let c2 = eq7(x, 0x42) & high; // 0xC2 & 0x7F == 0x42
-        let e2 = eq7(x, 0x62) & high; // 0xE2 & 0x7F == 0x62
-        if (below_20(x) | del | c2 | e2) != 0 {
-            return true;
-        }
-        i += 8;
-    }
-    s[i..]
-        .iter()
-        .any(|&b| b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2)
+    // A false positive would only be slower; a false negative would leak a break/control/bidi
+    // character into the "one physical line" output, which is why
+    // `every_special_char_trips_the_gate` pins the set exhaustively over `char::MAX` and
+    // `scan_line_starts_and_ascii_capped`'s differential corpus pins the SWAR against the scalar
+    // predicate.
+    crate::diagnostics::ascii::first_special(s) != usize::MAX
 }
 
+#[cfg(test)]
 fn push_sanitized_flattened(out: &mut String, msg: &str) {
     // Clean fast path.  Without a break, control or bidi byte, `pending_break` can
     // never be set, so no space run is truncated, no joiner is emitted and no char is
@@ -288,28 +244,29 @@ fn push_sanitized_flattened_unchecked(out: &mut String, msg: &str) {
     let bytes = msg.as_bytes();
     let mut pos = 0usize;
     while pos < bytes.len() {
-        // Printable ASCII that is not a space: extend the plain run without decoding anything.
-        // `is_ascii_graphic` is exactly `0x21..=0x7E`, which excludes space (handled as a run) and
-        // DEL (a control); a byte >= 0x80 fails it and falls through to the decode path, so the
-        // scan can never stop mid-character.
-        if bytes[pos].is_ascii_graphic() {
+        // One scan covers the whole plain run: ASCII graphics plus any multi-byte char whose
+        // lead is not `0xC2`/`0xE2` (the only leads a break/control/bidi char can use).  A run
+        // contains neither a space nor an event byte, so it cannot interact with the space/break
+        // state machine; it is flushed by byte range.  This replaced the old ASCII-only
+        // `is_ascii_graphic` + `first_byte_outside_range` block and the per-char decode for
+        // non-ASCII plain text, which made CJK/Cyrillic prose pay one decode per character.
+        //
+        // The mask is exactly the set of bytes that can *begin* an event
+        // (`ascii::first_special_or_space`); continuation bytes (`0x80..=0xBF`) are never in it,
+        // so a flagged position is always a char boundary.
+        let end = crate::diagnostics::ascii::first_special_or_space(&bytes[pos..]);
+        if end != 0 {
             if run_start.is_none() {
                 run_start = Some(pos);
             }
-            // `first_byte_outside_range` instead of a `position` closure: the short-circuiting
-            // `find` shape does not vectorize, while this walks 8 bytes per iteration with
-            // per-lane-exact SWAR masks (differentially pinned against this same predicate in
-            // `ascii.rs`).  This is the dominant per-message byte cost — a long ASCII sentence is
-            // one run.
-            let rest =
-                crate::diagnostics::ascii::first_byte_outside_range(&bytes[pos + 1..], 0x21, 0x7E);
-            pos = if rest == usize::MAX {
+            pos = if end == usize::MAX {
                 bytes.len()
             } else {
-                pos + 1 + rest
+                pos + end
             };
             continue;
         }
+        // `pos` is at a space or an event byte, hence a char boundary.
         let c = msg[pos..]
             .chars()
             .next()
@@ -319,15 +276,6 @@ fn push_sanitized_flattened_unchecked(out: &mut String, msg: &str) {
         // `is_bidi_override` is a range/table check.
         let is_ctrl = c.is_control();
         let is_bidi = crate::diagnostics::is_bidi_override(c);
-        if !matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' | ' ') && !is_ctrl && !is_bidi
-        {
-            // A non-graphic plain char (multi-byte text): part of the run, flushed by byte range.
-            if run_start.is_none() {
-                run_start = Some(pos);
-            }
-            pos = next;
-            continue;
-        }
         flush_run(
             out,
             msg,
@@ -453,13 +401,6 @@ impl Renderer for ShortRenderer {
         // `source_file: Option<FileId>` on the model, which is a `Diagnostic` API change, not a
         // renderer one.
         let file_raw = diag.file_name();
-        // File names are untrusted (`set_file_name` / `with_file_name` are
-        // public) and so are unknown codes, so both go through the same
-        // sanitize+flatten pass as the message: sanitizing alone would leave a
-        // `\n`/`\r`/`\t` in a component the one-line contract covers, and a
-        // `\r` in a file name would make a terminal redraw the row.
-        let file_owned = flatten_component(file_raw);
-        let file = file_owned.as_ref();
         // The machine vocabulary follows rustc: fatal errors are spelled
         // `error` so CI summarisers gating on the `error` token do not
         // silently ignore them.  The human/JSON renderers keep the `fatal`
@@ -507,6 +448,19 @@ impl Renderer for ShortRenderer {
             _ => None,
         };
 
+        // File names are untrusted (`set_file_name` / `with_file_name` are public) and so are
+        // unknown codes, so both go through the same sanitize+flatten pass as the message:
+        // sanitizing alone would leave a `\n`/`\r`/`\t` in a component the one-line contract
+        // covers, and a `\r` in a file name would make a terminal redraw the row.  Computed only
+        // when something will print it: with neither coordinates nor a source the `(None, None)`
+        // arm never touches `file`, so the gate scan (and a dirty name's allocation) is waste.
+        let file_owned = if linecol.is_some() || src.is_some() {
+            flatten_component(file_raw)
+        } else {
+            Cow::Borrowed(file_raw)
+        };
+        let file = file_owned.as_ref();
+
         // One fused pass handles bidi removal, control replacement and break
         // collapsing.  `raw_msg.len()` is only a lower bound: U+FFFD growth is
         // rare, and `String` grows amortized rather than paying a pre-scan.
@@ -514,14 +468,22 @@ impl Renderer for ShortRenderer {
 
         // ---- Size the reservation exactly, and reuse that pass for the write ----
         //   location + tag + ": " + message + "\n"
-        // Every term saturates: this feeds `reserve`, so for an absurd diagnostic the
-        // right answer is "huge", not a debug-build overflow panic (`json.rs::estimate_cap`
-        // documents the same rule for the same reason).
+        // Every term saturates so the *arithmetic* cannot overflow in a debug build; that does not
+        // promise `String::reserve` succeeds — an absurd total is still an impossible allocation
+        // and `reserve` rejects it.  Realistic diagnostics are bounded by `input.len() + O(1)`,
+        // so the theoretical shape is not a reachable panic (`json.rs::estimate_cap` applies the
+        // same rule).
         // `flatten_component` materializes the flattened form once: its `len()` is the exact
         // payload size and its `Cow` *is* what the writer appends.  The old shape measured a
         // dirty message by running `push_sanitized_flattened` into a temporary and then ran the
         // same machine again into `out` — a throwaway allocation plus a duplicate pass.  Clean
         // input still borrows and costs one gate + one memcpy.
+        //
+        // Deferred (recorded, reviewed): for a *dirty* message this still allocates the flattened
+        // `String` and then copies it into `out`.  Writing the machine straight into `out` after a
+        // lower-bound reserve (`raw_msg.len()`) would remove one allocation + one memcpy, at the
+        // cost of the "exact reservation" claim; dirty messages are rare, so it is gated on a
+        // profile rather than taken speculatively.
         let flat_msg = flatten_component(&raw_msg);
         let msg_len = flat_msg.len();
         let mut len = msg_len
@@ -537,6 +499,10 @@ impl Renderer for ShortRenderer {
                     .saturating_add(1)
                     .saturating_add(fmt::dec_digits(col as u64))
                     .saturating_add(2); // "line:col: "
+                // Deferred (recorded): `push_uint` recomputes the digit width these two
+                // `dec_digits` calls just measured.  A width-returning `write_uint` (itoa-style,
+                // one stack buffer) would halve the integer-to-decimal work per coordinate;
+                // negligible next to the sink write, so it waits for a profile.
             }
             // Byte-range fallback: two `push_uint` calls (start, end) need at
             // most 20 digits each plus the `..`, i.e. 48 bytes — reserved here so
@@ -572,6 +538,8 @@ impl Renderer for ShortRenderer {
         out.reserve(len);
 
         // ---- Location ----------------------------------------------------
+        // Kept in lockstep with the reservation `match` above: every arm here must mirror the
+        // term it sized, or the "exact reserve" claim silently becomes a lower bound.
         match (linecol, span) {
             (Some((line, col)), _) => {
                 if !file.is_empty() {
@@ -731,6 +699,71 @@ mod tests {
             let mut got = String::new();
             push_sanitized_flattened(&mut got, raw);
             assert_eq!(got, want, "fused mismatch for {raw:?}");
+        }
+    }
+
+    /// Every char the state machine treats as an event must trip the gate.  A gate false
+    /// negative would let a break/control/bidi char ride a *borrowed* "clean" component — the
+    /// sanitizer-bypass class.  U+061C (ALM) is deliberately not an override/isolate and is not
+    /// in `is_bidi_override`; the loop pins the shipped set exhaustively over `char::MAX`.
+    #[test]
+    fn every_special_char_trips_the_gate() {
+        for c in '\0'..=char::MAX {
+            let special = c.is_control()
+                || crate::diagnostics::is_bidi_override(c)
+                || matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}');
+            if !special {
+                continue;
+            }
+            let mut buf = [0u8; 4];
+            let s = c.encode_utf8(&mut buf);
+            assert!(
+                needs_flatten_or_sanitize(s.as_bytes()),
+                "gate missed special U+{:04X}",
+                c as u32
+            );
+        }
+    }
+
+    /// The plain-run scanner is the byte-level definition of "event or space": pin it against the
+    /// scalar predicate for every byte value and over lengths that exercise the SWAR prefix and
+    /// its scalar tail.
+    #[test]
+    fn plain_run_scan_matches_the_scalar_predicate() {
+        let scalar = |b: u8| b < 0x20 || b == 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2;
+        for b in 0..=255u8 {
+            let want = if scalar(b) { 0 } else { usize::MAX };
+            assert_eq!(
+                crate::diagnostics::ascii::first_special_or_space(&[b]),
+                want,
+                "single byte {b:#04X}"
+            );
+        }
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 64) as usize;
+            let bytes: Vec<u8> = (0..len).map(|_| (next() % 256) as u8).collect();
+            let want = bytes.iter().position(|&b| scalar(b)).unwrap_or(usize::MAX);
+            assert_eq!(
+                crate::diagnostics::ascii::first_special_or_space(&bytes),
+                want,
+                "space scan mismatch on {bytes:?}"
+            );
+            let want_gate = bytes
+                .iter()
+                .position(|&b| b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2)
+                .unwrap_or(usize::MAX);
+            assert_eq!(
+                crate::diagnostics::ascii::first_special(&bytes),
+                want_gate,
+                "gate scan mismatch on {bytes:?}"
+            );
         }
     }
 

@@ -78,6 +78,13 @@ pub struct DiagCtxt<'src> {
     /// for a long-lived context with a persistent `--only-*` filter, the same quadratic
     /// shape the `humanized_len` frontier was introduced to remove.
     emit_seen_len: usize,
+    /// Reusable verdict buffer for [`Self::emit`]'s filtered path.
+    ///
+    /// A fresh `Vec` per filtered emit was one allocation on the LSP per-publish path; the buffer
+    /// keeps its capacity across emits and is emptied on every use.  It is taken out for the
+    /// duration of an emit (the humanize pass needs `&mut self`), so the field is empty while a
+    /// reentrant borrow would be observed — a reentrant emit is already impossible (`EmitInFlight`).
+    verdict_scratch: Vec<crate::diagnostics::FilterVerdict>,
     /// Which filter instance [`Self::emit_seen_len`] was computed under
     /// ([`crate::diagnostics::emitter::Emitter::filter_epoch`]).
     ///
@@ -177,6 +184,11 @@ const _: () = assert!(std::mem::size_of::<DiagCtxt<'_>>() <= 1024);
 
 /// One verdict per diagnostic, chunked across `threads` workers when the caller asks for it.
 ///
+/// **Recorded:** a verdict is one byte per diagnostic; a `SlotSet`-style bitset would cut that 8×
+/// on 10⁵-diagnostic batches and make the all-kept fast path a word compare.  The blocker is the
+/// API: `FilterVerdict` is the public prefiltered-slice type (`emit_all_prefiltered`), so the
+/// bit-packing is a versioned change, not an internal one.
+///
 /// The filter is plain data and `verdict` is a pure `&Diagnostic` read, so the pass is
 /// embarrassingly parallel; the parallel branch exists because this was the last serial stage in
 /// front of the already-parallel humanize/render pipeline.  `threads == 1` is the reference
@@ -186,7 +198,20 @@ pub(crate) fn compute_verdicts(
     filter: &crate::diagnostics::DiagFilter,
     threads: usize,
 ) -> Vec<crate::diagnostics::FilterVerdict> {
-    let mut verdicts = vec![crate::diagnostics::FilterVerdict::KEPT; diags.len()];
+    let mut out = Vec::new();
+    compute_verdicts_into(diags, filter, threads, &mut out);
+    out
+}
+
+/// [`compute_verdicts`] into a caller-owned buffer (`emit` reuses its scratch across batches).
+pub(crate) fn compute_verdicts_into(
+    diags: &[Diagnostic<'_>],
+    filter: &crate::diagnostics::DiagFilter,
+    threads: usize,
+    verdicts: &mut Vec<crate::diagnostics::FilterVerdict>,
+) {
+    verdicts.clear();
+    verdicts.resize(diags.len(), crate::diagnostics::FilterVerdict::KEPT);
     let threads = threads.max(1);
     if threads > 1 && diags.len() >= threads {
         let chunk = diags.len().div_ceil(threads).max(1);
@@ -204,7 +229,6 @@ pub(crate) fn compute_verdicts(
             *v = filter.verdict(d);
         }
     }
-    verdicts
 }
 
 impl<'src> DiagCtxt<'src> {
@@ -228,6 +252,7 @@ impl<'src> DiagCtxt<'src> {
             reported_len: 0,
             humanized_len: 0,
             emit_seen_len: 0,
+            verdict_scratch: Vec::new(),
             // `u64::MAX` cannot equal a real epoch (the counter starts at 0 and only
             // increments), so the first emit always takes the reset path — which is exactly
             // right: no frontier has been computed yet.
@@ -977,18 +1002,17 @@ impl<'src> DiagCtxt<'src> {
             // **serial** pass sitting in front of the parallel humanize/render stages — the same
             // "last serial stage" shape humanize itself already removed.  Chunk it like
             // `humanize_slice_parallel`; below the floor it stays serial, so small batches are
-            // unchanged.
-            //
-            // **Follow-up (P2-10):** the verdict `Vec` is still a fresh allocation per filtered
-            // emit; reusing a collector-owned scratch is safe once the emit shape stabilizes, but
-            // it was left out of this pass to keep the parallel-verdict change reviewable.
+            // unchanged.  The buffer is the collector's scratch: taken out for the emit because
+            // the humanize pass below needs `&mut self`, and put back before the tallies fold.
             const PARALLEL_VERDICT_MIN: usize = 64;
             let threads = if pending.len() >= PARALLEL_VERDICT_MIN {
                 crate::diagnostics::host_parallelism().min(pending.len() / PARALLEL_VERDICT_MIN)
             } else {
                 1
             };
-            compute_verdicts(pending, filter, threads)
+            let mut verdicts = std::mem::take(&mut self.verdict_scratch);
+            compute_verdicts_into(pending, filter, threads, &mut verdicts);
+            verdicts
         };
         if filter_empty {
             self.humanize_pending();
@@ -1011,6 +1035,11 @@ impl<'src> DiagCtxt<'src> {
             // stale checkpoint); the ordinary entry re-filters rather than slicing a stale offset.
             None if filter_empty => emitter.emit_all_unfiltered(&self.diags[emit_base..])?,
             None => emitter.emit_all(&self.diags[emit_base..])?,
+        }
+        // Return the scratch for the next emit.  The filter-empty path never took it, and an I/O
+        // error returned through `?` above, dropping the capacity — that path ends the emit.
+        if !filter_empty {
+            self.verdict_scratch = verdicts;
         }
         // Repair path (not a detector): an external checkpoint consumer may
         // have called `recount_derived_state` between emits, and this keeps the
@@ -1734,6 +1763,7 @@ impl<'src> From<Vec<Diagnostic<'src>>> for DiagCtxt<'src> {
             // frontier starts at zero and the first `humanize_pending` covers them.
             humanized_len: 0,
             emit_seen_len: 0,
+            verdict_scratch: Vec::new(),
             emit_filter_epoch: u64::MAX,
             dropped_unhumanized: false,
             #[cfg(debug_assertions)]

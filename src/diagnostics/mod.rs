@@ -792,7 +792,10 @@ impl<'src> DiagMessage<'src> {
     ///
     /// Takes a `Vec` and boxes it: the variant contains `Self`, so it needs
     /// indirection, and one boxed slice is a single allocation with no per-part
-    /// pointer chase.
+    /// pointer chase.  The flatten buffer is sized by the **top-level** part count;
+    /// a nested composition (`joined(vec![joined(long)])`) grows it once, amortized —
+    /// sizing it for the whole subtree would need a recursive pre-pass whose own
+    /// depth is user-controlled.
     pub fn joined(parts: Vec<DiagMessage<'src>>) -> Self {
         // Flatten nested compositions to a **fixpoint**, depth-first and in order.  The
         // previous one-level loop left `joined(joined(joined(..)))` at depth 2 while this
@@ -818,6 +821,12 @@ impl<'src> DiagMessage<'src> {
 
     /// Materialize into `out` (reusing its capacity across calls — the
     /// collector's hot path), routing slugs through the i18n bundle.
+    ///
+    /// **Recorded (architectural):** renderers could resolve slugs straight into the sink
+    /// (`i18n::render_slug_ref_with` already writes into `&mut String`), which would remove one
+    /// message allocation + copy per diagnostic and resolve at the true render boundary.  It
+    /// collides with the `humanized` latch and the `&Diagnostic` batch contract, so it is a
+    /// deliberate v2 of the humanize contract, not a tweak.
     pub fn render_into(&self, out: &mut String) {
         match self {
             DiagMessage::Static(s) => out.push_str(s),
@@ -1039,11 +1048,12 @@ impl MultiSpan {
         self.sorted_cache = std::sync::OnceLock::new();
     }
 
-    /// Return the spans in sorted order.  When `dirty`, sorts + dedups once
-    /// and caches the result in `sorted_cache` — repeated reads between
-    /// pushes skip the `O(n log n)` re-sort; otherwise clones the
-    /// already-sorted vector (inline for `n ≤ 2`, so no heap allocation in
-    /// Owned copy of the sorted, deduplicated primary spans.
+    /// Return the spans in sorted order.
+    ///
+    /// When `dirty`, sorts + dedups once and caches the result in `sorted_cache` — repeated
+    /// reads between pushes skip the `O(n log n)` re-sort; otherwise clones the already-sorted
+    /// vector (inline for `n ≤ 2`, so no heap allocation in the common case).  This is the
+    /// **owned** form; renderers must use [`Self::primary_ref`], which borrows (see its doc).
     ///
     /// Renderers must use [`Self::primary_ref`]: this routes through it and then
     /// `.collect()`s a `SmallVec`, which is the clone `primary_ref` exists to avoid — so
@@ -1296,10 +1306,6 @@ impl<'src> StyledString<'src> {
 /// variants (`emit_all_to`, `emit_all_streaming_to`) do it for you.  Reading these
 /// fields before that boundary sees the constructor's defaults: an empty message and
 /// a `None` primary span.
-/// `kind` is retained (never dropped) as the structured source of
-/// truth so `humanize()` can re-run if the kind is replaced.
-/// Restores a temporarily-taken `Diagnostic::kind` if `humanize_into` panics.
-/// `disarm` on the success path returns the kind without restoring twice.
 /// The soundness argument for [`MultiSpan`]'s interior `OnceLock` cache is that
 /// `Diagnostic` values live in the query cache (`FnBodyCheck`), whose storage is
 /// `Sync` — and today that is an unwritten assumption.  `error_code.rs` pins the
@@ -1319,6 +1325,8 @@ pub struct Diagnostic<'src> {
     code: Option<ErrCode>,
     /// Structured error kind (Vale-style ADT).  When present, the humanizer
     /// can derive `message`, `labels`, and other fields automatically.
+    /// Retained (never dropped) as the structured source of truth, so
+    /// `humanize` can re-derive when the kind or the language changes.
     kind: Option<std::sync::Arc<DiagnosticKind<'src>>>,
     /// Primary spans (multiple for multi-location diagnostics).
     spans: MultiSpan,
@@ -1389,6 +1397,12 @@ pub struct Diagnostic<'src> {
     /// language — the LSP re-emit contract documented on
     /// [`error_kind`](Self::error_kind).
     humanized_lang: u8,
+    /// Set by [`poison_for_render`](Self::poison_for_render): the current view is the internal
+    /// placeholder, not a `(kind, lang)` derive, so it must never be stored in `superseded` — a
+    /// switch-back would resurrect the placeholder in the language it was poisoned under while
+    /// other languages render the kind-derived text.  Cleared by a successful derive and by
+    /// `with_kind` (a new kind re-derives).
+    poisoned: bool,
     /// The view this diagnostic held before the most recent language switch — see [`SupersededView`].
     ///
     /// `None` for a diagnostic that has never switched, so the common case pays one word and no
@@ -1449,6 +1463,7 @@ impl<'src> Clone for Diagnostic<'src> {
             kind_derived_labels: self.kind_derived_labels,
             humanized: self.humanized,
             humanized_lang: self.humanized_lang,
+            poisoned: self.poisoned,
             superseded: self.superseded.clone(),
             stable_id_cache: AtomicU64::new(self.stable_id_cache.load(Ordering::Relaxed)),
         }
@@ -2211,6 +2226,7 @@ impl<'src> Diagnostic<'src> {
             foreign_sources: None,
             humanized: false,
             humanized_lang: 0,
+            poisoned: false,
             superseded: None,
             spans_user_set: false,
             help_user_set: false,
@@ -2485,12 +2501,21 @@ impl<'src> Diagnostic<'src> {
     /// When present, the humanizer can derive `message`, `labels`, and other
     /// fields from the kind's structured data, producing more precise error
     /// messages than a flat string.
+    ///
+    /// **Interaction with user-set fields (deliberate):** the `spans_user_set` / `help_user_set` /
+    /// `suggestions_user_set` flags are sticky, so a span attached before this call survives — and
+    /// now points at the *previous* kind's coordinates while the message comes from the new kind.
+    /// That is the documented cost of write-once provenance (the same reason `set_source` is
+    /// write-once); a caller that re-kinds a diagnostic must re-attach the span (`with_span`) or
+    /// clear the user block.  Nothing here silently rewrites a user-owned location.
     pub fn with_kind(mut self, kind: DiagnosticKind<'src>) -> Self {
         self.kind = Some(std::sync::Arc::new(kind));
         // A new kind must be materialized by the next `humanize()`, and the
         // cached `stable_id` (hashed over `(code, span, message)`) is stale
         // until then — invalidate it exactly like every other mutator.
         self.humanized = false;
+        // A new kind re-derives from scratch, so the placeholder state no longer applies.
+        self.poisoned = false;
         // A stored view describes the **old** kind; the switch-back path in `humanize` checks
         // only `can_swap_views()` + the cached language, so without this a re-kind followed by a
         // language round-trip serves the old kind's message while `kind()` is the new one.
@@ -2525,6 +2550,75 @@ impl<'src> Diagnostic<'src> {
             labels: CovariantVec::new(),
         });
         self
+    }
+
+    /// `humanize` with this crate's containment policy applied.
+    ///
+    /// `Emitter::emit` already wraps its single-diagnostic humanize in `catch_unwind` and
+    /// documents "the same policy as the batch paths" — which was false: the batch entry
+    /// points (`emit_all_to`, `emit_all_streaming_to`) and `DiagCtxt::humanize_pending*`
+    /// let a panic abort the entire emit.  Worse, `humanize` mutates before it can fail (it
+    /// drains `labels` and `mem::take`s `message`), so the abort also left the batch
+    /// half-derived.
+    ///
+    /// One broken diagnostic now costs one placeholder line, which is the subsystem's
+    /// stated worst case ("a fallback for the fallback must be total").  This family has
+    /// already shipped one panic on a `pub` path (`stable_id`'s fixed stack), so the
+    /// exposure is not hypothetical.
+    pub(crate) fn humanize_contained(&mut self) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.humanize())).is_err() {
+            self.poison_for_render();
+        }
+    }
+
+    /// Make a diagnostic renderable after `humanize` panicked mid-way.
+    ///
+    /// Deliberately **total**: every field `humanize` can have touched before the panic is
+    /// overwritten, so no half-derived state survives (a drained label list, a `mem::take`n
+    /// message, a stale derived-label count).  Spans and user-set structural fields are left
+    /// alone — they are the diagnostic's identity — and the placeholder message is what makes
+    /// the failure visible instead of empty.
+    fn poison_for_render(&mut self) {
+        const PLACEHOLDER: &str = "<internal: diagnostic humanization panicked>";
+        self.humanized = true;
+        // A view stored before the panic describes fields this function is about to overwrite;
+        // serving it on a switch-back would undo the recovery below.  The totality contract covers
+        // this slot too.
+        self.superseded = None;
+        self.poisoned = true;
+        self.humanized_lang = crate::diagnostics::i18n::Lang::current() as u8;
+        self.message = Cow::Borrowed(PLACEHOLDER);
+        self.labels.clear();
+        self.help = None;
+        self.suggestions.clear();
+        self.kind_derived_labels = 0;
+        // Spans: leaving them alone is right only for `spans_user_set` (the caller's identity).
+        // For a **kind-derived** set it is the one non-total field in this function's contract —
+        // `with_kind` can swap the kind after a successful `humanize`, so the poisoned render would
+        // draw the *new* kind's placeholder over the *old* kind's source locations.  Re-derive from
+        // the current kind; the derive renders Fluent labels, so a second panic degrades to "no
+        // spans" — visible degradation, never a wrong location.
+        if !self.spans_user_set {
+            let derived = self.kind.as_ref().and_then(|kind| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    kind.labels()
+                        .iter()
+                        .filter(|l| matches!(l.kind, AnnotationKind::Primary))
+                        .map(|l| l.span)
+                        .collect::<Vec<crate::ast::Span>>()
+                }))
+                .ok()
+            });
+            self.spans.clear();
+            if let Some(spans) = derived {
+                for span in spans {
+                    self.spans.push(span);
+                }
+            }
+        }
+        // The id hashes the message, so it must be recomputed rather than left describing
+        // text that no longer exists.
+        self.invalidate_stable_id();
     }
 
     /// Run the humanizer on `self.kind` (if present) to populate `message`,
@@ -2567,74 +2661,6 @@ impl<'src> Diagnostic<'src> {
     /// wording, and a flag would make every kind-built diagnostic keep its stale
     /// placeholder forever (with no way to say "derive it").  Pinned by
     /// `humanize_replaces_a_constructor_message`.
-    /// `humanize` with this crate's containment policy applied.
-    ///
-    /// `Emitter::emit` already wraps its single-diagnostic humanize in `catch_unwind` and
-    /// documents "the same policy as the batch paths" — which was false: the batch entry
-    /// points (`emit_all_to`, `emit_all_streaming_to`) and `DiagCtxt::humanize_pending*`
-    /// let a panic abort the entire emit.  Worse, `humanize` mutates before it can fail (it
-    /// drains `labels` and `mem::take`s `message`), so the abort also left the batch
-    /// half-derived.
-    ///
-    /// One broken diagnostic now costs one placeholder line, which is the subsystem's
-    /// stated worst case ("a fallback for the fallback must be total").  This family has
-    /// already shipped one panic on a `pub` path (`stable_id`'s fixed stack), so the
-    /// exposure is not hypothetical.
-    pub(crate) fn humanize_contained(&mut self) {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.humanize())).is_err() {
-            self.poison_for_render();
-        }
-    }
-
-    /// Make a diagnostic renderable after `humanize` panicked mid-way.
-    ///
-    /// Deliberately **total**: every field `humanize` can have touched before the panic is
-    /// overwritten, so no half-derived state survives (a drained label list, a `mem::take`n
-    /// message, a stale derived-label count).  Spans and user-set structural fields are left
-    /// alone — they are the diagnostic's identity — and the placeholder message is what makes
-    /// the failure visible instead of empty.
-    fn poison_for_render(&mut self) {
-        const PLACEHOLDER: &str = "<internal: diagnostic humanization panicked>";
-        self.humanized = true;
-        // A view stored before the panic describes fields this function is about to overwrite;
-        // serving it on a switch-back would undo the recovery below.  The totality contract covers
-        // this slot too.
-        self.superseded = None;
-        self.humanized_lang = crate::diagnostics::i18n::Lang::current() as u8;
-        self.message = Cow::Borrowed(PLACEHOLDER);
-        self.labels.clear();
-        self.help = None;
-        self.suggestions.clear();
-        self.kind_derived_labels = 0;
-        // Spans: leaving them alone is right only for `spans_user_set` (the caller's identity).
-        // For a **kind-derived** set it is the one non-total field in this function's contract —
-        // `with_kind` can swap the kind after a successful `humanize`, so the poisoned render would
-        // draw the *new* kind's placeholder over the *old* kind's source locations.  Re-derive from
-        // the current kind; the derive renders Fluent labels, so a second panic degrades to "no
-        // spans" — visible degradation, never a wrong location.
-        if !self.spans_user_set {
-            let derived = self.kind.as_ref().and_then(|kind| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    kind.labels()
-                        .iter()
-                        .filter(|l| matches!(l.kind, AnnotationKind::Primary))
-                        .map(|l| l.span)
-                        .collect::<Vec<crate::ast::Span>>()
-                }))
-                .ok()
-            });
-            self.spans.clear();
-            if let Some(spans) = derived {
-                for span in spans {
-                    self.spans.push(span);
-                }
-            }
-        }
-        // The id hashes the message, so it must be recomputed rather than left describing
-        // text that no longer exists.
-        self.invalidate_stable_id();
-    }
-
     pub fn humanize(&mut self) {
         let lang = crate::diagnostics::i18n::Lang::current() as u8;
         if self.humanized {
@@ -2820,6 +2846,7 @@ impl<'src> Diagnostic<'src> {
                 }));
         }
         self.humanized = true;
+        self.poisoned = false;
         self.humanized_lang = lang;
     }
 
@@ -2832,7 +2859,10 @@ impl<'src> Diagnostic<'src> {
     /// Checked on both store and restore, which is what makes the memo safe without an invalidation
     /// sweep through every builder.
     fn can_swap_views(&self) -> bool {
-        !self.help_user_set
+        // A poisoned view is the internal placeholder, not a `(kind, lang)` derive: storing it
+        // would make a language round-trip resurrect it (see the `poisoned` field).
+        !self.poisoned
+            && !self.help_user_set
             && !self.suggestions_user_set
             && self.labels.len() == self.kind_derived_labels as usize
     }
@@ -4874,15 +4904,22 @@ pub(crate) struct LineIndex<'a> {
     /// LRU-hit path, which runs once per diagnostic per source — for a table the dominant
     /// clean-ASCII path never touches.  `OnceLock::new()` is const and allocation-free until
     /// first use; the memo is a pure cache, so per-index ownership loses nothing.
-    untrusted_memo: std::sync::OnceLock<std::sync::Mutex<[(usize, SmallVec<[(u32, u32); 8]>); 4]>>,
+    untrusted_memo: std::sync::OnceLock<
+        std::sync::Mutex<[(usize, SmallVec<[(u32, u32); 8]>); LINE_MEMO_SLOTS]>,
+    >,
     /// Display-column checkpoint tables, direct-mapped by `(line, tab_width)`.
     ///
     /// The last O(prefix) per-span cost in the renderers: `byte_offset_to_display` walked
-    /// the line's graphemes from byte 0 for every header/label/note query.  Four slots
-    /// cover a diagnostic's header + label + note rows; a slot is rebuilt only when the key
-    /// changes, and a pure-ASCII tab-free line builds no checkpoints at all.
+    /// the line's graphemes from byte 0 for every header/label/note query.  Eight slots
+    /// cover a diagnostic's header plus several label/note rows on distinct lines — four
+    /// cycled on any diagnostic that touched five lines and paid an O(line) rebuild per
+    /// query on a long-line source (the shape `render::line_columns_slot` fixed for its own
+    /// memo).  A slot is rebuilt only when the key changes, and a pure-ASCII tab-free line
+    /// builds no checkpoints at all.
     display_cols: std::sync::OnceLock<
-        std::sync::Mutex<[(usize, usize, crate::diagnostics::glyph::DisplayColumns); 4]>,
+        std::sync::Mutex<
+            [(usize, usize, crate::diagnostics::glyph::DisplayColumns); LINE_MEMO_SLOTS],
+        >,
     >,
     /// Process-wide monotonic id, assigned in [`LineIndex::new`] and carried
     /// through [`from_shared`](Self::from_shared).  Paired with the
@@ -4897,14 +4934,23 @@ pub(crate) struct LineIndex<'a> {
 /// this is never on the span-conversion hot path.
 static LINE_INDEX_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Slots in [`LineIndex`]'s per-line checkpoint memos.
+///
+/// Eight, not four: a diagnostic whose header and several labels sit on distinct lines cycles a
+/// four-slot table and pays an O(line) grapheme rebuild per query on a long-line source — the same
+/// degenerate shape [`render::line_columns_slot`](crate::diagnostics::render) documents and fixed
+/// for the ctx-level memo.  A slot is validated by its full key, so a wider table can only turn a
+/// miss into a hit, never a wrong answer.
+const LINE_MEMO_SLOTS: usize = 8;
+
 /// Fresh, all-empty `untrusted_memo` table — built on the first past-gate query.
-fn new_untrusted_memo() -> std::sync::Mutex<[(usize, SmallVec<[(u32, u32); 8]>); 4]> {
+fn new_untrusted_memo() -> std::sync::Mutex<[(usize, SmallVec<[(u32, u32); 8]>); LINE_MEMO_SLOTS]> {
     std::sync::Mutex::new(std::array::from_fn(|_| (usize::MAX, SmallVec::new())))
 }
 
 /// Fresh, all-empty `display_cols` table — built on the first tab/non-ASCII column query.
 fn new_display_cols()
--> std::sync::Mutex<[(usize, usize, crate::diagnostics::glyph::DisplayColumns); 4]> {
+-> std::sync::Mutex<[(usize, usize, crate::diagnostics::glyph::DisplayColumns); LINE_MEMO_SLOTS]> {
     std::sync::Mutex::new(std::array::from_fn(|_| {
         (
             usize::MAX,
@@ -5378,6 +5424,20 @@ impl<'a> LineIndex<'a> {
         Self::from_shared_with_fp(source, tables, fingerprint)
     }
 
+    /// [`from_shared`] for the batch-scoped LRU tier: the entry was content-verified when it was
+    /// inserted (tier-0 backfill, shared tier, or the stable tier), and `RenderCtx`'s LRU dies with
+    /// the batch, so re-hashing the source on **every** hit bought nothing — it was one fingerprint
+    /// per diagnostic per source on the hottest lookup.  The O(1) structural checks in
+    /// [`from_shared_with_fp`] still run (a `len` mismatch or a bad `starts[0]` still degrades to a
+    /// fresh scan), and `lru_tables` keeps the debug-only ABA tripwire that recomputes the
+    /// fingerprint.
+    pub(crate) fn from_shared_trusted(source: &'a str, tables: SharedSourceTables) -> Self {
+        // Passing the cached value makes `from_shared_with_fp`'s equality check tautological, which
+        // is exactly the trust this entry has earned; nothing else in that function depends on it.
+        let fingerprint = tables.fingerprint;
+        Self::from_shared_with_fp(source, tables, fingerprint)
+    }
+
     /// [`from_shared`] with the source's fingerprint already computed by the caller.
     ///
     /// The cache tiers verify `(ptr, len, fingerprint)` before calling this, so recomputing the
@@ -5461,6 +5521,12 @@ impl<'a> LineIndex<'a> {
     /// Display column of `byte_offset` within `line_idx`, with the per-line checkpoint
     /// table memoized.
     ///
+    /// **Recorded:** [`RenderCtx::line_columns`](crate::diagnostics::render) memoizes the same
+    /// `DisplayColumns` keyed by the line *slice pointer* per batch, while this one is keyed by
+    /// line index per index — two caches for one computation.  Consolidating onto a single
+    /// `(source-ptr, line, tab_width)` key removes one memo per index and the drift risk; it needs
+    /// a call-site audit across the renderers, so it is scheduled rather than folded in here.
+    ///
     /// Same answer as [`crate::diagnostics::glyph::byte_offset_to_display`], which is the
     /// differential oracle (`display_columns_matches_the_scalar_walk_at_every_boundary`).
     /// Keyed by `tab_width` because tab expansion depends on it; the memo is per-`LineIndex`
@@ -5473,17 +5539,12 @@ impl<'a> LineIndex<'a> {
         tab_width: usize,
     ) -> usize {
         let line = self.line(line_idx);
-        // `tab_width << 8` contributes **zero** bits below bit 2, so the old key was exactly
-        // `line_idx & 3` and two tab widths always contended for the same slot per line — the
-        // mixing intent was never implemented (compare `render::line_columns_slot`, which mixes
-        // correctly).  No linear mix can separate multiples of 4 (`4k ≡ 0 mod 4`), so fold the
-        // width in non-linearly: `leading_zeros` maps the widths that matter {2,4,8,16} to
-        // {2,1,0,3}, a bijection on the low bits, and xor keeps "consecutive lines differ".
-        // Correctness never depended on this (the full `(line_idx, tab_width)` key is compared);
-        // a bad mix can only cost a miss, never a wrong column.  (On a 64-bit `usize` the
-        // pre-mask values are 62/61/60/59, so widths 1↔16 and 2↔32 share a slot — still a
-        // miss-only collision, not a wrong answer.)
-        let slot = (line_idx ^ (tab_width.leading_zeros() as usize)) & 3;
+        // The key is `(line_idx, tab_width)`; the full key is compared below, so a wider,
+        // better-mixed table can only turn a miss into a hit.  `leading_zeros` folds the widths
+        // that matter {2,4,8,16} onto distinct low bits, and `^` keeps consecutive lines distinct
+        // (`LINE_MEMO_SLOTS` is a power of two, so xor with a constant is a bijection on the low
+        // bits).
+        let slot = (line_idx ^ (tab_width.leading_zeros() as usize)) & (LINE_MEMO_SLOTS - 1);
         let mut memo = self
             .display_cols
             .get_or_init(new_display_cols)
@@ -5507,6 +5568,11 @@ impl<'a> LineIndex<'a> {
     }
 
     /// The shared line-start table, for caching by an O(1) `Arc` clone.
+    ///
+    /// **Recorded:** `Arc::from(Vec<u32>)` copies once per build (the `ArcInner` header must
+    /// precede the data).  A lazily materialized `OnceLock<Arc<[u32]>>` would drop that copy if
+    /// `LineIndex::new` ever shows in a large-source profile; builds are once per source per
+    /// batch, so it is not taken speculatively.
     pub(crate) fn starts_arc(&self) -> &Arc<[u32]> {
         &self.starts
     }
@@ -5538,6 +5604,10 @@ impl<'a> LineIndex<'a> {
     }
 
     /// Same mapping as [`byte_to_linecol`], via binary search.
+    ///
+    /// **Recorded:** a monotone cursor (`line_of_from` already exists) would make an ascending
+    /// span sequence O(1) per conversion instead of O(log lines); renderers emit spans in mostly
+    /// ascending order per section.  Gated on `perf_linecol_display_repeated_queries`.
     pub(crate) fn to_linecol(&self, byte_offset: usize) -> label::SourcePos {
         let clamped = floor_char_boundary(self.source, byte_offset);
         let line = self.line_of(clamped);
@@ -5636,10 +5706,11 @@ impl<'a> LineIndex<'a> {
                 .get_or_init(new_untrusted_memo)
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Four direct-mapped slots, not one: interleaved lines (label + source row
-            // + note on different lines) thrashed a single slot into a rebuild per query,
-            // which is the `O(spans × line)` cost this memo exists to remove.
-            let slot = line_idx & 3;
+            // Eight direct-mapped slots, not one (and not four): interleaved lines (label + source row
+            // + note on different lines) thrashed a single slot into a rebuild per query, and a
+            // diagnostic touching five distinct lines still cycled four.  The full `line_idx` is
+            // validated below, so a wider table can only turn a miss into a hit.
+            let slot = line_idx & (LINE_MEMO_SLOTS - 1);
             if memo[slot].0 == line_idx {
                 let table = &memo[slot].1;
                 return char_col_from_sparse(
@@ -5903,6 +5974,47 @@ mod tests {
         // Still a usable diagnostic: the id is recomputed over the placeholder rather than
         // left describing the text that vanished.
         assert_ne!(d.stable_id(), 0);
+    }
+
+    /// A poisoned view must never enter the language-switch memo: the placeholder is not a
+    /// `(kind, lang)` derive, so a switch-back would resurrect it in the language it was poisoned
+    /// under while every other language renders the kind-derived text.
+    #[test]
+    fn poisoned_placeholder_is_not_restored_on_language_round_trip() {
+        use crate::diagnostics::i18n::{Lang, LangGuard, acquire_test_lang_lock};
+        let _lock = acquire_test_lang_lock();
+        let mut d =
+            Diagnostic::error_kind(crate::diagnostics::kind::DiagnosticKind::TypeMismatch {
+                expected: "int".into(),
+                found: "string".into(),
+                span: crate::ast::Span::new(crate::ast::FileId::DUMMY, 0, 1),
+                found_span: None,
+                reason: None,
+                context: None,
+            });
+        {
+            let _en = LangGuard::new(Lang::En);
+            d.poison_for_render();
+        }
+        assert!(d.message().contains("humanization panicked"));
+        {
+            let _zh = LangGuard::new(Lang::Zh);
+            d.humanize();
+            assert!(
+                !d.message().contains("humanization panicked"),
+                "Zh re-derive failed: {:?}",
+                d.message()
+            );
+        }
+        {
+            let _en = LangGuard::new(Lang::En);
+            d.humanize();
+            assert!(
+                !d.message().contains("humanization panicked"),
+                "the switch-back restored the poisoned placeholder: {:?}",
+                d.message()
+            );
+        }
     }
 
     /// The poisoned diagnostic must not wear a *previous* kind's source locations.
@@ -7349,6 +7461,29 @@ mod tests {
     /// ASCII-line-in-a-non-ASCII-source fast path, reuse across repeated
     /// queries on the same line, and sharing across indexes built from the
     /// same cached source via [`LineIndex::from_shared`].
+    /// The widened per-index memos must give eight consecutive lines eight distinct slots: a
+    /// diagnostic touching five distinct lines used to cycle a four-slot table and pay an
+    /// O(line) rebuild per query (the `render::line_columns_slot` shape, fixed there already).
+    #[test]
+    fn line_memo_slots_separate_eight_consecutive_lines() {
+        for tab_width in [2usize, 4, 8, 16] {
+            let bits = tab_width.leading_zeros() as usize;
+            let mut seen = 0u8;
+            for line in 0..LINE_MEMO_SLOTS {
+                let slot = (line ^ bits) & (LINE_MEMO_SLOTS - 1);
+                assert_eq!(seen & (1 << slot), 0, "slot {slot} reused at line {line}");
+                seen |= 1 << slot;
+            }
+            assert_eq!(seen.count_ones() as usize, LINE_MEMO_SLOTS);
+            // The single-coordinate memo is `line & (SLOTS-1)`: still a bijection on eight lines.
+            let mut bare = 0u8;
+            for line in 0..LINE_MEMO_SLOTS {
+                bare |= 1 << (line & (LINE_MEMO_SLOTS - 1));
+            }
+            assert_eq!(bare.count_ones() as usize, LINE_MEMO_SLOTS);
+        }
+    }
+
     #[test]
     fn linecol_display_char_columns_via_prefix_cache() {
         // Line 0: two 3-byte chars "中" "文"; line 1: ASCII "ab"; line 2:

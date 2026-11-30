@@ -18,13 +18,6 @@ use std::cell::RefCell;
 use std::io;
 use std::sync::Arc;
 
-/// Maximum number of distinct source files whose line tables are cached
-/// across one batch (the per-thread LRU capacity).  Split from the parallel
-/// preload count so the *serial* path can keep more files warm: a batch
-/// alternating over 5+ files would otherwise thrash a 4-slot LRU, paying a
-/// full `LineIndex::new` O(source_len) scan per miss.  The hit-path scan is a
-/// `position()` over N small entries — at 16 that is trivial next to one
-/// avoided scan.
 /// Slot index for the per-line [`glyph::LineColumns`] cache.
 ///
 /// Both coordinates go in.  Keying on `line_no & 3` alone made "line 5 of file A" and "line 5 of
@@ -44,6 +37,13 @@ fn line_columns_slot(line_ptr: usize, line_no: usize) -> usize {
 /// Four cached line tables per ctx (`line_columns_slot` masks into this).
 const LINE_COLUMNS_SLOTS: usize = 4;
 
+/// Maximum number of distinct source files whose line tables are cached
+/// across one batch (the per-thread LRU capacity).  Split from the parallel
+/// preload count so the *serial* path can keep more files warm: a batch
+/// alternating over 5+ files would otherwise thrash a 4-slot LRU, paying a
+/// full `LineIndex::new` O(source_len) scan per miss.  The hit-path scan is a
+/// `position()` over N small entries — at 16 that is trivial next to one
+/// avoided scan.
 pub(crate) const CACHE_SLOTS: usize = 16;
 /// Largest source copied into the cross-emit stable line cache.  The cache
 /// keeps a source copy so a hit can verify content equality — pointer-keyed
@@ -628,29 +628,49 @@ impl<'a> RenderCtx<'a> {
         // sources were shadowed and never read.  The backfill's own comment states this design
         // ("an LRU hit skips the *tier-0* fingerprint"); the code did the opposite.  Note that
         // `from_shared` still fingerprints every hit as the ABA backstop — the saving here is
-        // the tier-0 binary search and its compare, not the fingerprint.
+        // the tier-0 binary search and its compare, and now the fingerprint too: the LRU entry was
+        // content-verified at insertion and this `RenderCtx` is batch-scoped, so
+        // `from_shared_trusted` keeps the O(1) structural checks and the debug tripwire in
+        // `lru_tables` but skips the re-hash (see its doc).
         //
         // Trusting the LRU here extends the same batch-scoped-liveness argument every other
         // backfill already relies on (shared/stable/rebuild entries), and tier 0's fingerprint
         // still runs on the first render of each batch — the LRU-cold moment where a stale
         // cross-batch pointer is possible.
         if let Some(tables) = self.lru_tables(source) {
-            return LineIndex::from_shared(source, tables);
+            return LineIndex::from_shared_trusted(source, tables);
         }
-        if let Some(prebuilt) = self.prebuilt
+        // One fingerprint for the tier-0 verification and the cold path below: on a *mismatch*
+        // (the cross-batch recycled-pointer shape) the old chain computed it here and again at
+        // `source_fp`, contradicting this module's "one content, one fingerprint" note.  It is
+        // computed inside the arm, so a source with no prebuilt entry (the common serial path)
+        // still pays nothing.
+        let mut tier0_fp: Option<u128> = None;
+        let tier0_hit = if let Some(prebuilt) = self.prebuilt
             && let Ok(pos) = prebuilt.binary_search_by_key(&(ptr, len), |e| (e.ptr, e.len))
-            // `Ok(pos)` implies `pos < prebuilt.len()` — that is the `binary_search` contract — so
-            // index directly.  The `get(pos)` form implied an out-of-bounds outcome that cannot
-            // exist and mis-taught the contract to anyone reading this chain.
+            // `Ok(pos)` implies `pos < prebuilt.len()` — that is the `binary_search` contract —
+            // so index directly.  The `get(pos)` form implied an out-of-bounds outcome that
+            // cannot exist and mis-taught the contract to anyone reading this chain.
             && let e = &prebuilt[pos]
             && e.fingerprint != 0
-            && e.fingerprint == source_fingerprint(source)
         {
+            let fp = source_fingerprint(source);
+            if e.fingerprint == fp {
+                Some((e, fp))
+            } else {
+                // The content hash proves this entry belongs to different text; fall through to
+                // the shared/stable tiers with the value already paid for.
+                tier0_fp = Some(fp);
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((e, fp)) = tier0_hit {
             // Backfill the per-ctx LRU: without this every render re-pays the
-            // tier-0 `find` plus the release-mode fingerprint.  An LRU hit is an O(4)
-            // scan that skips the *tier-0* fingerprint; `from_shared` still re-verifies as
-            // the ABA backstop, which the old wording here denied.  The entry is already
-            // content-verified here, so the LRU's tripwire invariant holds.
+            // tier-0 `find` plus the release-mode fingerprint.  An LRU hit is an O(CACHE_SLOTS)
+            // scan that skips the tier-0 fingerprint and the re-hash (`from_shared_trusted`); the
+            // entry is already content-verified here, so the LRU's debug tripwire invariant holds.
             {
                 let mut cache = self.source_index.borrow_mut();
                 // No remove branch: every backfill arm is reachable only after `lru_tables`
@@ -669,7 +689,7 @@ impl<'a> RenderCtx<'a> {
                         ascii: e.ascii,
                         char_prefixes: e.char_prefixes.clone(),
                         generation: e.generation,
-                        fingerprint: e.fingerprint,
+                        fingerprint: fp,
                     },
                 );
             }
@@ -681,9 +701,9 @@ impl<'a> RenderCtx<'a> {
                     e.char_prefixes.clone(),
                     e.generation,
                     len,
-                    e.fingerprint,
+                    fp,
                 ),
-                e.fingerprint,
+                fp,
             );
         }
         // (The per-ctx LRU was consulted at the top of this function; reaching here means it
@@ -695,12 +715,13 @@ impl<'a> RenderCtx<'a> {
         // `CACHE_SLOTS` distinct sources per worker this is the difference
         // between one lock acquisition per source and one per render.
         //
-        // One fingerprint for the shared-tier verification and both cold-path inserts.  When the
-        // shared tier was present and the stable tier disabled, the cold path used to compute it
-        // a second time (here and at `rebuilt_fingerprint`), contradicting this module's own
-        // "one content, one fingerprint" note.  Reached only after every hit tier returned, so a
-        // warm lookup pays nothing.
-        let source_fp = source_fingerprint(source);
+        // One fingerprint for the shared-tier verification and both cold-path inserts; reused from the
+        // tier-0 mismatch above when that arm already paid for it.  When the shared tier was
+        // present and the stable tier disabled, the cold path used to compute it a second time
+        // (here and at `rebuilt_fingerprint`), contradicting this module's own "one content, one
+        // fingerprint" note.  Reached only after every hit tier returned, so a warm lookup pays
+        // nothing.
+        let source_fp = tier0_fp.unwrap_or_else(|| source_fingerprint(source));
         if let Some(shared) = &self.shared {
             // Poison is impossible-in-practice and harmless here: the guard
             // only ever spans infallible map operations, so a poisoned map's
@@ -1119,12 +1140,6 @@ impl<'a> RenderCtx<'a> {
     }
 }
 
-/// Long-lived render state an [`crate::diagnostics::emitter::Emitter`] hoists
-/// out of its per-call [`RenderCtx`]s: the `file://` URL cache and the
-/// section scratch.  Both are keyed by / sized for content that stays valid
-/// across calls (a name→URL mapping; grow-once buffers), unlike the
-/// per-source line-index LRU whose `(ptr, len)` keys are only sound while
-/// the sources are alive — that one stays per-batch.
 /// Hard bound on the verbatim-spelling `file://` URL map (see `RenderCtx::file_url`).
 ///
 /// ~200 B per entry, so the cap is a ~20 MB worst case for a structure whose growth is documented
@@ -1132,6 +1147,12 @@ impl<'a> RenderCtx<'a> {
 /// `canonicalize` per render.
 const FILE_URL_MAP_MAX: usize = 100_000;
 
+/// Long-lived render state an [`crate::diagnostics::emitter::Emitter`] hoists
+/// out of its per-call [`RenderCtx`]s: the `file://` URL cache and the
+/// section scratch.  Both are keyed by / sized for content that stays valid
+/// across calls (a name→URL mapping; grow-once buffers), unlike the
+/// per-source line-index LRU whose `(ptr, len)` keys are only sound while
+/// the sources are alive — that one stays per-batch.
 pub struct SharedRenderState {
     pub(crate) file_urls: FileUrlMap,
     pub(crate) scratch: RefCell<SectionScratch>,
@@ -1529,17 +1550,6 @@ pub trait Renderer: Send + Sync {
         ""
     }
 
-    /// Append a placeholder for a diagnostic whose render panicked.
-    ///
-    /// The emitter catches render panics and substitutes this so one broken
-    /// diagnostic cannot abort a whole batch.  The default is the flat-text
-    /// marker the human and HTML formats want.
-    ///
-    /// A **structured** format must override this: prose spliced into a JSON
-    /// array produces output no consumer can parse, which is strictly worse than
-    /// omitting the item — the batch would fail at the parser instead of
-    /// surfacing one broken diagnostic.
-    ///
     /// Whether this renderer emits a *machine-parsed* format.
     ///
     /// The placeholder below is flat text: correct for every human format and

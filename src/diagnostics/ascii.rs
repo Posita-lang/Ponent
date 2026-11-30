@@ -828,6 +828,79 @@ pub(crate) fn first_byte_outside_range(s: &[u8], lo: u8, hi: u8) -> usize {
         .map_or(usize::MAX, |off| i + off)
 }
 
+/// First byte of `s` that the short renderer's state machine must handle as an **event**, or
+/// `usize::MAX` when every byte is plain.
+///
+/// The set is exactly the bytes that can begin a break, control or bidi character plus the two
+/// UTF-8 leads those characters use (`0xC2` for C1 controls, `0xE2` for the U+2028/U+2029 and bidi
+/// block) — i.e. the same set [`first_byte_outside_range`] serves for ASCII runs, widened to the
+/// non-ASCII leads.  A maximal run containing none of them consists only of "plain" chars: ASCII
+/// graphics, spaces excluded by the `SPACE` const, and multi-byte characters whose lead is not
+/// `0xC2`/`0xE2`.  Continuation bytes (`0x80..=0xBF`) can never equal `0xC2`/`0xE2`/`0x7F`/
+/// `<0x20`, so the scan can never stop mid-character and a run boundary is always a char
+/// boundary.
+///
+/// `SPACE = true` additionally stops at `0x20` (the space-run branch handles it separately);
+/// `SPACE = false` is the dirty **gate** predicate (`needs_flatten_or_sanitize`), which must not
+/// flag plain spaces.
+#[inline]
+fn first_special_impl<const SPACE: bool>(s: &[u8]) -> usize {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    #[inline]
+    fn rep(b: u8) -> u64 {
+        u64::from(b) * ONES
+    }
+    /// High bit set in exactly the lanes equal to `k` given every lane is 7-bit-clean; the
+    /// `| HI` before the subtraction stops borrows crossing lanes.
+    #[inline]
+    fn eq7(x: u64, k: u8) -> u64 {
+        let d = (x & LOW7) ^ rep(k & 0x7F);
+        !((d | HI).wrapping_sub(ONES)) & HI
+    }
+    #[inline]
+    fn below_20(x: u64) -> u64 {
+        !((x | HI).wrapping_sub(rep(0x20))) & !x & HI
+    }
+    let mut i = 0usize;
+    while i + 8 <= s.len() {
+        let x = u64::from_le_bytes(s[i..i + 8].try_into().expect("8 bytes"));
+        let high = x & HI;
+        // `0x7F` is the only high-bit-clear lane among these, so it takes `!high`; the two lead
+        // bytes take `high`.  Exact because the low-7 pattern plus that bit is unique.
+        let mut bad =
+            below_20(x) | (eq7(x, 0x7F) & !high) | (eq7(x, 0x42) & high) | (eq7(x, 0x62) & high);
+        if SPACE {
+            bad |= eq7(x, 0x20) & !high;
+        }
+        if bad != 0 {
+            return i + (bad.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < s.len() {
+        let b = s[i];
+        if b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2 || (SPACE && b == 0x20) {
+            return i;
+        }
+        i += 1;
+    }
+    usize::MAX
+}
+
+/// [`first_special_impl`] without the space stop — the `needs_flatten_or_sanitize` gate.
+#[inline]
+pub(crate) fn first_special(s: &[u8]) -> usize {
+    first_special_impl::<false>(s)
+}
+
+/// [`first_special_impl`] with the space stop — the short renderer's plain-run scan.
+#[inline]
+pub(crate) fn first_special_or_space(s: &[u8]) -> usize {
+    first_special_impl::<true>(s)
+}
+
 #[must_use]
 pub(crate) fn classify_ascii(s: &[u8]) -> AsciiClass {
     classify_ascii_bounded(s, AsciiClass::Other)
