@@ -182,6 +182,26 @@ mod tests {
     /// other direction: every declared variable must actually reach both strings
     /// — exactly twice in `DARK_HTML_CSS` (`:root` plus the `html.light`
     /// override) and once in `LIGHT_HTML_CSS`.
+    /// A malformed custom-property name (`"--bg color"`) would be dropped by every CSS consumer
+    /// while all the other pins still pass: they check that the *declaration text* appears in the
+    /// generated stylesheet, not that the name is a legal custom property.  That is the silent-drop
+    /// class the completeness assert exists to exclude, one direction of it.
+    #[test]
+    fn every_theme_var_is_a_valid_css_custom_property_ident() {
+        for var in THEME_VARS {
+            let Some(rest) = var.strip_prefix("--") else {
+                panic!("{var} does not start with `--`");
+            };
+            assert!(!rest.is_empty(), "{var} has an empty body");
+            assert!(!rest.starts_with('-'), "{var} has a third leading dash");
+            assert!(
+                rest.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "{var} contains a byte CSS does not accept in a custom-property ident"
+            );
+        }
+    }
+
     #[test]
     fn every_theme_var_reaches_both_stylesheets_exactly_once_per_scope() {
         assert!(!THEME_VARS.is_empty());

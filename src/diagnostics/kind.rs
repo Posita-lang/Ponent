@@ -266,10 +266,17 @@ impl Traceback {
                 inner.dropped += 1;
                 return;
             }
-            // A distinct frame has to leave the window: that is exactly "output was omitted".
-            inner.dropped_new = true;
-            inner.tail.remove(0);
+            // A distinct frame has to leave the window — but that is "output was omitted" only if
+            // the evicted frame is not still shown elsewhere.  The window deliberately collapses
+            // repeats, so the canonical deep-recursion shape (`A × 16` then a distinct frame)
+            // evicts an `A` while fifteen other `A`s remain visible; arming the marker there
+            // claimed unseen output the reader can still see, which is the exact dishonesty
+            // `comptime_marker_reflects_omitted_content_not_truncation_alone` forbids.
+            let evicted = inner.tail.remove(0);
             inner.dropped += 1;
+            if !inner.head.contains(&evicted) && !inner.tail.contains(&evicted) {
+                inner.dropped_new = true;
+            }
         }
         inner.tail.push(frame);
     }
@@ -368,11 +375,15 @@ pub enum ComptimeReason {
 }
 
 impl ComptimeReason {
-    /// Stable discriminant for identity hashing.
+    /// The single variant → slot mapping, used by both the identity hash and the label table.
     ///
-    /// Deliberately NOT [`Self::as_str`]: that resolves a Fluent table in the active language, and
-    /// hashing localized text would make `stable_id` change with `Lang::set` for the same finding.
-    pub(crate) fn identity_index(&self) -> u8 {
+    /// Two hand-copied `match`es over the same seven variants mapped to the same numbers, so an
+    /// insertion or reorder had to be applied twice or `stable_id`s and label slots silently
+    /// desynced — the drift shape `level.rs`'s `cache_slot` already collapses.  Slot *order* is
+    /// part of two contracts at once: `identity_index` must stay stable for `stable_id`, and
+    /// `as_str`'s slug array is indexed by it, so both are pinned by
+    /// `comptime_reason_slots_match_the_label_table`.
+    const fn slot(self) -> usize {
         match self {
             ComptimeReason::ComptimeBlock => 0,
             ComptimeReason::ComptimeFnDef => 1,
@@ -384,6 +395,15 @@ impl ComptimeReason {
         }
     }
 
+    /// Stable discriminant for identity hashing.
+    ///
+    /// Deliberately NOT localized text: [`Self::as_str`] resolves a Fluent table in the active
+    /// language, and hashing that would make `stable_id` change with `Lang::set` for the same
+    /// finding.  The number itself is `slot()`, shared with the label table so the two cannot drift.
+    pub(crate) fn identity_index(&self) -> u8 {
+        self.slot() as u8
+    }
+
     /// Human-readable description of this comptime context frame, resolved
     /// through Fluent so it follows the active
     /// [`Lang`](super::i18n::Lang).
@@ -391,15 +411,7 @@ impl ComptimeReason {
         // Explicit variant → slot mapping, like every other label site
         // (`level.rs`, `error_code.rs`, `chain.rs`): reordering the enum
         // below must be a compile error here, not a silent label swap.
-        let variant = match self {
-            ComptimeReason::ComptimeBlock => 0,
-            ComptimeReason::ComptimeFnDef => 1,
-            ComptimeReason::ComptimeFnCall => 2,
-            ComptimeReason::ComptimeTest => 3,
-            ComptimeReason::Assertion => 4,
-            ComptimeReason::TypeInfo => 5,
-            ComptimeReason::LayoutOf => 6,
-        };
+        let variant = self.slot();
         // `cached_label!`'s `Owned` branch was unreachable here too: the table
         // lives in a `'static OnceLock`, so borrow instead of wrapping a slice
         // in a `Cow` once per traceback frame.
@@ -492,7 +504,7 @@ pub trait Humanizer<'src> {
     /// the overwhelming majority — never touches the heap, and a two-label
     /// kind skips the intermediate `Vec` allocation the old `Vec` return
     /// forced.  (The inline capacity stays 1: widening it to 2 grows every
-    /// `Diagnostic` past its 384-byte size guard.)
+    /// `Diagnostic` past its 416-byte size guard.)
     ///
     /// **Labels are resolved eagerly**, against the `Lang` active at call time
     /// (`Label` carries text, not a slug), while messages stay lazy.  That is the
@@ -798,7 +810,6 @@ fn comptime_traceback_labels<'src>(
     let mut emitted_spans: crate::smallvec::SmallVec<[Span; MAX_TRACEBACK_FRAMES]> =
         crate::smallvec::SmallVec::new();
     let mut emitted = 0usize;
-    let mut cut = false;
     for (reason, tb_span) in traceback.iter() {
         let Some(tb) = *tb_span else {
             // `None` frames have no position; message-only, and transparent to the
@@ -810,23 +821,25 @@ fn comptime_traceback_labels<'src>(
         }
         // Dedup before the cap, exactly as the message path does: a duplicate
         // costs no budget and must not produce a marker for output not omitted.
-        if emitted == MAX_TRACEBACK_FRAMES {
-            cut = true;
-            break;
-        }
+        debug_assert!(
+            emitted < MAX_TRACEBACK_FRAMES,
+            "the window yields at most `WINDOW == MAX_TRACEBACK_FRAMES` frames, so the cap \
+             cannot be exceeded — a `HEAD`/`TAIL` bump must keep `MAX` derived from `WINDOW`"
+        );
         emitted_spans.push(tb);
         emitted += 1;
         labels.push(Label::secondary(tb, reason.as_str()));
     }
-    // The marker is now decided at push time: `dropped_new` is true iff the window elided a frame
-    // whose content it does not show.  `cut` is the belt for a window larger than the cap (they are
-    // equal today, so it is unreachable — kept so a future HEAD/TAIL bump cannot silently drop the
-    // marker).
+    // The marker is decided at push time: `dropped_new` is true iff the window elided a frame
+    // whose content it does not show.  There is deliberately no separate cap belt: the window
+    // yields at most `WINDOW` frames and `MAX_TRACEBACK_FRAMES` is *derived* from `WINDOW`, so a
+    // "window larger than the cap" state cannot exist (the old `cut` belt documented a scenario
+    // its own derivation excluded).
     // Anchor the marker on the last **frame** span, never on `labels.last()`: when every located
     // frame sits at the primary span (pure recursion at one site) the last label *is* the primary
     // one, and a second label on that span duplicates the underline.  With no non-primary frame
     // there is no marker at all — the message's own `…` carries the elision signal.
-    if (cut || traceback.dropped_new())
+    if traceback.dropped_new()
         && let Some(&last) = emitted_spans.last()
     {
         labels.push(Label::secondary(
@@ -842,14 +855,14 @@ fn comptime_traceback_labels<'src>(
 
 /// Build a `Comptime` message, appending the call stack when there is one.
 ///
-/// **Language contract (asymmetric on purpose).**  With an empty traceback this
-/// returns a lazy [`DiagMessage`] slug, resolved against the active `Lang` at
-/// *render* time like every other variant.  With a non-empty traceback the base
-/// message is rendered **now** (it is concatenated with the frame lines, and
-/// `DiagMessage` has no composed form), so it freezes whatever `Lang` was active
-/// at `humanize` time.  A caller that switches `Lang` between `humanize` and
-/// render therefore sees mixed-language output for this one shape.  The frame
-/// labels are eager for the same reason (see `Humanizer::labels`).
+/// **Laziness.**  Both shapes are lazy: with an empty traceback this is the plain [`DiagMessage`]
+/// slug, and with a non-empty one it is a [`DiagMessage::Joined`] whose parts are resolved at the
+/// render boundary — a mid-session `Lang` switch therefore reproduces the whole block in the new
+/// language.  An earlier revision rendered the base message eagerly (there was no composed form
+/// then) and documented that freeze as an intentional asymmetry; `Joined` removed it, and
+/// `comptime_message_stays_lazy_with_and_without_a_traceback` pins the current behaviour.  The
+/// remaining eager/lazy split is messages vs. **labels** (see `Humanizer::labels`), which is a
+/// different axis.
 fn comptime_message_with_traceback<'src>(
     kind: &ComptimeErrorKind,
     traceback: &Traceback,
@@ -1019,11 +1032,93 @@ impl<'src> DiagnosticKind<'src> {
     /// Every other variant's message is a single small `Slug`, so the generic walk is exact and
     /// cheap there.
     pub(crate) fn feed_identity(&self, feed: &mut impl FnMut(&[u8])) {
+        fn field(feed: &mut impl FnMut(&[u8]), s: &str) {
+            feed(&(s.len() as u64).to_le_bytes());
+            feed(s.as_bytes());
+        }
+        /// `pair()`'s capping without the payload clone: `capped_payload` allocates only when the
+        /// value really exceeds `MAX_PAYLOAD_CHARS`, so the common case borrows.
+        fn field_capped(feed: &mut impl FnMut(&[u8]), s: &str) {
+            let capped = capped_payload(Cow::Borrowed(s));
+            feed(&(capped.len() as u64).to_le_bytes());
+            feed(capped.as_ref().as_bytes());
+        }
+        // Feed the exact byte sequence `feed_message_identity(&self.message())` produces for a
+        // single `Slug` — `[1]`, slug, then each `(key, value)` in order — without materializing
+        // the `Slug` (which clones every `Cow::Owned` payload and allocates the pairs `SmallVec`).
+        // `Comptime` was the only structural arm before; it avoids a whole `Joined`.
+        //
+        // `TypeMismatch` deliberately stays on the generic walk: its slug *and* pair list are
+        // selected by a two-predicate composition (context × reason) that lives in
+        // `type_mismatch_message`.  Re-deriving that here would be a second source of truth for the
+        // very thing the ids must track, which is worse than the four clones it saves.
         match self {
             DiagnosticKind::Comptime {
                 kind, traceback, ..
             } => feed_comptime_identity(kind, traceback, feed),
-            _ => feed_message_identity(&self.message(), feed),
+            DiagnosticKind::NoSuchField {
+                field_name,
+                type_name,
+                ..
+            } => {
+                feed(&[1u8]);
+                field(feed, "field-not-found");
+                field(feed, "field");
+                field_capped(feed, field_name);
+                field(feed, "type");
+                field_capped(feed, type_name);
+            }
+            DiagnosticKind::ArgumentTypeMismatch {
+                callee,
+                param_name,
+                expected,
+                found,
+                ..
+            } => {
+                feed(&[1u8]);
+                field(feed, "argument-type-mismatch");
+                field(feed, "callee");
+                field_capped(feed, callee);
+                field(feed, "param");
+                field_capped(feed, param_name);
+                field(feed, "expected");
+                field_capped(feed, expected);
+                field(feed, "found");
+                field_capped(feed, found);
+            }
+            DiagnosticKind::NameNotFound { name, .. } => {
+                feed(&[1u8]);
+                field(feed, "name-not-found");
+                field(feed, "name");
+                field_capped(feed, name);
+            }
+            DiagnosticKind::DuplicateDefinition { name, .. } => {
+                feed(&[1u8]);
+                field(feed, "duplicate-definition");
+                field(feed, "name");
+                field_capped(feed, name);
+            }
+            DiagnosticKind::ContractNonBool { clause, found, .. } => {
+                feed(&[1u8]);
+                field(feed, "contract-non-bool");
+                field(feed, "clause");
+                field_capped(feed, clause);
+                field(feed, "found");
+                field_capped(feed, found);
+            }
+            DiagnosticKind::ImplMissingMethod {
+                trait_name,
+                method_name,
+                ..
+            } => {
+                feed(&[1u8]);
+                field(feed, "impl-missing-method");
+                field(feed, "trait");
+                field_capped(feed, trait_name);
+                field(feed, "method");
+                field_capped(feed, method_name);
+            }
+            DiagnosticKind::TypeMismatch { .. } => feed_message_identity(&self.message(), feed),
         }
     }
 }
@@ -1279,6 +1374,29 @@ impl<'src> Humanizer<'src> for DiagnosticKind<'src> {
 }
 
 impl<'src> DiagnosticKind<'src> {
+    /// Spans of this kind's **primary** annotations, without running the humanizer.
+    ///
+    /// `humanize`'s panic-repair path only needs the positions, but `labels()` resolves every
+    /// label — a Fluent render plus allocation each, i.e. the most panic-prone machinery being
+    /// re-entered inside panic containment.  Reading the variant's span fields directly makes that
+    /// path O(1) field reads.  Kept in lockstep with the `Humanizer::labels` impl by
+    /// `primary_spans_match_the_humanizers_primary_labels`, which walks one case per variant.
+    pub(crate) fn primary_spans(&self) -> crate::smallvec::SmallVec<[Span; 1]> {
+        let span = match self {
+            DiagnosticKind::TypeMismatch { span, .. }
+            | DiagnosticKind::NoSuchField { span, .. }
+            | DiagnosticKind::ArgumentTypeMismatch { span, .. }
+            | DiagnosticKind::NameNotFound { span, .. }
+            | DiagnosticKind::ContractNonBool { span, .. }
+            | DiagnosticKind::Comptime { span, .. } => *span,
+            DiagnosticKind::DuplicateDefinition { this_span, .. } => *this_span,
+            DiagnosticKind::ImplMissingMethod { impl_span, .. } => *impl_span,
+        };
+        let mut spans = crate::smallvec::SmallVec::new();
+        spans.push(span);
+        spans
+    }
+
     /// Consume the kind, producing `(message, labels, help, suggestions)` in one pass.
     ///
     /// **Oracle-only in production.**  `Diagnostic::humanize` uses the borrowing
@@ -1490,6 +1608,104 @@ impl<'src> DiagnosticKind<'src> {
 mod humanizer_differential_tests {
     use super::*;
     use crate::ast::{FileId, Span};
+
+    /// `ComptimeReason::slot` is the single mapping behind both the identity hash and the label
+    /// table: it must be a bijection over `0..7`, `identity_index` must equal it, and every slot
+    /// must resolve to a distinct non-empty label.  This is what makes "one table, two consumers"
+    /// safe — a reorder is caught here instead of silently desyncing `stable_id`s from labels.
+    #[test]
+    fn comptime_reason_slots_match_the_label_table() {
+        let _lang = crate::diagnostics::i18n::acquire_test_lang_lock();
+        let _en = crate::diagnostics::i18n::LangGuard::new(crate::diagnostics::i18n::Lang::En);
+        let all = [
+            ComptimeReason::ComptimeBlock,
+            ComptimeReason::ComptimeFnDef,
+            ComptimeReason::ComptimeFnCall,
+            ComptimeReason::ComptimeTest,
+            ComptimeReason::Assertion,
+            ComptimeReason::TypeInfo,
+            ComptimeReason::LayoutOf,
+        ];
+        let mut seen = [false; 7];
+        let mut labels = std::collections::BTreeSet::new();
+        for reason in all {
+            let slot = reason.slot();
+            assert!(slot < 7, "{reason:?} reported slot {slot}");
+            assert!(!seen[slot], "slot {slot} claimed by two variants");
+            seen[slot] = true;
+            assert_eq!(usize::from(reason.identity_index()), slot, "{reason:?}");
+            let label = reason.as_str();
+            assert!(!label.is_empty(), "{reason:?} has an empty label");
+            assert!(
+                labels.insert(label.to_owned()),
+                "duplicate label for {reason:?}"
+            );
+        }
+        assert!(seen.iter().all(|&s| s), "slots must cover 0..7: {seen:?}");
+    }
+
+    /// The structural `feed_identity` arms must emit the exact bytes the generic
+    /// `feed_message_identity(&self.message())` walk does: the clones went away, the ids must not
+    /// move.  The over-cap case pins the `pair()` capping step as well — a structural arm that fed
+    /// the raw payload would diverge exactly there.
+    #[test]
+    fn structural_identity_feeding_matches_the_generic_walk() {
+        fn feed_bytes(kind: &DiagnosticKind<'_>) -> Vec<u8> {
+            let mut out = Vec::new();
+            kind.feed_identity(&mut |chunk| out.extend_from_slice(chunk));
+            out
+        }
+        fn generic_bytes(kind: &DiagnosticKind<'_>) -> Vec<u8> {
+            let mut out = Vec::new();
+            super::feed_message_identity(&kind.message(), &mut |chunk| {
+                out.extend_from_slice(chunk)
+            });
+            out
+        }
+        let mut cases = corpus();
+        cases.push(DiagnosticKind::NoSuchField {
+            field_name: Cow::Owned("f".repeat(MAX_PAYLOAD_CHARS * 3)),
+            type_name: Cow::Borrowed("T"),
+            span: span(0, 1),
+        });
+        for kind in &cases {
+            let structural = feed_bytes(kind);
+            if matches!(kind, DiagnosticKind::Comptime { .. }) {
+                // The `Comptime` arm is deliberately **not** the generic walk: it hashes a compact
+                // frame-list encoding instead of the `Joined`'s localized header/bullet statics
+                // (`feed_comptime_identity`'s doc records that asymmetry, and
+                // `comptime_traceback_stable_id_is_locale_independent` pins its stability).  Only
+                // its non-emptiness belongs in this test.
+                assert!(!structural.is_empty(), "empty identity for {kind:?}");
+                continue;
+            }
+            assert_eq!(
+                structural,
+                generic_bytes(kind),
+                "structural identity feeding drifted for {kind:?}"
+            );
+        }
+    }
+
+    /// `primary_spans` must equal the `Humanizer::labels` primary set for every variant: the
+    /// panic-repair path reads it instead of rendering Fluent labels, so a variant added (or a
+    /// primary/secondary field swapped) without updating it would silently lose or move the
+    /// poisoned render's location.
+    #[test]
+    fn primary_spans_match_the_humanizers_primary_labels() {
+        use crate::diagnostics::label::AnnotationKind;
+        let _lang = crate::diagnostics::i18n::acquire_test_lang_lock();
+        let _en = crate::diagnostics::i18n::LangGuard::new(crate::diagnostics::i18n::Lang::En);
+        for kind in corpus() {
+            let want: Vec<Span> = Humanizer::labels(&kind)
+                .iter()
+                .filter(|l| matches!(l.kind, AnnotationKind::Primary))
+                .map(|l| l.span)
+                .collect();
+            let got: Vec<Span> = kind.primary_spans().into_iter().collect();
+            assert_eq!(got, want, "primary spans drifted for {kind:?}");
+        }
+    }
 
     fn span(a: usize, b: usize) -> Span {
         Span::new(FileId::DUMMY, a as u32, b as u32)
@@ -1849,7 +2065,8 @@ mod humanizer_differential_tests {
             // The padding variant stays empty everywhere, and never produces a pair.
             assert!(TypeCtx::Unspecified.label().is_empty());
         }
-        Lang::set(Lang::En);
+        // No trailing `Lang::set`: each iteration's `LangGuard` already restored the previous
+        // latch, so a bare reset here would only leak a non-En value when the loop panics.
     }
 
     /// The payload budget: a pathological type name must not flow into the message
@@ -2554,6 +2771,18 @@ mod humanizer_differential_tests {
         assert!(
             !rendered.contains('…'),
             "marker claims unseen output, but the omitted frame was already shown: {rendered}"
+        );
+
+        // Evicting a frame the window still shows must not arm the marker: the deep-recursion
+        // shape (`A × WINDOW`, then one distinct frame) evicts an `A` while the rest stay visible.
+        // Before the fix this armed `…` on essentially every deep recursive comptime traceback.
+        let a = (ComptimeReason::ComptimeBlock, Some(span(0)));
+        let mut recursion = vec![a; Traceback::WINDOW];
+        recursion.push((ComptimeReason::ComptimeBlock, Some(span(999))));
+        let rendered = kind(recursion).message().to_rendered();
+        assert!(
+            !rendered.contains('…'),
+            "the evicted frame is still shown, so nothing unseen was omitted: {rendered}"
         );
 
         // Cap reached with genuinely new content: the marker must appear.

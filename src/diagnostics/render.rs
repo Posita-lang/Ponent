@@ -28,11 +28,17 @@ use std::sync::Arc;
 /// on: every source is alive for the whole batch).
 #[inline]
 fn line_columns_slot(line_ptr: usize, line_no: usize) -> usize {
-    // `^` keeps a bijection on the low `LINE_COLUMNS_SLOTS`-covering bits of `line_no` for a fixed
-    // pointer (the count is a power of two, asserted below), so consecutive lines of one file
-    // always land in different slots; the shift drops the low address bits that move with the
-    // slice's offset inside whatever allocation it came from.
-    (line_no ^ (line_ptr >> 4)) & (LINE_COLUMNS_SLOTS - 1)
+    // Fold HIGH address bits into the low slot bits.  The old `(line_ptr >> 4) & 3` used only bits
+    // 4–5, so two independent line slices whose bases differ by a multiple of 64 collided whenever
+    // their `line_no` matched — the multi-file batch this cache exists for degenerated to 1–2 ways
+    // on long lines.  A multiplicative fold spreads every address bit; `^ line_no` keeps
+    // consecutive lines of one source distinct (a bijection on the low bits for a fixed pointer),
+    // and the full key is validated on access, so a collision only costs a rebuild.
+    // The `u32` cast makes the truncation explicit: identical on 32- and 64-bit targets (the shift
+    // already yields ≤32 bits), but the previous `as usize` read like a platform-dependent
+    // narrowing that was not happening.
+    let mixed = ((line_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32;
+    ((mixed as usize) ^ line_no) & (LINE_COLUMNS_SLOTS - 1)
 }
 
 /// Cached line tables per ctx (`line_columns_slot` masks into this; currently 4).
@@ -171,34 +177,47 @@ pub(crate) fn source_fingerprint(s: &str) -> u128 {
     let b = s.as_bytes();
     let mut lo = 0xcbf2_9ce4_8422_2325u64;
     let mut hi = 0x9e37_79b9_7f4a_7c15u64;
-    let mut feed = |x: u8| {
-        lo ^= u64::from(x);
+    // One full 8-byte window per step, not eight byte feeds.  `Skip<Take<slice::Iter>>` happens to
+    // be O(1) today (an undocumented `nth` specialization), but the per-byte form also does ~8x
+    // the mixing work on a function that runs on every stable-tier emit miss.  Read the window as
+    // one `u64` (the `copy_from_slice` of 8 bytes is a single unaligned load); zero-pad only a
+    // window that runs past the end.  Padding cannot make two same-length sources agree on a byte
+    // neither owns, because `len` is folded in separately and the padding is identical for both.
+    let mut feed_u64 = |x: u64| {
+        lo ^= x;
         lo = lo.wrapping_mul(0x0000_0100_0000_01b3);
         // Second lane with a different reduction shape, so the two cannot collude on the same byte
         // pairs.  One 64-bit lane was the *only* guard on tier-0 identity and, now, on the table
         // identity `LineIndex::from_shared` verifies; both treat equality as a hit, so a same-length
         // edit outside the sampled windows would mean wrong line numbers with no crash.
-        hi = (hi.rotate_left(7) ^ u64::from(x)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        hi = (hi.rotate_left(7) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     };
-    // Eight evenly spaced 8-byte windows, plus the length: sampling more windows (rather than
-    // more bytes in the same three windows) is what makes an edit at an *arbitrary* offset
-    // invisible only if it also matches the sampled bytes at all eight points.  The first/mid/last
-    // shape missed any same-length edit between bytes 9 and `mid` or `mid+8` and `len-8`, and for
-    // tier-0 and the shared tier this fingerprint is the only release-mode guard (no memcmp
-    // backstop).  Still O(1) — ~64 byte feeds for a 512 KB source, immeasurable next to the
-    // avoided O(source_len) rescan.  Not a cryptographic hash: the guarantee is overwhelming
-    // probability, and the stable tier's memcmp remains the one absolute backstop.
-    let windows = 8usize;
+    // Window count scales with length so a long source is sampled proportionally rather than at
+    // 8 fixed points: 8 windows for `len <= 64`, then one extra window per 8 KiB up to 64 windows
+    // (~512 sampled bytes).  The fixed-8 shape left every byte outside those windows unread, so a
+    // same-length edit in a 512 KB body was invisible with near-certainty — not the "overwhelming
+    // probability" this function's doc claims.  Still O(1): at most 64 word feeds against an
+    // avoided O(source_len) rescan.  `u64` arithmetic because `i * len` overflows `usize` on a
+    // 32-bit target for sources above ~613 MB.
+    let len = b.len() as u64;
+    let windows = if len <= 64 {
+        8u64
+    } else {
+        64.min(8 + len / 8_192)
+    } as usize;
     for i in 0..windows {
-        let at = i * b.len() / windows;
-        for &x in b.iter().skip(at).take(8) {
-            feed(x);
-        }
+        let at = (i as u64 * len / windows as u64) as usize;
+        let end = (at + 8).min(b.len());
+        let mut word = [0u8; 8];
+        word[..end - at].copy_from_slice(&b[at..end]);
+        feed_u64(u64::from_le_bytes(word));
     }
-    for x in (b.len() as u64).to_le_bytes() {
-        feed(x);
-    }
-    (u128::from(hi) << 64) | u128::from(lo)
+    feed_u64(len);
+    let fp = (u128::from(hi) << 64) | u128::from(lo);
+    // `0` is the "unknown / cannot pointer-key" sentinel that `from_entries`,
+    // `preload_line_index` and tier-0's `find` all refuse.  A real fingerprint landing on it is
+    // 2^-128, but the invariant is documented as absolute and costs one compare to enforce.
+    if fp == 0 { 1 } else { fp }
 }
 
 #[derive(Clone)]
@@ -605,14 +624,16 @@ impl<'a> RenderCtx<'a> {
             source_fingerprint(source),
             "(ptr,len) collision — cached line table belongs to a different source"
         );
-        // LRU: promote the hit to MRU so it survives eviction longest.  `remove` + `insert(0, …)` keeps
-        // exact recency order; `swap(0, pos)` was tried and is WRONG for this policy — a hit on the
-        // tail swaps the newest entry into the tail, so the next miss evicts the newest table while
-        // older ones stay resident.  The shift is O(CACHE_SLOTS) = 16 pointer moves, trivial next
-        // to one avoided full scan.
+        // LRU: promote the hit to MRU so it survives eviction longest.  `rotate_right(1)` on
+        // `[0..=pos]` is exactly "move `pos` to the front, shift `[0, pos)` right", i.e. what
+        // `remove(pos) + insert(0, …)` did with half the moves: for the alternating-two-files
+        // pattern this cache exists for, the hit sits at `pos == 1` and the promotion is one swap
+        // instead of ~16 struct moves.
+        // It is NOT `swap(0, pos)` (tried, WRONG for this policy): a hit on the tail would swap the
+        // newest entry into the tail, so the next miss evicts the newest table while older ones
+        // stay resident.
         if pos > 0 {
-            let entry = cache.remove(pos);
-            cache.insert(0, entry);
+            cache[..=pos].rotate_right(1);
         }
         Some(SharedSourceTables::from_cache(
             Arc::clone(&cache[0].starts),
@@ -677,22 +698,24 @@ impl<'a> RenderCtx<'a> {
         // computed inside the arm, so a source with no prebuilt entry (the common serial path)
         // still pays nothing.
         let mut tier0_fp: Option<u128> = None;
-        let tier0_hit = if let Some(prebuilt) = self.prebuilt
-            && let Ok(pos) = prebuilt.binary_search_by_key(&(ptr, len), |e| (e.ptr, e.len))
-            // `Ok(pos)` implies `pos < prebuilt.len()` — that is the `binary_search` contract —
-            // so index directly.  The `get(pos)` form implied an out-of-bounds outcome that
-            // cannot exist and mis-taught the contract to anyone reading this chain.
-            && let e = &prebuilt[pos]
-            && e.fingerprint != 0
-        {
-            let fp = source_fingerprint(source);
-            if e.fingerprint == fp {
-                Some((e, fp))
-            } else {
-                // The content hash proves this entry belongs to different text; fall through to
-                // the shared/stable tiers with the value already paid for.
-                tier0_fp = Some(fp);
+        let tier0_hit = if let Some(prebuilt) = self.prebuilt {
+            // `partition_point`, not `binary_search_by_key`: a duplicate `(ptr, len)` can exist
+            // (a stale cross-batch entry beside the fresh one), and `binary_search` returns an
+            // arbitrary member of the equal range.  If it returned the stale one, the tier missed
+            // a correct entry that is also present.  The equal range is 0 or 1 long in practice,
+            // so the scan is O(1) average.
+            let key = (ptr, len);
+            let lo = prebuilt.partition_point(|e| (e.ptr, e.len) < key);
+            let hi = prebuilt.partition_point(|e| (e.ptr, e.len) <= key);
+            if lo == hi {
                 None
+            } else {
+                let fp = source_fingerprint(source);
+                tier0_fp = Some(fp);
+                prebuilt[lo..hi]
+                    .iter()
+                    .find(|e| e.fingerprint != 0 && e.fingerprint == fp)
+                    .map(|e| (e, fp))
             }
         } else {
             None
@@ -752,7 +775,23 @@ impl<'a> RenderCtx<'a> {
         // (here and at `rebuilt_fingerprint`), contradicting this module's own "one content, one
         // fingerprint" note.  Reached only after every hit tier returned, so a warm lookup pays
         // nothing.
-        let source_fp = tier0_fp.unwrap_or_else(|| source_fingerprint(source));
+        // Whether the stable tier runs for this source.  Bound here (it used to be restated as
+        // two textually independent checks further down) because the fingerprint computation is
+        // now gated on it.
+        let stable_enabled = self.line_cache.is_some() && len <= STABLE_CACHE_MAX_SOURCE;
+        // One fingerprint for the tiers that actually verify it: the tier-0/shared checks, the
+        // stable tier's memcmp prefilter, and the debug tripwire.  A plain serial ctx in release
+        // uses `from_shared_trusted` for its LRU hits and never reads the value, so it stores the
+        // `0` sentinel instead of hashing 512 bytes for nothing (`preload_line_index` and
+        // `from_entries` already refuse that sentinel, and debug builds always take the
+        // `cfg!(debug_assertions)` arm so their tripwire keeps a real value).
+        let need_fp =
+            tier0_fp.is_some() || self.shared.is_some() || stable_enabled || cfg!(debug_assertions);
+        let source_fp = if need_fp {
+            tier0_fp.unwrap_or_else(|| source_fingerprint(source))
+        } else {
+            0
+        };
         if let Some(shared) = &self.shared {
             // Poison is impossible-in-practice and harmless here: the guard
             // only ever spans infallible map operations, so a poisoned map's
@@ -824,7 +863,7 @@ impl<'a> RenderCtx<'a> {
         // two textually independent checks and then `expect` the fingerprint.  They agreed by
         // copy-edit, and the failure mode was a *release panic inside the render path* if either
         // side was ever tightened — the exact class this subsystem's containment policy forbids.
-        let stable_enabled = self.line_cache.is_some() && len <= STABLE_CACHE_MAX_SOURCE;
+        // Bound once above; this is the same gate the fingerprint computation used.
         let cold_fingerprint = stable_enabled.then_some(source_fp);
         if let Some(fingerprint) = cold_fingerprint {
             if let Some(cache_ref) = self.line_cache {
@@ -835,8 +874,8 @@ impl<'a> RenderCtx<'a> {
                         && entry.text == source
                 }) {
                     if pos > 0 {
-                        let entry = cache.remove(pos);
-                        cache.insert(0, entry);
+                        // Same promotion as the per-ctx LRU: rotate, never `swap` (see `lru_tables`).
+                        cache[..=pos].rotate_right(1);
                     }
                     let entry = &cache[0];
                     let (starts, ascii, char_prefixes, generation) = (
@@ -1022,8 +1061,17 @@ impl<'a> RenderCtx<'a> {
         cx.scratch = CtxCell::Owned(RefCell::new(scratch));
         cx.set_shared_sources(shared_sources);
         cx.set_file_urls(file_urls);
-        cx.preload_line_index(preload);
+        // Validate the prebuild producer before seeding anything from it: a debug failure should be
+        // attributed to `prebuild_sources`, not to the preload that happens to read the same
+        // slices.
         debug_assert_prebuilt_sorted(prebuilt);
+        // `preload` MUST be seeded before `prebuilt` is installed.  A seeded LRU hit short-circuits
+        // both the tier-0 binary search and the release-mode fingerprint, which is the whole point
+        // of preloading; installing `prebuilt` first would let a worker's first render miss tier 0
+        // and take the shared-tier lock for a source the emitter already handed it.
+        // `preload` and `prebuilt` may name the same sources — the LRU entry then shadows the
+        // tier-0 entry for the batch lifetime, which is the intended overlap.
+        cx.preload_line_index(preload);
         cx.prebuilt = Some(prebuilt);
         cx
     }
@@ -1158,15 +1206,20 @@ impl<'a> RenderCtx<'a> {
                     // O(1) and keeps the map bounded; exact LRU would need a write lock on the
                     // hit path, which costs more than it saves here.  The debug assert below stays
                     // as the producer-bug signal.
+                    // Evict BEFORE the tripwire: the assert panics while holding this write lock,
+                    // which poisons it, and the only reason the map stays usable is the
+                    // `unwrap_or_else(|e| e.into_inner())` on every acquisition in this function.
+                    // Evicting first means a debug build also leaves the map trimmed, so the
+                    // recovery path is the same in debug and release.
+                    if let Some(victim) = map.keys().next().cloned() {
+                        map.remove(&victim);
+                    }
                     debug_assert!(
                         false,
                         "file_url map grew past a sane session bound ({} entries): a producer is \
                          minting distinct path spellings per render",
                         map.len()
                     );
-                    if let Some(victim) = map.keys().next().cloned() {
-                        map.remove(&victim);
-                    }
                     Arc::clone(map.entry(name.to_string()).or_default())
                 } else {
                     Arc::clone(map.entry(name.to_string()).or_default())
@@ -1252,13 +1305,24 @@ mod tests {
     #[test]
     fn line_columns_slot_mixes_both_coordinates() {
         let p = super::line_columns_slot;
-        // Same line number, different line slice -> different slot for these addresses.
-        assert_ne!(p(0x1000, 5), p(0x1010, 5));
-        // Fixed pointer: consecutive line numbers always differ (the `^` is a bijection on
-        // `line_no mod 4`), which is what keeps a one-file walk from evicting itself.
-        for no in [0usize, 1, 5, 9, 12345] {
-            assert_ne!(p(0x2000, no), p(0x2000, no + 1), "line {no}");
+        // Consecutive line numbers of one source never share a slot (the `^` keeps them distinct,
+        // which is what stops a one-file walk from evicting itself).
+        for base in [0x1000usize, 0x1010, 0x1040, 0x2000, 0x7fff_ffff] {
+            for no in [0usize, 1, 5, 9, 12345] {
+                assert_ne!(p(base, no), p(base, no + 1), "base {base:#x} line {no}");
+            }
         }
+        // Bases a multiple of 64 apart used to collide as a *class* (bits 4–5 were the only
+        // address bits in the mix).  A fixed line number over 32 such bases must reach every
+        // slot; per-pair equality is a 1/4 coincidence and is not asserted.
+        let mut seen = [false; super::LINE_COLUMNS_SLOTS];
+        for k in 0..32usize {
+            seen[p(0x1_0000 + k * 64, 5)] = true;
+        }
+        assert!(
+            seen.iter().all(|&s| s),
+            "64-spaced bases must spread across all slots: {seen:?}"
+        );
         // The mask keeps the index inside the slot array.
         for no in [0usize, 1, 2, 3, 4, 1023] {
             assert!(p(0x7fff_ffff, no) < super::LINE_COLUMNS_SLOTS);
@@ -1283,6 +1347,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A long source is sampled proportionally: one 8-byte window per 8 KiB, capped at 64
+    /// windows (~512 bytes spread across the whole body, instead of 64 bytes in three fixed
+    /// places).  Pin the layout property (an edit at every sampled window start is visible) and
+    /// the known residual gap, so the doc's "overwhelming probability" stays scoped to *sampled*
+    /// bytes rather than being silently widened into a full-coverage claim.
+    #[test]
+    fn source_fingerprint_samples_proportionally_for_long_sources() {
+        // 500 KB reaches the 64-window cap (8 + 500_000/8_192 > 64), so the layout exercised here
+        // is the one a large real source gets.
+        let len = 500_000usize;
+        let windows = 64usize;
+        let a = "x".repeat(len);
+        for i in 0..windows {
+            let at = i * len / windows;
+            let mut b = a.clone().into_bytes();
+            b[at] ^= 0x01;
+            let b = String::from_utf8(b).unwrap();
+            assert_ne!(
+                source_fingerprint(&a),
+                source_fingerprint(&b),
+                "edit at sampled window {i} (offset {at}) must be visible"
+            );
+        }
+        // KNOWN GAP: a byte strictly between two sampled windows changes no sampled byte.
+        // Absolute confidence above `STABLE_CACHE_MAX_SOURCE`'s memcmp or for tier-0/shared comes
+        // from the pointer-currency argument, not from this hash.
+        let mut gap = a.clone().into_bytes();
+        gap[len / windows / 2] ^= 0x01;
+        assert_eq!(
+            source_fingerprint(&a),
+            source_fingerprint(&String::from_utf8(gap).unwrap()),
+            "the documented unsampled gap must stay a gap (do not claim full coverage)"
+        );
     }
 
     #[test]

@@ -184,7 +184,7 @@ pub struct DiagOpts {
     /// Whether to emit ANSI colour codes (only relevant for terminal emitters).
     ///
     /// Sharp edge: [`DiagOpts::default`] hard-codes `use_color: true` while
-    /// [`ColorChoice::default`] (see `term.rs`) is `Auto`.  Any caller that
+    /// [`ColorChoice::default`] (defined in this module) is `Auto`.  Any caller that
     /// builds `DiagOpts::default()` *without* following up with
     /// [`DiagOpts::detect`] (or an explicit `--color` flag override) forces
     /// colour on even when stdout is a pipe.  This is intentional — the
@@ -335,15 +335,17 @@ impl Default for DiagOpts {
 /// allocations); hoist it with [`DiagFilter::from_opts`] and use
 /// [`Diagnostic::matches_filter_with`] when checking a batch.
 ///
-/// The exact-match filters (`allow_codes`, `only_codes`, `only_categories`) are
-/// hashed once at construction.  `only_files` holds `memmem::Finder`s, matched by
+/// The exact-match code filters (`allow_codes`, `only_codes`) are hashed once at
+/// construction; `only_categories` is folded into a `u16` bitmask (one bit per
+/// category, tested with a single `&`), and `only_files` holds `memmem::Finder`s
+/// matched by substring.
 /// substring — the field's own doc records that a parallel `Vec` of patterns was
 /// kept "in lockstep" and then never read, and this sentence used to repeat that
 /// stale claim.  Building this once per batch turns filter matching from
 /// `O(diagnostics × filter_size)` into `O(filter_size + diagnostics)`; the common
 /// empty-filter case builds three empty sets and an empty vec, so a diagnostic
 /// pays no lookup work at all.
-/// Registry slots as a 512-bit map.
+/// Registry slots as a 2048-bit map (not 512 — see `SLOT_WORDS`' doc).
 ///
 /// Slots come from `CODE_TABLE`'s fixed `^[EW]\d{3}$` domain (`slot < 2048`), so a
 /// bit test replaces the `u16` hashing a `FxHashSet` did on the per-diagnostic
@@ -891,13 +893,16 @@ impl<'src> DiagMessage<'src> {
         s
     }
 
-    /// Borrow the static text, if this message is fully static.
+    /// Borrow the static text, if this message is a single static string.
+    ///
+    /// A `Joined` message returns `None` **even when every part is `Static`**: the parts live in
+    /// separate `Cow`s with no contiguous byte range to borrow, so answering `Some` would need a
+    /// fresh allocation — the opposite of what this accessor promises.  Callers that want the
+    /// rendered text must go through `render_into`; the conservatism is structural, not a claim
+    /// that a joined message has a language-dependent meaning.
     pub fn as_static(&self) -> Option<&str> {
         match self {
             DiagMessage::Static(s) => Some(s),
-            // A `Joined` message is never "fully static": its parts are rendered in
-            // the active language, so callers that want one borrowed string must go
-            // through `render_into`.
             DiagMessage::Slug { .. } | DiagMessage::Joined(_) => None,
         }
     }
@@ -1429,12 +1434,12 @@ pub struct Diagnostic<'src> {
     poisoned: bool,
     /// Views this diagnostic held before recent language switches — see [`SupersededView`].
     ///
-    /// Two slots, keyed by language.  The restore path now stores the view it replaces, so a pure
-    /// two-language alternation is O(1) in both directions with a single slot occupied at a time.
-    /// The second slot is what keeps a **three**-language rotation (``En → Zh → Ru → En``) from
-    /// re-deriving: the store after a restore pushes the other language aside instead of
-    /// discarding it, and a fourth language evicts the older slot.
-    superseded: [Option<Box<SupersededView<'src>>>; 2],
+    /// Keyed by language.  The restore path stores the view it replaces, so a two-language
+    /// alternation is O(1) in both directions with one slot occupied at a time; the remaining
+    /// slots are what keep a longer rotation warm.  The count is derived from `N_LANGS` (asserted
+    /// above), so "hold every language except the live one" is the whole rule: a fourth language
+    /// evicts the oldest stored view, and nothing can add a language without the assert firing.
+    superseded: [Option<Box<SupersededView<'src>>>; SUPERSEDED_SLOTS],
     /// Cached result of [`stable_id`](Self::stable_id). `0` means "not yet computed".
     ///
     /// `compute_stable_id` feeds its digest through a word-at-a-time mixer (the FNV-1a
@@ -1444,6 +1449,18 @@ pub struct Diagnostic<'src> {
     /// which still yields a consistent result.  See [`Self::invalidate_stable_id`].
     stable_id_cache: AtomicU64,
 }
+
+/// Stored language views = every language except the live one.
+///
+/// The completeness argument for this cache is `live + stored == N_LANGS`: hold all of them and
+/// no rotation re-derives.  Deriving the count from `N_LANGS` makes a fourth language a **compile
+/// error** here instead of a silent LSP re-derive cliff (the failure the two-slot design already
+/// fixed once at `N_LANGS == 3`).
+const SUPERSEDED_SLOTS: usize = crate::diagnostics::i18n::N_LANGS - 1;
+const _: () = assert!(
+    crate::diagnostics::i18n::N_LANGS == SUPERSEDED_SLOTS + 1,
+    "the superseded-view memo must hold every language except the live one"
+);
 
 /// One previous materialization of a diagnostic's kind-derived view.
 ///
@@ -2218,7 +2235,7 @@ impl<'src> Diagnostic<'src> {
             humanized: false,
             humanized_lang: 0,
             poisoned: false,
-            superseded: [None, None],
+            superseded: std::array::from_fn(|_| None),
             spans_user_set: false,
             help_user_set: false,
             suggestions_user_set: false,
@@ -2580,29 +2597,29 @@ impl<'src> Diagnostic<'src> {
         self.humanized_lang = crate::diagnostics::i18n::Lang::current() as u8;
         self.message = Cow::Borrowed(PLACEHOLDER);
         self.labels.clear();
-        self.help = None;
-        self.suggestions.clear();
+        // User-set help/suggestions carry their own provenance flags and are exactly the
+        // "structural fields left alone" this function's contract promises: `humanize` never
+        // overwrites them (its derive arms are flag-guarded and `can_swap_views` is false for
+        // them), so there is no half-derived user state to repair.  Clearing them silently
+        // discarded the caller's `with_help(...)`/`with_span_suggestion(...)` data on the panic
+        // path, contradicting the doc above.
+        if !self.help_user_set {
+            self.help = None;
+        }
+        if !self.suggestions_user_set {
+            self.suggestions.clear();
+        }
         self.kind_derived_labels = 0;
         // Spans: leaving them alone is right only for `spans_user_set` (the caller's identity).
         // For a **kind-derived** set it is the one non-total field in this function's contract —
         // `with_kind` can swap the kind after a successful `humanize`, so the poisoned render would
         // draw the *new* kind's placeholder over the *old* kind's source locations.  Re-derive from
-        // the current kind; the derive renders Fluent labels, so a second panic degrades to "no
-        // spans" — visible degradation, never a wrong location.
+        // the current kind's span fields (`primary_spans` — field reads, not the eager label
+        // renderer: this runs inside panic containment).
         if !self.spans_user_set {
-            let derived = self.kind.as_ref().and_then(|kind| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    kind.labels()
-                        .iter()
-                        .filter(|l| matches!(l.kind, AnnotationKind::Primary))
-                        .map(|l| l.span)
-                        .collect::<Vec<crate::ast::Span>>()
-                }))
-                .ok()
-            });
             self.spans.clear();
-            if let Some(spans) = derived {
-                for span in spans {
+            if let Some(kind) = self.kind.as_ref() {
+                for span in kind.primary_spans() {
                     self.spans.push(span);
                 }
             }
@@ -2688,12 +2705,12 @@ impl<'src> Diagnostic<'src> {
             *slot = Some(Box::new(view));
             return;
         }
-        self.superseded[1] = self.superseded[0].take();
+        self.superseded.rotate_right(1);
         self.superseded[0] = Some(Box::new(view));
     }
 
     fn clear_superseded(&mut self) {
-        self.superseded = [None, None];
+        self.superseded = std::array::from_fn(|_| None);
     }
 
     /// Whether any language view is currently remembered (test observable).
@@ -4794,27 +4811,37 @@ fn scan_terminal_control_flags_flatten(s: &[u8]) -> ControlScan {
 /// reorder the surrounding display text — a path like `evil.cod\u{202E}exe` can
 /// render with a spoofed extension.
 pub(crate) fn is_bidi_override(c: char) -> bool {
-    ('\u{200E}'..='\u{200F}').contains(&c)
+    // U+061C ARABIC LETTER MARK is the same threat class as LRM/RLM: an invisible directional
+    // mark that survives into a "greppable, unspoofable" row.  It was omitted while its siblings
+    // were dropped, which is the asymmetry this list must not have.
+    c == '\u{061C}'
+        || ('\u{200E}'..='\u{200F}').contains(&c)
         || ('\u{202A}'..='\u{202E}').contains(&c)
         || ('\u{2066}'..='\u{2069}').contains(&c)
 }
 
-/// Byte-level precheck for [`is_bidi_override`]: every bidi override/isolate
-/// is a three-byte UTF-8 sequence starting with `0xE2` (`E2 80 AA..AE` for the
-/// overrides, `E2 81 A6..A9` for the isolates).  Returns `false` for any
-/// string that cannot contain one, letting callers skip the char-by-char
-/// scan entirely.
+/// Byte-level precheck for [`is_bidi_override`]: the directional marks/isolates are three-byte
+/// sequences led by `0xE2` (`E2 80 8E..8F` LRM/RLM, `E2 80 AA..AE` overrides, `E2 81 A6..A9`
+/// isolates), and U+061C is the two-byte `D8 9C`.  Returns `false` for any string containing no
+/// such lead byte, letting callers skip the char-by-char scan entirely.
 pub(crate) fn has_bidi_override_bytes(s: &[u8]) -> bool {
     let mut i = 0;
-    while let Some(off) = memchr::memchr(0xE2, &s[i..]) {
+    while let Some(off) = memchr::memchr2(0xE2, 0xD8, &s[i..]) {
         let j = i + off;
-        if j + 2 < s.len() {
+        if j + 1 < s.len() {
+            let lead = s[j];
             let b1 = s[j + 1];
-            let b2 = s[j + 2];
-            let is_override = (b1 == 0x80 && (0x8E..=0x8F).contains(&b2))
-                || (b1 == 0x80 && (0xAA..=0xAE).contains(&b2))
-                || (b1 == 0x81 && (0xA6..=0xA9).contains(&b2));
-            if is_override {
+            let hit = match lead {
+                0xE2 => {
+                    j + 2 < s.len()
+                        && ((b1 == 0x80 && (0x8E..=0x8F).contains(&s[j + 2]))
+                            || (b1 == 0x80 && (0xAA..=0xAE).contains(&s[j + 2]))
+                            || (b1 == 0x81 && (0xA6..=0xA9).contains(&s[j + 2])))
+                }
+                // `D8 9C` is U+061C and nothing else (the D8 lead covers U+0600..U+063F).
+                _ => b1 == 0x9C,
+            };
+            if hit {
                 return true;
             }
         }
@@ -4978,47 +5005,20 @@ pub(crate) struct LineIndex<'a> {
     /// path carries the flag through [`LineIndex::from_shared`] so a cache
     /// hit never rescans.
     ascii: bool,
-    /// Lazily-populated sparse non-ASCII char-extra table per line, keyed by
-    /// line index.  Each entry is
-    /// `Option<(CharPrefixTable, AtomicUsize)>`:
-    /// `None` marks an ASCII line (char col == byte col, no table needed),
-    /// `Some` holds one `(start_byte, cumulative_extra)` pair per non-ASCII
-    /// char, where `cumulative_extra` is the running sum of `len_utf8 − 1`.
-    /// Then `char_col(b) = b − cumulative_extra` for all non-ASCII chars whose
-    /// `start_byte < b`, found by one `partition_point` + one array read.
+    /// Scan-built sparse non-ASCII tables, shared with the batch cache — see
+    /// [`LinePrefixTables`] for the representation (`entries`/`spans`/`trusted`) and
+    /// [`char_col`](Self::char_col) for how a query consumes it.
     ///
-    /// Only built on the non-ASCII path of [`linecol_display`](Self::linecol_display):
-    /// without it, M spans landing on one long non-ASCII line each re-walk the
-    /// line prefix (`O(M · byte_col)`); the table is built once per line in
-    /// `O(K)` writes (K = non-ASCII char count) and reused by every later span
-    /// on that line.  Memory is `O(K)` (8 bytes per non-ASCII char) vs the
-    /// old dense prefix's `O(line.len())` (4 bytes per byte) — a single CJK
-    /// char in a 1 MB line uses 8 bytes instead of 4 MB.  The map is
-    /// `Arc`-shared across every index built from the same cached source
-    /// (threaded through [`from_shared`](Self::from_shared) and the
-    /// `RenderCtx` LRU), so a batch of M diagnostics over one long non-ASCII
-    /// line pays one build, not M.  Behind a `RwLock` so the parallel render
-    /// path can share one map across workers; storing `None` for ASCII lines
-    /// (instead of an
-    /// empty table) avoids any allocation per ASCII line in a mixed
-    /// CJK/ASCII source — the common case for real code with comments.  The
-    /// per-line table itself is an inline `SmallVec<[(u32, u32); 8]>`, not an
-    /// inner `Arc`: the map is shared by reference, so the inner refcount was
-    /// always 1 and only bought a heap allocation per non-ASCII line.
+    /// This field is **immutable** after `LineIndex::new` and is shared by `Arc` through
+    /// [`SharedSourceTables`], which is what lets a parallel batch reuse one scan across
+    /// workers without a lock.  The trusted frontier lives on [`LinePrefixTables`]; the
+    /// per-line rebuild path for lines past the high-byte gate is the purpose-built
+    /// `untrusted_memo` below, not this field.
     ///
-    /// Succinct rank/select (Jacobson 1989; Munro–Paterson) gives this
-    /// bitvector `O(1)` rank in `n/8 + o(n)` bits, which is the asymptotic
-    /// optimum.  Here K is typically a handful of non-ASCII chars per line,
-    /// so `partition_point`'s two or three compares beat the succinct
-    /// structure's constants; revisit only if a renderer ever ranks on
-    /// multi-KB CJK lines with thousands of distinct offsets.
-    ///
-    /// CAVEAT: the `AtomicUsize` hint is shared through the map.  A racy
-    /// `store` can only make a later query re-anchor via `partition_point`
-    /// (the hint is a heuristic, never the answer), so the shared map is
-    /// `Send + Sync` and one `LineIndex`/`RenderCtx` may hand its
-    /// `char_prefixes` to parallel workers — see
-    /// [`RenderCtx::preload_line_index`](crate::diagnostics::render::RenderCtx::preload_line_index).
+    /// Drift note: this doc used to describe a `RwLock`-guarded map of
+    /// `Option<(CharPrefixTable, AtomicUsize)>` hints with a succinct rank/select
+    /// argument.  None of that shipped — no lock, no hint, no per-line map — and the
+    /// correct description already lives on the type.  Keeping one home is the point.
     char_prefixes: LinePrefixTables,
     /// One-slot memo for lines **past** the high-byte gate, where no scan-built table
     /// exists and the sparse table is rebuilt on demand.
@@ -5878,22 +5878,20 @@ impl<'a> LineIndex<'a> {
         (pos.line, self.char_col(pos.line, pos.col))
     }
 
-    /// Character column of `byte_col` within line `line_idx`, via a lazily
-    /// built per-line cache.
+    /// Character column of `byte_col` within line `line_idx`.
+    ///
+    /// The **hot path is a pure lookup**: `LineIndex::new` scans the whole source once and builds
+    /// the sparse `(start_byte, cumulative_extra)` tables (one entry per non-ASCII char, where
+    /// `cumulative_extra` is the running sum of `len_utf8 − 1`), so a query is `O(1)` for ASCII
+    /// lines and `O(log K)` (K = non-ASCII char count) via `partition_point` — no lock, no
+    /// per-line build.  Only lines **past the high-byte gate** (where the scan deliberately built
+    /// nothing, so a pathological all-high-byte source cannot cost `O(file)` memory) fall back to
+    /// the `untrusted_memo` rebuild, which is the old lazy per-line behaviour kept for exactly
+    /// that shape.
     ///
     /// `byte_col` must be a char boundary within the line (callers arrive via
-    /// `floor_char_boundary`).  On the first query for a line, an ASCII line
-    /// caches an empty table (char count = byte count, so the answer is
-    /// `byte_col`); a non-ASCII line builds a sparse
-    /// `(start_byte, cumulative_extra)` table — one entry per non-ASCII char,
-    /// where `cumulative_extra` is the running sum of `len_utf8 − 1`.
-    /// Later queries on the same line — across every span and every render in
-    /// the batch that shares this index — are `O(1)` for ASCII lines and
-    /// `O(log K)` (K = non-ASCII char count) for non-ASCII lines, both via
-    /// `partition_point`.  Caching ASCII lines too avoids an `O(line_len)`
-    /// `is_ascii()` rescan per span on non-ASCII sources with ASCII lines.
-    /// Memory is `O(K)` (8 bytes per non-ASCII char) vs the old dense
-    /// prefix's `O(line.len())`.
+    /// `floor_char_boundary`); a mid-character offset would silently count the containing char's
+    /// full width, so the invariant is debug-asserted below.
     fn char_col(&self, line_idx: usize, byte_col: usize) -> usize {
         // Today every caller derives `line_idx` from `line_of`/`to_linecol`, so
         // this is an internal invariant — but a stale index (a caller holding
@@ -6273,6 +6271,33 @@ mod tests {
         // Still a usable diagnostic: the id is recomputed over the placeholder rather than
         // left describing the text that vanished.
         assert_ne!(d.stable_id(), 0);
+
+        // User-set help/suggestions carry provenance flags and are exactly the "structural fields
+        // left alone" the contract names: `humanize` never overwrites them (its derive arms are
+        // flag-guarded and `can_swap_views` is false for them), so poisoning must not discard the
+        // caller's data either.
+        let mut kept =
+            Diagnostic::error_kind(crate::diagnostics::kind::DiagnosticKind::TypeMismatch {
+                expected: "int".into(),
+                found: "string".into(),
+                span,
+                found_span: None,
+                reason: None,
+                context: None,
+            })
+            .with_help("user help")
+            .with_suggestion("user suggestion");
+        kept.poison_for_render();
+        assert_eq!(
+            kept.help(),
+            Some("user help"),
+            "the panic path must not clear user-set help"
+        );
+        assert_eq!(
+            kept.suggestions().len(),
+            1,
+            "the panic path must not clear user-set suggestions"
+        );
     }
 
     /// Two threads reading a **dirty** `MultiSpan` both produce the same sorted, deduped view:

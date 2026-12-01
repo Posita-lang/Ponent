@@ -304,11 +304,17 @@ impl FilesSeen {
     /// Replace an anonymous `Name(name)` entry with `Id(id)` without changing
     /// the summary length, and update the name indexes.
     fn claim_anonymous(&mut self, name: &str, id: crate::ast::FileId) {
-        let old = FileKey::Name(CompactString::from(name));
         let last_index;
         match &mut self.seen {
             FilesSeenInner::Small { seen, id_names } => {
-                let Some(pos) = seen.iter().position(|key| *key == old) else {
+                // Compare by name: the owned `FileKey::Name` this used to build unconditionally was
+                // only ever compared, so every claim in a repeat-heavy inline batch paid a
+                // construct+drop for nothing (`FileKey` cannot implement `Borrow<str>`, so the
+                // owned key cannot be avoided in the Large arm below).
+                let Some(pos) = seen
+                    .iter()
+                    .position(|key| matches!(key, FileKey::Name(k) if k.as_str() == name))
+                else {
                     unreachable!("claim_anonymous called without an anonymous entry")
                 };
                 // Remove first, then insert with de-duplication — exactly what the
@@ -335,6 +341,8 @@ impl FilesSeen {
                 }
             }
             FilesSeenInner::Large { seen, names } => {
+                // `swap_remove` needs an owned key here (see the Small arm's note).
+                let old = FileKey::Name(CompactString::from(name));
                 // Order is irrelevant: `last` is reassigned from `insert_full` and
                 // no consumer iterates `seen` in order (only `len`/`get_index`).
                 // `swap_remove` may move the tail into `old`'s slot, so
@@ -1099,13 +1107,30 @@ fn worker_render_dynamic<R: Renderer>(
 
 /// Restores the previous thread-local parallelism override on drop.
 #[must_use = "the guard restores the previous override on drop"]
-pub struct ParallelismGuard {
-    previous: Option<usize>,
+pub struct ParallelismGuard<'a, R: Renderer, M: MakeSink> {
+    emitter: &'a mut Emitter<R, M>,
+    previous_override: Option<usize>,
+    previous_parallelism: usize,
+    previous_pools: std::sync::OnceLock<Vec<crate::diagnostics::sink::BufferPool>>,
+    previous_pool: std::sync::OnceLock<crate::pool::WorkerPool>,
+    previous_token: std::sync::Mutex<Option<crate::pool::BatchToken>>,
+    previous_retired: bool,
 }
 
-impl Drop for ParallelismGuard {
+impl<R: Renderer, M: MakeSink> Drop for ParallelismGuard<'_, R, M> {
     fn drop(&mut self) {
-        crate::diagnostics::set_host_parallelism_override(self.previous);
+        crate::diagnostics::set_host_parallelism_override(self.previous_override);
+        // Restore the emitter's own count-derived state too: without this "scoped" only undid the
+        // thread-local, leaving every later batch on this emitter at the temporary worker count
+        // while the global knob said otherwise — the name's promise, unkept.
+        self.emitter.parallelism = self.previous_parallelism;
+        self.emitter.string_pools = std::mem::take(&mut self.previous_pools);
+        self.emitter.pool = std::mem::take(&mut self.previous_pool);
+        self.emitter.pool_token =
+            std::mem::replace(&mut self.previous_token, std::sync::Mutex::new(None));
+        self.emitter
+            .pool_retired
+            .store(self.previous_retired, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1372,17 +1397,27 @@ fn phase1<'r, 'src>(
         out.files.merge(&pass.files);
         base += items_chunk.len();
     }
-    // `emitted_errors` is what `max_errors` actually let through, i.e. the budget consumed.
-    out.emitted_errors = max_errors.map_or(out.errors, |limit| out.errors.min(limit));
+    // `emitted` is the loop's own admission counter — exactly the budget consumed.  Re-deriving it
+    // as `min(errors, limit)` is equivalent today but one edit away from divergence (e.g. if a
+    // warning class ever became budget-eligible); take what the loop counted and pin the
+    // equivalence in debug builds.
+    out.emitted_errors = emitted;
+    debug_assert_eq!(
+        emitted,
+        max_errors.map_or(out.errors, |limit| out.errors.min(limit)),
+        "the admission counter and the `min(errors, limit)` derivation must agree"
+    );
     out
 }
 
 impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     pub fn new(renderer: R, make_sink: M, opts: DiagOpts) -> Self {
         let filter = DiagFilter::from_opts(&opts);
-        let parallelism = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
+        // `host_parallelism` is the module's one source for this value (cached detection + the
+        // thread-local override).  Calling the syscall directly here meant a pinned parallelism set
+        // before construction was honoured by `humanize_slice_parallel` and ignored by this
+        // emitter's own phases — the split the consolidation exists to close.
+        let parallelism = crate::diagnostics::host_parallelism();
         Self {
             renderer,
             make_sink,
@@ -1442,25 +1477,42 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         self.string_pools = std::sync::OnceLock::new();
         self.pool = std::sync::OnceLock::new();
         self.pool_token = std::sync::Mutex::new(None);
+        // Retirement exists only because a swallowed permit leaves the OLD pool's in-flight state
+        // unknown.  This call replaces the pool and the token wholesale, so the evidence is gone;
+        // keeping the flag made one recoverable panic disable parallelism for the process
+        // lifetime while the code paid to build a pool it would never submit to.
+        self.pool_retired
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self
     }
 
-    /// RAII form of [`Self::with_parallelism`]: pins `workers` and restores the thread's previous
-    /// override on drop.
+    /// RAII form of [`Self::with_parallelism`]: pins `workers` for the guard's lifetime and restores
+    /// **both** the thread's previous override and this emitter's own count-derived state on drop.
     ///
     /// `with_parallelism` deliberately leaks the thread-local (a builder has no end-of-scope);
-    /// callers that do not own the emitter for the process lifetime should hold this guard.
-    pub fn scoped_parallelism(&mut self, workers: usize) -> ParallelismGuard {
-        let previous = crate::diagnostics::host_parallelism_override();
+    /// `scoped_parallelism` borrows the emitter, which is what makes restoring its pools, worker
+    /// pool, token and retirement flag possible — nested scopes therefore compose in LIFO order.
+    pub fn scoped_parallelism(&mut self, workers: usize) -> ParallelismGuard<'_, R, M> {
+        let previous_override = crate::diagnostics::host_parallelism_override();
+        let previous_parallelism = self.parallelism;
+        let previous_pools = std::mem::take(&mut self.string_pools);
+        let previous_pool = std::mem::take(&mut self.pool);
+        let previous_token = std::mem::replace(&mut self.pool_token, std::sync::Mutex::new(None));
+        let previous_retired = self
+            .pool_retired
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
         let workers = workers.max(1);
         self.parallelism = workers;
         crate::diagnostics::set_host_parallelism_override(Some(workers));
-        // Same three count-derived knobs as the builder form; see its comment for why all three
-        // move together.
-        self.string_pools = std::sync::OnceLock::new();
-        self.pool = std::sync::OnceLock::new();
-        self.pool_token = std::sync::Mutex::new(None);
-        ParallelismGuard { previous }
+        ParallelismGuard {
+            emitter: self,
+            previous_override,
+            previous_parallelism,
+            previous_pools,
+            previous_pool,
+            previous_token,
+            previous_retired,
+        }
     }
 
     /// The per-worker string pools, built on first parallel use.
@@ -1519,11 +1571,14 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // every real edit changes the length, so the hash is computed only when a
         // same-length candidate exists.  (`PreloadedSource` is `Arc`-backed, so the
         // clones are refcount bumps.)
-        let mut candidates: SmallVec<[(usize, u64, PreloadedSource); 2]> = SmallVec::new();
+        let mut candidates: SmallVec<[(usize, u64, u128); 2]> = SmallVec::new();
         if let Some(id) = file_id {
             for (idx, (f, ch, n, p)) in self.file_index_cache.borrow().iter().enumerate() {
                 if *f == id && *n == len {
-                    candidates.push((idx, *ch, p.clone()));
+                    // `(idx, hash, fingerprint)` only: cloning every same-length candidate's
+                    // `PreloadedSource` (four `Arc` bumps each) and discarding all but the winner
+                    // was pure refcount churn on the hot single-emit path.
+                    candidates.push((idx, *ch, p.fingerprint));
                 }
             }
         }
@@ -1536,9 +1591,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // 1×O(n) instead of 2×O(n).  That miss is the common shape for an active file — same-length
         // edits (rename to a same-length identifier, whitespace-only change) — while a warm *hit*
         // is unchanged (fingerprint match, then the full hash confirms).
-        let fingerprint_may_match = candidates
-            .iter()
-            .any(|(_, _, p)| p.fingerprint == fingerprint);
+        let fingerprint_may_match = candidates.iter().any(|(_, _, fp)| *fp == fingerprint);
         // Process-wide warm start (see `shared_index_shards`): another emitter in this process may
         // already hold exactly this table.  A shared hit is *evidence*, not proof — the fingerprint is
         // only a necessary condition — so it joins the candidate set and is confirmed by the same
@@ -1552,7 +1605,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             let h = source_content_hash(src);
             hash = Some(h);
             match candidates.into_iter().find(|(_, ch, _)| *ch == h) {
-                Some((idx, _, p)) => {
+                Some((idx, _, _)) => {
                     // Promote the hit to the front.  The window is documented as "recent
                     // files", but a FIFO never reordered on a hit, so an LSP session touching
                     // more than 8 files evicted the very file it re-emits on every keystroke —
@@ -1560,9 +1613,19 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                     let mut cache = self.file_index_cache.borrow_mut();
                     if idx < cache.len() {
                         let hit = cache.remove(idx);
+                        // Clone the winner only — see the candidates note above.
+                        let p = hit.3.clone();
                         cache.insert(0, hit);
+                        Some(p)
+                    } else {
+                        // The index was collected from this same cache and nothing mutates it in
+                        // between, so this is unreachable; falling back to the shared entry keeps
+                        // it correct instead of panicking if that ever changes.
+                        debug_assert!(false, "candidate index went stale during the lookup");
+                        shared
+                            .filter(|(shared_hash, _)| *shared_hash == h)
+                            .map(|(_, p)| p)
                     }
-                    Some(p)
                 }
                 None => shared
                     .filter(|(shared_hash, _)| *shared_hash == h)
@@ -1950,6 +2013,12 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     /// soon as their render completes.  Intended for interactive/LSP sinks
     /// where first-token latency matters; ordinary compiler batches should
     /// use [`Self::emit_all_iter`].
+    /// **Below the parallel gate this buffers.**  The same thresholds that select the parallel
+    /// path (`PARALLEL_THRESHOLD` / `WEIGHT_THRESHOLD`, and a single-core host) select the serial
+    /// path, which renders the whole batch and writes once — first-token latency then equals total
+    /// render time.  The gate is deliberate (spawn cost dominates a small batch) and is recorded
+    /// in the rejected-work block; a caller relying on streaming for a *small* batch should know
+    /// it does not apply there.
     pub fn emit_all_streaming<'r, 'src, I>(&mut self, diags: I) -> io::Result<()>
     where
         'src: 'r,
@@ -1973,6 +2042,9 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
 
     /// Streaming emit to a caller-provided sink, mirroring
     /// [`Self::emit_all_to`] but consuming slots as they complete.
+    ///
+    /// Same sub-threshold caveat as [`Self::emit_all_streaming`]: below the parallel gate the batch
+    /// takes the serial path and is written once after the full render.
     pub fn emit_all_streaming_to<S: DiagnosticSink>(
         &mut self,
         diags: &mut [Diagnostic<'_>],
@@ -2694,7 +2766,10 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // the scratch's slot vector a win instead of trading one allocation for `n`
         // mutex round-trips.
         let _shared_wrap = crate::diagnostics::wrap::enter_shared_wrap();
-        let pool_count = self.string_pools().len();
+        // One `OnceLock` load for the whole batch: the pools cannot change mid-batch (the builder
+        // forms take `&mut`), and the stitch below used to re-resolve per recycled slot.
+        let pools = self.string_pools();
+        let pool_count = pools.len();
         {
             let shared = self.make_batch_shared(filtered, &prebuilt, &preload, &slots[..n], false);
             let jobs = Self::worker_jobs(
@@ -2750,7 +2825,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             // `POOL_OVERSIZE_CAP`): a single huge diagnostic used to evict its
             // size class from the pool permanently, so every later batch
             // re-allocated.
-            self.string_pools()[owner].recycle(std::mem::take(&mut buf));
+            pools[owner].recycle(std::mem::take(&mut buf));
         }
         // The slot vector lives in the scratch itself now (borrowed in place), so there is
         // nothing to hand back — and nothing an early `?` can drop.  See the note above.
@@ -3636,6 +3711,50 @@ mod tests {
             out.matches("diagnostic rendering panicked").count(),
             N / 128,
             "every failed diagnostic must get exactly one placeholder: {out}"
+        );
+    }
+
+    /// A structured renderer that never overrides `render_internal_error`: in RELEASE its
+    /// placeholder is the empty string, so the failed item must contribute neither body nor
+    /// separator.  Every batch path renders before deciding on the separator and skips an empty
+    /// body, so the stream stays parseable (`"item","item"`, never `"item",,"item"`).  In debug
+    /// the default's `debug_assert!(!is_structured())` fires and `fill_internal_error` falls back
+    /// to the flat-text constant, which is why this pin is release-only.
+    struct StructuredNoPlaceholder;
+
+    impl Renderer for StructuredNoPlaceholder {
+        fn render_into(&self, diag: &Diagnostic<'_>, _cx: &RenderCtx<'_>, out: &mut String) {
+            assert!(diag.message() != "boom", "intentional render panic");
+            out.push_str("\"item\"");
+        }
+        fn render_separator(&self) -> &str {
+            ","
+        }
+        fn is_structured(&self) -> bool {
+            true
+        }
+        fn render_summary(&self, _errors: usize, _warnings: usize) -> String {
+            String::new()
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn structured_renderer_without_a_placeholder_leaves_no_dangling_separator() {
+        let mut diags: Vec<Diagnostic<'static>> = vec![
+            Diagnostic::warning("ok"),
+            Diagnostic::warning("boom"),
+            Diagnostic::warning("ok"),
+        ];
+        let opts = DiagOpts::default();
+        let mut sink = StringSink::new();
+        Emitter::new(StructuredNoPlaceholder, string(), opts)
+            .emit_all_to(&mut diags, &mut sink)
+            .unwrap();
+        assert_eq!(
+            sink.into_string(),
+            "\"item\",\"item\"",
+            "the empty placeholder must not leave a dangling separator"
         );
     }
 

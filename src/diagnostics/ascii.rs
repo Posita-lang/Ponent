@@ -851,14 +851,14 @@ pub(crate) fn first_byte_outside_range(s: &[u8], lo: u8, hi: u8) -> usize {
 /// First byte of `s` that the short renderer's state machine must handle as an **event**, or
 /// `usize::MAX` when every byte is plain.
 ///
-/// The set is exactly the bytes that can begin a break, control or bidi character plus the two
-/// UTF-8 leads those characters use (`0xC2` for C1 controls, `0xE2` for the U+2028/U+2029 and bidi
-/// block) — i.e. the same set [`first_byte_outside_range`] serves for ASCII runs, widened to the
-/// non-ASCII leads.  A maximal run containing none of them consists only of "plain" chars: ASCII
-/// graphics, spaces excluded by the `SPACE` const, and multi-byte characters whose lead is not
-/// `0xC2`/`0xE2`.  Continuation bytes (`0x80..=0xBF`) can never equal `0xC2`/`0xE2`/`0x7F`/
-/// `<0x20`, so the scan can never stop mid-character and a run boundary is always a char
-/// boundary.
+/// The set is exactly the bytes that can begin a break, control or bidi character plus the
+/// non-ASCII leads those characters use (`0xC2` for C1 controls, `0xE2` for U+2028/U+2029 and the
+/// bidi block, `0xD8` for U+061C ARABIC LETTER MARK, which the bidi filter now includes) — i.e.
+/// the same set [`first_byte_outside_range`] serves for ASCII runs, widened to the non-ASCII
+/// leads.  A maximal run containing none of them consists only of "plain" chars: ASCII graphics,
+/// spaces excluded by the `SPACE` const, and multi-byte characters whose lead is none of those.
+/// Continuation bytes (`0x80..=0xBF`) can never equal a lead/`0x7F`/`<0x20`, so the scan can never
+/// stop mid-character and a run boundary is always a char boundary.
 ///
 /// `SPACE = true` additionally stops at `0x20` (the space-run branch handles it separately);
 /// `SPACE = false` is the dirty **gate** predicate (`needs_flatten_or_sanitize`), which must not
@@ -891,10 +891,14 @@ fn first_special_impl<const SPACE: bool>(s: &[u8]) -> usize {
     while i + 16 <= s.len() {
         let x = u128::from_le_bytes(s[i..i + 16].try_into().expect("16 bytes"));
         let high = x & HI;
-        // `0x7F` is the only high-bit-clear lane among these, so it takes `!high`; the two lead
-        // bytes take `high`.  Exact because the low-7 pattern plus that bit is unique.
-        let mut bad =
-            below_20(x) | (eq7(x, 0x7F) & !high) | (eq7(x, 0x42) & high) | (eq7(x, 0x62) & high);
+        // `0x7F` is the only high-bit-clear lane among these, so it takes `!high`; the lead bytes
+        // (`0xC2`, `0xD8`, `0xE2`) take `high`.  Exact because the low-7 pattern plus that bit is
+        // unique.
+        let mut bad = below_20(x)
+            | (eq7(x, 0x7F) & !high)
+            | (eq7(x, 0x42) & high)
+            | (eq7(x, 0x58) & high)
+            | (eq7(x, 0x62) & high);
         if SPACE {
             bad |= eq7(x, 0x20) & !high;
         }
@@ -903,12 +907,37 @@ fn first_special_impl<const SPACE: bool>(s: &[u8]) -> usize {
         }
         i += 16;
     }
-    // `< 16` remainder, the same rule as the vector kernels' scalar fallback.  A scalar loop
-    // (rather than an overlapping word) keeps the offset trivially correct here; the remainder is
-    // at most 15 bytes on a per-message scan.
+    // A 1..=15-byte remainder over a `>= 16` body takes one overlapping word at `len - 16` — the
+    // same protocol `first_byte_outside_range` and `classify_swar_wide` use (this was the only SWAR
+    // walker in the module with a scalar tail, on a per-message scan).  `below_20`/`eq7` are
+    // per-lane exact on the raw word, so the overlap's already-scanned lanes are cleared on the
+    // **result**: masking the *input* instead would fabricate NUL, which `below_20` flags — the
+    // domain trap the NEON classify tail documents.
+    if s.len() >= 16 && i < s.len() {
+        let base = s.len() - 16;
+        let x = u128::from_le_bytes(s[base..].try_into().expect("16 bytes"));
+        let high = x & HI;
+        let mut bad = below_20(x)
+            | (eq7(x, 0x7F) & !high)
+            | (eq7(x, 0x42) & high)
+            | (eq7(x, 0x58) & high)
+            | (eq7(x, 0x62) & high);
+        if SPACE {
+            bad |= eq7(x, 0x20) & !high;
+        }
+        let skip = 16 - (s.len() - i); // 1..=15
+        // Byte-domain keep (8 bits per lane), NOT `keep_from`'s 1-bit-per-lane domain — see
+        // `first_lane_masked`'s note on mixing the two.
+        let bad = bad & !((1u128 << (8 * skip)) - 1);
+        if bad != 0 {
+            return base + (bad.trailing_zeros() / 8) as usize;
+        }
+        return usize::MAX;
+    }
+    // `len < 16`: no floor to lean on, so the scalar walk is the only correct shape here.
     while i < s.len() {
         let b = s[i];
-        if b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2 || (SPACE && b == 0x20) {
+        if b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xD8 || b == 0xE2 || (SPACE && b == 0x20) {
             return i;
         }
         i += 1;
@@ -917,12 +946,14 @@ fn first_special_impl<const SPACE: bool>(s: &[u8]) -> usize {
 }
 
 /// [`first_special_impl`] without the space stop — the `needs_flatten_or_sanitize` gate.
+#[must_use]
 #[inline]
 pub(crate) fn first_special(s: &[u8]) -> usize {
     first_special_impl::<false>(s)
 }
 
 /// [`first_special_impl`] with the space stop — the short renderer's plain-run scan.
+#[must_use]
 #[inline]
 pub(crate) fn first_special_or_space(s: &[u8]) -> usize {
     first_special_impl::<true>(s)
@@ -1231,14 +1262,22 @@ fn classify_swar_wide(s: &[u8], stop_at: AsciiClass) -> AsciiClass {
 /// how the wasm `next_non_ascii_byte` tail once divided a per-lane bitmask by 8 and returned an
 /// already-scanned offset.  `width` is the caller's own chunk size.
 ///
-/// `base = len - width` underflows below `width`, which is why every caller's dispatch arm is gated
-/// on its kernel's `MIN_LEN`; the `const _` canaries pin those floors, the in-kernel check is a
-/// debug assert.
+/// `base = len - width` would underflow below `width`.  Every caller's dispatch arm is gated on its
+/// kernel's `MIN_LEN` and the `const _` canaries pin those floors, but a future arm that loses its
+/// floor must fail **loudly**, in release too: this is the one home every backend's tail flows
+/// through, so the precondition is a release `assert!` rather than a distant `debug_assert!` —
+/// otherwise it underflows into a wild `ptr::add`, the release-UB class the canary comments name.
+/// It must stay an assert and not a `None`: `None` legitimately means "exact multiple" at the
+/// `if let` call sites, and silently skipping a real remainder would be a wrong answer.
 #[inline]
 fn overlap_tail(len: usize, i: usize, width: usize) -> Option<(usize, usize)> {
     if i >= len {
         return None;
     }
+    assert!(
+        len >= width,
+        "overlap_tail requires a {width}-byte floor, got {len}"
+    );
     // Self-checking precondition: `len - width` underflows below `width`, and correctness for the
     // shared tail protocol rests on dispatch floors plus distant canaries.  This helper is the one
     // place every backend's tail goes through, so the assert belongs here.
@@ -1601,11 +1640,14 @@ mod x86_64 {
             };
             let bad = unsafe { _mm256_movemask_epi8(bad_v) } & keep;
             if bad != 0 {
-                // Bit `tz` set means byte `base + tz` is an offender, and the
-                // re-dispatched suffix *starts* with it — so every tier would
-                // answer `Other`, and `max(running, Other) == Other`.  Returning it
-                // directly skips a whole level load + threshold chain + kernel call
-                // on the (common) non-ASCII tail of a diagnose line.
+                // Bit `tz` set means byte `base + tz` is an offender, and `tz >= skip`, so the
+                // suffix `s[i..]` *contains* an offender.  Every tier answers `Other` for any slice
+                // containing one (`Other` is the lattice top and the bounded kernels stop on it),
+                // hence `max(running, Other) == Other`.  That containment — not the false claim
+                // that the suffix *begins* with the offender (`tz == skip` only when the offender
+                // is the first kept lane) — is what makes skipping the re-dispatch sound.  The
+                // re-entry cost a level load, threshold compares and a kernel call on the common
+                // non-ASCII tail of a diagnose line.
                 return super::AsciiClass::Other;
             }
             saw_tab |= unsafe { _mm256_movemask_epi8(tab_v_) } & keep != 0;
@@ -1775,8 +1817,9 @@ mod x86_64 {
         let nl = unsafe { _mm512_cmpeq_epi8_mask(v, nl_v) };
         let bad = (unsafe { _mm512_cmpeq_epi8_mask(v, del) } | (lt & !(tab | nl))) & keep;
         if bad != 0 {
-            // Same argument as the AVX2 arm: the offender is the first byte of the
-            // suffix, so the class is `Other` without re-dispatching.
+            // Containment argument (see the AVX2 arm): the offender at `base + tz` with `tz >= skip`
+            // lies inside the suffix `s[i..]`, so the suffix classifies as `Other` regardless of
+            // where in it the offender sits.
             return super::AsciiClass::Other;
         }
         saw_tab |= tab & keep != 0;
@@ -2104,11 +2147,10 @@ mod x86_64 {
         let eq = unsafe { _mm_cmpeq_epi8(v, del) };
         let bad = unsafe { _mm_movemask_epi8(_mm_or_si128(eq, off)) } & keep;
         if bad != 0 {
-            // No re-dispatch: the first set lane *is* the first byte of the
-            // suffix, and every tier answers `Other` for a slice beginning with an
-            // offender — the argument the AVX2/AVX-512 tails record.  The re-entry
-            // cost a level load, three threshold compares and an SSE2 kernel call on
-            // the common non-ASCII tail of a diagnose line.
+            // Containment argument (see the AVX2 arm): the first set lane is at `skip + tz`, which
+            // is inside the suffix `s[i..]`, so the suffix contains an offender and every tier
+            // answers `Other` for it.  Do not read `tz` as a suffix-relative offset, and do not
+            // assume the offender is the suffix's first byte.
             return super::AsciiClass::Other;
         }
         saw_tab |= unsafe { _mm_movemask_epi8(tab) } & keep != 0;
@@ -2158,10 +2200,10 @@ mod x86_64 {
         // Overlapping masked tail: load the *last* 16 bytes (they overlap lanes
         // already scanned) and mask off the ones before `i`.  Re-entering the
         // dispatcher for a 1..15-byte remainder is the same ~1.5 ns/byte tax the
-        // classify tails removed.  On an AVX2 host this kernel serves only the
-        // 16..31-byte band — `classify_ascii_avx2` owns 32+, and AVX-512 owns
-        // 128+ — so the band that reaches it is the *narrow* one, not the
-        // 16..127 rows later kernels cover.
+        // classify tails removed.  These are the **NNA** thresholds, not classify's:
+        // `next_non_ascii_byte_avx2` owns 32..63 and `next_non_ascii_byte_avx512` owns
+        // 64+ (`NNA_AVX2_MIN_LEN` / `NNA_AVX512_MIN_LEN`), so on a level-3 host this
+        // kernel serves only the 16..31 band, and on a level-1 host it is the wide arm.
         if let Some((base, skip)) = super::overlap_tail(s.len(), i, 16) {
             // `overlap_tail` returns `None` on an exact multiple and owns the `len - 16` floor
             // (`NNA_SSE2_MIN_LEN`, pinned by the `const _` canary).
@@ -2989,8 +3031,11 @@ mod tests {
                 }
             }
             // Two offenders in one chunk: the *first* must be reported, which is what the
-            // lane order (`trailing_zeros`) buys over "an offender exists".
-            for len in [16usize, 32] {
+            // lane order (`trailing_zeros`) buys over "an offender exists".  9..=15 are included
+            // because that is the only branch whose correctness rests on the ordering invariant
+            // ("word at `i` tested first, the second window's overlap is clean"); a single-offender
+            // sweep cannot see a shadowed later offender there.
+            for len in [9usize, 10, 11, 12, 13, 14, 15, 16, 32] {
                 for a in 0..len {
                     for b in (a + 1)..len {
                         let mut s = vec![lo; len];
@@ -4045,7 +4090,7 @@ mod tests {
             seed ^= seed << 17;
             (seed & 0xFFFF) as usize
         };
-        for len in 0..=40usize {
+        for len in (0..=40usize).chain([64, 97, 128, 257, 1024]) {
             for case in 0..8 {
                 let mut buf: Vec<u8> = (0..len)
                     .map(|_| ALPHABET[next() % ALPHABET.len()])
@@ -4142,7 +4187,9 @@ mod tests {
     /// Scalar oracle for [`first_special_impl`]'s byte rule (the implementation's tail loop).
     fn ref_first_special(s: &[u8], space: bool) -> usize {
         s.iter()
-            .position(|&b| b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2 || (space && b == 0x20))
+            .position(|&b| {
+                b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xD8 || b == 0xE2 || (space && b == 0x20)
+            })
             .unwrap_or(usize::MAX)
     }
 

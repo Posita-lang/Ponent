@@ -356,8 +356,9 @@ fn push_sanitized_flattened_unchecked(out: &mut String, msg: &str) {
 /// so they materialize only when a break/control/bidi byte is present.  Clean
 /// input — the dominant case — stays borrowed and allocation-free, and the
 /// break-collapsing rules live in exactly one function
-/// (`push_sanitized_flattened`) instead of being implied by the sanitizer's
-/// break semantics.
+/// (`push_sanitized_flattened_unchecked`, the production state machine;
+/// `push_sanitized_flattened` is its gate-wrapped test twin) instead of being
+/// implied by the sanitizer's break semantics.
 fn flatten_component(s: &str) -> Cow<'_, str> {
     // The same byte predicate the message fast path uses, instead of a char-decode
     // pass: `needs_flatten_or_sanitize` is a superset of the old conditions (C0/DEL,
@@ -452,9 +453,10 @@ impl Renderer for ShortRenderer {
         // unknown codes, so both go through the same sanitize+flatten pass as the message:
         // sanitizing alone would leave a `\n`/`\r`/`\t` in a component the one-line contract
         // covers, and a `\r` in a file name would make a terminal redraw the row.  Computed only
-        // when something will print it: with neither coordinates nor a source the `(None, None)`
-        // arm never touches `file`, so the gate scan (and a dirty name's allocation) is waste.
-        let file_owned = if linecol.is_some() || src.is_some() {
+        // when something will print it.  `span.is_some()` — NOT `linecol.is_some()` — is the gate:
+        // the byte-range fallback (`span` with no source) prints `file:start..end` too, so gating
+        // on coordinates let a dirty name through on exactly the no-source shape.
+        let file_owned = if span.is_some() || src.is_some() {
             flatten_component(file_raw)
         } else {
             Cow::Borrowed(file_raw)
@@ -637,6 +639,13 @@ impl Renderer for ShortRenderer {
     /// (`...panickedsrc/main.pn:2:2: error…`) and carried no token a CI
     /// summariser can grep.  Every other row ends in `\n`, so this one does too.
     fn render_internal_error(&self, out: &mut String) {
+        // Same contract `json.rs` states and asserts: `fill_internal_error` clears the buffer
+        // first, and appending to a partial row would splice the marker onto it.
+        debug_assert!(
+            out.is_empty(),
+            "short renderer expects an empty buffer for the placeholder, got {} bytes",
+            out.len()
+        );
         out.push_str("error[internal]: diagnostic rendering panicked\n");
     }
 
@@ -704,8 +713,9 @@ mod tests {
 
     /// Every char the state machine treats as an event must trip the gate.  A gate false
     /// negative would let a break/control/bidi char ride a *borrowed* "clean" component — the
-    /// sanitizer-bypass class.  U+061C (ALM) is deliberately not an override/isolate and is not
-    /// in `is_bidi_override`; the loop pins the shipped set exhaustively over `char::MAX`.
+    /// sanitizer-bypass class.  U+061C (ALM) is now in `is_bidi_override` (it is the same
+    /// invisible-directional-mark class as LRM/RLM), and `ascii::first_special` flags its `0xD8`
+    /// lead; the loop pins the shipped set exhaustively over `char::MAX`.
     #[test]
     fn every_special_char_trips_the_gate() {
         for c in '\0'..=char::MAX {
@@ -730,7 +740,8 @@ mod tests {
     /// its scalar tail.
     #[test]
     fn plain_run_scan_matches_the_scalar_predicate() {
-        let scalar = |b: u8| b < 0x20 || b == 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2;
+        let scalar =
+            |b: u8| b < 0x20 || b == 0x20 || b == 0x7F || b == 0xC2 || b == 0xD8 || b == 0xE2;
         for b in 0..=255u8 {
             let want = if scalar(b) { 0 } else { usize::MAX };
             assert_eq!(
@@ -757,7 +768,7 @@ mod tests {
             );
             let want_gate = bytes
                 .iter()
-                .position(|&b| b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2)
+                .position(|&b| b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xD8 || b == 0xE2)
                 .unwrap_or(usize::MAX);
             assert_eq!(
                 crate::diagnostics::ascii::first_special(&bytes),
@@ -946,6 +957,24 @@ mod tests {
         );
     }
 
+    /// The byte-range fallback (`span` present, **no** source) prints `file:start..end` too, so
+    /// the flatten gate must key on the span rather than on coordinates: with no source there are
+    /// no coordinates, and the old `linecol.is_some() || src.is_some()` gate skipped the scan on
+    /// exactly that shape — an untrusted name reached the wire with its newlines and `\r` intact.
+    #[test]
+    fn byte_range_fallback_still_flattens_the_file_name() {
+        let diag = Diagnostic::error("boom")
+            .with_file_name("a\nb\r c")
+            .with_span(Span::new(FileId::DUMMY, 0, 1));
+        let opts = DiagOpts::default();
+        let out = ShortRenderer::new().render(&diag, &ctx(&opts));
+        assert_eq!(
+            out, "a b c:0..1: error: boom\n",
+            "the no-source arm must flatten the name too: {out:?}"
+        );
+        assert_eq!(out.lines().count(), 1, "component break split the row");
+    }
+
     #[test]
     /// Pins: a machine format must never grow a prose trailer, and a
     /// contained render panic must still produce a greppable, newline-terminated
@@ -994,7 +1023,7 @@ mod tests {
     fn swar_gate_matches_the_scalar_predicate() {
         fn scalar(s: &[u8]) -> bool {
             s.iter()
-                .any(|&b| b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xE2)
+                .any(|&b| b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xD8 || b == 0xE2)
         }
         for b in 0u8..=255 {
             for len in [1usize, 8, 9, 16] {

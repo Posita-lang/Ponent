@@ -212,13 +212,20 @@ impl<'a> Snippet<'a> {
         }
     }
 
+    /// Panics on a 0-based line start in **every** profile.
+    ///
+    /// This used to be a `debug_assert!` plus a silent `max(1)` clamp, i.e. in release a producer
+    /// bug shifted every rendered line number by one with no signal — the silent-wrong-output class
+    /// this module hunts elsewhere (`slot_lang` is loud, `lang_id_at` panics on out-of-range).  The
+    /// model has no "unknown position" spelling, no production caller passes 0, and a contained
+    /// render panic is a placeholder, not a crash; so the loud form is the honest one.
     #[must_use]
     pub fn with_line_start(mut self, line_start: usize) -> Self {
-        debug_assert!(
+        assert!(
             line_start >= 1,
             "Snippet::with_line_start is 1-based; got {line_start}"
         );
-        self.line_start = line_start.max(1);
+        self.line_start = line_start;
         self
     }
 
@@ -317,10 +324,9 @@ mod tests {
         assert_eq!(Label::help(span(0, 1), borrowed).kind, AnnotationKind::Help);
     }
 
-    /// Debug-only: a 0-based line start is a producer bug and must be loud.
+    /// A 0-based line start is a producer bug and must be loud in every profile.
     /// `#[should_panic]` rather than `catch_unwind` so it still means something
     /// under `panic = "abort"`, and cannot pass by accepting either outcome.
-    #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "line")]
     fn snippet_line_start_zero_trips_the_assert() {
@@ -328,16 +334,8 @@ mod tests {
     }
 
     #[test]
-    fn snippet_line_start_is_clamped_and_one_based() {
+    fn snippet_line_start_is_one_based() {
         let src = "fn main() {}\n";
-        // Release-only: the clamp is deliberately silent there (see the
-        // `debug_assert` in `with_line_start`), so pin it.
-        #[cfg(not(debug_assertions))]
-        assert_eq!(
-            Snippet::new("f.pn", src).with_line_start(0).line_start,
-            1,
-            "release clamps a 0-based line start to 1"
-        );
         assert_eq!(
             Snippet::new("f.pn", src).line_start,
             1,

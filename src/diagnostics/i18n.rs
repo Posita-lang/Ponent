@@ -139,9 +139,14 @@ pub(crate) fn join_with_or<'a>(
              list would render as the slug itself"
         );
     }
+    // One `Lang::current()` for the whole list: the language cannot change mid-call, and
+    // `render_into` re-loads the atomic plus re-scans `"suggestion-or"` per pair.  The composed
+    // path (`render_joined_into_with`) threads one `lang_idx` for the same reason.
+    let lang_idx = Lang::current().index();
     for next in rest {
         scratch.clear();
-        crate::diagnostics::i18n::render_into(
+        crate::diagnostics::i18n::render_slug_ref_with(
+            lang_idx,
             "suggestion-or",
             &[
                 ("first", Cow::Borrowed(joined.as_ref())),
@@ -515,12 +520,14 @@ fn write_simple_pairs_into(
         match part {
             SimplePart::Text(text) => reserve += text.len(),
             SimplePart::Var(name) => {
-                // Numeric keys take `make_value`'s numeric coercion on the Fluent path; this
-                // writer substitutes raw strings, so a numeric-keyed simple pattern would render
-                // "1.0" here and "1" on retry.  Decline so the Fluent path always owns them.
-                if crate::diagnostics::i18n::fluent::is_numeric_arg_key(name) {
-                    return false;
-                }
+                // `simple_parts` already declines every pattern that contains a numeric-keyed
+                // variable (it is the classifier this writer is built on), so a classified part
+                // can never name one.  Keep the guard in debug builds only: it documents the
+                // dependency without paying a release branch.
+                debug_assert!(
+                    !crate::diagnostics::i18n::fluent::is_numeric_arg_key(name),
+                    "simple_parts must have declined the numeric-keyed pattern for `{name}`"
+                );
                 let mut hits = pairs.iter().filter(|(k, _)| k == name);
                 match (hits.next(), hits.next()) {
                     (Some((_, value)), None) => {
@@ -538,9 +545,14 @@ fn write_simple_pairs_into(
         match part {
             SimplePart::Text(text) => out.push_str(text),
             SimplePart::Var(_) => {
-                let Some((at, value)) = next_value.next() else {
-                    return false;
-                };
+                // Unreachable by the validation pass above (one value per variable, in write
+                // order).  A `return false` here would be *hazardous* if it ever became
+                // reachable: `out` is already partially written, and the caller's fallback then
+                // appends the full Fluent rendering — duplicated text.  Fail loudly instead; a
+                // total fallback is only total if the invariant holds.
+                let (at, value) = next_value
+                    .next()
+                    .unwrap_or_else(|| unreachable!("validation collected one value per variable"));
                 debug_assert_eq!(
                     *at, i,
                     "the value index must follow the write order it was built in"

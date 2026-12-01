@@ -495,10 +495,12 @@ impl<S: DiagnosticSink> CoalescingSink<S> {
     /// lifetime is part of the signature rather than an incidental detail of
     /// `ArrayQueue`.
     ///
-    /// The popped buffer's capacity is unrelated to `capacity`: a smaller one
-    /// simply flushes earlier than configured, a larger one is bounded on return
-    /// by [`MAX_RECYCLED_CAPACITY`].  Only a `capacity() == 0` shell (an empty
-    /// pool) is worth growing, and the drop path refuses to recycle it.
+    /// The popped buffer's capacity is unrelated to `capacity`: a smaller recycled
+    /// buffer may reallocate mid-batch while filling toward the configured
+    /// threshold (the flush threshold is `capacity`, never `buf.capacity()`), and a
+    /// larger one is bounded on return by [`MAX_RECYCLED_CAPACITY`].  Only a
+    /// `capacity() == 0` shell (an empty pool) is worth growing, and the drop path
+    /// refuses to recycle it.  Only seeding should assume the two capacities match.
     #[must_use]
     pub fn with_pool(inner: S, capacity: usize, pool: &'static BufferPool) -> Self {
         let capacity = clamp_io_capacity(capacity);
@@ -864,11 +866,18 @@ impl DiagnosticSink for ChannelSink {
             }
             return self.send_owned(s.to_owned());
         }
-        // Exactly one allocation: the formatted string sent over the channel.  An interpolated
-        // format whose *result* is empty takes the same no-frame rule as `write_str` — including
-        // after a disconnect, where an empty write stays `Ok`.  The disconnect check therefore
-        // comes after the emptiness test; testing it first reported a no-op as `BrokenPipe`.
-        let rendered = args.to_string();
+        // Format through `fmt::Write` directly, **not** `args.to_string()`.  `to_string` routes
+        // through `format!`, which discards a mid-string `fmt::Error` and returns the partial
+        // rendering — so a `Display` that fails after writing a prefix would go over the channel as
+        // a complete frame with no error.  `StringSink`/`BufferedChannelSink`/both `CoalescingSink`
+        // entry points surface it instead; this was the one divergent surface.  The partial
+        // rendering stays local and is simply not sent (the "bytes before the error stay put, error
+        // surfaces" contract).
+        use std::fmt::Write as _;
+        let mut rendered = String::new();
+        if let Err(_e) = rendered.write_fmt(args) {
+            return Err(io::Error::other("formatter error"));
+        }
         if rendered.is_empty() {
             return Ok(());
         }
@@ -1170,12 +1179,16 @@ pub fn buffered_channel(
 }
 
 /// [`buffered_channel`] with an explicit initial buffer size.
+///
+/// The floor is [`MIN_IO_BUFFER`], not the pool-oriented [`MIN_POOL_BUFFER`]: this factory has no
+/// pool and never seeds one, so a tiny explicit capacity would just regrow on the first push —
+/// the waste the pool floor exists to prevent, misapplied.
 #[must_use]
 pub fn buffered_channel_with_capacity(
     tx: crossbeam_channel::Sender<String>,
     capacity: usize,
 ) -> impl MakeSink<Sink = BufferedChannelSink> {
-    let capacity = clamp_capacity(capacity);
+    let capacity = clamp_io_capacity(capacity);
     move || BufferedChannelSink {
         tx: tx.clone(),
         buf: String::with_capacity(capacity),
@@ -1326,10 +1339,11 @@ impl BufferPool {
     /// Pop a cleared buffer, allocating one with `capacity` when the pool is
     /// empty.
     ///
-    /// The popped buffer's capacity is unrelated to `capacity`: a smaller one
-    /// simply means the caller's buffer flushes earlier than configured, a larger
-    /// one is bounded on return by [`MAX_RECYCLED_CAPACITY`].  Only seeding should
-    /// assume they match.
+    /// The popped buffer's capacity is unrelated to `capacity`: a smaller one may
+    /// reallocate mid-batch while filling toward the configured threshold (flushes are
+    /// decided by `capacity`, never by the buffer's actual allocation), a larger one is
+    /// bounded on return by [`MAX_RECYCLED_CAPACITY`].  Only seeding should assume they
+    /// match.
     #[must_use]
     pub fn take(&self, capacity: usize) -> String {
         let mut buf = match self.queue.pop() {
@@ -1491,7 +1505,7 @@ impl<S: DiagnosticSink> std::fmt::Debug for CoalescingSink<S> {
 /// empty pool degrades to "allocate a fresh buffer", never to an error.
 pub struct PooledStringSink {
     buf: String,
-    /// Bounded MPMC stack, shared by every pooled sink.  Its capacity is
+    /// Bounded MPMC queue (FIFO), shared by every pooled sink.  Its capacity is
     /// `MAX_POOLED_BUFFERS` and the recycle guards live in [`BufferPool`], so
     /// `CoalescingSink::with_pool` and this sink cannot drift apart again.
     pool: std::sync::Arc<BufferPool>,
@@ -2293,6 +2307,56 @@ mod tests {
         sink.write_str("b").unwrap();
         assert_eq!(rx.recv().unwrap(), "a");
         assert_eq!(rx.recv().unwrap(), "b");
+    }
+
+    /// A `Display` that fails after writing a prefix must surface `io::Error`, not send the partial
+    /// rendering as a complete frame: `args.to_string()` used to swallow the error on this one
+    /// surface while `StringSink`, `BufferedChannelSink` and both `CoalescingSink` entry points all
+    /// reported it.
+    #[test]
+    fn channel_sink_surfaces_formatter_errors() {
+        struct HalfBroken;
+        impl fmt::Display for HalfBroken {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("prefix")?;
+                Err(fmt::Error)
+            }
+        }
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let make = channel(tx);
+        let mut sink = make.make();
+        let err = sink
+            .write_fmt(format_args!("{}", HalfBroken))
+            .expect_err("a formatter error must surface as io::Error");
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(
+            rx.try_recv().is_err(),
+            "the partial rendering must not be sent as a frame"
+        );
+    }
+
+    /// The unpooled factory has no pool to seed, so the pool-oriented 16-byte floor does not apply
+    /// there: a tiny explicit capacity is clamped to `MIN_IO_BUFFER` instead of regrowing on the
+    /// first push.  The pooled sibling keeps the pool floor, which is what `MIN_POOL_BUFFER`
+    /// documents.  Before this, `buffered_channel_with_capacity(tx, 64)` produced a 16-byte buffer
+    /// that regrew immediately — the exact waste the pool floor exists to prevent, misapplied.
+    #[test]
+    fn unpooled_buffered_channel_clamps_to_the_io_floor() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let sink = buffered_channel_with_capacity(tx, 16).make();
+        assert_eq!(
+            sink.capacity, MIN_IO_BUFFER,
+            "the unpooled factory must use the IO floor"
+        );
+        // The distinction itself, so a future "unify the clamps" edit is a deliberate decision.
+        assert_eq!(clamp_capacity(16), MIN_POOL_BUFFER);
+        assert_eq!(clamp_io_capacity(16), MIN_IO_BUFFER);
+        // Above both floors an explicit capacity is honoured verbatim.
+        let (tx2, _rx2) = crossbeam_channel::unbounded();
+        assert_eq!(
+            buffered_channel_with_capacity(tx2, 8_192).make().capacity,
+            8_192
+        );
     }
 
     /// `ChannelSink::write_parts` coalesces into one message: N-1 fewer

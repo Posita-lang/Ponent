@@ -125,9 +125,11 @@ impl Renderer for HumanRenderer {
         let anchor_file = first_primary
             .map(|s| s.file)
             .or_else(|| labels.first().map(|l| l.span.file));
-        // The **labels** disjunct was removed: glyph has no anchor excerpt for a labels-only
-        // diagnostic, so every label is foreign against `anchor_file == None` and renders a byte
-        // range — the index was built and never consumed (and its LRU insertion could evict a
+        // The **labels** disjunct was removed: glyph picks its excerpt from `spans.primary_ref()`,
+        // so a labels-only diagnostic has no excerpt at all and its labels render as byte ranges
+        // against that absence.  Note `anchor_file` is `Some` here (it falls back to the first
+        // label's file) — the index was unconsumed not because the anchor was unknown, but because
+        // nothing in this renderer maps an offset through it (the LRU insertion could also evict a
         // hotter entry).  `a_labels_only_diagnostic_renders_a_byte_range_note` pins the rendering.
         //
         // The **anchor-less related** arm was removed for the same reason: with no anchor, glyph
@@ -141,11 +143,24 @@ impl Renderer for HumanRenderer {
                 .iter()
                 .any(|r| r.span.is_some_and(|s| s.file == file)),
         };
-        let needs_index = first_primary.is_some()
-            || call_chain.is_some_and(|c| !c.is_empty())
-            || related_needs_index;
+        // The **chain** disjunct is precise rather than "any non-empty chain": the footer locates
+        // only *spanned* entries, and only those in the anchor file can use this buffer (`anchor ==
+        // None` keeps the documented legacy `true`, since the footer then maps an entry through
+        // `idx` unconditionally).  A span-less or wholly foreign chain used to force an O(file)
+        // scan plus an LRU insert that could evict a hotter entry.
+        let chain_needs_index = call_chain.is_some_and(|c| {
+            c.entries().iter().any(|e| match e.span {
+                Some(s) => anchor_file.is_none_or(|f| s.file == f),
+                None => false,
+            })
+        });
+        let needs_index = first_primary.is_some() || chain_needs_index || related_needs_index;
+        // One `source()` call for both consumers — the `needs_index` arm and the chain footer.
+        // `source()` is the accessor `json.rs` documents as the future caching/metrics seam, and
+        // this file's contract is one accessor call per field.
+        let src = diag.source();
         let idx = if needs_index {
-            diag.source().map(|s| cx.line_index(s))
+            src.map(|s| cx.line_index(s))
         } else {
             None
         };
@@ -158,7 +173,7 @@ impl Renderer for HumanRenderer {
             chain.render_into(
                 &super::super::chain::ChainRenderCtx {
                     use_color: self.glyph.use_color(),
-                    source: diag.source(),
+                    source: src,
                     file_name: diag.file_name(),
                     idx: idx.as_ref(),
                     max_width: self.glyph.max_width(),
@@ -167,10 +182,9 @@ impl Renderer for HumanRenderer {
                     // Anchors foreign-file span detection to the file the **excerpt** belongs to,
                     // so a chain entry from another file is rendered as its kind label instead of
                     // bogus coordinates.  That file is `anchor_file`, which falls back to the first
-                    // label — `needs_index` is deliberately widened to build the index in exactly the
-                    // "labels but no primary span" shape, so anchoring to `first_primary` alone made
-                    // a same-file chain entry render with no coordinates even though the renderer
-                    // held a usable index for it.
+                    // label, while the chain disjunct above builds the index for a spanned entry in
+                    // that same file — the two conditions are intentionally expressed independently
+                    // rather than one being derived from the other.
                     anchor: anchor_file,
                 },
                 out,
@@ -380,6 +394,43 @@ mod tests {
         assert!(
             out.contains("a.pn:2:"),
             "the footer must locate the chain entry via needs_index's chain disjunct: {out}"
+        );
+    }
+
+    /// Chain-only diagnostic whose entry span belongs to a **different file**.  With no primary
+    /// span and no labels `anchor_file` is `None`, and the footer maps every spanned entry through
+    /// the attached source's index (the documented legacy same-file assumption), so the output
+    /// carries coordinates — a wrong location — for a foreign entry.  This pins the current
+    /// behaviour so the structural fix (`source_file: Option<FileId>` on `Diagnostic`) is a
+    /// deliberate change rather than silent drift; `json.rs` is already safe because
+    /// `anchor_linecol` requires an anchor file.
+    #[test]
+    fn chain_only_foreign_entry_legacy_mapping_is_pinned() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::chain::{CallChain, ChainEntry, ChainEntryKind};
+        use crate::diagnostics::render::{RenderCtx, Renderer as _};
+
+        let src = "fn main() {\n    bad();\n}\n";
+        let foreign = FileId::from_raw(2);
+        let mut chain = CallChain::new();
+        chain.push(ChainEntry::new(
+            ChainEntryKind::Call,
+            Some(Span::new(foreign, 16, 19)),
+            "caller",
+        ));
+        let diag = Diagnostic::error("boom")
+            .with_source(src)
+            .with_file_name("a.pn")
+            .with_call_chain(chain);
+        assert!(diag.spans.first().is_none());
+        assert!(diag.labels().is_empty());
+        let opts = crate::diagnostics::DiagOpts::default();
+        let cx = RenderCtx::new(&opts, None);
+        let mut out = String::new();
+        HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
+        assert!(
+            out.contains("a.pn:2:"),
+            "legacy behaviour: the foreign entry is mapped through the anchor index: {out}"
         );
     }
 }
