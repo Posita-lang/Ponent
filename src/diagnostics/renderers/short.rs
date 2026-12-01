@@ -697,6 +697,13 @@ mod tests {
             "a  \t  b",
             "a\t ",
             "a \t ",
+            // Bidi/continuation adjacency: `ĉ` is U+0109 (C4 89), so the continuation byte sits
+            // immediately before the first `\t`.  Pins that the flatten scanner's standalone
+            // `breaks` mask uses `& !xh` (continuation bytes cannot be break starts) for the
+            // *flatten* path, not just for the multiline scanner that already had this case.
+            "ĉ\ta",
+            "\u{0109}\tb",
+            "aĉ\tb",
             "  \t  ",
             "\t a",
             "a\t\t  b",

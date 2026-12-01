@@ -35,16 +35,14 @@ pub enum TypeCtx {
 }
 
 impl TypeCtx {
-    /// Localized parenthetical label.  `Unspecified` is empty: callers skip
-    /// the suffix entirely rather than emitting `()`.
+    /// The single variant → label-slot mapping.
     ///
-    /// Returns `&'static str`, not `Cow`: the cache table is a `'static`
-    /// `OnceLock`, so the `Cow::Owned` branch was unreachable — a 32-byte shell
-    /// around a static slice on a per-frame path.  `level.rs`'s
-    /// `DiagnosticLevel::label` made the same move for the same reason.
-    pub fn label(&self) -> &'static str {
-        let variant = match self {
-            TypeCtx::Unspecified => return "",
+    /// One table for the slugs array below *and* the const pins after this impl: the mapping is
+    /// hand-numbered (slot 0 is the empty `Unspecified` anchor), so a copy-paste would serve one
+    /// context's label for another, and the only other guard is the runtime locale golden.
+    const fn slot(self) -> usize {
+        match self {
+            TypeCtx::Unspecified => 0,
             TypeCtx::Annotation => 1,
             TypeCtx::ReturnType => 2,
             TypeCtx::BinOp => 3,
@@ -53,7 +51,21 @@ impl TypeCtx {
             TypeCtx::TypeAlias => 6,
             TypeCtx::Contract => 7,
             TypeCtx::Inference => 8,
-        };
+        }
+    }
+
+    /// Localized parenthetical label.  `Unspecified` is empty: callers skip
+    /// the suffix entirely rather than emitting `()`.
+    ///
+    /// Returns `&'static str`, not `Cow`: the cache table is a `'static`
+    /// `OnceLock`, so the `Cow::Owned` branch was unreachable — a 32-byte shell
+    /// around a static slice on a per-frame path.  `level.rs`'s
+    /// `DiagnosticLevel::label` made the same move for the same reason.
+    pub fn label(&self) -> &'static str {
+        if matches!(self, TypeCtx::Unspecified) {
+            return "";
+        }
+        let variant = self.slot();
         crate::diagnostics::i18n::cached_label_static! {
             n = 9,
             variant = variant,
@@ -73,6 +85,18 @@ impl TypeCtx {
         }
     }
 }
+
+const _: () = {
+    assert!(TypeCtx::Unspecified.slot() == 0);
+    assert!(TypeCtx::Annotation.slot() == 1);
+    assert!(TypeCtx::ReturnType.slot() == 2);
+    assert!(TypeCtx::BinOp.slot() == 3);
+    assert!(TypeCtx::FunctionArg.slot() == 4);
+    assert!(TypeCtx::Field.slot() == 5);
+    assert!(TypeCtx::TypeAlias.slot() == 6);
+    assert!(TypeCtx::Contract.slot() == 7);
+    assert!(TypeCtx::Inference.slot() == 8);
+};
 
 impl std::fmt::Display for TypeCtx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -431,6 +455,19 @@ impl ComptimeReason {
     }
 }
 
+// `slot()` is both the label-table index and the `stable_id` discriminant, so its exact values are
+// pinned at construction time — a copy-paste would swap one frame's label for another and shift
+// every id that mentions a comptime reason.
+const _: () = {
+    assert!(ComptimeReason::ComptimeBlock.slot() == 0);
+    assert!(ComptimeReason::ComptimeFnDef.slot() == 1);
+    assert!(ComptimeReason::ComptimeFnCall.slot() == 2);
+    assert!(ComptimeReason::ComptimeTest.slot() == 3);
+    assert!(ComptimeReason::Assertion.slot() == 4);
+    assert!(ComptimeReason::TypeInfo.slot() == 5);
+    assert!(ComptimeReason::LayoutOf.slot() == 6);
+};
+
 /// Payload text for comptime diagnostics.
 ///
 /// `Arc<str>` rather than `Cow<'src, str>`: every producer in
@@ -781,11 +818,12 @@ fn comptime_traceback_labels<'src>(
     traceback: &Traceback,
 ) -> crate::diagnostics::CovariantVec<'src, Label<'src>, 1> {
     // One base label, at most one secondary label per distinct frame up to the cap, plus the
-    // truncation marker.  The marker can only appear when the cap was reached (`cut` requires
-    // `emitted == MAX_TRACEBACK_FRAMES`), so the bound is exact rather than `2` of slack — and a
-    // traceback that yields only the base label stays **inline** (`with_capacity` does not allocate
-    // at or below `N = 1`), so the cheap case keeps its zero allocations while the deep case — the
-    // one the cap exists for — pays one allocation instead of the 1→2→4→8→16 chain.
+    // truncation marker.  The *upper bound* is `1 + frames + marker`: span dedup can leave slots
+    // unused (16 window frames sharing one span collapse to a single secondary), so this is not an
+    // exact count — a counting pass to make it exact would cost more than the unused capacity it
+    // would save.  A traceback that yields only the base label stays **inline** (`with_capacity`
+    // does not allocate at or below `N = 1`), so the cheap case keeps its zero allocations while the
+    // deep case — the one the cap exists for — pays one allocation instead of the 1→2→4→8→16 chain.
     let frames_cap = traceback.len().min(MAX_TRACEBACK_FRAMES);
     let wanted = 1 + frames_cap + usize::from(traceback.dropped_new());
     let mut labels: crate::diagnostics::CovariantVec<'src, Label<'src>, 1> =
@@ -2678,6 +2716,25 @@ mod humanizer_differential_tests {
     /// The bounded window's own contract — the rendering tests cover the *consequence*, this pins the
     /// inputs they reason about (retention bound, exact counts, and the repeat-vs-distinct marker
     /// rule that used to be decided by a post-cap tail scan).
+    /// Fill-phase duplicates are **retained**: the repeat-elision branch only runs once the tail is
+    /// full (`tail.len() == TAIL`), so filling the window with one repeated frame keeps all of them
+    /// and `dropped` stays 0 — nothing was elided at storage time.  The message path's run-dedup
+    /// then collapses them at render, which is the asymmetry `push` documents; this pins it so a
+    /// "dedup earlier" change cannot silently start arming `dropped`.
+    #[test]
+    fn traceback_fill_phase_keeps_duplicate_frames() {
+        let mut traceback = Traceback::new();
+        for _ in 0..Traceback::WINDOW {
+            traceback.push((ComptimeReason::Assertion, Some(span(0, 1))));
+        }
+        assert_eq!(traceback.len(), Traceback::WINDOW);
+        assert_eq!(traceback.dropped(), 0, "nothing is elided while filling");
+        assert!(
+            !traceback.dropped_new(),
+            "the window shows everything it stored"
+        );
+    }
+
     #[test]
     fn traceback_window_is_bounded_and_counts_are_exact() {
         let span = |i: u32| crate::ast::Span::new(crate::ast::FileId::DUMMY, i, i + 1);

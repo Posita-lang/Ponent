@@ -136,25 +136,34 @@ impl Renderer for HumanRenderer {
         // draws related errors as numbered items and never maps their offsets
         // (`a_foreign_related_span_contributes_nothing_to_the_anchor_excerpt` is the proof).  The
         // chain disjunct stays: the footer *does* locate spanned entries when `anchor == None`.
-        let related_needs_index = match anchor_file {
-            None => false,
-            Some(file) => diag
-                .related_errors
-                .iter()
-                .any(|r| r.span.is_some_and(|s| s.file == file)),
-        };
-        // The **chain** disjunct is precise rather than "any non-empty chain": the footer locates
-        // only *spanned* entries, and only those in the anchor file can use this buffer (`anchor ==
-        // None` keeps the documented legacy `true`, since the footer then maps an entry through
-        // `idx` unconditionally).  A span-less or wholly foreign chain used to force an O(file)
-        // scan plus an LRU insert that could evict a hotter entry.
-        let chain_needs_index = call_chain.is_some_and(|c| {
-            c.entries().iter().any(|e| match e.span {
-                Some(s) => anchor_file.is_none_or(|f| s.file == f),
+        // Both scans below are consulted **only** when no primary span already decided the answer:
+        // a spanned primary makes `needs_index` true regardless, so computing them first was dead
+        // work on the dominant shape — and in a traceback-heavy batch a long chain was scanned
+        // twice per diagnostic for an answer that was known.  `anchor_file` stays unconditional
+        // because the chain footer below needs it either way.
+        let needs_index = if first_primary.is_some() {
+            true
+        } else {
+            let related_needs_index = match anchor_file {
                 None => false,
-            })
-        });
-        let needs_index = first_primary.is_some() || chain_needs_index || related_needs_index;
+                Some(file) => diag
+                    .related_errors
+                    .iter()
+                    .any(|r| r.span.is_some_and(|s| s.file == file)),
+            };
+            // The **chain** disjunct is precise rather than "any non-empty chain": the footer
+            // locates only *spanned* entries, and only those in the anchor file can use this buffer
+            // (`anchor == None` keeps the documented legacy `true`, since the footer then maps an
+            // entry through `idx` unconditionally).  A span-less or wholly foreign chain used to
+            // force an O(file) scan plus an LRU insert that could evict a hotter entry.
+            let chain_needs_index = call_chain.is_some_and(|c| {
+                c.entries().iter().any(|e| match e.span {
+                    Some(s) => anchor_file.is_none_or(|f| s.file == f),
+                    None => false,
+                })
+            });
+            chain_needs_index || related_needs_index
+        };
         // One `source()` call for both consumers — the `needs_index` arm and the chain footer.
         // `source()` is the accessor `json.rs` documents as the future caching/metrics seam, and
         // this file's contract is one accessor call per field.

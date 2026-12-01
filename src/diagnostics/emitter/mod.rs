@@ -620,6 +620,14 @@ type Prebuilt = crate::diagnostics::render::PreloadedSource;
 /// not the hash: the hash is inherent to knowing the content is the same without comparing bytes.
 const SHARED_INDEX_SHARDS: usize = 16;
 
+// `shared_index_shard` masks with `SHARDS - 1`, which partitions only while the count is a power of
+// two: editing this to 12 or 24 would silently fold shards together (correct but unevenly loaded)
+// with nothing pointing at the coupling.  Same discipline as the pool's byte-budget assert.
+const _: () = assert!(
+    SHARED_INDEX_SHARDS & (SHARED_INDEX_SHARDS - 1) == 0,
+    "the shard mask requires a power-of-two shard count"
+);
+
 /// Entries per shard before the shard is emptied.  A cache that never evicts is a leak; an LRU per
 /// shard costs bookkeeping for a best-effort save, so a full shard is simply flushed (the file that
 /// triggered the flush is inserted right after).
@@ -1882,14 +1890,18 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         let verdicts: Vec<crate::diagnostics::FilterVerdict> = diags
             .iter()
             .map(|d| {
-                // Same tripwire the collector's Phase 1 carries: a kind-built but un-humanized
-                // diagnostic renders through `display_message`'s fallback and loses its labels in
-                // release, the failure `emit_all_mut_humanized` exists to prevent.
+                // Same tripwire the collector's Phase 1 carries, but with the **precise**
+                // predicate: a diagnostic the filter keeps must be humanized (it is rendered),
+                // while an un-humanized one the filter drops is the state `humanize_pending_for`
+                // deliberately leaves behind — the collector's pinned "a filtered diagnostic must
+                // never be humanized" contract.  Asserting `is_humanized()` alone rejected that
+                // legitimate re-emit and could not distinguish it from the real hazard.
+                let verdict = self.filter.verdict(d);
                 debug_assert!(
-                    d.is_humanized(),
-                    "batch entry points require humanized diagnostics — run `DiagCtxt::humanize_pending` first"
+                    d.is_humanized() || !verdict.keeps(),
+                    "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
                 );
-                self.filter.verdict(d)
+                verdict
             })
             .collect();
         self.emit_all_prefiltered(diags, &verdicts)
@@ -1997,11 +2009,12 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         let verdicts: Vec<crate::diagnostics::FilterVerdict> = diags
             .iter()
             .map(|d| {
+                let verdict = self.filter.verdict(d);
                 debug_assert!(
-                    d.is_humanized(),
-                    "batch entry points require humanized diagnostics — run `DiagCtxt::humanize_pending` first"
+                    d.is_humanized() || !verdict.keeps(),
+                    "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
                 );
-                self.filter.verdict(d)
+                verdict
             })
             .collect();
         let mut sink = self.make_sink.make();
@@ -2028,11 +2041,12 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         let verdicts: Vec<crate::diagnostics::FilterVerdict> = diags
             .iter()
             .map(|d| {
+                let verdict = self.filter.verdict(d);
                 debug_assert!(
-                    d.is_humanized(),
-                    "batch entry points require humanized diagnostics — run `DiagCtxt::humanize_pending` first"
+                    d.is_humanized() || !verdict.keeps(),
+                    "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
                 );
-                self.filter.verdict(d)
+                verdict
             })
             .collect();
         let mut sink = self.make_sink.make();
@@ -3680,6 +3694,51 @@ mod tests {
         fn render_summary(&self, _errors: usize, _warnings: usize) -> String {
             String::new()
         }
+    }
+
+    /// An un-humanized diagnostic the filter **drops** is the state `humanize_pending_for`
+    /// deliberately leaves behind (the collector's pinned "filtered diagnostics are never paid
+    /// for" contract).  Re-emitting that batch through `emit_all` must be accepted: the tripwire
+    /// is "kept ⇒ humanized", not "everything humanized".
+    #[cfg(debug_assertions)]
+    #[test]
+    fn emit_all_accepts_an_unhumanized_diagnostic_the_filter_drops() {
+        use crate::diagnostics::kind::DiagnosticKind;
+        let diags = vec![Diagnostic::error_kind(DiagnosticKind::NameNotFound {
+            name: "missing".into(),
+            span: Span::new(FileId::DUMMY, 0, 1),
+            suggestions: smallvec::SmallVec::new(),
+        })];
+        assert!(!diags[0].is_humanized(), "fixture must start un-humanized");
+        let mut opts = DiagOpts::default();
+        opts.only_files = vec!["never-matches.pn".into()];
+        // `emit_all` is the borrow-only entry: unlike `emit_all_to`/`emit_all_mut_humanized` it
+        // does NOT humanize for the caller, so the un-humanized state really reaches the tripwire.
+        Emitter::new(crate::diagnostics::HumanRenderer::plain(), string(), opts)
+            .emit_all(&diags)
+            .unwrap();
+    }
+
+    /// The other half of the tripwire: an un-humanized diagnostic the filter **keeps** is the real
+    /// hazard (it renders through `display_message`'s fallback and loses its labels), so the
+    /// relaxed predicate must still fire.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "must be humanized")]
+    fn emit_all_asserts_for_an_unhumanized_diagnostic_the_filter_keeps() {
+        use crate::diagnostics::kind::DiagnosticKind;
+        let diags = vec![Diagnostic::error_kind(DiagnosticKind::NameNotFound {
+            name: "missing".into(),
+            span: Span::new(FileId::DUMMY, 0, 1),
+            suggestions: smallvec::SmallVec::new(),
+        })];
+        Emitter::new(
+            crate::diagnostics::HumanRenderer::plain(),
+            string(),
+            DiagOpts::default(),
+        )
+        .emit_all(&diags)
+        .ok();
     }
 
     #[test]

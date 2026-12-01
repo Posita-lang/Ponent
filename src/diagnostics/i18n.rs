@@ -891,7 +891,8 @@ pub fn render<'msg, 'src>(
     msg: &'msg str,
     pairs: &[(&'static str, Cow<'src, str>)],
 ) -> Cow<'msg, str> {
-    if is_ftl_slug(msg) {
+    let is_slug = is_ftl_slug(msg);
+    if is_slug {
         if let Some(cached) = zero_arg_cached(msg, pairs.len()) {
             return cached;
         }
@@ -899,6 +900,15 @@ pub fn render<'msg, 'src>(
             return Cow::Owned(s);
         }
     }
+    // A **legacy** key (not slug-shaped) has no placeholders, so pairs passed with it are always a
+    // caller bug — `render_into_count` already asserts the analogous shape.  This covers both
+    // generic entrances; an unknown *slug* still falls through carrying its pairs (the documented
+    // raw-slug degrade), which is why the assert keys on the classifier rather than on emptiness
+    // alone.
+    debug_assert!(
+        pairs.is_empty() || is_slug,
+        "pairs supplied to the non-slug key {msg:?} are silently dropped"
+    );
     Cow::Borrowed(msg)
 }
 
@@ -929,7 +939,8 @@ pub fn render_into<'msg, 'src>(
     pairs: &[(&'static str, Cow<'src, str>)],
     out: &mut String,
 ) {
-    if is_ftl_slug(msg) {
+    let is_slug = is_ftl_slug(msg);
+    if is_slug {
         if push_zero_arg_cached(out, msg, pairs.len()) {
             return;
         }
@@ -937,6 +948,12 @@ pub fn render_into<'msg, 'src>(
             return;
         }
     }
+    // Same tripwire as `render` (see its note): a non-slug key has no placeholders, so pairs here
+    // would be dropped in both profiles.
+    debug_assert!(
+        pairs.is_empty() || is_slug,
+        "pairs supplied to the non-slug key {msg:?} are silently dropped"
+    );
     out.push_str(msg);
 }
 
@@ -1381,14 +1398,32 @@ fn render_joined_into_with(
     lang_idx: usize,
     out: &mut String,
 ) {
-    for part in parts {
-        match part {
+    // A frame stack, not recursion.  `DiagMessage::Joined` is a public variant and `Humanizer` is a
+    // public trait, so nesting depth is caller-controlled; a stack overflow is a process abort,
+    // which the emitter's render-panic containment cannot catch — the one failure mode outside the
+    // module's "a fallback for the fallback must be total" policy.  `feed_message_identity` is
+    // iterative for exactly this reason; this is the same `(slice, cursor)` shape.
+    let mut frames: crate::smallvec::SmallVec<
+        [(&[crate::diagnostics::DiagMessage<'_>], usize); 4],
+    > = crate::smallvec::SmallVec::new();
+    frames.push((parts, 0));
+    loop {
+        let Some(frame) = frames.last_mut() else {
+            break;
+        };
+        let (slice, cursor) = (frame.0, frame.1);
+        if cursor == slice.len() {
+            frames.pop();
+            continue;
+        }
+        frame.1 = cursor + 1;
+        match &slice[cursor] {
             crate::diagnostics::DiagMessage::Static(s) => out.push_str(s),
             crate::diagnostics::DiagMessage::Slug { slug, pairs } => {
                 render_slug_ref_with(lang_idx, slug, pairs, out);
             }
             crate::diagnostics::DiagMessage::Joined(inner) => {
-                render_joined_into_with(inner, lang_idx, out);
+                frames.push((inner.as_ref(), 0));
             }
         }
     }
@@ -1408,15 +1443,36 @@ fn render_joined_into_owned_with(
     lang_idx: usize,
     out: &mut String,
 ) {
-    for part in parts.into_vec() {
+    // Same iterative shape as the borrowed walker (see its note).  Frames **own** their parts so a
+    // nested `Joined` is pushed without recursion; each consumed slot is replaced by an empty
+    // `Static` that the cursor has already advanced past, so it is never rendered.
+    let mut frames: crate::smallvec::SmallVec<
+        [(std::vec::Vec<crate::diagnostics::DiagMessage<'_>>, usize); 2],
+    > = crate::smallvec::SmallVec::new();
+    frames.push((parts.into_vec(), 0));
+    loop {
+        let Some(frame) = frames.last() else {
+            break;
+        };
+        let (len, cursor) = (frame.0.len(), frame.1);
+        if cursor == len {
+            frames.pop();
+            continue;
+        }
+        // No borrow is held across the `match`: the element is moved out by index, and the cursor
+        // advance happens in its own statement.
+        frames.last_mut().expect("checked above").1 = cursor + 1;
+        let slot = &mut frames.last_mut().expect("checked above").0[cursor];
+        let part = std::mem::replace(
+            slot,
+            crate::diagnostics::DiagMessage::Static(std::borrow::Cow::Borrowed("")),
+        );
         match part {
             crate::diagnostics::DiagMessage::Static(s) => out.push_str(&s),
             crate::diagnostics::DiagMessage::Slug { slug, pairs } => {
                 render_slug_owned_with(lang_idx, slug, pairs, out);
             }
-            crate::diagnostics::DiagMessage::Joined(inner) => {
-                render_joined_into_owned_with(inner, lang_idx, out);
-            }
+            crate::diagnostics::DiagMessage::Joined(inner) => frames.push((inner.into_vec(), 0)),
         }
     }
 }
@@ -1648,6 +1704,41 @@ pub(crate) use cached_label_static;
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use super::*;
+
+    /// Both `Joined` render walkers iterate rather than recurse.  `DiagMessage::Joined` is a public
+    /// variant and `Humanizer` a public trait, so nesting depth is caller-controlled; a stack
+    /// overflow is a process abort, which the emitter's `catch_unwind` containment cannot catch.
+    /// 20 000 levels render here; the previous recursive walkers aborted the test binary.
+    ///
+    /// The borrowed fixture is **leaked** on purpose: `to_rendered` only borrows, so the nest still
+    /// has to be dropped, and `DiagMessage`'s derived `Drop` is itself recursive (a language
+    /// limitation, not this walker's) — dropping it would overflow the very stack this test proves
+    /// unnecessary.  The owned walker needs no such trick: it dismantles the nest as it consumes
+    /// it (each consumed slot becomes an empty `Static`), so its final `Drop` is shallow.
+    #[test]
+    fn deeply_nested_joined_messages_render_iteratively() {
+        fn nest(depth: usize) -> crate::diagnostics::DiagMessage<'static> {
+            let mut msg =
+                crate::diagnostics::DiagMessage::Static(std::borrow::Cow::Borrowed("deep"));
+            for _ in 0..depth {
+                msg = crate::diagnostics::DiagMessage::Joined(vec![msg].into_boxed_slice());
+            }
+            msg
+        }
+
+        let borrowed = nest(20_000);
+        assert_eq!(
+            borrowed.to_rendered(),
+            "deep",
+            "borrowed walker must iterate"
+        );
+        std::mem::forget(borrowed);
+
+        let owned = nest(20_000);
+        let mut out = String::new();
+        owned.render_into_owned(&mut out);
+        assert_eq!(out, "deep", "owned walker must iterate");
+    }
 
     /// The classifier's safety argument is a claim about the *legacy corpus*:
     /// "every legacy English message contains spaces, backticks or braces, so the
@@ -2207,15 +2298,19 @@ mod tests {
     }
 
     /// Unknown keys (slug or legacy) return the raw message unchanged.
+    ///
+    /// The legacy case carries **no** pairs: a non-slug key has no placeholders, so pairs there are
+    /// a caller bug that `render`'s debug tripwire now reports.  The unknown-*slug* case keeps its
+    /// pairs — that is the documented raw-slug degrade, not the dropped-pairs bug.
     #[test]
     fn render_unknown_key_falls_back_to_raw_message() {
         let _lang_guard = acquire_test_lang_lock();
         Lang::set(Lang::En);
+        assert_eq!(render("no placeholders here", &[]), "no placeholders here");
         assert_eq!(
-            render("no placeholders here", &[("x", Cow::Borrowed("ignored"))]),
-            "no placeholders here"
+            render("no-such-slug", &[("x", Cow::Borrowed("ignored"))]),
+            "no-such-slug"
         );
-        assert_eq!(render("no-such-slug", &[]), "no-such-slug");
     }
 
     /// CLDR plural categories must drive the summary slugs: one vs other,

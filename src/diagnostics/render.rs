@@ -167,12 +167,30 @@ struct StableSourceIndex {
     generation: u64,
 }
 
-/// Cheap content fingerprint: eight evenly spaced 8-byte windows plus the length (at most 64 bytes
-/// hashed; for `len <= 64` the windows overlap and cover **every** byte).  Two *live* same-length
+/// Cheap content fingerprint: evenly spaced 8-byte windows plus the length.  The window count
+/// scales with length — 8 for `len <= 64` (the windows then cover **every** byte), then one extra
+/// window per 8 KiB up to 64 windows, i.e. up to ~512 sampled bytes spread across the body; the
+/// sampling loop's geometry note below is the authoritative description.  Two *live* same-length
 /// sources cannot share a `(ptr, len)` key by the liveness argument; the fingerprint only has to
-/// distinguish a cached table from a *different* source that reused the allocation, which this does
-/// with overwhelming probability.  Identical content (merged literals) produces the same
-/// fingerprint — correct, since the tables would be identical anyway.
+/// distinguish a cached table from a *different* source that reused the allocation, which it does
+/// with overwhelming probability outside the sampled windows.  Identical content (merged literals)
+/// produces the same fingerprint — correct, since the tables would be identical anyway.
+/// Window count and last legal window **start** for a source of `len` bytes.
+///
+/// One home for the sampling geometry, so the loop and its tests cannot disagree about where the
+/// windows are.  The last window is anchored at `len - 8` rather than at `i * len / windows`: the
+/// evenly spaced placement left the final `len / windows` bytes permanently unread (8 KiB on a
+/// 512 KB source), and editing the end of a file is the most common same-length edit — exactly the
+/// edit class the fingerprint exists to notice.
+fn fingerprint_window_geometry(len: usize) -> (usize, usize) {
+    let windows = if len <= 64 {
+        8
+    } else {
+        64.min(8 + len / 8_192)
+    };
+    (windows, len.saturating_sub(8))
+}
+
 pub(crate) fn source_fingerprint(s: &str) -> u128 {
     let b = s.as_bytes();
     let mut lo = 0xcbf2_9ce4_8422_2325u64;
@@ -193,20 +211,17 @@ pub(crate) fn source_fingerprint(s: &str) -> u128 {
         hi = (hi.rotate_left(7) ^ x).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     };
     // Window count scales with length so a long source is sampled proportionally rather than at
-    // 8 fixed points: 8 windows for `len <= 64`, then one extra window per 8 KiB up to 64 windows
-    // (~512 sampled bytes).  The fixed-8 shape left every byte outside those windows unread, so a
-    // same-length edit in a 512 KB body was invisible with near-certainty — not the "overwhelming
-    // probability" this function's doc claims.  Still O(1): at most 64 word feeds against an
-    // avoided O(source_len) rescan.  `u64` arithmetic because `i * len` overflows `usize` on a
-    // 32-bit target for sources above ~613 MB.
+    // 8 fixed points: 8 windows for `len <= 64` (they then cover every byte), then one extra
+    // window per 8 KiB up to 64 windows (~512 sampled bytes).  Both ends are sampled —
+    // `fingerprint_window_geometry` anchors the last window at `len - 8`, so the tail (the most
+    // common same-length edit) is never a permanent gap.  Still O(1): at most 64 word feeds
+    // against an avoided O(source_len) rescan.  `u64` arithmetic because `i * len` overflows
+    // `usize` on a 32-bit target for sources above ~613 MB.
+    let (windows, span) = fingerprint_window_geometry(b.len());
     let len = b.len() as u64;
-    let windows = if len <= 64 {
-        8u64
-    } else {
-        64.min(8 + len / 8_192)
-    } as usize;
+    let denom = (windows - 1).max(1) as u64;
     for i in 0..windows {
-        let at = (i as u64 * len / windows as u64) as usize;
+        let at = (i as u64 * span as u64 / denom) as usize;
         let end = (at + 8).min(b.len());
         let mut word = [0u8; 8];
         word[..end - at].copy_from_slice(&b[at..end]);
@@ -389,9 +404,11 @@ pub struct RenderCtx<'a> {
     /// on the same line range", but a diagnostic converts its primary span's line
     /// and then each label's line, so the dominant shape *alternates* two distant
     /// lines — and every alternation was a full `LineColumns::new` rebuild (~55 ms
-    /// per call on a long line).  Slots are indexed by `line_no & 3` with full key
-    /// validation (a collision just misses and recomputes), so there is no
-    /// eviction policy to get wrong.
+    /// per call on a long line).  Slots are selected by
+    /// `line_columns_slot(line_ptr, line_no)` — the line slice's address folded with the line
+    /// number, because keying on `line_no` alone made two files' line 5 collide — and every access
+    /// validates the full `(ptr, len, line_no, tab_width)` key, so a collision is only a miss that
+    /// recomputes and there is no eviction policy to get wrong.
     line_columns: RefCell<
         [Option<(
             usize,
@@ -657,8 +674,8 @@ impl<'a> RenderCtx<'a> {
         // built to exclude.
         //
         // The fingerprint is therefore verified in **every** profile, not only
-        // under `debug_assertions`: up to eight 8-byte windows plus the length against an
-        // avoided O(source_len) rescan.  A mismatch is treated as a miss (the
+        // under `debug_assertions`: up to 64 windows (~512 sampled bytes) plus the length against
+        // an avoided O(source_len) rescan.  A mismatch is treated as a miss (the
         // LRU/shared/rebuild path is always correct).
         //
         // The old condition also accepted `e.fingerprint == 0`, the "unknown"
@@ -1351,18 +1368,21 @@ mod tests {
 
     /// A long source is sampled proportionally: one 8-byte window per 8 KiB, capped at 64
     /// windows (~512 bytes spread across the whole body, instead of 64 bytes in three fixed
-    /// places).  Pin the layout property (an edit at every sampled window start is visible) and
-    /// the known residual gap, so the doc's "overwhelming probability" stays scoped to *sampled*
-    /// bytes rather than being silently widened into a full-coverage claim.
+    /// places), with **both ends** anchored.  Pin the layout property (an edit at every sampled
+    /// window start is visible), the tail in particular, and the known residual gap — so the doc's
+    /// "overwhelming probability" stays scoped to *sampled* bytes rather than being silently
+    /// widened into a full-coverage claim.
     #[test]
     fn source_fingerprint_samples_proportionally_for_long_sources() {
         // 500 KB reaches the 64-window cap (8 + 500_000/8_192 > 64), so the layout exercised here
         // is the one a large real source gets.
         let len = 500_000usize;
-        let windows = 64usize;
+        let (windows, span) = super::fingerprint_window_geometry(len);
+        let denom = (windows - 1).max(1);
+        let step = span / denom;
         let a = "x".repeat(len);
         for i in 0..windows {
-            let at = i * len / windows;
+            let at = i * span / denom;
             let mut b = a.clone().into_bytes();
             b[at] ^= 0x01;
             let b = String::from_utf8(b).unwrap();
@@ -1372,11 +1392,19 @@ mod tests {
                 "edit at sampled window {i} (offset {at}) must be visible"
             );
         }
+        // The last byte must be sampled: `len - 1` sits inside the final anchored window.
+        let mut tail = a.clone().into_bytes();
+        tail[len - 1] ^= 0x01;
+        assert_ne!(
+            source_fingerprint(&a),
+            source_fingerprint(&String::from_utf8(tail).unwrap()),
+            "the tail byte is inside the anchored last window, not a permanent gap"
+        );
         // KNOWN GAP: a byte strictly between two sampled windows changes no sampled byte.
         // Absolute confidence above `STABLE_CACHE_MAX_SOURCE`'s memcmp or for tier-0/shared comes
         // from the pointer-currency argument, not from this hash.
         let mut gap = a.clone().into_bytes();
-        gap[len / windows / 2] ^= 0x01;
+        gap[step / 2] ^= 0x01;
         assert_eq!(
             source_fingerprint(&a),
             source_fingerprint(&String::from_utf8(gap).unwrap()),
@@ -1795,7 +1823,11 @@ pub trait Renderer: Send + Sync {
         // terminal summary lexically stable for tools while localized counts
         // still follow CLDR plurals.
         out.push_str("  = note: ");
-        crate::diagnostics::i18n::render_into(
+        // `render_into_slug_ref`, not `render_into`: this call site knows the key is a slug, and
+        // the generic entry re-ran `is_ftl_slug`'s byte scan on a literal — the split exists for
+        // exactly this ("the scan re-derived a known fact on every render"), and the fallback
+        // behavior for a known slug is identical.
+        crate::diagnostics::i18n::render_into_slug_ref(
             "suppressed-note",
             &[("count", Cow::Owned(count.to_string()))],
             out,

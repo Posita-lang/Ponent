@@ -442,6 +442,13 @@ impl Scheduler for TestScheduler {
         // its deadline (non-shuttle) or hangs (shuttle, which has no
         // deadline).  So the choreography is arm-BEFORE-spawn, and a
         // test that parks first must arm after it observes the park.
+        // Bind the generation **before** taking the gate lock, then re-check it after: a suspend
+        // that read `armed == true` before a `release_all` and lost the race for the mutex to a
+        // following `arm`/`release_then_arm` would otherwise stamp `bound_gen` with the *new*
+        // window's generation while its schedule point belongs to the released one.  It would then
+        // park on — and count against — a window it is not part of, which is exactly the "prep races
+        // an unparked target" failure `arm_mark` exists to kill.
+        let gen_before = self.inner.generation.load(Ordering::Acquire);
         let mut gates = if !self.inner.armed.load(Ordering::Acquire) {
             let locked = self.inner.gates.lock();
             if !self.inner.armed.load(Ordering::Acquire) {
@@ -451,7 +458,12 @@ impl Scheduler for TestScheduler {
         } else {
             self.inner.gates.lock()
         };
-        let bound_gen = self.inner.generation.load(Ordering::Acquire);
+        if self.inner.generation.load(Ordering::Acquire) != gen_before {
+            // The window moved between the fast-path read and the lock: this point belongs to the
+            // previous window, so treat it as stale instead of binding to the new gates.
+            return;
+        }
+        let bound_gen = gen_before;
         #[cfg(not(feature = "shuttle"))]
         let deadline = self.park_deadline();
         let mut counted = false;

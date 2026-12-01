@@ -214,20 +214,35 @@ pub(crate) fn compute_verdicts_into(
     verdicts.resize(diags.len(), crate::diagnostics::FilterVerdict::KEPT);
     let threads = threads.max(1);
     if threads > 1 && diags.len() >= threads {
-        let chunk = diags.len().div_ceil(threads).max(1);
-        std::thread::scope(|scope| {
-            for (chunk_diags, chunk_out) in diags.chunks(chunk).zip(verdicts.chunks_mut(chunk)) {
-                scope.spawn(move || {
-                    for (d, v) in chunk_diags.iter().zip(chunk_out.iter_mut()) {
-                        *v = filter.verdict(d);
-                    }
-                });
-            }
-        });
-    } else {
-        for (d, v) in diags.iter().zip(verdicts.iter_mut()) {
-            *v = filter.verdict(d);
+        // Steal units, not a spawn-per-chunk partition: `div_ceil(len, threads)` produced exactly
+        // `threads` chunks and one worker each, so a verdict-heavy chunk (a long message feeding the
+        // `memmem` needles, a code matching many `--allow` patterns) still set the wall clock.  Unit
+        // size comes from the shared helper so this pass and the humanize pass cannot drift.
+        let units = crate::diagnostics::steal_units_pair(diags, verdicts.as_mut_slice());
+        let threads = threads.min(units.len()).max(1);
+        if threads > 1 {
+            let units = std::sync::Mutex::new(units);
+            std::thread::scope(|scope| {
+                for _ in 0..threads {
+                    let units = &units;
+                    scope.spawn(move || {
+                        loop {
+                            let claimed = units.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                            let Some((chunk_diags, chunk_out)) = claimed else {
+                                break;
+                            };
+                            for (d, v) in chunk_diags.iter().zip(chunk_out.iter_mut()) {
+                                *v = filter.verdict(d);
+                            }
+                        }
+                    });
+                }
+            });
+            return;
         }
+    }
+    for (d, v) in diags.iter().zip(verdicts.iter_mut()) {
+        *v = filter.verdict(d);
     }
 }
 
@@ -812,6 +827,16 @@ impl<'src> DiagCtxt<'src> {
     /// `discard_reported` all call it after shifting the cursors, instead of the truncation path
     /// carrying the only copy.
     fn recheck_dropped_unhumanized(&mut self) {
+        // The slice below panics if the frontier ever inverts, and nothing else names the
+        // `humanized_len <= emit_seen_len` ordering — a future mutator bug would surface as an
+        // opaque slice panic instead of the contract.  Loud assert with the invariant named, in the
+        // file's own style ("frontier outran the vector").
+        debug_assert!(
+            self.humanized_len <= self.emit_seen_len,
+            "frontier order inverted: humanized_len {} > emit_seen_len {}",
+            self.humanized_len,
+            self.emit_seen_len
+        );
         if self.dropped_unhumanized
             && self.diags[self.humanized_len..self.emit_seen_len]
                 .iter()
@@ -1173,15 +1198,41 @@ impl<'src> DiagCtxt<'src> {
         // a diagnostic must keep the tally exact.  Release pays nothing.
         #[cfg(debug_assertions)]
         {
-            // Reuse the same derivation `recount_derived_state` and
-            // `From<Vec>` use: a bespoke loop here could drift from them, which
-            // is exactly what `scan_derived`'s doc cites as its reason to exist.
-            let (e, w, _, _, _) = scan_derived(&self.diags, self.reported_len);
+            // O(1) **additive identity** first: it fires at the first mutator that updates one side
+            // of the fold and not the other, rather than at the next `summary()` call — strictly
+            // better drift detection than the full scan it precedes, at zero cost.
             debug_assert_eq!(
-                (self.errors, self.warnings),
-                (e, w),
-                "DiagCtxt severity tally drifted from the diagnostics"
+                (
+                    self.errors,
+                    self.warnings,
+                    self.unreported_errors,
+                    self.unreported_warnings
+                ),
+                (
+                    self.reported_errors + self.unreported_errors,
+                    self.reported_warnings + self.unreported_warnings,
+                    self.unreported_errors,
+                    self.unreported_warnings
+                ),
+                "DiagCtxt severity tally is not the sum of its two regions"
             );
+            // The full derivation stays as the oracle, but **sampled exactly like**
+            // `recount_derived_state`: this used to be an unconditional O(n) scan, so a per-module
+            // `summary()` over an accumulating context was O(n²) per debug session — the shape
+            // `emit`'s power-of-two sampling was introduced to kill.  Small batches keep the exact
+            // check (that is where a regression is written); past the threshold it runs on
+            // power-of-two lengths, so a session pays O(n) total.
+            if self.diags.len() <= Self::DEBUG_SCAN_FREE_LEN || self.diags.len().is_power_of_two() {
+                // Reuse the same derivation `recount_derived_state` and `From<Vec>` use: a bespoke
+                // loop here could drift from them, which is exactly what `scan_derived`'s doc cites
+                // as its reason to exist.
+                let (e, w, _, _, _) = scan_derived(&self.diags, self.reported_len);
+                debug_assert_eq!(
+                    (self.errors, self.warnings),
+                    (e, w),
+                    "DiagCtxt severity tally drifted from the diagnostics"
+                );
+            }
         }
         (self.errors, self.warnings)
     }
@@ -1280,14 +1331,22 @@ impl<'src> DiagCtxt<'src> {
         self.unreported_warnings = 0;
     }
 
-    /// Recompute every derived tally from `diags` and `reported_len`.
+    /// Recompute the **unreported suffix's** tallies from `diags` and re-fold the totals.
+    ///
+    /// It does **not** rescan `diags[..reported_len]`: the reported-prefix tallies
+    /// (`reported_errors`/`reported_warnings`) are trusted as recorded, because the emitter only
+    /// ever receives `&mut diags[reported_len..]`.  An external checkpoint consumer that rewrote a
+    /// *reported* diagnostic's severity must therefore rebuild the context (or call
+    /// [`Self::mark_all_reported`]-free paths) rather than expect this call to notice: in release
+    /// it will fold the stale prefix totals into `errors`/`warnings` and return success.  The
+    /// full-vector scan exists only as the debug oracle below, sampled at power-of-two lengths.
     ///
     /// The emitter receives `&[Diagnostic]` for the suffix, so the **borrow
     /// checker** — not a scan — is what forbids severity mutation there.  This is
     /// called
     /// * from [`Self::emit`] in **debug** builds, sampled at power-of-two lengths,
     ///   as a cross-check that fires next to the offending render path, and
-    /// * by an external batch/checkpoint consumer that rewrote diagnostics on
+    /// * by an external batch/checkpoint consumer that rewrote the **suffix** on
     ///   purpose — the reason it is `pub(crate)` rather than debug-only.
     ///
     /// Release `emit` does not pay this scan at all; the O(1) tallies stay exact
@@ -1387,9 +1446,15 @@ impl<'src> DiagCtxt<'src> {
             {
                 self.last_recounted_len = 0;
             }
+            // Take FIRST: `refresh_unsourced_flag` only clears on an **empty** `self.diags`, so
+            // calling it before the take was a no-op that left both flags armed against an empty
+            // vector — exactly the "draining to empty left the flag set" failure its doc says the
+            // helper exists to kill.  `recheck_dropped_unhumanized` over the then-empty frontier is
+            // vacuous and clears `dropped_unhumanized`, which is also the correct post-drain state.
+            let drained = std::mem::take(&mut self.diags).into_vec();
             self.recheck_dropped_unhumanized();
             self.refresh_unsourced_flag();
-            return std::mem::take(&mut self.diags).into_vec();
+            return drained;
         }
         // One allocation, no `into_vec` + `split_off` pair: `SmallVec::drain`
         // removes the suffix in place and the collect moves exactly those
@@ -2122,6 +2187,64 @@ mod tests {
         assert!(!c.has_unreported_errors());
     }
 
+    /// `mark_all_reported` with **no emit in between** leaves `off > 0` in the next `emit`'s
+    /// verdict alignment.  The reported-but-never-emitted prefix must be skipped — neither
+    /// re-rendered nor re-filtered into the output — for both filter shapes: the default filter
+    /// exercises the `None if filter_empty` arm (the reachable one, which had no coverage), and a
+    /// filtered emitter pins the `emit_all_prefiltered(&diags[off..], &verdicts[off..])` index
+    /// alignment.
+    #[test]
+    fn mark_all_reported_without_emit_keeps_the_verdict_prefix_aligned() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct SharedSink(Rc<RefCell<String>>);
+        impl std::io::Write for SharedSink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .borrow_mut()
+                    .push_str(simdutf8::basic::from_utf8(buf).expect("diagnostic output is UTF-8"));
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for filtered in [false, true] {
+            let mut opts = crate::diagnostics::DiagOpts::default();
+            if filtered {
+                opts.only_files = vec![compact_str::CompactString::from("keep.pn")];
+            }
+            let out = Rc::new(RefCell::new(String::new()));
+            let captured = Rc::clone(&out);
+            let mut emitter = crate::diagnostics::Emitter::new(
+                crate::diagnostics::HumanRenderer::plain(),
+                move || SharedSink(Rc::clone(&captured)),
+                opts,
+            );
+            let mut c = DiagCtxt::new();
+            c.push(Diagnostic::error("reported-before-mark").with_file_name("keep.pn"));
+            c.mark_all_reported();
+            c.push(Diagnostic::warning("unreported-after-mark").with_file_name("keep.pn"));
+            c.emit(&mut emitter).unwrap();
+            let rendered = out.borrow().clone();
+            assert!(
+                rendered.contains("unreported-after-mark"),
+                "the diagnostic pushed after the mark must render (filtered={filtered}): {rendered:?}"
+            );
+            assert!(
+                !rendered.contains("reported-before-mark"),
+                "the reported-but-never-emitted prefix must not be re-rendered \
+                 (filtered={filtered}): {rendered:?}"
+            );
+            assert_eq!(
+                c.emit_seen_len, c.reported_len,
+                "the emit frontier must reach the partition (filtered={filtered})"
+            );
+        }
+    }
+
     #[test]
     fn mark_all_reported_moves_partition() {
         let mut c = DiagCtxt::new();
@@ -2369,6 +2492,29 @@ mod tests {
         assert!(
             c.iter().next().expect("one diagnostic").is_humanized(),
             "a post-drain push must be covered by the frontier"
+        );
+    }
+
+    /// The fast path drains **before** refreshing: `refresh_unsourced_flag` only clears on an empty
+    /// `self.diags`, so refreshing before the take left both flags armed against an empty context —
+    /// the postcondition its doc states.  This also pins `dropped_unhumanized`'s post-drain state.
+    #[test]
+    fn drain_unreported_fast_path_clears_the_unsourced_flags() {
+        let mut c = DiagCtxt::new();
+        c.push(Diagnostic::warning("unsourced"));
+        assert!(
+            c.may_have_unsourced_suffix,
+            "a sourceless push must arm the attachment-scan gate"
+        );
+        let drained = c.drain_unreported();
+        assert_eq!(drained.len(), 1);
+        assert!(
+            !c.may_have_unsourced_prefix && !c.may_have_unsourced_suffix,
+            "an emptied context must not keep the scan gate armed"
+        );
+        assert!(
+            !c.dropped_unhumanized,
+            "nothing is dropped from an empty context"
         );
     }
 

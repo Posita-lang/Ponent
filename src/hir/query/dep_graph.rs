@@ -3991,9 +3991,22 @@ impl<S: Scheduler> DepGraph<S> {
     /// branch on.  (If that ever changes, the natural consumer is a
     /// metric — e.g. an invalidation fan-out counter.)
     pub fn finish_task_and_publish(&self, node: DepNodeIndex, fp: Option<u64>) -> bool {
-        // Pop the task stack outside any shard lock: RefCell work must
-        // not run while other threads spin on a shard lock.
-        let task = TASK_STACK.with(|s| s.borrow_mut().pop());
+        // Ownership is verified **before** the pop.  A bare pop followed by an assert is
+        // destructive when the top frame belongs to an enclosing compute (the shape left by a panic
+        // in `start_task` before it pushed): the assert would fire while already unwinding, and once
+        // it is caught-and-printed the parent compute publishes with **no** forward edges — silent
+        // staleness, the exact class `finish_task_and_publish` exists to close.  Peeking keeps a
+        // non-matching frame in place, so the mismatch is loud *and* non-destructive.
+        let top = TASK_STACK.with(|s| s.borrow().last().map(|frame| frame.current_node));
+        assert!(
+            top.is_none() || top == Some(node),
+            "finish_task_and_publish: top task frame does not belong to `node`"
+        );
+        let task = if top == Some(node) {
+            TASK_STACK.with(|s| s.borrow_mut().pop())
+        } else {
+            None
+        };
         let (task_node, mut reads, mut read_epochs, reads_index) = match task {
             Some(t) => {
                 let node = t.current_node;
@@ -4002,19 +4015,10 @@ impl<S: Scheduler> DepGraph<S> {
             }
             None => (None, SmallVec::new(), SmallVec::new(), ReadsIndex::Empty),
         };
-
-        // The popped frame MUST belong to `node`: the fused section below
-        // writes the task's forward edges into `node`'s shard at
-        // `slot_of(task_node)`.  A mismatch in RELEASE would corrupt a
-        // foreign shard — that failure mode does not justify a
-        // debug-only check, so this is a hard assert (runs once per query
-        // execution, never in a hot loop).
-        if let Some(tn) = task_node {
-            assert!(
-                tn == node,
-                "finish_task_and_publish: popped task frame does not belong to `node`"
-            );
-        }
+        debug_assert!(
+            task_node.is_none_or(|tn| tn == node),
+            "the peek above already proved ownership"
+        );
 
         // Sort reads and their captured epochs TOGETHER (identical
         // permutation) BEFORE the durability aggregation and the shard

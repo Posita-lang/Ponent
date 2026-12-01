@@ -1211,8 +1211,9 @@ impl PartialEq for ErrCode {
 
 impl Eq for ErrCode {}
 
-/// Cold constructor for an **unresolved** code: the one `Arc<OtherCode>` allocation an unknown code is
-/// documented to cost.
+/// Cold constructor for an **unresolved** code: at most one `Arc<OtherCode>` allocation, and none
+/// at all for a shape-valid unregistered code after its first construction (it is interned in
+/// `OTHER_INTERN` — see the body).
 ///
 /// Out of line so `new`/`unknown`/`try_new` callers keep their registry-hit path I-cache tight — the
 /// same treatment `ascii.rs::x86_level_init` gets.  `raw` keeps the caller's verbatim spelling;
@@ -1385,8 +1386,9 @@ impl ErrCode {
     /// from CI.  `literal_codes_are_all_in_code_table` in the test module
     /// is the guard that catches such typos instead.
     ///
-    /// A registry code is a `'static` pointer with no allocation; an unknown
-    /// code costs exactly one `Arc<OtherCode>` allocation.  (The enum itself
+    /// A registry code is a `'static` pointer with no allocation; an unknown code costs **at most**
+    /// one `Arc<OtherCode>` allocation — a shape-valid unregistered code is interned, so repeated
+    /// constructions of e.g. `E999` allocate nothing.  (The enum itself
     /// stays two words either way — the earlier inline `CompactString` design
     /// made EVERY code pay that size.)
     ///
@@ -1394,11 +1396,10 @@ impl ErrCode {
     /// (user input, CLI arguments, etc.).
     pub fn new(code: impl AsRef<str>) -> Self {
         let code = code.as_ref();
-        // One choke point ([`resolve`]): exact lookup first, then the
-        // allocation-free case-insensitive retry (`e030` → `E030`) that
-        // `suggest_code` also relies on.  Inlining the pair here (as this
-        // function used to) is exactly the drift E5 consolidated away — a
-        // future change to the retry rule must not need two edits.
+        // One choke point ([`resolve`]): a single **case-insensitive** interned-slot lookup
+        // (`e030` → `E030`) that `suggest_code` also relies on.  There is no separate exact pass —
+        // inlining a two-step version here (as this function used to) is exactly the drift E5
+        // consolidated away: a future change to the matching rule must not need two edits.
         if let Some(inner) = resolve(code) {
             return ErrCode(ErrCodeRepr::Known(inner));
         }

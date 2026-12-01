@@ -1679,11 +1679,16 @@ where
     ///
     /// `arena_id`s are monotonic and never reused (`NEXT_STAT_ARENA_ID`), and the owning cache's
     /// `stat_shards` registry holds one `Arc` per slot, so an entry whose `strong_count` here is
-    /// exactly 1 has no owner left: the registry reference died with the cache.  (`LAST_STAT`, a
-    /// second holder, or another live cache sharing the slot all keep the count above 1 — kept,
-    /// harmlessly.)  Without this, every dropped cache generation — `clear_all`, a new session, a
-    /// fresh `QuerySystem` — left one ~100-byte TLS entry per (thread, query type) resident for
-    /// the life of the thread.
+    /// exactly 1 has no owner left: the registry reference died with the cache.
+    ///
+    /// **The achievable bound is `current + previous` per (thread, query type), not just
+    /// `current`.**  `LAST_STAT` still holds the *previous* generation's slot when this runs —
+    /// pruning happens before `remember_stat_slot` replaces it on the same cold path — so that slot
+    /// reads a count of 2 and survives one extra generation.  `dropped_caches_reclaim_their_stat_slots`
+    /// encodes exactly this (`before + 2`); tightening it to `+1` would fail unless the prune also
+    /// cleared `LAST_STAT` for the slot it reclaims.  Without any prune, every dropped cache
+    /// generation — `clear_all`, a new session, a fresh `QuerySystem` — left one ~100-byte TLS entry
+    /// per (thread, query type) resident for the life of the thread.
     ///
     /// Runs only on first touch of a NEW arena id (the cold registration path), so the hot path is
     /// untouched; the `strong_count` read is a benign race — the answer can only be "not yet",
@@ -8009,6 +8014,11 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
                     _ => None,
                 };
                 drop(active);
+                // Release the tripwire registration before the sweep too: `clear_waiters_of_me`
+                // takes wait_graph shard locks, so keeping `ActiveShard` "held" across it would
+                // make §0 row #2 (`active_keys.w → wait_graph.w`) live on this path.  Same shape as
+                // `abort_with_poison`, which defers the sweep for exactly this reason.
+                drop(_tw);
                 if let Some(id) = completed {
                     self.clear_waiters_of_me(id);
                 }
@@ -8320,11 +8330,12 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
                 // Edges for the completed job are now walker-invisible
                 // (latch resolved before the entry left the map); this
                 // sweep just reclaims them.  It runs OUTSIDE the
-                // active-shard write lock: the sweep takes up to 64
-                // wait_graph shard locks, and holding the active lock
-                // across them widens the §0 #2/#3 critical section for
-                // pure reclamation — waiters also self-clean via
-                // `remove_wait`, so a deferred sweep loses nothing.
+                // active-shard write lock **and** outside the `ActiveShard` tripwire registration:
+                // the sweep takes up to 64 wait_graph shard locks, and holding the registration
+                // across them would make §0 row #2 live on this path (the poison tail defers it for
+                // the same reason); waiters also self-clean via `remove_wait`, so a deferred sweep
+                // loses nothing.
+                drop(_tw_active);
                 if let Some(id) = completed_job_id {
                     self.clear_waiters_of_me(id);
                 }

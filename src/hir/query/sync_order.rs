@@ -20,7 +20,7 @@
 //! | #  | Edge                                          | Verdict | Evidence (real call site) |
 //! |----|-----------------------------------------------|---------|---------------------------|
 //! | 1  | quiesce.{read,write} → everything            | ✓ root  | `InFlightGuard::acquire` / `mutate_world` |
-//! | 2  | active_keys[shard].w → wait_graph.w          | ✓       | both sweep call sites (success finalize and `abort_with_poison`) now DEFER `clear_waiters_of_me` past the active guard — the nesting is currently DEAD on every path; the ORD cell stays Allow conservatively (a future in-lock site must not renumber) |
+//! | 2  | active_keys[shard].w → wait_graph.w          | ✓       | all three sweep sites (`dup_guard`, success `finalize`, `abort_with_poison`) release **both** the active write lock and the `ActiveShard` tripwire registration before `clear_waiters_of_me` — the nesting is currently dead on every path; the ORD cell stays Allow conservatively because a future in-lock site must not renumber |
 //! | 3  | active_keys[shard].w → latch.park            | ✓       | `job.latch.set()`/`poison()` (inside resolve `park.lock()`) under active lock |
 //! | 4  | wait_graph ⊥ latch.park                       | ⊥       | `is_complete` is an atomic read; the two only appear sequentially inside the same active section |
 //! | 5  | wait_graph / latch.park / node_to_key / deferred / vtable.active | leaf | no outgoing edges |

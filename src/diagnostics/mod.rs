@@ -282,9 +282,16 @@ impl DiagOpts {
         let mut opts = DiagOpts {
             use_color: caps.color,
             use_unicode: caps.unicode,
-            // `max_width == 0` degenerates wrapping and tab expansion; a
-            // detected width of 0 means "unknown", not "zero columns".
-            max_width: caps.width.max(1),
+            // `max_width == 0` degenerates wrapping and tab expansion; a detected width of 0 means
+            // "unknown", not "zero columns" — so fall back to the default width rather than
+            // `max(1)`, which would hand every renderer the one-word-per-line degenerate shape the
+            // comment warns about (`clamp_layout` would not rescue it: it clamps to
+            // `[MIN_WIDTH, 8 * DEFAULT_MAX_WIDTH]`).
+            max_width: if caps.width == 0 {
+                DEFAULT_MAX_WIDTH
+            } else {
+                caps.width
+            },
             color_depth: caps.depth,
             tab_width: 4,
             ..Default::default()
@@ -1914,7 +1921,11 @@ impl<'src> Diagnostic<'src> {
         } else {
             h
         };
-        h
+        // `0` is the cache's "not computed" sentinel (`stable_id_cache`), so it must never be
+        // stored: an avalanche output of exactly 0 (2^-64) would otherwise be recomputed on every
+        // call, contradicting the field doc's "steers an exact 0 to 1" promise.  Ordered after the
+        // `INTERNAL_ERROR_ID` steer so a `0` produced by that xor is also steered.
+        if h == 0 { 1 } else { h }
     }
 
     /// Clears the [`stable_id`](Self::stable_id) cache.
@@ -2128,6 +2139,41 @@ where
 /// back through a thread-local override leaked that pin into every later batch on the thread.  Taking
 /// the count as an argument is the fix; the delegating wrapper keeps the collector's call sites and
 /// the process-wide default working.
+/// Steal unit for the parallel humanize / verdict passes.
+///
+/// The chunk must be a **work-stealing unit**, not a spawn unit.  `len.div_ceil(threads)` produced
+/// exactly `threads` chunks and spawned exactly `threads` workers, so each worker popped one chunk
+/// and exited: the claim loop never redistributed anything, and one heavy chunk still set the batch
+/// wall clock — the tail-imbalance the claim loop was written to fix.  A fixed unit makes both
+/// passes converge on `total_work / workers`, while the spawn count stays capped at `workers`
+/// (spawn pricing is what the parallel gates bound).
+pub(crate) const PARALLEL_STEAL_UNIT: usize = 32;
+
+/// [`PARALLEL_STEAL_UNIT`]-sized mutable chunks with their absolute offsets.
+pub(crate) fn steal_units_mut<T>(slice: &mut [T]) -> Vec<(usize, &mut [T])> {
+    slice
+        .chunks_mut(PARALLEL_STEAL_UNIT)
+        .enumerate()
+        .map(|(i, s)| (i * PARALLEL_STEAL_UNIT, s))
+        .collect()
+}
+
+/// [`PARALLEL_STEAL_UNIT`]-sized lockstep chunks of an immutable input and its mutable output.
+pub(crate) fn steal_units_pair<'a, T, U>(
+    input: &'a [T],
+    output: &'a mut [U],
+) -> Vec<(&'a [T], &'a mut [U])> {
+    debug_assert_eq!(
+        input.len(),
+        output.len(),
+        "steal units must stay index-aligned"
+    );
+    input
+        .chunks(PARALLEL_STEAL_UNIT)
+        .zip(output.chunks_mut(PARALLEL_STEAL_UNIT))
+        .collect()
+}
+
 pub(crate) fn humanize_slice_parallel_with<'a, F>(
     diags: &mut [Diagnostic<'a>],
     keep: F,
@@ -2151,21 +2197,33 @@ where
         1
     };
     if threads > 1 {
-        let chunk = diags.len().div_ceil(threads);
         let keep = &keep;
-        // **Chunk stealing**, not a static partition.  Humanize cost varies with message length and
-        // kind complexity (the render path already carries a weight model for exactly this reason),
-        // so with `len.div_ceil(threads)` fixed slices one heavy chunk left the other workers idle
-        // after they finished — the batch wall clock was the slowest chunk, not the total work.
-        // Claiming is one `Mutex` pop per *chunk* (at most `threads` of them), so the lock is not on
-        // any per-diagnostic path; each chunk carries its absolute offset for the index-aware
-        // predicate.
-        let mut chunks: Vec<(usize, &mut [Diagnostic<'a>])> = diags
-            .chunks_mut(chunk)
-            .enumerate()
-            .map(|(i, slice)| (i * chunk, slice))
-            .collect();
-        let chunks = std::sync::Mutex::new(std::mem::take(&mut chunks));
+        // **Chunk stealing** over fixed-size units, not a static partition.  Humanize cost varies
+        // with message length and kind complexity (the render path already carries a weight model
+        // for exactly this reason), so `len.div_ceil(threads)` slices gave one heavy chunk that set
+        // the batch wall clock while the other workers idled — and because that shape also produced
+        // exactly `threads` chunks, no worker ever claimed a second one and the claim loop was dead
+        // weight.  With [`PARALLEL_STEAL_UNIT`] chunks a worker that finishes early pops the next
+        // unit; the spawn count stays capped at `workers`/`threads`, and the lock is off every
+        // per-diagnostic path (one pop per unit, at most `len / 32` of them).
+        let units = steal_units_mut(diags);
+        let threads = threads.min(units.len()).max(1);
+        if threads == 1 {
+            // Too few units to split: run them serially rather than spawning one worker to do all
+            // of it.
+            let mut dropped_unhumanized = false;
+            for (base, slice) in units {
+                for (i, diag) in slice.iter_mut().enumerate() {
+                    if keep(diag, base + i) {
+                        diag.humanize_contained();
+                    } else if !diag.is_humanized() {
+                        dropped_unhumanized = true;
+                    }
+                }
+            }
+            return dropped_unhumanized;
+        }
+        let chunks = std::sync::Mutex::new(units);
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             for _ in 0..threads {
@@ -2681,7 +2739,11 @@ impl<'src> Diagnostic<'src> {
         self.humanized = false;
         self.humanized_lang = 0;
         self.poisoned = false;
-        self.superseded = [None, None];
+        // `clear_superseded`, not a `[None, None]` literal: the literal only type-checks while
+        // `N_LANGS == 3`, so a fourth language would have failed to compile *here*, far from the
+        // language registry — the wrong-place tripwire the field's `from_fn` derivation exists to
+        // avoid.
+        self.clear_superseded();
         self.humanize();
     }
 
@@ -5104,9 +5166,10 @@ fn new_display_cols()
 ///
 /// Used as the cross-batch identity of a source's text (the emitter's
 /// `file_index_cache` key).  It must be a *content* hash — the cheap
-/// `source_fingerprint` (eight evenly spaced 8-byte windows plus the length: at most 64 bytes, and
-/// every byte once `len <= 64`) is only an ABA tripwire for long sources, where a same-length edit
-/// at an unsampled offset can preserve it.  No cryptographic strength is needed: the
+/// `source_fingerprint` (8 windows for `len <= 64`, covering every byte, then 8..64 windows — one
+/// per 8 KiB — up to ~512 sampled bytes; `render.rs`'s sampling note is authoritative) is only an
+/// ABA tripwire for long sources, where a same-length edit at an unsampled offset can preserve it.
+/// No cryptographic strength is needed: the
 /// cache is also keyed by `FileId`.
 ///
 /// [`scan_line_starts_and_ascii`] accumulates this exact function while it is
@@ -5692,8 +5755,8 @@ impl<'a> LineIndex<'a> {
         // place, so `(ptr, len)` equality plus the cache keying every entry by its
         // insertion-time content hash is what establishes content identity; the fingerprint
         // check below is a tripwire for the paths where that keying is bypassed, not the
-        // primary defense (`source_fingerprint` samples eight evenly spaced 8-byte windows — at most
-        // 64 bytes, and *all* bytes once `len <= 64` — but a long source still has unsampled gaps,
+        // primary defense (`source_fingerprint` samples 8..64 windows — one per 8 KiB, up to
+        // ~512 bytes — and *all* bytes once `len <= 64`; a long source still has unsampled gaps,
         // which its own doc records).  `ascii` cannot simply be
         // derived from `char_prefixes.is_empty()`: that predicate is the *missing-table*
         // sentinel, not "all ASCII" (an all-ASCII source still has one `spans` slot per line).
@@ -7875,6 +7938,31 @@ mod tests {
     /// The high-byte gate must degrade **partially**: tables built before the gate
     /// are kept, and only the frontier onward takes `char_col`'s on-demand build.
     ///
+    /// `0xC2` as the last byte of one 8-byte chunk with its continuation byte at the next chunk's
+    /// start: the SWAR mask finds the `0xC2` lane, but the *follow* byte lives outside that chunk,
+    /// so the positional re-check (`s.get(k + 1)`) is the only thing that can see it.  A
+    /// chunk-local byte-AND would produce a false negative, and a missed C1 sequence takes the
+    /// borrow path — a raw terminal control reaches the output.
+    #[test]
+    fn c1_in_chunk_sees_the_follow_byte_across_the_boundary() {
+        for lead in 0..16usize {
+            let mut bytes = vec![b'a'; lead];
+            // U+0082 is the C1 sequence `C2 82`.
+            bytes.push(0xC2);
+            bytes.push(0x82);
+            bytes.extend(std::iter::repeat_n(b'a', 8));
+            let word = u64::from_le_bytes(bytes[lead..lead + 8].try_into().expect("8 bytes"));
+            assert!(
+                super::c1_in_chunk(&bytes, lead, word),
+                "a C1 sequence spanning the chunk boundary must be detected (lead {lead})"
+            );
+        }
+        // Negative side: a `0xC2` whose follower is not a continuation byte is not a C1 sequence.
+        let bytes = b"aaaaaaa\xc2Zaaaaaaaa";
+        let word = u64::from_le_bytes(bytes[7..15].try_into().expect("8 bytes"));
+        assert!(!super::c1_in_chunk(bytes, 7, word));
+    }
+
     /// The previous shape reset `prefixes` to empty on truncation — which (a) threw
     /// away tables already inside the budget and (b) made a `None` slot ambiguous
     /// between "proven ASCII" and "unknown", so every later render of that file

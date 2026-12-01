@@ -46,6 +46,18 @@ const _: () = {
     assert!(DiagnosticLevel::Fatal.severity() == 5);
 };
 
+// `cache_slot` is the index every label table is addressed by, so it carries the same
+// "a re-weighting is a conscious edit" discipline as `severity()`: a copy-pasted arm would serve
+// one level's label for another, and the only other guard is a runtime golden over the corpus.
+const _: () = {
+    assert!(DiagnosticLevel::Info.cache_slot() == 0);
+    assert!(DiagnosticLevel::Note.cache_slot() == 1);
+    assert!(DiagnosticLevel::Help.cache_slot() == 2);
+    assert!(DiagnosticLevel::Warning.cache_slot() == 3);
+    assert!(DiagnosticLevel::Error.cache_slot() == 4);
+    assert!(DiagnosticLevel::Fatal.cache_slot() == 5);
+};
+
 impl PartialOrd for DiagnosticLevel {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))

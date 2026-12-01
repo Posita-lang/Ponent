@@ -151,8 +151,14 @@ const LATCH_POISONED: u8 = 2;
 /// (fingerprint + cache insert + wake) — microseconds.  Spinning for a
 /// bounded number of iterations avoids the futex park/wake syscall pair
 /// for exactly those short waits; only genuinely long computations fall
-/// through to the condvar.  128, not 64: one spin iteration is a few ns,
-/// so the whole budget stays well under a microsecond.
+/// through to the condvar.
+///
+/// The budget is **bounded, not sub-microsecond**: only the first
+/// [`LATCH_HOT_SPINS`] iterations are pure `spin_loop` hints (tens of ns in total); the remaining
+/// iterations call `thread::yield_now()`, which is a syscall and can exceed a microsecond each when
+/// another runnable task is queued.  That is the deliberate trade — yields let a 1-core host's owner
+/// progress instead of starving it — so a future "optimize the constants" pass should tune the
+/// *split*, not assume the whole loop is a handful of ns.
 const LATCH_SPIN_LIMIT: u32 = 128;
 /// Iterations of a pure `spin_loop` hint before yielding.  On a
 /// single-core/oversubscribed CI runner a pure spin burns the only
@@ -370,7 +376,12 @@ impl QueryLatch {
         }
     }
 
-    /// Check whether the query has completed.
+    /// Whether the latch has **resolved** — completed *or* poisoned; either way the wait is over.
+    ///
+    /// The name is historical.  The wait graph depends on the resolved reading: `WaitEdge`'s doc
+    /// says a cycle walk treats an edge whose latch is already resolved as absent, and that is what
+    /// closes the "spurious cross-thread cycle after completion" window.  Narrowing this to
+    /// `== LATCH_COMPLETED` would make poisoned edges walker-visible again.
     pub fn is_complete(&self) -> bool {
         self.inner.state.load(Ordering::Acquire) != LATCH_WAITING
     }
