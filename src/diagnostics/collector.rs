@@ -229,6 +229,39 @@ pub(crate) fn compute_verdicts_refs(
     out
 }
 
+/// Worker count for the verdict pass — the single source of truth for BOTH the gate and the
+/// worker formula.
+///
+/// `PARALLEL_VERDICT_MIN` is the *necessary* floor (a smaller batch never amortizes a spawn), not
+/// the effective serial cutoff: the cutoff is effectively `2 * PARALLEL_VERDICT_MIN`, because the
+/// worker count is `min(host, len / MIN)` and a `len / MIN == 1` result would "parallelize" into a
+/// single worker — pure spawn overhead.  Returning `1` there makes the serial outcome explicit
+/// instead of relying on `compute_verdicts_by`'s `threads > 1` guard to rediscover it.  Keeping the
+/// gate and the formula in one function is what makes the boundary consistent for the next person
+/// who tunes the constant.
+#[inline]
+pub(crate) fn verdict_workers(len: usize) -> usize {
+    const PARALLEL_VERDICT_MIN: usize = 64;
+    if len < PARALLEL_VERDICT_MIN {
+        return 1;
+    }
+    let workers = crate::diagnostics::host_parallelism().min(len / PARALLEL_VERDICT_MIN);
+    if workers < 2 { 1 } else { workers }
+}
+
+/// [`compute_verdicts`] over an owned slice — the `&[Diagnostic]` twin of
+/// [`compute_verdicts_refs`], used by the public `Emitter::emit_all` batch entry so it shares the
+/// same parallelism policy instead of carrying its own serial loop.
+pub(crate) fn compute_verdicts_slice(
+    diags: &[Diagnostic<'_>],
+    filter: &crate::diagnostics::DiagFilter,
+    threads: usize,
+) -> Vec<crate::diagnostics::FilterVerdict> {
+    let mut out = Vec::new();
+    compute_verdicts_by(diags.len(), threads, &mut out, |i| filter.verdict(&diags[i]));
+    out
+}
+
 /// Shared parallel core: fill `verdicts` for `len` items from `verdict_at`.
 ///
 /// `threads == 1` is the reference implementation; `parallel_verdict_computation_matches_the_serial_pass`
@@ -1060,12 +1093,7 @@ impl<'src> DiagCtxt<'src> {
             // `humanize_slice_parallel`; below the floor it stays serial, so small batches are
             // unchanged.  The buffer is the collector's scratch: taken out for the emit because
             // the humanize pass below needs `&mut self`, and put back before the tallies fold.
-            const PARALLEL_VERDICT_MIN: usize = 64;
-            let threads = if pending.len() >= PARALLEL_VERDICT_MIN {
-                crate::diagnostics::host_parallelism().min(pending.len() / PARALLEL_VERDICT_MIN)
-            } else {
-                1
-            };
+            let threads = verdict_workers(pending.len());
             let mut verdicts = std::mem::take(&mut self.verdict_scratch);
             compute_verdicts_into(pending, filter, threads, &mut verdicts);
             verdicts

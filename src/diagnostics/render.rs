@@ -1227,7 +1227,11 @@ impl<'a> RenderCtx<'a> {
                     // which poisons it, and the only reason the map stays usable is the
                     // `unwrap_or_else(|e| e.into_inner())` on every acquisition in this function.
                     // Evicting first means a debug build also leaves the map trimmed, so the
-                    // recovery path is the same in debug and release.
+                    // recovery path is the same in debug and release.  Capture the PRE-eviction
+                    // size for the message: reporting `map.len()` after the removal printed
+                    // `FILE_URL_MAP_MAX - 1` while claiming the map "grew past" the bound, i.e. a
+                    // diagnostic about the diagnostics system that contradicted itself.
+                    let grew_to = map.len();
                     if let Some(victim) = map.keys().next().cloned() {
                         map.remove(&victim);
                     }
@@ -1235,7 +1239,7 @@ impl<'a> RenderCtx<'a> {
                         false,
                         "file_url map grew past a sane session bound ({} entries): a producer is \
                          minting distinct path spellings per render",
-                        map.len()
+                        grew_to
                     );
                     Arc::clone(map.entry(name.to_string()).or_default())
                 } else {

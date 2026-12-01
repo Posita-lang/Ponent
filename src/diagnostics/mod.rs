@@ -1469,6 +1469,21 @@ const _: () = assert!(
     "the superseded-view memo must hold every language except the live one"
 );
 
+/// Sentinel for [`Diagnostic::kind_derived_labels`]: the derived/user boundary is no longer a
+/// trustworthy count because the caller mutated `labels` through [`Diagnostic::labels_mut`].
+///
+/// The boundary is normally a *count* (kind-derived labels first, user labels appended after),
+/// which is exact only while every mutation is an append.  A caller that inserts before or inside
+/// the derived block through the public `labels_mut` makes the count lie: the next `humanize`
+/// would treat inserted user labels as derived (dropping them) and re-append a real derived tail
+/// (duplicating it).  `labels_mut` therefore poisons the field, and `humanize` reconciles by
+/// [`Label::dedup_key`] instead of position — a derived label re-derives to the same key and is
+/// dropped and rebuilt (content-identical), while every key the fresh block does not produce is
+/// user data and survives.  Deliberately `u32::MAX`: it also makes `can_swap_views`'s
+/// `labels.len() == kind_derived_labels` naturally false until the next derive, so no memo can be
+/// served across the surgery.
+const DERIVED_ALIGNMENT_UNKNOWN: u32 = u32::MAX;
+
 /// One previous materialization of a diagnostic's kind-derived view.
 ///
 /// `humanize` is already free in the same language (`humanized_lang` blocks it) and impossible for the
@@ -1651,6 +1666,12 @@ impl<'src> Diagnostic<'src> {
         // `labels.len() == kind_derived_labels` and let the next switch-back serve a memo that
         // predates the edits.  Invalidate unconditionally; a re-derive is cheap and correct.
         self.clear_superseded();
+        // The derived/user boundary is a COUNT, and positional reasoning breaks the moment a
+        // caller inserts before or inside the derived block — an inserted user label would be
+        // silently dropped as "derived", and the old derived tail re-appended as "user"
+        // (duplicated).  Poison the count so the next `humanize` reconciles by `dedup_key`
+        // instead of position; see `DERIVED_ALIGNMENT_UNKNOWN`.
+        self.kind_derived_labels = DERIVED_ALIGNMENT_UNKNOWN;
         &mut self.labels
     }
     pub fn related_errors_mut(&mut self) -> &mut Vec<RelatedError<'src>> {
@@ -1917,7 +1938,11 @@ impl<'src> Diagnostic<'src> {
         // placeholder.  Steer the collision away deterministically rather than
         // asserting: this accessor must stay total.
         let h = if h == crate::diagnostics::renderers::json::INTERNAL_ERROR_ID {
-            h ^ 1
+            // Complement, not `^ 1`: `h ^ 1` is total *unless* `INTERNAL_ERROR_ID == 1`, in which
+            // case `h == 1 -> 0` and the zero-steer below restores `1` — right back onto the
+            // placeholder.  `!h` is total for every input: `!h == 0` only at `h == u64::MAX`
+            // (steered to `1`), and `!h == INTERNAL_ERROR_ID` has no solution.
+            !h
         } else {
             h
         };
@@ -2954,8 +2979,25 @@ impl<'src> Diagnostic<'src> {
         // re-humanize.  This is a local type, so it does not touch `Diagnostic`'s
         // 384-byte footprint.
         let mut user: CovariantVec<'src, Label<'src>, 4> = CovariantVec::new();
-        for lbl in self.labels.drain(prev_derived..) {
-            user.push(lbl);
+        if self.kind_derived_labels == DERIVED_ALIGNMENT_UNKNOWN {
+            // `labels_mut` surgery invalidated the positional boundary.  Reconcile by key: a
+            // current label whose `dedup_key` matches a freshly derived one is that derived label
+            // (content-identical after the re-derive — drop it and rebuild), and every other
+            // label is user data that must survive.  Counts are tiny (a kind derives a handful,
+            // user labels are few), so the pairwise scan needs no set allocation.  Documented
+            // consequence: a user label deliberately added with a derived label's `dedup_key` is
+            // folded into the derived block — the two are visually identical.
+            for lbl in self.labels.drain(..) {
+                if !labels.iter().any(|f| f.dedup_key() == lbl.dedup_key()) {
+                    user.push(lbl);
+                }
+            }
+        } else {
+            // `min` tolerates external mutation through `labels_mut()` that shrank the vector
+            // under our bookkeeping; the sentinel branch above handles non-tail surgery.
+            for lbl in self.labels.drain(prev_derived..) {
+                user.push(lbl);
+            }
         }
         self.labels.truncate(0);
         for lbl in labels {
@@ -2965,10 +3007,10 @@ impl<'src> Diagnostic<'src> {
             self.labels.push(lbl);
         }
         debug_assert!(
-            self.labels.len() <= u32::MAX as usize,
-            "kind derives more labels than u32 can represent"
+            self.labels.len() <= (u32::MAX - 1) as usize,
+            "kind derives more labels than the counter can represent"
         );
-        self.kind_derived_labels = self.labels.len().min(u32::MAX as usize) as u32;
+        self.kind_derived_labels = self.labels.len() as u32;
         for lbl in user.drain(..) {
             self.labels.push(lbl);
         }
@@ -9508,6 +9550,71 @@ mod tests {
         assert_eq!(diag.labels.len(), 2);
         assert_eq!(diag.labels[0].span, kind_span);
         assert_eq!(diag.labels[1].span, user_span);
+    }
+
+    /// `labels_mut` is a public mutator, so a label inserted BEFORE the kind-derived block used to
+    /// be misclassified on the next re-humanize: the count-based boundary dropped it as "derived"
+    /// and re-appended the old derived tail as "user" — silent data loss plus a duplicated label.
+    /// Pins the key-based reconciliation that replaced the count.
+    #[test]
+    fn prepended_user_label_survives_rehumanize() {
+        let kind_span = Span::new(FileId::DUMMY, 0, 3);
+        let user_span = Span::new(FileId::DUMMY, 40, 45);
+        let mut diag = Diagnostic::error("placeholder").with_kind(DiagnosticKind::TypeMismatch {
+            expected: Cow::Borrowed("Int<32>"),
+            found: Cow::Borrowed("Str"),
+            span: kind_span,
+            found_span: None,
+            reason: None,
+            context: None,
+        });
+        diag.humanize();
+        let derived_len = diag.labels.len();
+        assert_eq!(derived_len, 1, "TypeMismatch with no found_span derives one label");
+        diag.labels_mut()
+            .insert(0, Label::new(user_span, "prepended"));
+        diag.humanized = false;
+        diag.humanize();
+        assert_eq!(
+            diag.labels.len(),
+            derived_len + 1,
+            "the prepended user label must neither vanish nor duplicate a derived one"
+        );
+        assert_eq!(diag.labels[0].span, kind_span, "derived block first");
+        assert_eq!(
+            diag.labels.last().unwrap().span,
+            user_span,
+            "user label survives the re-derive"
+        );
+        assert_eq!(diag.kind_derived_labels as usize, derived_len);
+    }
+
+    /// The same defect with the insertion INSIDE the derived block (not a prepend, not an
+    /// append): positional reasoning splits the derived block and duplicates a real label.
+    #[test]
+    fn mid_inserted_user_label_survives_rehumanize() {
+        let kind_span = Span::new(FileId::DUMMY, 0, 3);
+        let found_span = Span::new(FileId::DUMMY, 10, 13);
+        let user_span = Span::new(FileId::DUMMY, 40, 45);
+        let mut diag = Diagnostic::error("placeholder").with_kind(DiagnosticKind::TypeMismatch {
+            expected: Cow::Borrowed("Int<32>"),
+            found: Cow::Borrowed("Str"),
+            span: kind_span,
+            found_span: Some(found_span),
+            reason: None,
+            context: None,
+        });
+        diag.humanize();
+        let derived_len = diag.labels.len();
+        assert_eq!(derived_len, 2, "primary + secondary derived labels");
+        diag.labels_mut().insert(1, Label::new(user_span, "mid"));
+        diag.humanized = false;
+        diag.humanize();
+        assert_eq!(diag.labels.len(), derived_len + 1);
+        assert_eq!(diag.labels[0].span, kind_span);
+        assert_eq!(diag.labels[derived_len - 1].span, found_span);
+        assert_eq!(diag.labels.last().unwrap().span, user_span);
+        assert_eq!(diag.kind_derived_labels as usize, derived_len);
     }
 
     /// The `humanize` latch is keyed to [`Lang`]: a language change must

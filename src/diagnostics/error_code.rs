@@ -750,6 +750,16 @@ impl ErrorCategory {
     }
 }
 
+// `DiagFilter::only_category_mask` is a `u16` with one bit per category, so a 17th variant would
+// make `mask_bit`'s `1u16 << index()` a debug panic / release undefined shift.  The mask's width
+// belongs beside the enum that defines the count, so the build fails at the definition instead of
+// the filter silently being unable to express a new category.  Module-scope (not an associated
+// `const _`) because Rust rejects unnamed associated consts.
+const _: () = assert!(
+    ErrorCategory::COUNT <= u16::BITS as usize,
+    "only_category_mask is a u16: one bit per ErrorCategory"
+);
+
 impl std::str::FromStr for ErrorCategory {
     type Err = String;
 
@@ -1139,7 +1149,10 @@ impl OtherCode {
     fn sanitized_with<'a>(&'a self, memos: &'a OtherMemos) -> &'a str {
         match &memos.sanitized {
             Some(clean) => clean,
-            None => self.render_text(),
+            // Borrow the already-acquired memo handle: calling `render_text()` here re-entered
+            // `memos()` for a lock this caller already holds, defeating the entire point of the
+            // `_with` form (one acquire per payload, not per field).
+            None => memos.capped.as_deref().unwrap_or(&self.raw),
         }
     }
 
@@ -1152,8 +1165,9 @@ impl OtherCode {
     fn encoded_segment_with<'a>(&'a self, memos: &'a OtherMemos) -> &'a str {
         match &memos.encoded {
             Some(encoded) => encoded,
-            // Identity transform: borrow `render_text()` instead of boxing a copy.
-            None => self.render_text(),
+            // Identity transform: borrow the capped text through the acquired handle, never
+            // `render_text()` (which re-enters `memos()` for a lock already held here).
+            None => memos.capped.as_deref().unwrap_or(&self.raw),
         }
     }
 }
@@ -1276,6 +1290,15 @@ fn other_repr(raw: CompactString, canonical: Option<&'static ErrCodeInner>) -> E
     if canonical.is_none()
         && let Some(known_slot) = slot
     {
+        // Intern slots come ONLY from `code_slot(raw)` (bounded by the `code_slot("W999")`
+        // const asserts), never from a payload field (`slot()`).  The release assert that would
+        // catch a future caller feeding `slot()` into this table lives in `cached_slot_string`;
+        // this debug pin states the rule at the site that relies on it, so a refactor that
+        // switches the source fails loudly here too.
+        debug_assert!(
+            (known_slot as usize) < DIRECT_ADDRESS_SLOTS,
+            "intern slots must come from code_slot, not a payload field"
+        );
         // Masked like `cached_slot_string` and `lookup_inner`, so LLVM provably drops the bounds
         // check and the cold panic branch.  The const asserts make the index in range already; this
         // makes all three direct-address tables use one shape instead of two.
@@ -2108,6 +2131,72 @@ const _: () = {
                 );
             }
             None => assert!(false, "a CODE_INNER registry entry must carry its payload"),
+        }
+        i += 1;
+    }
+};
+
+/// Registry cross-references and leaf metadata, pinned at **build** time.
+///
+/// `related`/`siblings`/`title` are 100% build-time data, yet until now nothing validated them: a
+/// typo'd, lowercase, or unregistered code in `related`/`siblings` flowed straight into
+/// `related_codes_of`/`category_siblings_of`, where every consumer either echoes the raw string or
+/// degrades to the "unknown error" fallback — the same silent-degradation class
+/// `literal_codes_are_all_in_code_table` targets at call sites, but for data that only exists in
+/// the shipped binary (release/dist builds never run the test suite).  Both targets are pure const
+/// data, so this costs nothing and cannot be skipped.
+///
+/// It also promotes the slot→position round-trip (`CODE_INDEX[code_slot(code)] == position`), which
+/// `direct_address_index_matches_table` pinned at runtime: a drift in `build_code_index` would
+/// otherwise compile clean and serve wrong metadata wherever tests do not run.
+const _: () = {
+    let idx = build_code_index(CODE_INNER);
+    let mut i = 0;
+    while i < CODE_TABLE.len() {
+        let entry = &CODE_TABLE[i];
+        let slot = code_slot(entry.code).expect("shape pinned in the block above");
+        assert!(
+            idx[slot] == i as u16,
+            "CODE_INDEX must round-trip slot -> position for every registry code"
+        );
+        // A title-less entry renders an empty headline, which is always a registry bug rather than
+        // a legitimate rendering decision.
+        assert!(!entry.title.is_empty(), "a registry entry must have a title");
+        let mut k = 0;
+        while k < entry.related.len() {
+            let s = entry.related[k].as_bytes();
+            assert!(
+                s.len() == 4
+                    && (s[0] == b'E' || s[0] == b'W')
+                    && s[1].is_ascii_digit()
+                    && s[2].is_ascii_digit()
+                    && s[3].is_ascii_digit(),
+                "a related entry must be a 4-char E/W code with three digits"
+            );
+            let rslot = code_slot(entry.related[k]).expect("shape validated above");
+            assert!(
+                idx[rslot] != CODE_INDEX_ABSENT,
+                "a related code must itself be registered"
+            );
+            k += 1;
+        }
+        let mut k = 0;
+        while k < entry.siblings.len() {
+            let s = entry.siblings[k].as_bytes();
+            assert!(
+                s.len() == 4
+                    && (s[0] == b'E' || s[0] == b'W')
+                    && s[1].is_ascii_digit()
+                    && s[2].is_ascii_digit()
+                    && s[3].is_ascii_digit(),
+                "a sibling entry must be a 4-char E/W code with three digits"
+            );
+            let sslot = code_slot(entry.siblings[k]).expect("shape validated above");
+            assert!(
+                idx[sslot] != CODE_INDEX_ABSENT,
+                "a sibling code must itself be registered"
+            );
+            k += 1;
         }
         i += 1;
     }

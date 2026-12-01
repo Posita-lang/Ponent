@@ -1139,12 +1139,25 @@ impl DiagnosticSink for BufferedChannelSink {
 
     fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> io::Result<()> {
         use std::fmt::Write as _;
-        if self.disconnected {
-            return Err(broken_pipe());
-        }
+        // Literal fast path FIRST, empty check before the sticky flag: "no bytes in, no frame
+        // out" must hold for `write_fmt` exactly as it does for `write_str`/`write_parts`, and
+        // checking `disconnected` first made an empty literal report `BrokenPipe` on this sink
+        // while `ChannelSink` returned `Ok` — the cross-sink divergence the empty-write contract
+        // forbids.
         if let Some(s) = args.as_str() {
+            if s.is_empty() {
+                return Ok(());
+            }
+            if self.disconnected {
+                return Err(broken_pipe());
+            }
             self.buf.push_str(s);
             return Ok(());
+        }
+        // Non-literal: the formatted result's emptiness cannot be known before formatting, so
+        // the sticky flag is tested first (matching `ChannelSink`'s interpolated branch).
+        if self.disconnected {
+            return Err(broken_pipe());
         }
         match self.buf.write_fmt(args) {
             Ok(()) => Ok(()),
@@ -2186,6 +2199,10 @@ mod tests {
             sink.write_fmt(format_args!("{}", "")).is_ok(),
             "an empty formatted result is a no-op even after disconnect"
         );
+        assert!(
+            sink.write_fmt(format_args!("")).is_ok(),
+            "an empty literal write_fmt is a no-op even after disconnect"
+        );
         assert_eq!(
             sink.write_fmt(format_args!("{}", "x")).unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
@@ -2207,6 +2224,12 @@ mod tests {
             "empty write before the disconnect"
         );
         assert!(sink.write_parts(&["", ""]).is_ok());
+        // The literal `write_fmt` form must answer like `write_str` on BOTH sides of the
+        // disconnect — this form was the one shape neither consistency test enumerated.
+        assert!(
+            sink.write_fmt(format_args!("")).is_ok(),
+            "empty literal write_fmt before the disconnect"
+        );
         // Buffer something and force the death to be *observed* (`flush` is where a frame goes).
         sink.write_str("x").unwrap();
         assert_eq!(sink.flush().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
@@ -2215,6 +2238,10 @@ mod tests {
             "an empty write carries no frame, so the dead channel is not reported"
         );
         assert!(sink.write_parts(&["", ""]).is_ok());
+        assert!(
+            sink.write_fmt(format_args!("")).is_ok(),
+            "empty literal write_fmt after the disconnect"
+        );
         assert_eq!(
             sink.write_str("y").unwrap_err().kind(),
             io::ErrorKind::BrokenPipe

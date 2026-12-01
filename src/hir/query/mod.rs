@@ -2541,6 +2541,21 @@ where
                                 slot.node, node,
                                 "stage: node must match the probe-registered entry"
                             );
+                        } else {
+                            // Value-cache surface (`insert`): it may only ever touch a
+                            // sentinel-node slot.  Without this, a key first registered
+                            // through the tracked surface (`probe`/`stage`, node != 0)
+                            // and then written through `insert` would silently replace a
+                            // TRACKED entry's value — bypassing fingerprint publish and the
+                            // stage-time node assert.  The reverse-direction guard lives in
+                            // `probe_with_epoch`; this is its `insert` twin.  Unconditional
+                            // like the assert above (release builds must not corrupt the
+                            // graph silently), and `insert` runs once per value-cache miss.
+                            assert_eq!(
+                                slot.node,
+                                dep_graph::DepNodeIndex(0),
+                                "cache.insert: value-cache writes may only touch sentinel slots"
+                            );
                         }
                         let old = slot.value.replace(value);
                         let was_staged = old.is_some();
@@ -3072,11 +3087,19 @@ where
         // newcomers until aging decayed them away.  Pure lock-free atomics
         // (no shard lock — the sketch is shared and only ever used as an
         // admission heuristic; a concurrent stage's bump racing this reset
-        // at worst loses one count).  Also reset the aging cursor so the
-        // new world starts its decay schedule from zero.
+        // at worst loses one count).
+        // Deferred bumps sampled BEFORE the clear are the opposite direction: `ADMIT_PENDING`
+        // holds this arena's sampled digests until the next `admit_tick` drains them into the
+        // sketch, so without this purge they would be REPLAYED into the freshly-zeroed sketch —
+        // gaining the previous world's heat and letting stale-hot keys keep vetoing newcomers,
+        // exactly the keys `clear::<Q>` exists to evict.  One TLS pass on a cold path.
+        ADMIT_PENDING.with(|p| {
+            p.borrow_mut().retain(|&(id, _)| id != self.arena_id);
+        });
         for cell in &self.admit {
             cell.store(0, Ordering::Relaxed);
         }
+        // Reset the aging cursor so the new world starts its decay schedule from zero.
         self.admit_clock.0.store(0, Ordering::Relaxed);
         self.admit_aging_left.store(0, Ordering::Relaxed);
         self.admit_aging_cursor.store(0, Ordering::Relaxed);
@@ -4382,6 +4405,14 @@ pub(crate) struct QueryVTable<'q, 'src, Q: Query<'q, 'src>> {
     /// with the vtable on `clear_all` (registry replace).  Leaf lock:
     /// acquire under `Fam::CacheShard` like the cache shards.
     ///
+    /// `program_epoch` is `Option<usize>`: `None` is a provider that reports no session.  A bare
+    /// `usize` with a `0` default conflated "no session" with "epoch 0", so two session-less
+    /// providers of the same query type (each a pure function of its OWN immutable data) would
+    /// stamp and match on `0` and silently serve each other's memos — the world-reuse hazard the
+    /// epoch stamp exists to prevent, manufactured by the default.  Hits now require exact
+    /// `Option` equality, so `None` matches only `None` (same provider-less world) and any
+    /// session-bearing provider is distinct.
+    ///
     /// The OUTER `u64` is the current memo generation, bumped on every
     /// per-query `clear`/`invalidate` under the write lock; each ENTRY
     /// carries the generation it was inserted at.  `get_untracked` takes
@@ -4403,7 +4434,7 @@ pub(crate) struct QueryVTable<'q, 'src, Q: Query<'q, 'src>> {
     /// its queue slot) is skipped lazily at pop time.
     untracked: crate::sync::RwLock<(
         u64,
-        FxHashMap<Q::Key, (u64, usize, Stored<'q, 'src, Q>)>,
+        FxHashMap<Q::Key, (u64, Option<usize>, Stored<'q, 'src, Q>)>,
         std::collections::VecDeque<Q::Key>,
     )>,
     /// Leak gauge (see the descriptor's BUG-MAGNET note): an eval_always
@@ -7292,6 +7323,37 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
         vt
     }
 
+    /// Translate an observed active-key status into this thread's slot decision.
+    ///
+    /// Shared by both phases of [`Self::acquire_key_slot`]'s two-phase probe, so the Wait/Poisoned
+    /// answers cannot drift between the read-lock fast path and the write-lock re-check.
+    #[inline]
+    fn slot_for_active_status<Q: Query<'q, 'src>>(
+        status: &ActiveKeyStatus,
+        me: job::ExecId,
+        key: &Q::Key,
+    ) -> Result<KeySlot<'q, 'src, Q>, QueryError> {
+        match status {
+            ActiveKeyStatus::Started(job) if job.owner == me => {
+                // Double-safety guard: `validate_enter` should already catch same-thread
+                // re-entry.  Exact-key lookup makes this unreachable through correct input.
+                Err(QueryError::Cycle {
+                    query_name: Q::descriptor().name,
+                    key: format!("{:?}", key),
+                    stack: vec![format!("{:?}", key)],
+                    note: None,
+                })
+            }
+            // Another thread owns this key — we only wait, no commit.
+            ActiveKeyStatus::Started(job) => Ok(KeySlot::Wait(job.clone())),
+            // Sticky marker: only invalidate/clear lifts it.
+            ActiveKeyStatus::Poisoned => Err(QueryError::Poisoned {
+                query_name: Q::descriptor().name,
+                key: format!("{:?}", key),
+            }),
+        }
+    }
+
     /// Split active-key acquisition into validation + commit.  Returns
     /// `KeySlot::Compute` when this thread will run the query (and pushes
     /// onto its active stack), `KeySlot::CycleContext` when this thread
@@ -7355,38 +7417,30 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
         // the exact workload the Wait path exists to optimize.  Owners
         // allocate inside the (brief) shard write section instead.
         let _tw = sync_order::Acquired::acquire(sync_order::Fam::ActiveShard, "acquire_key_slot");
-        let mut active = self.active_keys[active_shard(akey)].write();
-
-        if let Some(status) = active.get(akey) {
-            match status {
-                ActiveKeyStatus::Started(job) if job.owner == me => {
-                    // Double-safety guard: `validate_enter` should already
-                    // catch same-thread re-entry.  Exact-key lookup makes
-                    // this unreachable through correct input.
-                    return Err(QueryError::Cycle {
-                        query_name: Q::descriptor().name,
-                        key: format!("{:?}", key),
-                        stack: vec![format!("{:?}", key)],
-                        note: None,
-                    });
-                }
-                ActiveKeyStatus::Started(job) => {
-                    // Another thread owns this key — we only wait, no commit.
-                    return Ok(KeySlot::Wait(job.clone()));
-                }
-                ActiveKeyStatus::Poisoned => {
-                    // Sticky marker: only invalidate/clear lifts it.
-                    return Err(QueryError::Poisoned {
-                        query_name: Q::descriptor().name,
-                        key: format!("{:?}", key),
-                    });
-                }
+        let shard = &self.active_keys[active_shard(akey)];
+        // Two-phase probe.  Waiters outnumber owners in a dedup storm and mutate nothing, so the
+        // dominant contended shape must not take the shard WRITE lock: the read phase answers
+        // Started/Poisoned for every waiter, and only a genuinely vacant key escalates to the
+        // write lock (where the owner allocates its job and commits).  This mirrors
+        // `DefaultCache::probe_with_epoch`'s read-then-write discipline, and the re-check under
+        // the write lock is what makes the escalation safe: another registrant may have won
+        // between the two phases.
+        {
+            let active = shard.read();
+            if let Some(status) = active.get(akey) {
+                return Self::slot_for_active_status::<Q>(status, me, key);
             }
         }
 
         // Vacant: we become the owner.  `commit_enter` (TLS push) and the
         // table insert are wrapped so a panic between them cannot strand a
         // half-acquired slot; the cleanup undoes the TLS frame.
+        let mut active = shard.write();
+        if let Some(status) = active.get(akey) {
+            // Lost the registration race in the read→write window: answer exactly as the fast
+            // path would have (Wait/Poisoned/Cycle), and do NOT allocate a job.
+            return Self::slot_for_active_status::<Q>(status, me, key);
+        }
         let pre_job = job::QueryJob::new();
         let mut entered = false;
         let committed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -7586,7 +7640,7 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
         // stale generation — a `clear`/`invalidate` that raced this
         // read — is a miss, and the captured generation is validated
         // again at insert time below.
-        let program_epoch = provider.session().map_or(0, |v| v.program_epoch());
+        let program_epoch = provider.session().map(|v| v.program_epoch());
         let captured_gen = {
             let _tw =
                 sync_order::Acquired::acquire(sync_order::Fam::CacheShard, "get_untracked.read");

@@ -1898,23 +1898,29 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // Verdicts, not a cloned filter: `DiagFilter` owns hash sets and memmem finders, so the old
         // `Self::screened(self.filter.clone(), ..)` re-allocated all of them per batch purely to keep
         // the borrow checker happy while `emit_ordered` took `&mut self`.
-        let verdicts: Vec<crate::diagnostics::FilterVerdict> = diags
-            .iter()
-            .map(|d| {
-                // Same tripwire the collector's Phase 1 carries, but with the **precise**
-                // predicate: a diagnostic the filter keeps must be humanized (it is rendered),
-                // while an un-humanized one the filter drops is the state `humanize_pending_for`
-                // deliberately leaves behind — the collector's pinned "a filtered diagnostic must
-                // never be humanized" contract.  Asserting `is_humanized()` alone rejected that
-                // legitimate re-emit and could not distinguish it from the real hazard.
-                let verdict = self.filter.verdict(d);
-                debug_assert!(
-                    d.is_humanized() || !verdict.keeps(),
-                    "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
-                );
-                verdict
-            })
-            .collect();
+        //
+        // Parallel pass, not a hand-written serial loop: this is the public `&[Diagnostic]` batch
+        // entry, and it used to carry the third copy of "walk the batch evaluating the filter" —
+        // the same serial stage the collector's `compute_verdicts_*` family exists to remove.  The
+        // tripwire stays a separate debug-only sweep so the hot path is one shared implementation.
+        let verdicts = crate::diagnostics::collector::compute_verdicts_slice(
+            diags,
+            &self.filter,
+            crate::diagnostics::collector::verdict_workers(diags.len()),
+        );
+        #[cfg(debug_assertions)]
+        for (d, verdict) in diags.iter().zip(verdicts.iter().copied()) {
+            // Same tripwire the collector's Phase 1 carries, but with the **precise**
+            // predicate: a diagnostic the filter keeps must be humanized (it is rendered),
+            // while an un-humanized one the filter drops is the state `humanize_pending_for`
+            // deliberately leaves behind — the collector's pinned "a filtered diagnostic must
+            // never be humanized" contract.  Asserting `is_humanized()` alone rejected that
+            // legitimate re-emit and could not distinguish it from the real hazard.
+            debug_assert!(
+                d.is_humanized() || !verdict.keeps(),
+                "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
+            );
+        }
         self.emit_all_prefiltered(diags, &verdicts)
     }
 
