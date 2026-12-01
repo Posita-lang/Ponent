@@ -497,6 +497,11 @@ impl<'src> FixSet<'src> {
                 prev = Some((e.span.file, e.span.end_as_usize()));
             }
             if disjoint {
+                // The batch-level fast path returns without running the per-file canary, and its
+                // correctness rests on the adjacency invariant whose proof was corrected once
+                // already.  Run the (file-aware) canary here so a future "simplify the scan to one
+                // compare" regression fails on the first multi-edit collect in debug.
+                Self::debug_assert_disjoint(&deduped);
                 return deduped;
             }
         }
@@ -653,10 +658,15 @@ impl<'src> FixSet<'src> {
     /// dropped dedup or a broken tie rule as long as the order still held, which
     /// is exactly what the `start >= last_end` machinery can regress into
     /// silently.
+    ///
+    /// **File-aware:** the batch-level fast path can hand the whole deduped vector here, where a
+    /// consecutive pair may straddle a file boundary — such a pair is trivially disjoint (different
+    /// buffers) and must not be compared as a same-buffer pair.
     fn debug_assert_disjoint(edits: &[FixEdit<'_>]) {
         for pair in edits.windows(2) {
             debug_assert!(
-                pair[0].span.end_as_usize() <= pair[1].span.start_as_usize(),
+                pair[0].span.file != pair[1].span.file
+                    || pair[0].span.end_as_usize() <= pair[1].span.start_as_usize(),
                 "the resolver must emit pairwise-disjoint edits in source order, got {:?} then {:?}",
                 pair[0].span,
                 pair[1].span

@@ -2387,22 +2387,28 @@ mod tests {
             diag: &Diagnostic<'_>,
             cx: &crate::diagnostics::render::RenderCtx<'_>,
             round: usize,
+            pretty: bool,
         ) {
             let estimate = {
                 let pf = super::prefetch_for_test(diag);
-                super::JsonRenderer::estimate_cap(diag, &pf)
+                let base = super::JsonRenderer::estimate_cap(diag, &pf);
+                if pretty {
+                    base.saturating_add(super::JsonRenderer::pretty_overhead(diag, &pf))
+                } else {
+                    base
+                }
             };
             let mut out = String::new();
-            super::JsonRenderer::new(false).write_diagnostic::<LVL>(diag, cx, &mut out);
+            super::JsonRenderer::new(pretty).write_diagnostic::<LVL>(diag, cx, &mut out);
             assert!(
                 out.len() <= estimate,
-                "round {round}: level {LVL} rendered {} bytes past the {estimate}-byte estimate",
+                "round {round}: level {LVL} (pretty {pretty}) rendered {} bytes past the {estimate}-byte estimate",
                 out.len()
             );
             assert_eq!(
                 out.capacity(),
                 estimate,
-                "round {round}: level {LVL} reallocated ({} bytes into {estimate})",
+                "round {round}: level {LVL} (pretty {pretty}) reallocated ({} bytes into {estimate})",
                 out.len()
             );
             assert!(
@@ -2468,8 +2474,13 @@ mod tests {
                 });
             }
             diag = diag.with_highlighted_note(crate::diagnostics::StyledString::new(parts));
-            assert_exact::<0>(&diag, &cx, round);
-            assert_exact::<2>(&diag, &cx, round);
+            assert_exact::<0>(&diag, &cx, round, false);
+            assert_exact::<2>(&diag, &cx, round, false);
+            // Pretty mode had exactly one fixture shape; run the full dirty corpus through it so
+            // `pretty_overhead`'s heuristic is verified (or names the under-counted class) against
+            // C0-dense strings, dirty names, styled-only children and wide coordinates.
+            assert_exact::<0>(&diag, &cx, round, true);
+            assert_exact::<2>(&diag, &cx, round, true);
         }
     }
 

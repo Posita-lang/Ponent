@@ -1123,6 +1123,13 @@ impl sealed::Sealed for BufferedChannelSink {}
 
 impl DiagnosticSink for BufferedChannelSink {
     fn write_str(&mut self, s: &str) -> io::Result<()> {
+        // Same "no bytes in, no frame out" shape as `ChannelSink`: an empty write stays `Ok` even
+        // after a disconnect — buffering `""` is a no-op, and the death surfaces at
+        // `flush`/`send_buffered`, which is where a frame would have gone.  Checked before the
+        // sticky flag so both channel sinks answer the same for the same call.
+        if s.is_empty() {
+            return Ok(());
+        }
         if self.disconnected {
             return Err(broken_pipe());
         }
@@ -1149,7 +1156,11 @@ impl DiagnosticSink for BufferedChannelSink {
         // `write_str` never mutates `disconnected` (only `send_buffered`/`try_flush` do), so the
         // sticky check is stable across the whole call and hoisting it is equivalent.  Keep this
         // override in step with that invariant: if `write_str` ever learns to disconnect, this
-        // must re-check per piece.
+        // must re-check per piece.  An all-empty call is the `write_parts(&["", ""])` shape
+        // `ChannelSink` keeps as a no-op, so it must not surface a dead channel either.
+        if parts.iter().all(|p| p.is_empty()) {
+            return Ok(());
+        }
         if self.disconnected {
             return Err(broken_pipe());
         }
@@ -2180,6 +2191,34 @@ mod tests {
             io::ErrorKind::BrokenPipe
         );
         assert!(sink.write_fmt(format_args!("{}", "")).is_ok());
+    }
+
+    /// Both channel sinks must answer the same for the same call: an empty write carries no frame,
+    /// so it stays `Ok` before *and* after the channel dies.  `BufferedChannelSink` used to check
+    /// its sticky `disconnected` flag first and report `BrokenPipe` for `""` — an asymmetry that
+    /// made the retry contract depend on which channel sink a caller picked.
+    #[test]
+    fn buffered_channel_empty_write_is_ok_before_and_after_disconnect() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut sink = buffered_channel(tx).make();
+        drop(rx);
+        assert!(
+            sink.write_str("").is_ok(),
+            "empty write before the disconnect"
+        );
+        assert!(sink.write_parts(&["", ""]).is_ok());
+        // Buffer something and force the death to be *observed* (`flush` is where a frame goes).
+        sink.write_str("x").unwrap();
+        assert_eq!(sink.flush().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert!(
+            sink.write_str("").is_ok(),
+            "an empty write carries no frame, so the dead channel is not reported"
+        );
+        assert!(sink.write_parts(&["", ""]).is_ok());
+        assert_eq!(
+            sink.write_str("y").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
     }
 
     #[test]

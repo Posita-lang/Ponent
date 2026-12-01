@@ -66,15 +66,21 @@ const fn build_hex_pairs() -> [u8; 512] {
 static HEX_PAIRS: [u8; 512] = build_hex_pairs();
 
 // A stray `HEX_LOWER` edit would write non-UTF-8 into a `String` past `set_len` (the one
-// `unsafe` in `push_hex64`); pin both nibble positions at build time, the `C0_ESCAPED` pattern.
+// `unsafe` in `push_hex64`); pin **every** byte at build time, exhaustively, not a sample of
+// nibbles — the `C0_ESCAPED` standard.  A sampled form (`'0'`, `'1'`, `'a'`) let an edit to
+// nibbles 2–9/b–f (or `'f'` → `0x80`!) pass the build while `push_hex64` published invalid UTF-8.
 const _: () = {
-    assert!(
-        HEX_PAIRS[0] == b'0'
-            && HEX_PAIRS[1] == b'0'
-            && HEX_PAIRS[2] == b'0'
-            && HEX_PAIRS[3] == b'1'
-    );
-    assert!(HEX_PAIRS[2 * 0xA1] == b'a' && HEX_PAIRS[2 * 0xA1 + 1] == b'1');
+    const fn is_hex_lower(b: u8) -> bool {
+        (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')
+    }
+    let mut i = 0;
+    while i < HEX_PAIRS.len() {
+        assert!(
+            is_hex_lower(HEX_PAIRS[i]),
+            "HEX_PAIRS must be ASCII lowercase hex"
+        );
+        i += 1;
+    }
 };
 
 /// Write `n` as exactly 16 lowercase hex digits (no `0x` prefix).
@@ -334,6 +340,26 @@ mod tests {
             assert_eq!(out.len(), n + 1, "n = {n}");
             assert!(out[1..].bytes().all(|b| b == b' '), "n = {n}");
         }
+    }
+
+    /// The clamp boundary itself, in both directions: exactly `MAX_PUSH_SPACES` fills fully, and
+    /// `MAX + 1` trips the debug canary (release clamps to `MAX`, so the panic is the debug
+    /// assertion — documented here so a "helpful" `debug_assert` → silent-clamp or
+    /// clamp-removal edit fails visibly).
+    #[test]
+    fn push_spaces_fills_exactly_at_the_clamp() {
+        let mut out = String::new();
+        push_spaces(&mut out, MAX_PUSH_SPACES);
+        assert_eq!(out.len(), MAX_PUSH_SPACES);
+        assert!(out.bytes().all(|b| b == b' '));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "not clamped by its producer")]
+    fn push_spaces_past_the_clamp_panics_in_debug() {
+        let mut out = String::new();
+        push_spaces(&mut out, MAX_PUSH_SPACES + 1);
     }
 
     #[test]

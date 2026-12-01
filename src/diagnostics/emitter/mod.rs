@@ -1780,7 +1780,15 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             diag.poison_for_render();
         }
         let mut sink = self.make_sink.make();
-        self.renderer.begin(&mut sink)?;
+        // `sink.rs`'s contract is unconditional: the emitter flushes before propagating a
+        // mid-batch error.  `finish_batch_on_error` covers the render path; `begin`/`end` are the
+        // other two sink-touching `?`s, and they matter (a failure after the JSON `[` opener or a
+        // good render would otherwise leave the bytes to `Drop`, whose errors are swallowed).
+        // `try_flush`, not `flush`: the sink is already failing.
+        if let Err(err) = self.renderer.begin(&mut sink) {
+            let _ = sink.try_flush();
+            return Err(err);
+        }
         // Reuse the line table this emitter already built for the file, when it
         // has one: an LSP loop emits diagnostics for the same file repeatedly,
         // and the table is content-addressed, so a rebuild is pure waste.
@@ -1852,7 +1860,10 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         if let Err(err) = write_result {
             return self.finish_batch_on_error(&mut sink, err);
         }
-        self.renderer.end(&mut sink)?;
+        if let Err(err) = self.renderer.end(&mut sink) {
+            let _ = sink.try_flush();
+            return Err(err);
+        }
         sink.flush()
     }
 
@@ -2006,17 +2017,20 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // Collected once so the verdicts can be built before `emit_ordered` borrows `self` mutably;
         // the alternative was cloning the whole filter (hash sets included) per batch.
         let diags: Vec<&'r Diagnostic<'src>> = diags.into_iter().collect();
-        let verdicts: Vec<crate::diagnostics::FilterVerdict> = diags
-            .iter()
-            .map(|d| {
-                let verdict = self.filter.verdict(d);
-                debug_assert!(
-                    d.is_humanized() || !verdict.keeps(),
-                    "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
-                );
-                verdict
-            })
-            .collect();
+        // Same chunked, steal-unit-parallel verdict pass the collector's `emit` uses: this was the
+        // last serial stage in front of an already-parallel pipeline, one API boundary away.
+        let verdicts = crate::diagnostics::collector::compute_verdicts_refs(
+            &diags,
+            self.filter(),
+            self.parallelism,
+        );
+        #[cfg(debug_assertions)]
+        for (d, verdict) in diags.iter().zip(verdicts.iter()) {
+            debug_assert!(
+                d.is_humanized() || !verdict.keeps(),
+                "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
+            );
+        }
         let mut sink = self.make_sink.make();
         let iter = diags.iter().copied().zip(verdicts.iter().copied());
         self.emit_ordered(iter, &mut sink, false)
@@ -2026,29 +2040,33 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     /// soon as their render completes.  Intended for interactive/LSP sinks
     /// where first-token latency matters; ordinary compiler batches should
     /// use [`Self::emit_all_iter`].
-    /// **Below the parallel gate this buffers.**  The same thresholds that select the parallel
-    /// path (`PARALLEL_THRESHOLD` / `WEIGHT_THRESHOLD`, and a single-core host) select the serial
-    /// path, which renders the whole batch and writes once — first-token latency then equals total
-    /// render time.  The gate is deliberate (spawn cost dominates a small batch) and is recorded
-    /// in the rejected-work block; a caller relying on streaming for a *small* batch should know
-    /// it does not apply there.
+    /// **Below the parallel gate the batch is rendered serially — but delivery timing is the
+    /// sink's, not this function's.**  The serial path (`render_sequential`) still crosses the sink
+    /// once per rendered diagnostic (`write_str`/`write_parts` inside the loop), so an unbuffered
+    /// or channel sink already sees incremental delivery and first-token latency is one render.
+    /// Only the default *buffered* factories defer bytes to the batch flush (`stderr_buffered`'s
+    /// `BufWriter`, `CoalescingSink` at capacity), which is where "small batches look fully
+    /// buffered" comes from.  The parallel gate below the threshold is deliberate (spawn cost
+    /// dominates a small batch); the remaining latency gap is the buffered factories' flush
+    /// policy, not a missing streaming path.
     pub fn emit_all_streaming<'r, 'src, I>(&mut self, diags: I) -> io::Result<()>
     where
         'src: 'r,
         I: IntoIterator<Item = &'r Diagnostic<'src>>,
     {
         let diags: Vec<&'r Diagnostic<'src>> = diags.into_iter().collect();
-        let verdicts: Vec<crate::diagnostics::FilterVerdict> = diags
-            .iter()
-            .map(|d| {
-                let verdict = self.filter.verdict(d);
-                debug_assert!(
-                    d.is_humanized() || !verdict.keeps(),
-                    "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
-                );
-                verdict
-            })
-            .collect();
+        let verdicts = crate::diagnostics::collector::compute_verdicts_refs(
+            &diags,
+            self.filter(),
+            self.parallelism,
+        );
+        #[cfg(debug_assertions)]
+        for (d, verdict) in diags.iter().zip(verdicts.iter()) {
+            debug_assert!(
+                d.is_humanized() || !verdict.keeps(),
+                "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
+            );
+        }
         let mut sink = self.make_sink.make();
         let iter = diags.iter().copied().zip(verdicts.iter().copied());
         self.emit_ordered(iter, &mut sink, true)
@@ -2057,8 +2075,9 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     /// Streaming emit to a caller-provided sink, mirroring
     /// [`Self::emit_all_to`] but consuming slots as they complete.
     ///
-    /// Same sub-threshold caveat as [`Self::emit_all_streaming`]: below the parallel gate the batch
-    /// takes the serial path and is written once after the full render.
+    /// Same delivery caveat as [`Self::emit_all_streaming`]: below the parallel gate the batch is
+    /// rendered serially, and how much of it reaches the sink before the next render depends on the
+    /// sink's buffering (per-diagnostic crossings; buffered factories flush at batch end).
     pub fn emit_all_streaming_to<S: DiagnosticSink>(
         &mut self,
         diags: &mut [Diagnostic<'_>],
@@ -2110,8 +2129,13 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         sink: &mut S,
         streaming: bool,
     ) -> io::Result<()> {
-        let verdicts: Vec<crate::diagnostics::FilterVerdict> =
-            diags.iter().map(|d| self.filter.verdict(d)).collect();
+        let mut verdicts = Vec::new();
+        crate::diagnostics::collector::compute_verdicts_into(
+            diags,
+            self.filter(),
+            self.parallelism,
+            &mut verdicts,
+        );
         crate::diagnostics::humanize_slice_parallel_with(
             diags,
             |_, i| verdicts[i].keeps(),
@@ -2139,10 +2163,12 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     ///   containers, `worker_jobs`, `phase1_chunk`'s `classified`): ~5 allocations per parallel
     ///   batch; needs the `'a` lifetime plumbing through `BatchScratch`.  Gate on an LSP
     ///   re-publish profile.
-    /// * **Serial streaming below the parallel threshold**: `emit_all_streaming*` renders the
-    ///   batch and then writes once, so first-token latency equals total render time for small
-    ///   interactive batches.  A `force_streaming` serial path is a one-`if` addition; not taken
-    ///   because that latency has not been profiled.
+    /// * **Serial streaming below the parallel threshold — retired as a work item.**  The premise
+    ///   was that the serial path renders the batch and writes once; it does not.  `render_sequential`
+    ///   crosses the sink once per rendered diagnostic, so unbuffered/channel sinks already deliver
+    ///   incrementally and no `force_streaming` path is needed.  What remains is the buffered
+    ///   factories' flush policy (they hold bytes until batch end / capacity), which is a sink
+    ///   decision, not an emitter one.
     /// * **P3 levers recorded, not taken:** an incremental `Traceback` tag set (pure recursion is
     ///   already O(1)); `Arc`-shared `SupersededView` (footprint arithmetic first); a rolling
     ///   source-content hash (driver-owned); the shard eviction above.
@@ -2159,7 +2185,12 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     {
         #[cfg(debug_assertions)]
         let _in_flight = crate::diagnostics::i18n::EmitInFlight::new();
-        self.renderer.begin(sink)?;
+        // Same partial-write contract as `emit`: every sink-touching `?` flushes best-effort
+        // first (`try_flush`, because the sink is already failing).
+        if let Err(err) = self.renderer.begin(sink) {
+            let _ = sink.try_flush();
+            return Err(err);
+        }
 
         // Phase 1 counts *every* diagnostic — including those `max_errors` drops — so the summary
         // reflects the true total.  This is a deliberate divergence from rustc, whose summary is
@@ -2302,7 +2333,10 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             }
         }
 
-        self.renderer.end(sink)?;
+        if let Err(err) = self.renderer.end(sink) {
+            let _ = sink.try_flush();
+            return Err(err);
+        }
         sink.flush()
     }
 
@@ -3694,6 +3728,49 @@ mod tests {
         fn render_summary(&self, _errors: usize, _warnings: usize) -> String {
             String::new()
         }
+    }
+
+    /// Counts sink crossings, so "the serial path writes the batch once" can never quietly become
+    /// the story again: `render_sequential` crosses the sink **once per rendered diagnostic**, and
+    /// delivery timing belongs to the sink (buffered factories hold bytes until the batch flush; an
+    /// unbuffered or channel sink sees them immediately).  The streaming docs state exactly this.
+    #[test]
+    fn serial_path_writes_once_per_diagnostic_not_once_per_batch() {
+        #[derive(Default)]
+        struct CountingWriter {
+            writes: usize,
+            bytes: String,
+        }
+        impl std::io::Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                self.bytes
+                    .push_str(std::str::from_utf8(buf).expect("diagnostic output is UTF-8"));
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut diags = vec![
+            Diagnostic::warning("first-line"),
+            Diagnostic::warning("second-line"),
+        ];
+        let mut sink = CountingWriter::default();
+        Emitter::new(
+            crate::diagnostics::HumanRenderer::plain(),
+            string(),
+            DiagOpts::default(),
+        )
+        .emit_all_to(&mut diags, &mut sink)
+        .unwrap();
+        assert!(
+            sink.writes >= 2,
+            "the serial path must cross the sink per diagnostic, saw {} write(s)",
+            sink.writes
+        );
+        assert!(sink.bytes.contains("first-line") && sink.bytes.contains("second-line"));
     }
 
     /// An un-humanized diagnostic the filter **drops** is the state `humanize_pending_for`

@@ -11,23 +11,15 @@
 //!   classifier would also need the per-lane `(b − 0x30) | (0x39 − b)` form, because a
 //!   single `0x30303030`-subtract comparison is wrong across lanes (cross-lane
 //!   borrows).
-//! * **`CODE_INDEX` as `Option<NonZeroU32>` indices instead of pointers.** Would save
-//!   8 KB of `.data.rel.ro` and ~2,000 relocations, but adds a `lea` plus an index
-//!   read on *every* construction path — the opposite trade from the change that put
-//!   the pointer there (documented on the item). Measure binary size and relocations
-//!   before reopening.
-//!
-//!   The stronger variant is a plain `[u16; CODE_INDEX_SLOTS]` with `u16::MAX` as
-//!   "absent": 4 KB of pure `.rodata` instead of 16 KB of `.data.rel.ro`, **zero**
-//!   relocations, and a lookup of one load + compare + `lea` + load (~4–5 dependent
-//!   cycles) against one load + null check.  Two corrections to the arithmetic above:
-//!   the relocation half is much smaller than "~2,000 relocations" suggests (RELR packs
-//!   them at ~1–2 ns each, i.e. a few µs of startup), and the honest saving is ~25–30 KB
-//!   of binary, not 8 KB.  **Adopted — the u16-position form shipped and was measured; the
-//!   corrections above are the record.**  Do not revert to payload pointers without
-//!   re-measuring binary size and relocations: the shipped `CODE_INDEX` *is* the variant
-//!   this bullet describes, and the superseded "keep the pointer table" verdict contradicted
-//!   the binary.
+//! * **`CODE_INDEX` as `Option<NonZeroU32>` indices instead of pointers — the `u16`-position form
+//!   shipped and was measured.**  `CODE_INDEX` is a plain `[u16; CODE_INDEX_SLOTS]` with
+//!   `u16::MAX` as "absent": 4 KB of pure `.rodata` (vs 16 KB of `.data.rel.ro`), **zero**
+//!   relocations, and a lookup of one load + compare + `lea` + load (~4–5 dependent cycles)
+//!   against one load + null check.  The superseded "keep the pointer table" verdict — "adds a
+//!   `lea` plus an index read on *every* construction path", "~2,000 relocations", "8 KB" — is
+//!   kept below as the record because it contradicted the binary: RELR packs relocations at
+//!   ~1–2 ns each (a few µs of startup), and the honest saving was ~25–30 KB of binary, not 8 KB.
+//!   Do not revert to payload pointers without re-measuring binary size and relocations.
 //! * **`AtomicPtr<Box<str>>` slot caches for the four `OnceLock` tables.** 24 B → 8 B
 //!   per slot (128 KB of *virtual* BSS), but re-implements `OnceLock`'s
 //!   park-the-loser protocol to save pages that are lazily committed anyway, and the
@@ -812,6 +804,23 @@ const _: () = {
     assert_send_sync::<ErrCode>();
 };
 
+// `ErrCode` is **two words** and `Option<ErrCode>` is the same two words (the `&'static` niche of
+// the `Known` payload).  That is a *compiler layout* fact, not a language guarantee: a third
+// `ErrCodeRepr` variant without a niche, or a rustc upgrade, would silently widen every shipped
+// `Option<ErrCode>` to 32 bytes.  `err_code_stays_two_words` is the runtime guard, but a runtime
+// test never runs in `cargo install`/dist builds — pin it as a build-time fact, exactly as the
+// `CODE_TABLE`/`CODE_INNER` pairing was promoted.
+const _: () = {
+    assert!(
+        std::mem::size_of::<ErrCode>() == 16,
+        "ErrCode must stay two words"
+    );
+    assert!(
+        std::mem::size_of::<Option<ErrCode>>() == 16,
+        "Option<ErrCode> must keep its two-word niche"
+    );
+};
+
 /// A compiler error or warning code (e.g. "E030", "W113").
 ///
 /// A registry code is a `&'static` pointer to its [`ErrCodeInner`], so
@@ -1013,6 +1022,17 @@ const MAX_CODE_CHARS: usize = 128;
 /// unbounded (1 MB per diagnostic, hashed in full by any dedup set).  Far above any real code, so
 /// echo fidelity is unchanged in practice; the absurd class gets a `…` marker instead of a megabyte.
 const MAX_STORED_CODE_BYTES: usize = 512;
+
+/// The storage budget must never be the tighter of the two: a spelling that renders **whole**
+/// occupies at most `MAX_CODE_CHARS × 4` bytes (a `char` is at most four), so if storage were
+/// smaller, `bounded_code` would cap a spelling `cut_at_render_budget` considers whole and the
+/// render surface would silently show `…` at a size the render budget says should be complete —
+/// the "two budgets disagree through an untested arm" class this module was already bitten by
+/// once.  Pinned at build time so a future constant edit fails here instead of at a boundary test.
+const _: () = assert!(
+    MAX_STORED_CODE_BYTES >= 4 * MAX_CODE_CHARS,
+    "a render-whole spelling must never be storage-capped (echo fidelity)"
+);
 
 /// The capped, sanitized form of an untrusted spelling, for **every** render surface.
 ///

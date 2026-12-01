@@ -855,7 +855,13 @@ pub(crate) fn first_byte_outside_range(s: &[u8], lo: u8, hi: u8) -> usize {
 /// non-ASCII leads those characters use (`0xC2` for C1 controls, `0xE2` for U+2028/U+2029 and the
 /// bidi block, `0xD8` for U+061C ARABIC LETTER MARK, which the bidi filter now includes) — i.e.
 /// the same set [`first_byte_outside_range`] serves for ASCII runs, widened to the non-ASCII
-/// leads.  A maximal run containing none of them consists only of "plain" chars: ASCII graphics,
+/// leads.
+///
+/// **`0xD8` over-matches by design.**  It is the lead of the whole U+0600–U+063F block (ordinary
+/// Arabic letters, number signs), not just U+061C, so a plain-run scan stops early on ordinary
+/// Arabic text.  That is safe — the scanner's only obligation is to never *miss* a special, and
+/// the slow path is the reference — and tightening it to a full two-byte decode would cost a
+/// decode in the hot gate for byte-identical output.  Do not "fix" it without a measurement.  A maximal run containing none of them consists only of "plain" chars: ASCII graphics,
 /// spaces excluded by the `SPACE` const, and multi-byte characters whose lead is none of those.
 /// Continuation bytes (`0x80..=0xBF`) can never equal a lead/`0x7F`/`<0x20`, so the scan can never
 /// stop mid-character and a run boundary is always a char boundary.
@@ -1274,14 +1280,13 @@ fn overlap_tail(len: usize, i: usize, width: usize) -> Option<(usize, usize)> {
     if i >= len {
         return None;
     }
-    assert!(
-        len >= width,
-        "overlap_tail requires a {width}-byte floor, got {len}"
-    );
     // Self-checking precondition: `len - width` underflows below `width`, and correctness for the
     // shared tail protocol rests on dispatch floors plus distant canaries.  This helper is the one
-    // place every backend's tail goes through, so the assert belongs here.
-    debug_assert!(
+    // place every backend's tail goes through, so the assert belongs here — and it is a release
+    // `assert!`, deliberately not a `debug_assert!`, because the floor must be loud in shipped
+    // builds too.  (A duplicate `debug_assert!` here was compiled-out dead weight in release and
+    // merely restated the same condition in debug.)
+    assert!(
         len >= width,
         "overlap_tail requires a {width}-byte floor, got {len}"
     );

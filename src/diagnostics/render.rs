@@ -1353,7 +1353,10 @@ mod tests {
     fn source_fingerprint_covers_short_sources_fully() {
         for len in 1usize..=64 {
             let a = "a".repeat(len);
-            for at in [0usize, len / 2, len - 1] {
+            // Exhaustive, not sampled: the doc claims full coverage for `len <= 64`, so every
+            // byte position must be visible (≤ 64×64 ≈ 2 K hashes — trivial) rather than three
+            // representative positions.
+            for at in 0..len {
                 let mut b = a.clone().into_bytes();
                 b[at] ^= 0x01;
                 let b = String::from_utf8(b).unwrap();

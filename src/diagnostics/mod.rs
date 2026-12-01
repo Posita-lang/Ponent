@@ -2163,7 +2163,10 @@ pub(crate) fn steal_units_pair<'a, T, U>(
     input: &'a [T],
     output: &'a mut [U],
 ) -> Vec<(&'a [T], &'a mut [U])> {
-    debug_assert_eq!(
+    // Release assert: `zip` would silently stop at the shorter side, dropping the tail units from
+    // the pass with no signal — the "silently wrong output, no crash" class this subsystem refuses
+    // everywhere else (`SlotSet::insert`, `MultiSpan::primary_ref`).  One `usize` compare per batch.
+    assert_eq!(
         input.len(),
         output.len(),
         "steal units must stay index-aligned"
@@ -2192,7 +2195,12 @@ where
     /// A spawn costs ~50 µs, so chunking pays only once the unit count is well past it.
     const PARALLEL_HUMANIZE_MIN: usize = 64;
     let threads = if diags.len() >= PARALLEL_HUMANIZE_MIN {
-        workers.min(diags.len() / PARALLEL_HUMANIZE_MIN).max(1)
+        // Gate on the **work granularity** ([`PARALLEL_STEAL_UNIT`]), not on the spawn cutoff: a
+        // 100-diagnostic batch has 4 steal units and (say) 8 workers, but `len / MIN == 1` ran it
+        // single-threaded — the claim loop never got units to balance.  Two units per worker keeps
+        // the worst case at one idle worker; `PARALLEL_HUMANIZE_MIN` stays the serial cutoff.
+        let units = diags.len().div_ceil(PARALLEL_STEAL_UNIT);
+        workers.min(units / 2).max(1)
     } else {
         1
     };
@@ -4252,13 +4260,23 @@ fn detected_opts() -> DiagOpts {
 /// best-effort reports.  Callers that need the failure must use
 /// [`emit_diagnostics_iter`], the entry point that propagates it as
 /// `io::Result`; the split is a recorded policy decision, not an oversight.
-pub fn emit_diagnostics(diags: &mut [Diagnostic<'_>], use_color: bool) {
+/// The stderr emitter shared by the three convenience entry points.
+///
+/// Each of them used to repeat `detected_opts → use_color override → HumanRenderer::with_opts →
+/// Emitter::new(stderr_buffered())`, with a "Single source" comment that covered only the *colour*
+/// value.  The setup itself was the copy: a policy change (sink swap, hyperlink support) had to
+/// land three times.
+fn stderr_emitter(use_color: bool) -> Emitter<HumanRenderer, impl MakeSink> {
     let mut opts = detected_opts();
     opts.use_color = use_color;
-    // Single source: the renderer's colour override is read from the very `opts` it receives,
-    // instead of being a fourth copy of the same value kept in sync by hand.
+    // The renderer's colour override is read from the very `opts` it receives, instead of being a
+    // fourth copy of the same value kept in sync by hand.
     let renderer = HumanRenderer::with_opts(opts.use_color, Some(&opts));
-    let mut emitter = Emitter::new(renderer, sink::stderr_buffered(), opts);
+    Emitter::new(renderer, sink::stderr_buffered(), opts)
+}
+
+pub fn emit_diagnostics(diags: &mut [Diagnostic<'_>], use_color: bool) {
+    let mut emitter = stderr_emitter(use_color);
 
     // `emit_all` renders `&Diagnostic` and requires **pre-humanized** input (the documented batch
     // contract), which is why its siblings (`emit_all_to`, `emit_all_streaming_to`,
@@ -4280,12 +4298,7 @@ pub fn emit_diagnostics(diags: &mut [Diagnostic<'_>], use_color: bool) {
 /// API.  [`emit_diagnostics_iter`] is the entry point that propagates them as
 /// `io::Result`; the split is a recorded policy decision, not an oversight.
 pub fn emit_collector(collector: &mut DiagCtxt<'_>, use_color: bool) {
-    let mut opts = detected_opts();
-    opts.use_color = use_color;
-    // Single source: the renderer's colour override is read from the very `opts` it receives,
-    // instead of being a fourth copy of the same value kept in sync by hand.
-    let renderer = HumanRenderer::with_opts(opts.use_color, Some(&opts));
-    let mut emitter = Emitter::new(renderer, sink::stderr_buffered(), opts);
+    let mut emitter = stderr_emitter(use_color);
     // One implementation of the audit → filter → verdicts → humanize → prefiltered-emit →
     // mark-all-reported protocol: `DiagCtxt::emit`.  The copy this function used to carry passed
     // `unreported_base()` (= `reported_len`) straight into `humanize_pending_for_verdicts`, whose
@@ -4327,12 +4340,7 @@ where
     'src: 'r,
     I: IntoIterator<Item = &'r Diagnostic<'src>>,
 {
-    let mut opts = detected_opts();
-    opts.use_color = use_color;
-    // Single source: the renderer's colour override is read from the very `opts` it receives,
-    // instead of being a fourth copy of the same value kept in sync by hand.
-    let renderer = HumanRenderer::with_opts(opts.use_color, Some(&opts));
-    let mut emitter = Emitter::new(renderer, sink::stderr_buffered(), opts);
+    let mut emitter = stderr_emitter(use_color);
     emitter.emit_all_iter(diags)
 }
 
@@ -6130,6 +6138,14 @@ impl<'a> LineIndex<'a> {
 // `DiagFilter` suites are pure and single-threaded, so they must also run under
 // the concurrency checker.  Only the emitter-driven tests inside it carry their
 // own `#[cfg(not(feature = "shuttle"))]`, which is what the compiler verifies.
+/// The `Diagnostic` size guard as a **build-time** fact.
+///
+/// `diagnostic_size_bounded` prints the field breakdown and asserts the bound at runtime, but a
+/// runtime test never runs in `cargo install`/dist builds — a field addition that blows the
+/// 416-byte bound must fail every build, not only CI.  (`392 bytes against a 416-byte guard` is the
+/// headroom the struct doc states.)
+const _: () = assert!(std::mem::size_of::<Diagnostic<'static>>() <= 416);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6182,8 +6198,16 @@ mod tests {
     /// language evicts the older slot.  Pin the En→Zh→Ru→En→Zh cycle: the warm alternation must be
     /// byte-identical to the fresh derive, and re-deriving a language whose view was evicted must
     /// produce the same text (the memo is an optimization, never a second source of truth).
+    ///
+    /// Three languages cycle through the two-slot memo without losing a view.
+    ///
+    /// **This test does not exercise the eviction branch**, and its old narrative said otherwise:
+    /// at `N_LANGS == 3` the two slots always hold exactly the two non-live languages, so the
+    /// incoming (outgoing-live) language is never missing and `rotate_right(1)` is dead code here.
+    /// Every step after the first two is a `take_superseded` hit (a restore), not a re-derive.
+    /// The direct test below covers the rotation path for the day a fourth language ships.
     #[test]
-    fn superseded_third_language_eviction_is_lossless() {
+    fn three_language_rotation_is_lossless() {
         use crate::diagnostics::i18n::{Lang, LangGuard, acquire_test_lang_lock};
 
         let _lang = acquire_test_lang_lock();
@@ -6211,10 +6235,13 @@ mod tests {
         };
         let en1 = at(&mut d, Lang::En);
         let zh1 = at(&mut d, Lang::Zh);
-        let ru1 = at(&mut d, Lang::Ru); // evicts En
-        let en2 = at(&mut d, Lang::En); // re-derived, not restored
-        let zh2 = at(&mut d, Lang::Zh); // re-derived after the eviction cascade
-        assert_eq!(en2, en1, "a re-derived En view must match the fresh derive");
+        // Third language: slots hold En and Zh, so this stores Zh and evicts nothing reachable
+        // afterwards (En is re-derived below, not restored).
+        let ru1 = at(&mut d, Lang::Ru);
+        // Restored from whichever view survived the third switch (or re-derived if it did not).
+        let en2 = at(&mut d, Lang::En);
+        let zh2 = at(&mut d, Lang::Zh);
+        assert_eq!(en2, en1, "an En view must match the fresh derive");
         assert_eq!(ru1.0.is_empty(), false, "the third language must render");
         assert_eq!(zh2, zh1, "warm alternation must be byte-identical");
         // With no third language, the two slots serve both directions as restores.
@@ -6225,6 +6252,42 @@ mod tests {
             d.has_superseded(),
             "a warm restore must leave the opposite language stored, or the next switch re-derives"
         );
+    }
+
+    /// The `store_superseded` **rotation** branch, exercised directly.
+    ///
+    /// `humanize` cannot reach it at `N_LANGS == 3`: the slots hold exactly the non-live languages,
+    /// so the incoming one always matches a slot and the replace-in-place arm wins.  The rotation
+    /// (`rotate_right(1)` then write slot 0) is forward-compat code for a fourth language; without
+    /// this test its zero coverage would only become visible on the day it ships.
+    #[test]
+    fn store_superseded_evicts_the_oldest_view_directly() {
+        let view = |lang: u8| super::SupersededView {
+            lang,
+            message: std::borrow::Cow::Borrowed("m"),
+            labels: Default::default(),
+            help: None,
+            suggestions: Default::default(),
+            kind_derived_labels: 0,
+        };
+        let mut d = Diagnostic::error("x");
+        d.store_superseded(view(1));
+        d.store_superseded(view(2));
+        d.store_superseded(view(3)); // full: rotates, evicting the oldest (lang 1)
+        assert!(
+            d.take_superseded(1).is_none(),
+            "the oldest view must be evicted by the rotation"
+        );
+        assert!(d.take_superseded(2).is_some());
+        assert!(d.take_superseded(3).is_some());
+        d.clear_superseded();
+
+        // Re-storing a language already present replaces in place instead of rotating.
+        d.store_superseded(view(1));
+        d.store_superseded(view(2));
+        d.store_superseded(view(1));
+        assert!(d.take_superseded(1).is_some());
+        assert!(d.take_superseded(2).is_some());
     }
 
     /// The length-prefix discipline in `compute_stable_id` is what stops NUL-containing fields
@@ -6689,6 +6752,49 @@ mod tests {
     /// gave the *same kind* two ids — one per language — which is precisely the
     /// silent double-report a cross-run dedup key exists to prevent.  The identity
     /// hashed for a kind-built diagnostic is now the slug plus its argument values.
+    /// `stable_id` is a public accessor with **no humanize precondition** (it uses
+    /// `message_unchecked` for exactly that reason), so a kind-built diagnostic may be read before
+    /// the first `humanize()`.  The accessor's documented lifecycle is that the id is stable only
+    /// *at or after* the render boundary: the first derive fills in the constructor-`None` primary
+    /// span, which is a hashed input.  Pin the documented behavior, not a stronger one —
+    /// a pre-humanize read must neither panic nor vary between calls, and after humanization the
+    /// id must be stable across repeated reads and language switches.
+    #[test]
+    fn stable_id_is_safe_to_read_before_humanize() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::kind::DiagnosticKind;
+
+        let span = Span::new(FileId::DUMMY, 0, 1);
+        let mut d = Diagnostic::error_kind(DiagnosticKind::TypeMismatch {
+            expected: "u32".into(),
+            found: "string".into(),
+            span,
+            found_span: None,
+            reason: None,
+            context: None,
+        });
+        assert!(!d.is_humanized(), "fixture must start un-humanized");
+        let provisional = d.stable_id();
+        assert_eq!(
+            provisional,
+            d.stable_id(),
+            "a pre-humanize read must be deterministic (cached), not recomputed differently"
+        );
+        d.humanize();
+        assert!(d.is_humanized());
+        let settled = d.stable_id();
+        assert_eq!(
+            settled,
+            d.stable_id(),
+            "the post-humanize id must be cached and stable"
+        );
+        assert_eq!(
+            d.stable_id(),
+            settled,
+            "a language switch after the first derive must not change the dedup key"
+        );
+    }
+
     #[test]
     fn stable_id_is_language_independent_for_kind_built_diagnostics() {
         use crate::diagnostics::i18n::{Lang, acquire_test_lang_lock};

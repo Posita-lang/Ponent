@@ -210,29 +210,61 @@ pub(crate) fn compute_verdicts_into(
     threads: usize,
     verdicts: &mut Vec<crate::diagnostics::FilterVerdict>,
 ) {
+    compute_verdicts_by(diags.len(), threads, verdicts, |i| {
+        filter.verdict(&diags[i])
+    });
+}
+
+/// The same pass over `&[&Diagnostic]`, for the direct emitter entry points (`emit_all`'s
+/// `Vec<&Diagnostic>` holders).  They used to evaluate the filter **serially** — the identical
+/// serial stage in front of the already-parallel humanize/render pipeline that this pass exists to
+/// remove, one API boundary away.  One implementation of the parallelism policy, not two.
+pub(crate) fn compute_verdicts_refs(
+    diags: &[&Diagnostic<'_>],
+    filter: &crate::diagnostics::DiagFilter,
+    threads: usize,
+) -> Vec<crate::diagnostics::FilterVerdict> {
+    let mut out = Vec::new();
+    compute_verdicts_by(diags.len(), threads, &mut out, |i| filter.verdict(diags[i]));
+    out
+}
+
+/// Shared parallel core: fill `verdicts` for `len` items from `verdict_at`.
+///
+/// `threads == 1` is the reference implementation; `parallel_verdict_computation_matches_the_serial_pass`
+/// pins the parallel branch against it.
+fn compute_verdicts_by<F>(
+    len: usize,
+    threads: usize,
+    verdicts: &mut Vec<crate::diagnostics::FilterVerdict>,
+    verdict_at: F,
+) where
+    F: Fn(usize) -> crate::diagnostics::FilterVerdict + Sync,
+{
     verdicts.clear();
-    verdicts.resize(diags.len(), crate::diagnostics::FilterVerdict::KEPT);
+    verdicts.resize(len, crate::diagnostics::FilterVerdict::KEPT);
     let threads = threads.max(1);
-    if threads > 1 && diags.len() >= threads {
+    if threads > 1 && len >= threads {
         // Steal units, not a spawn-per-chunk partition: `div_ceil(len, threads)` produced exactly
         // `threads` chunks and one worker each, so a verdict-heavy chunk (a long message feeding the
         // `memmem` needles, a code matching many `--allow` patterns) still set the wall clock.  Unit
         // size comes from the shared helper so this pass and the humanize pass cannot drift.
-        let units = crate::diagnostics::steal_units_pair(diags, verdicts.as_mut_slice());
+        let units = crate::diagnostics::steal_units_mut(verdicts.as_mut_slice());
         let threads = threads.min(units.len()).max(1);
         if threads > 1 {
             let units = std::sync::Mutex::new(units);
+            let verdict_at = &verdict_at;
             std::thread::scope(|scope| {
                 for _ in 0..threads {
                     let units = &units;
                     scope.spawn(move || {
                         loop {
                             let claimed = units.lock().unwrap_or_else(|e| e.into_inner()).pop();
-                            let Some((chunk_diags, chunk_out)) = claimed else {
+                            let Some((offset, chunk)) = claimed else {
                                 break;
                             };
-                            for (d, v) in chunk_diags.iter().zip(chunk_out.iter_mut()) {
-                                *v = filter.verdict(d);
+                            for (i, v) in (offset..offset + chunk.len()).zip(chunk.iter_mut()) {
+                                *v = verdict_at(i);
                             }
                         }
                     });
@@ -241,8 +273,8 @@ pub(crate) fn compute_verdicts_into(
             return;
         }
     }
-    for (d, v) in diags.iter().zip(verdicts.iter_mut()) {
-        *v = filter.verdict(d);
+    for (i, v) in verdicts.iter_mut().enumerate() {
+        *v = verdict_at(i);
     }
 }
 
@@ -631,17 +663,20 @@ impl<'src> DiagCtxt<'src> {
         );
         let pending = &verdicts[seen - base..];
         if pending.iter().all(|v| v.keeps()) {
-            if self.dropped_unhumanized {
-                // An earlier filtered emit left an un-humanized drop below the frontier, so only
-                // the contiguous `humanized_len` frontier can be trusted.
-                self.humanize_pending();
-            } else {
-                let _ = super::humanize_slice_parallel(&mut self.diags[seen..], |_, _| true);
+            // Humanize the **pending suffix only**.  `humanize_pending()` starts at
+            // `humanized_len`, i.e. it would re-render every diagnostic an earlier filtered emit
+            // dropped — an unbounded deferred cost on exactly the filter-heavy shape this
+            // machinery exists to avoid, and a contradiction of the pinned contract that a
+            // filtered diagnostic is never humanized.  `humanized_len` cannot advance past a drop
+            // anyway, so leaving it stuck keeps the contiguous-prefix invariant; inspection still
+            // routes through `humanize_pending`, whose contract covers it.
+            let _ = super::humanize_slice_parallel(&mut self.diags[seen..], |_, _| true);
+            if !self.dropped_unhumanized {
+                // No drop below the frontier, so the contiguous prefix now reaches the end.
                 self.humanized_len = self.diags.len();
             }
-            // Everything below the frontier is humanized now, so no un-humanized drop remains —
-            // leaving the flag set made the *next* emit take the slow path once for nothing.
-            self.dropped_unhumanized = false;
+            // `dropped_unhumanized` stays set while a drop remains below the frontier — clearing
+            // it here would let the next mixed emit skip `recheck`/inspection accounting.
             self.emit_seen_len = self.diags.len();
             return;
         }
@@ -685,20 +720,16 @@ impl<'src> DiagCtxt<'src> {
         );
         debug_assert_eq!(flags.len(), self.diags.len() - self.emit_seen_len);
         if flags.iter().all(|&kept| kept) {
-            if self.dropped_unhumanized {
-                // An earlier filtered emit left an un-humanized drop below the frontier, so only
-                // the contiguous `humanized_len` frontier can be trusted.
-                self.humanize_pending();
-            } else {
-                // Everything below the emit frontier is humanized, so the contiguous frontier jumps
-                // straight to it: `humanize_pending` would start at `humanized_len` and re-render
-                // the diagnostics an earlier filtered emit dropped.
-                // The return value is provably `false` here (every diagnostic is kept), so the
-                // fast path stays a plain humanize.
-                let _ = super::humanize_slice_parallel(
-                    &mut self.diags[self.emit_seen_len..],
-                    |_, _| true,
-                );
+            // Same fix as `humanize_pending_for_verdicts`' fast path: humanize the pending suffix
+            // only.  `humanize_pending()` would start at `humanized_len` and re-render every
+            // previously dropped diagnostic (unbounded deferred work, and a violation of "a
+            // filtered diagnostic is never humanized"); `humanized_len` cannot advance past a drop
+            // anyway.
+            // The return value is provably `false` here (every diagnostic is kept), so the
+            // fast path stays a plain humanize.
+            let _ =
+                super::humanize_slice_parallel(&mut self.diags[self.emit_seen_len..], |_, _| true);
+            if !self.dropped_unhumanized {
                 self.humanized_len = self.diags.len();
             }
             self.emit_seen_len = self.diags.len();
@@ -2440,6 +2471,70 @@ mod tests {
             "inspection must cover what the filter skipped"
         );
         assert_eq!(c.humanized_len, c.len());
+    }
+
+    /// An all-keep emit after a filtered one must humanize **only the pending suffix**.  The fast
+    /// path used to call `humanize_pending()` whenever an earlier filtered emit had left a drop
+    /// below the frontier, which re-rendered every historical drop — one full Fluent pass over
+    /// diagnostics that will never be shown, paid at a surprising time, and contradicting the
+    /// documented "a filtered diagnostic is never humanized" contract.
+    #[test]
+    fn an_all_keep_emit_does_not_humanize_a_previous_drop() {
+        let mut c = DiagCtxt::new();
+        c.push(Diagnostic::warning("dropped").with_file_name("drop.pn"));
+        c.push(Diagnostic::warning("kept").with_file_name("keep.pn"));
+        c.humanize_pending_for(|d| d.file_name() != "drop.pn");
+        assert!(!c.iter().next().unwrap().is_humanized());
+        assert!(c.iter().nth(1).unwrap().is_humanized());
+        assert!(
+            c.dropped_unhumanized,
+            "fixture must leave a drop below the frontier"
+        );
+
+        c.push(Diagnostic::warning("later"));
+        c.humanize_pending_for(|_| true);
+        assert!(
+            !c.iter().next().unwrap().is_humanized(),
+            "an all-keep emit must not re-render a previously dropped diagnostic"
+        );
+        assert!(
+            c.iter().nth(2).unwrap().is_humanized(),
+            "the newly pending diagnostic is still humanized by the fast path"
+        );
+
+        // Inspection is what covers the drop, per `humanize_pending`'s contract.
+        c.humanize_pending();
+        assert!(
+            c.iter().next().unwrap().is_humanized(),
+            "inspection must still cover what the filter skipped"
+        );
+    }
+
+    /// The same contract through the verdict fast path (`DiagCtxt::emit`'s entry).
+    #[test]
+    fn the_verdict_fast_path_does_not_humanize_a_previous_drop() {
+        use crate::diagnostics::{DiagFilter, DiagOpts};
+
+        let mut opts = DiagOpts::default();
+        opts.only_files = vec!["keep.pn".into()];
+        let filter = DiagFilter::from_opts(&opts);
+
+        let mut c = DiagCtxt::new();
+        c.push(Diagnostic::warning("dropped").with_file_name("drop.pn"));
+        c.push(Diagnostic::warning("kept").with_file_name("keep.pn"));
+        let verdicts: Vec<_> = c.iter().map(|d| filter.verdict(d)).collect();
+        c.humanize_pending_for_verdicts(0, &verdicts);
+        assert!(!c.iter().next().unwrap().is_humanized());
+        assert!(c.iter().nth(1).unwrap().is_humanized());
+
+        c.push(Diagnostic::warning("later").with_file_name("keep.pn"));
+        let verdicts: Vec<_> = c.iter().map(|d| filter.verdict(d)).collect();
+        c.humanize_pending_for_verdicts(0, &verdicts);
+        assert!(
+            !c.iter().next().unwrap().is_humanized(),
+            "the all-keep fast path must not re-render the historical drop"
+        );
+        assert!(c.iter().nth(2).unwrap().is_humanized());
     }
 
     /// `drain_reported` with an *un-humanized* prefix must leave the survivor re-armed.
