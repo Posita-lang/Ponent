@@ -28,14 +28,24 @@ use std::sync::Arc;
 /// on: every source is alive for the whole batch).
 #[inline]
 fn line_columns_slot(line_ptr: usize, line_no: usize) -> usize {
-    // `^` keeps a bijection on `line_no mod 4` for a fixed pointer, so consecutive lines of one
-    // file always land in different slots; the shift drops the low address bits that move with the
+    // `^` keeps a bijection on the low `LINE_COLUMNS_SLOTS`-covering bits of `line_no` for a fixed
+    // pointer (the count is a power of two, asserted below), so consecutive lines of one file
+    // always land in different slots; the shift drops the low address bits that move with the
     // slice's offset inside whatever allocation it came from.
     (line_no ^ (line_ptr >> 4)) & (LINE_COLUMNS_SLOTS - 1)
 }
 
-/// Four cached line tables per ctx (`line_columns_slot` masks into this).
+/// Cached line tables per ctx (`line_columns_slot` masks into this; currently 4).
+///
+/// The slot count and the array length are deliberately the same symbol: a literal `4` in the
+/// `RenderCtx` field type would let a bump here produce an index past the array (a panic inside a
+/// render), and the review that found it is the reason the constant is referenced everywhere now.
+/// 4 is the measured default (primary + one distant label); 8 needs the N-line probe
+/// (`perf_display_col_alternating_lines` extended past 2 lines) before it can be justified.
 const LINE_COLUMNS_SLOTS: usize = 4;
+// The mask math (`& (SLOTS - 1)`) is only a valid slot index for a power of two; a non-power
+// silently aliases slots and halves the hit rate instead of failing.
+const _: () = assert!(LINE_COLUMNS_SLOTS.is_power_of_two());
 
 /// Maximum number of distinct source files whose line tables are cached
 /// across one batch (the per-thread LRU capacity).  Split from the parallel
@@ -74,6 +84,18 @@ const _: () = assert!(PRELOAD_SLOTS <= CACHE_SLOTS);
 ///   precisely to be the one path that cannot serve the wrong file's tables.
 ///   Sources above `STABLE_CACHE_MAX_SOURCE` re-scan instead; the cost is
 ///   documented rather than hidden.
+///
+///   **Why the asymmetry with tier-0 is deliberate, not an oversight.**  Tier-0 and the shared
+///   tier key on `(ptr, len)` under the documented batch-liveness invariant, so a `(ptr, len)`
+///   match plus the fingerprint is already as strong as those tiers can be — there is no text to
+///   compare against that would be cheaper than the rebuild.  The stable tier deliberately
+///   *crosses* the allocation boundary (the source may be freed and the address reused between
+///   emits), which is exactly why a hash-only check there would reintroduce the ABA class the
+///   tier was built to close.  A per-emitter `(ptr, len)` cache with a fingerprint-only check is
+///   therefore not "consistency with tier-0" — it is the rejected hash-tier design with a shorter
+///   lifetime; it becomes defensible only if `source_fingerprint` sampled enough of the content
+///   that the residual risk matched tier-0's, and even then the memcmp is the tier's reason to
+///   exist.
 /// * **A "tier 0.5" fingerprint-only tier — rejected** for the same reason: it is
 ///   the hash-tier idea with a smaller cache.
 /// * **A monotone cursor for `linecol_display` — measurement-gated.**  The
@@ -89,14 +111,13 @@ const _: () = assert!(PRELOAD_SLOTS <= CACHE_SLOTS);
 /// One `OnceLock` per file name: concurrent workers racing on the same
 /// name pay one `canonicalize`, not one each.
 ///
-/// **Growth model (deliberate):** entries are never evicted — a `OnceLock` slot
-/// cannot be reset, and the map is hoisted on `SharedRenderState`, so a
-/// long-lived LSP emitter accumulates ~200 bytes per *distinct spelling* of a
-/// path (`src/lib.rs` and `./src/lib.rs` are two entries and two
-/// `canonicalize`s) for the process lifetime.  That is bounded by the session's
-/// file count, not by renders, which is why it is acceptable; the
-/// `debug_assert` in `file_url` turns a pathological producer into a loud
-/// failure instead of silent unbounded growth.
+/// **Growth model (deliberate):** the map is hoisted on `SharedRenderState`, so it is bounded by
+/// the session's file count rather than by renders (~200 bytes per *distinct spelling*:
+/// `src/lib.rs` and `./src/lib.rs` are two entries and two `canonicalize`s).  At
+/// [`FILE_URL_MAP_MAX`] one entry is evicted per insert — O(1), no write lock on the hit path —
+/// so a pathological producer pays an occasional re-`canonicalize` instead of growing without
+/// bound or hitting a permanent per-render `canonicalize` cliff.  The `debug_assert` in `file_url`
+/// still turns that producer bug into a loud failure in debug builds.
 pub(crate) type FileUrlMap =
     Arc<std::sync::RwLock<FxHashMap<String, Arc<std::sync::OnceLock<Arc<str>>>>>>;
 
@@ -140,13 +161,12 @@ struct StableSourceIndex {
     generation: u64,
 }
 
-/// Cheap content fingerprint for the debug ABA tripwire: mixes the first and
-/// last 8 bytes plus the length.  Two *live* same-length sources cannot share
-/// a `(ptr, len)` key by the liveness argument; the fingerprint only has to
-/// distinguish a cached table from a *different* source that reused the
-/// allocation, which this does with overwhelming probability.  Identical
-/// content (merged literals) produces the same fingerprint — correct, since
-/// the tables would be identical anyway.
+/// Cheap content fingerprint: eight evenly spaced 8-byte windows plus the length (at most 64 bytes
+/// hashed; for `len <= 64` the windows overlap and cover **every** byte).  Two *live* same-length
+/// sources cannot share a `(ptr, len)` key by the liveness argument; the fingerprint only has to
+/// distinguish a cached table from a *different* source that reused the allocation, which this does
+/// with overwhelming probability.  Identical content (merged literals) produces the same
+/// fingerprint — correct, since the tables would be identical anyway.
 pub(crate) fn source_fingerprint(s: &str) -> u128 {
     let b = s.as_bytes();
     let mut lo = 0xcbf2_9ce4_8422_2325u64;
@@ -160,17 +180,20 @@ pub(crate) fn source_fingerprint(s: &str) -> u128 {
         // edit outside the sampled windows would mean wrong line numbers with no crash.
         hi = (hi.rotate_left(7) ^ u64::from(x)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     };
-    for &x in b.iter().take(8) {
-        feed(x);
-    }
-    for &x in b.iter().rev().take(8) {
-        feed(x);
-    }
-    // Middle sample: first/last-8-only fingerprints collide for two
-    // same-length sources that share a header/footer and differ in the body.
-    let mid = b.len() / 2;
-    for &x in b.iter().skip(mid).take(8) {
-        feed(x);
+    // Eight evenly spaced 8-byte windows, plus the length: sampling more windows (rather than
+    // more bytes in the same three windows) is what makes an edit at an *arbitrary* offset
+    // invisible only if it also matches the sampled bytes at all eight points.  The first/mid/last
+    // shape missed any same-length edit between bytes 9 and `mid` or `mid+8` and `len-8`, and for
+    // tier-0 and the shared tier this fingerprint is the only release-mode guard (no memcmp
+    // backstop).  Still O(1) — ~64 byte feeds for a 512 KB source, immeasurable next to the
+    // avoided O(source_len) rescan.  Not a cryptographic hash: the guarantee is overwhelming
+    // probability, and the stable tier's memcmp remains the one absolute backstop.
+    let windows = 8usize;
+    for i in 0..windows {
+        let at = i * b.len() / windows;
+        for &x in b.iter().skip(at).take(8) {
+            feed(x);
+        }
     }
     for x in (b.len() as u64).to_le_bytes() {
         feed(x);
@@ -194,8 +217,15 @@ pub(crate) struct PreloadedSource {
 /// `prebuilt` is sorted once by `prebuild_sources`, and the lookup relies on it.  Checking
 /// that here per `line_index` call was an O(P) scan per diagnostic in debug suites — the same
 /// shape `DiagFilter`'s once-per-process `CHECKED` static exists to avoid.  The check now runs
-/// at the two places `prebuilt` is installed.  Release behavior is unchanged either way: an
-/// unsorted slice only makes the binary search miss and fall through to a correct rebuild.
+/// at the two places `prebuilt` is installed.
+///
+/// **Release safety does not come from the binary search missing.**  `binary_search_by_key` on an
+/// unsorted slice may return `Ok(pos)` for an element that is not the key match; the tier then
+/// proceeds to the fingerprint comparison.  That comparison is the actual guard against serving a
+/// wrong table — do not delete or narrow it on the grounds that "the list is sorted by
+/// construction".  A same-length, same-fingerprint entry is the only way through, and the
+/// `debug_assert` at the installation sites is what catches the producer bug before it can rely on
+/// that 2⁻¹²⁸ backstop.
 #[inline]
 fn debug_assert_prebuilt_sorted(prebuilt: &[PreloadedSource]) {
     debug_assert!(
@@ -350,7 +380,7 @@ pub struct RenderCtx<'a> {
             usize,
             usize,
             crate::diagnostics::glyph::LineColumns,
-        )>; 4],
+        )>; LINE_COLUMNS_SLOTS],
     >,
     /// Cross-emit content-verified cache, present only on the hoisted
     /// single-diagnostic path.  Entries carry a source copy so a hit cannot
@@ -445,7 +475,7 @@ impl<'a> RenderCtx<'a> {
             opts,
             uri,
             source_index: RefCell::new(SmallVec::new()),
-            line_columns: RefCell::new([const { None }; 4]),
+            line_columns: RefCell::new([const { None }; LINE_COLUMNS_SLOTS]),
             line_cache: None,
             file_urls: Arc::default(),
             scratch: CtxCell::Owned(RefCell::new(SectionScratch::new())),
@@ -470,7 +500,7 @@ impl<'a> RenderCtx<'a> {
             opts,
             uri,
             source_index: RefCell::new(SmallVec::new()),
-            line_columns: RefCell::new([const { None }; 4]),
+            line_columns: RefCell::new([const { None }; LINE_COLUMNS_SLOTS]),
             line_cache: Some(&shared.line_cache),
             file_urls: Arc::clone(&shared.file_urls),
             scratch: CtxCell::Borrowed(&shared.scratch),
@@ -493,7 +523,7 @@ impl<'a> RenderCtx<'a> {
             opts,
             uri,
             source_index: RefCell::new(SmallVec::new()),
-            line_columns: RefCell::new([const { None }; 4]),
+            line_columns: RefCell::new([const { None }; LINE_COLUMNS_SLOTS]),
             line_cache: Some(&shared.line_cache),
             file_urls: Arc::clone(&shared.file_urls),
             scratch: CtxCell::Borrowed(&shared.scratch),
@@ -575,10 +605,11 @@ impl<'a> RenderCtx<'a> {
             source_fingerprint(source),
             "(ptr,len) collision — cached line table belongs to a different source"
         );
-        // LRU: promote the hit to MRU so it survives eviction longest.  The shift is
-        // O(`CACHE_SLOTS`) = 16 pointer-width moves, trivial next to one avoided full scan (the
-        // old "N ≤ 4" note predated the deliberate 4 → 16 bump and invited reasoning from the
-        // wrong bound).
+        // LRU: promote the hit to MRU so it survives eviction longest.  `remove` + `insert(0, …)` keeps
+        // exact recency order; `swap(0, pos)` was tried and is WRONG for this policy — a hit on the
+        // tail swaps the newest entry into the tail, so the next miss evicts the newest table while
+        // older ones stay resident.  The shift is O(CACHE_SLOTS) = 16 pointer moves, trivial next
+        // to one avoided full scan.
         if pos > 0 {
             let entry = cache.remove(pos);
             cache.insert(0, entry);
@@ -605,7 +636,7 @@ impl<'a> RenderCtx<'a> {
         // built to exclude.
         //
         // The fingerprint is therefore verified in **every** profile, not only
-        // under `debug_assertions`: ~24 sampled bytes plus the length against an
+        // under `debug_assertions`: up to eight 8-byte windows plus the length against an
         // avoided O(source_len) rescan.  A mismatch is treated as a miss (the
         // LRU/shared/rebuild path is always correct).
         //
@@ -870,7 +901,7 @@ impl<'a> RenderCtx<'a> {
         // The losing racer must use the winner's Arcs; keeping its own would
         // retain a second full `starts`/prefix table until LRU eviction.
         // Debug builds used to hash the same source twice (once for the LRU entry,
-        // once for the shared one); one 24-byte fingerprint per rebuild makes
+        // once for the shared one); one up-to-64-byte fingerprint per rebuild makes
         // "one content, one fingerprint" locally obvious.
         let rebuilt_fingerprint = source_fp;
         let shared_entry = if let Some(shared) = &self.shared {
@@ -1113,29 +1144,30 @@ impl<'a> RenderCtx<'a> {
                 // from building and dropping a key `String` for a slot that now exists — the
                 // `else` branch below is the only place that allocates one.
                 //
-                // The map is keyed by the *verbatim* spelling and entries are never evicted, so a
-                // producer that mints a distinct spelling per diagnostic grows it for the process
-                // lifetime.
+                // The map is keyed by the *verbatim* spelling.  It is bounded: at `FILE_URL_MAP_MAX` the
+                // insert below evicts one arbitrary entry (O(1), no write lock on the hit path), so
+                // a producer that mints a distinct spelling per diagnostic loses an occasional
+                // cached URL instead of growing without bound.
                 if let Some(slot) = map.get(name) {
                     Arc::clone(slot)
                 } else if map.len() >= FILE_URL_MAP_MAX {
-                    // Tripwire **inside** the insert branch, not before the double check: a racing
-                    // worker can legitimately have inserted the slot we want while the map was
-                    // already at the bound, and asserting before the re-check turned that correct
-                    // interleaving into a debug panic (release handled it fine, which is why the
-                    // asymmetry survived).
+                    // At the bound, evict ONE entry instead of refusing to insert: refusing made
+                    // every new spelling pay a `canonicalize` (3–6 `stat` calls) on every render
+                    // for the rest of the process — an O(renders × filesystem) cliff, not the
+                    // "correct output, slower" the doc claimed.  Evicting an arbitrary entry is
+                    // O(1) and keeps the map bounded; exact LRU would need a write lock on the
+                    // hit path, which costs more than it saves here.  The debug assert below stays
+                    // as the producer-bug signal.
                     debug_assert!(
                         false,
                         "file_url map grew past a sane session bound ({} entries): a producer is \
                          minting distinct path spellings per render",
                         map.len()
                     );
-                    // Enforced in **release** as well: the doc promises this hint turns a
-                    // pathological producer into a loud failure instead of unbounded growth, but a
-                    // debug assert is not a bound — a long-lived daemon would still grow ~200 B per
-                    // distinct spelling for the process lifetime.  Past the cap, serve the
-                    // per-call `canonicalize` path (correct output, slower) and stop inserting.
-                    return Arc::from(path_to_file_url(std::path::Path::new(name)));
+                    if let Some(victim) = map.keys().next().cloned() {
+                        map.remove(&victim);
+                    }
+                    Arc::clone(map.entry(name.to_string()).or_default())
                 } else {
                     Arc::clone(map.entry(name.to_string()).or_default())
                 }
@@ -1148,8 +1180,10 @@ impl<'a> RenderCtx<'a> {
 /// Hard bound on the verbatim-spelling `file://` URL map (see `RenderCtx::file_url`).
 ///
 /// ~200 B per entry, so the cap is a ~20 MB worst case for a structure whose growth is documented
-/// as acceptable-but-pathological.  Above it the map stops inserting and every new spelling pays a
-/// `canonicalize` per render.
+/// as acceptable-but-pathological.  Above it one entry is evicted per insert — O(1), and the hit
+/// path keeps its read lock — so a pathological producer pays an occasional re-`canonicalize`
+/// instead of either unbounded growth or a permanent per-render `canonicalize` cliff.  Debug
+/// builds still report the producer bug via the `debug_assert` in `file_url`.
 const FILE_URL_MAP_MAX: usize = 100_000;
 
 /// Long-lived render state an [`crate::diagnostics::emitter::Emitter`] hoists
@@ -1228,6 +1262,26 @@ mod tests {
         // The mask keeps the index inside the slot array.
         for no in [0usize, 1, 2, 3, 4, 1023] {
             assert!(p(0x7fff_ffff, no) < super::LINE_COLUMNS_SLOTS);
+        }
+    }
+
+    /// The eight windows overlap once `len <= 64`, so a short source is covered **byte for byte**:
+    /// any single-byte edit must change the fingerprint.  Pins the coverage claim in the function
+    /// doc (a longer source still has unsampled gaps, which is documented rather than tested).
+    #[test]
+    fn source_fingerprint_covers_short_sources_fully() {
+        for len in 1usize..=64 {
+            let a = "a".repeat(len);
+            for at in [0usize, len / 2, len - 1] {
+                let mut b = a.clone().into_bytes();
+                b[at] ^= 0x01;
+                let b = String::from_utf8(b).unwrap();
+                assert_ne!(
+                    source_fingerprint(&a),
+                    source_fingerprint(&b),
+                    "len={len} edit at {at} must be visible"
+                );
+            }
         }
     }
 
@@ -1463,7 +1517,8 @@ q2
             "new source must not alias any existing cached table"
         );
 
-        // `sources[1]` is still warm (MRU slot after the insert).
+        // `sources[1]` is still cached (it sits behind the just-inserted MRU entry, ahead of the LRU
+        // tail that the next insert will evict).
         let refetch1 = cx.line_index(&sources[1]);
         assert!(
             Arc::ptr_eq(first[1].starts_arc(), refetch1.starts_arc()),
@@ -1749,8 +1804,7 @@ mod perf_probes {
         let iters = 20_000;
         let t = std::time::Instant::now();
         for _ in 0..iters {
-            for &(name, line) in &cols {
-                let _ = name;
+            for &(_, line) in &cols {
                 std::hint::black_box(cx.display_col_in_line(line, 0, 100, 4));
             }
         }
@@ -1811,12 +1865,16 @@ mod perf_probes {
             src.len()
         );
 
-        // (c) full rebuild: fresh ctx, no prebuilt, no shared entry hit.
+        // (c) full rebuild: fresh ctx per iteration, and the stable cache is CLEARED each time —
+        // reusing `shared_cold` across iterations measured a stable-cache hit (fingerprint +
+        // memcmp) from the second iteration on, mislabelling a rebuild probe, which is exactly the
+        // mislabelling the doc above complains the old version had.
         let shared_cold = self::SharedRenderState::new();
         let iters = 2_000;
         let t = std::time::Instant::now();
         for _ in 0..iters {
-            let mut c = RenderCtx::hoisted(&opts, None, &shared_cold);
+            shared_cold.line_cache.borrow_mut().clear();
+            let c = RenderCtx::hoisted(&opts, None, &shared_cold);
             std::hint::black_box(c.line_index(&src));
         }
         let ns = t.elapsed().as_secs_f64() * 1e9 / iters as f64;

@@ -7642,13 +7642,11 @@ fn post_reset_rebuild_racing_slow_first_registration() {
 /// OS-thread twin of
 /// `shuttle_tests::aclass::d9_window1_slow_compute_blocks_clear_all`.
 ///
-/// The shuttle version tolerates `CLEAR_SEQ == 0` ("not yet delivered"):
-/// the main task and the getter share one OS thread's `SESSION`, so
-/// `mutate_world` takes its DEFER branch and the parked closure is never
-/// drained in that scope.  That means the shuttle test only pins "the
-/// getter's compute ran" — the lock-BLOCKING property its name promises
-/// is exercised by THIS test, which runs on real threads: the mutation
-/// lands on the quiesce WRITE lock, it cannot be starved, and it MUST
+/// The shuttle version takes the `SESSION.total > 0` DEFERRAL branch (all its tasks share one OS
+/// thread's session), then explicitly drains the deferred mutation and asserts both delivery and
+/// ordering — so it pins the deferral path's order, not the quiesce write lock.  The
+/// lock-BLOCKING property the name promises is exercised by THIS test, which runs on real
+/// threads: the mutation lands on the quiesce WRITE lock, it cannot be starved, and it MUST
 /// execute strictly after `COMPUTE_EXITED`.  If the ordering ever
 /// inverts (a world mutation delivered while a `Started` job's owner is
 /// still between `acquire_key_slot` and the publish tail), the

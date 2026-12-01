@@ -2012,8 +2012,8 @@ pub struct DepGraph<S: Scheduler> {
     /// ## Read path
     ///
     /// `dirty_readers{,_by_class}`, the fan-out fill in
-    /// `finish_task_and_publish` (collected BEFORE the shard write lock —
-    /// never nested), and `propagate_lowering` call
+    /// `finish_task_and_publish` (collected AFTER the shard write lock, via
+    /// `rev_logs[..].with_readers` — never nested), and `propagate_lowering` call
     /// `ShardLog::collect_readers(node)`, which loads the index snapshot
     /// lock-free, scans the log tail under the short mutex, and returns
     /// the deduplicated reader list. The mutex is released before any
@@ -4118,9 +4118,10 @@ impl<S: Scheduler> DepGraph<S> {
         // Stale forward edges dropped by the reconciliation below; the
         // pruning of their reverse edges runs AFTER the critical section
         // releases (the removed deps may live in OTHER shards — never
-        // two shard locks at once).  The publish-time fan-out reader list
-        // is collected BEFORE the lock (see below) — no pooled buffer copy
-        // anymore.
+        // two shard locks at once).  The publish-time fan-out reader list is
+        // collected AFTER the section releases (`rev_logs[..].with_readers`, below) —
+        // collecting it before the section reopened the d16 green-stale window, so do
+        // not move it back under the lock.
         // The dirty-table twin of `suspect_epochs`: the in-section colour
         // decision (`mark_dirty_on` / `clear_dirty_on` below) reads it
         // under the node's shard write lock without paying a TLS probe or
@@ -4283,15 +4284,12 @@ impl<S: Scheduler> DepGraph<S> {
                         // serialized the whole graph behind its own
                         // invalidation.  `mark_dirty` is lock-free (dirty
                         // bitmap + `rev` counters + generation bump), so the
-                        // marks only need the READER LIST, not the lock:
-                        // clone it into a POOLED buffer (`FanoutBuf`) and mark below,
-                        // after the section
-                        // releases.  The pool matters precisely here: the
-                        // buffer is FILLED under this lock, and an inline
-                        // `SmallVec` heap-allocates as soon as the node has
-                        // more than four direct readers — a malloc inside the
-                        // critical section, on the tail-latency path of the
-                        // hottest nodes.
+                        // marks only need the READER LIST, not the lock: it is
+                        // collected after the section releases (see the
+                        // `with_readers` call below) into a POOLED buffer, and the
+                        // marks run there too.  Nothing is filled under this lock;
+                        // the pool matters because a node with more than four direct
+                        // readers would otherwise heap-allocate on the publish path.
                         //
                         // Soundness of the move, in the order a reader
                         // checking it would want:
@@ -4659,10 +4657,10 @@ impl<S: Scheduler> DepGraph<S> {
     ///
     /// NOTE: its fan-out runs IN-LOCK (per-reader `mark_dirty` inside the
     /// shard write section), while production `finish_task_and_publish`
-    /// defers the fan-out outside the lock (`mark_dirty_batch` on a pooled
-    /// `FanoutBuf`).  The fan-out SEMANTICS are identical; the structural
-    /// difference is a perf concern only, which is why tests using
-    /// `publish` must not be read as exercising the deferred fan-out path.
+    /// defers the fan-out outside the lock (`mark_dirty_batch` over the readers
+    /// that `with_readers` collects after the section).  The fan-out SEMANTICS are
+    /// identical; the structural difference is a perf concern only, which is why
+    /// tests using `publish` must not be read as exercising the deferred path.
     /// Log rework (#10): the reader list is collected from the shard log
     /// BEFORE the write section (never nested under it); the per-reader
     /// marks inside are lock-free.
@@ -6831,11 +6829,12 @@ mod tests {
     /// A popular node's publish-time fan-out: 64 readers,
     /// far past the 4-entry inline `SmallVec` the buffer used to be.
     ///
-    /// The reader list is FILLED under the node's shard write lock (the
-    /// marks are deferred out of it by perf item 1), so an inline SmallVec
-    /// heap-allocated right there — under the very lock every reader's own
-    /// `finish` must take.  The pooled `FanoutBuf` moves that allocation
-    /// off the critical section, amortized across finishes on the thread.
+    /// The reader list is collected AFTER the node's shard write lock releases
+    /// (via `with_readers`, which reuses a pooled buffer), and the marks are
+    /// deferred out of the section by perf item 1.  An earlier shape collected the
+    /// list under the lock into an inline `SmallVec`, which heap-allocated right
+    /// there for a node with >4 readers — every reader's own `finish` then had to
+    /// take that same lock.
     ///
     /// The correctness assertion is that every one of the 64 readers is
     /// actually marked red on the republish: the reader list is the

@@ -460,7 +460,7 @@ impl Default for DiagFilter {
     /// correct (each guard fails), but the field's documented invariant is
     /// load-bearing for `matches`'s fast path, so it is constructed explicitly.
     fn default() -> Self {
-        Self {
+        let filter = Self {
             allow_slots: SlotSet::default(),
             allow_verbatim: rustc_hash::FxHashSet::default(),
             only_slots: SlotSet::default(),
@@ -470,11 +470,30 @@ impl Default for DiagFilter {
             only_category_mask: 0,
             only_files_finders: Vec::new(),
             is_empty: true,
-        }
+        };
+        #[cfg(debug_assertions)]
+        filter.debug_validate();
+        filter
     }
 }
 
 impl DiagFilter {
+    /// Debug-only: `is_empty` is the summary `matches`'s fast path trusts, and the fields are
+    /// private, so the two constructors below are the only places it can break.  Checking here
+    /// validates **every** instance once, instead of one arbitrary instance per process.
+    #[cfg(debug_assertions)]
+    fn debug_validate(&self) {
+        debug_assert!(
+            self.is_empty
+                == (self.allow_slots.is_empty()
+                    && self.allow_verbatim.is_empty()
+                    && self.only_slots.is_empty()
+                    && self.only_verbatim.is_empty()
+                    && self.only_category_mask == 0
+                    && self.only_files_finders.is_empty()),
+            "DiagFilter::is_empty disagrees with the sets it summarises"
+        );
+    }
     /// Build the fast-match view from a [`DiagOpts`].
     /// Build a filter from the options once, for reuse across many diagnostics.
     pub fn from_opts(opts: &DiagOpts) -> Self {
@@ -543,7 +562,7 @@ impl DiagFilter {
             && only_files_finders.is_empty();
         let allow_verbatim_max_len = allow_verbatim.iter().map(|p| p.len()).max().unwrap_or(0);
         let only_verbatim_max_len = only_verbatim.iter().map(|p| p.len()).max().unwrap_or(0);
-        DiagFilter {
+        let filter = DiagFilter {
             allow_slots,
             allow_verbatim,
             only_slots,
@@ -553,7 +572,10 @@ impl DiagFilter {
             only_category_mask,
             only_files_finders,
             is_empty,
-        }
+        };
+        #[cfg(debug_assertions)]
+        filter.debug_validate();
+        filter
     }
 
     fn code_matches(
@@ -631,26 +653,11 @@ impl DiagFilter {
     }
 
     pub fn matches(&self, diag: &Diagnostic<'_>) -> bool {
-        // Once per process, not once per diagnostic: every construction path goes through
-        // `from_opts`/`Default` with private fields, so the invariant cannot change after
-        // construction — recomputing four set emptiness tests plus the mask here showed up
-        // in debug-build suites (this is the filter on every emit-loop iteration).
-        {
-            static CHECKED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if cfg!(debug_assertions) && !CHECKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                debug_assert!(
-                    self.is_empty
-                        == (self.allow_slots.is_empty()
-                            && self.allow_verbatim.is_empty()
-                            && self.only_slots.is_empty()
-                            && self.only_verbatim.is_empty()
-                            && self.only_category_mask == 0
-                            && self.only_files_finders.is_empty()),
-                    "DiagFilter::is_empty disagrees with the sets it summarises"
-                );
-            }
-        }
+        // The `is_empty`/sets consistency invariant is checked at the two private-field
+        // constructors (`Default` and `from_opts`, via `debug_validate`), not here: a per-call
+        // check needed a process-global one-shot flag, which validated exactly one arbitrary
+        // instance per process while costing a branch plus an atomic swap on every emit-loop
+        // iteration.
         if self.is_empty {
             return true;
         }
@@ -1073,7 +1080,6 @@ impl MultiSpan {
     /// `.collect()`s a `SmallVec`, which is the clone `primary_ref` exists to avoid — so
     /// using it in a per-span render loop pays one allocation per call for nothing.  It
     /// survives for callers that need an owned value (tests, one-shot inspection).
-    /// the common case).
     pub fn primary(&self) -> SmallVec<[Span; 2]> {
         // Route through `primary_ref` so the sort/dedup/cache discipline has
         // exactly one implementation: a dirty span sorts once and both
@@ -1423,11 +1429,11 @@ pub struct Diagnostic<'src> {
     poisoned: bool,
     /// Views this diagnostic held before recent language switches — see [`SupersededView`].
     ///
-    /// Two slots, keyed by language: a single slot made an ``En → Zh → En → Zh`` cycle re-derive the
-    /// view it had just evicted on every other switch, because the restore consumed the slot and
-    /// the next forward switch stored only the outgoing one.  Two slots hold both sides of an
-    /// alternation, so a warmed-up switch is O(1) in either direction.  A restore does not evict,
-    /// so the pair survives the round trip; a third language evicts the older slot.
+    /// Two slots, keyed by language.  The restore path now stores the view it replaces, so a pure
+    /// two-language alternation is O(1) in both directions with a single slot occupied at a time.
+    /// The second slot is what keeps a **three**-language rotation (``En → Zh → Ru → En``) from
+    /// re-deriving: the store after a restore pushes the other language aside instead of
+    /// discarding it, and a fourth language evicts the older slot.
     superseded: [Option<Box<SupersededView<'src>>>; 2],
     /// Cached result of [`stable_id`](Self::stable_id). `0` means "not yet computed".
     ///
@@ -1761,7 +1767,7 @@ impl<'src> Diagnostic<'src> {
         // one zero-padded word.
         const K: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut h: u64 = K ^ 0x2545_F491_4F6C_DD1D;
-        let mut feed_bytes = |h: &mut u64, bytes: &[u8]| {
+        let feed_bytes = |h: &mut u64, bytes: &[u8]| {
             let mut chunks = bytes.chunks_exact(8);
             for chunk in &mut chunks {
                 let w = u64::from_le_bytes(chunk.try_into().expect("chunks_exact(8)"));
@@ -2714,6 +2720,19 @@ impl<'src> Diagnostic<'src> {
             if self.can_swap_views()
                 && let Some(cached) = self.take_superseded(lang)
             {
+                // Store the view being REPLACED as well.  Without this the slots only ever held
+                // the outgoing language, so every second switch re-derived and the field doc's
+                // "two slots hold both sides of an alternation" was false.  Same move discipline
+                // as the forward path: every field is overwritten immediately below.
+                let outgoing = SupersededView {
+                    lang: self.humanized_lang,
+                    message: std::mem::take(&mut self.message),
+                    labels: std::mem::take(&mut self.labels),
+                    help: std::mem::take(&mut self.help),
+                    suggestions: std::mem::take(&mut self.suggestions),
+                    kind_derived_labels: self.kind_derived_labels,
+                };
+                self.store_superseded(outgoing);
                 self.message = cached.message;
                 self.labels = cached.labels;
                 self.help = cached.help;
@@ -2726,14 +2745,25 @@ impl<'src> Diagnostic<'src> {
             // diagnostic is a pure `(kind, lang)` function; otherwise there is nothing safe to
             // store, and the memo is cleared.
             if self.can_swap_views() {
-                self.store_superseded(SupersededView {
+                // MOVE, not clone: the re-derive below overwrites every one of these fields
+                // (`can_swap_views` guarantees no user block: labels are all kind-derived,
+                // `help`/`suggestions` are not user-set, and `message` is kind-owned).  Cloning
+                // built a cache out of data about to be discarded — ~4 allocations + copies on
+                // every cold switch, and a warm En↔Zh alternation pays it on each forward switch.
+                // The derive still owns `self`, so nothing can read the moved-out state except the
+                // buffer-reuse path, which now finds a default `Cow` and allocates one fresh
+                // `String` — a net trade of ~4 clones for one allocation.  Under a panic the
+                // poison latch overwrites all four fields and drops the stored view, so totality
+                // is unchanged.
+                let view = SupersededView {
                     lang: self.humanized_lang,
-                    message: self.message.clone(),
-                    labels: self.labels.clone(),
-                    help: self.help.clone(),
-                    suggestions: self.suggestions.clone(),
+                    message: std::mem::take(&mut self.message),
+                    labels: std::mem::take(&mut self.labels),
+                    help: std::mem::take(&mut self.help),
+                    suggestions: std::mem::take(&mut self.suggestions),
                     kind_derived_labels: self.kind_derived_labels,
-                });
+                };
+                self.store_superseded(view);
             } else {
                 self.clear_superseded();
             }
@@ -3341,9 +3371,12 @@ pub fn explain_error_code_with_depth(
     };
     if !related.is_empty() {
         swriteln!(out);
-        // Localized: every neighbouring string on this surface is Fluent-resolved,
-        // and a mixed-language explain body is exactly what the comptime
-        // traceback fix removed.
+        // Localized *chrome* over registry-English data: `see_also` is Fluent-resolved, while the
+        // header title and body above and the entry titles below come from the generated
+        // `CODE_TABLE` (English, code-adjacent data).  That split is deliberate — localizing ~450
+        // bodies would need per-code Fluent keys and a much larger bundle — and is pinned by
+        // `explain_chrome_is_localized_but_the_body_is_registry_english`.  Do not localize only
+        // one half and ship a mixed-language body.
         let see_also = crate::diagnostics::i18n::fluent::see_also();
         if use_color {
             out.push_str("\x1b[1m");
@@ -4136,14 +4169,16 @@ fn detected_opts() -> DiagOpts {
 }
 
 /// Convenience wrapper that deliberately **ignores** write errors: a closed
-/// stdout pipe during a diagnostic dump is not actionable, so this path only
+/// stderr/EPIPE during a diagnostic dump is not actionable, so this path only
 /// best-effort reports.  Callers that need the failure must use
 /// [`emit_diagnostics_iter`], the entry point that propagates it as
 /// `io::Result`; the split is a recorded policy decision, not an oversight.
 pub fn emit_diagnostics(diags: &mut [Diagnostic<'_>], use_color: bool) {
     let mut opts = detected_opts();
     opts.use_color = use_color;
-    let renderer = HumanRenderer::with_opts(use_color, Some(&opts));
+    // Single source: the renderer's colour override is read from the very `opts` it receives,
+    // instead of being a fourth copy of the same value kept in sync by hand.
+    let renderer = HumanRenderer::with_opts(opts.use_color, Some(&opts));
     let mut emitter = Emitter::new(renderer, sink::stderr_buffered(), opts);
 
     // `emit_all` renders `&Diagnostic` and requires **pre-humanized** input (the documented batch
@@ -4161,14 +4196,16 @@ pub fn emit_diagnostics(diags: &mut [Diagnostic<'_>], use_color: bool) {
 /// Takes `&mut` because the emitter humanizes each diagnostic at its
 /// render boundary (see [`Diagnostic`]'s lazy-humanization contract).
 ///
-/// Deliberately **ignores** write errors (e.g. a closed stdout pipe), matching
+/// Deliberately **ignores** write errors (e.g. a closed stderr/EPIPE), matching
 /// [`emit_diagnostics`]: this is the batch convenience path, not a reporting
 /// API.  [`emit_diagnostics_iter`] is the entry point that propagates them as
 /// `io::Result`; the split is a recorded policy decision, not an oversight.
 pub fn emit_collector(collector: &mut DiagCtxt<'_>, use_color: bool) {
     let mut opts = detected_opts();
     opts.use_color = use_color;
-    let renderer = HumanRenderer::with_opts(use_color, Some(&opts));
+    // Single source: the renderer's colour override is read from the very `opts` it receives,
+    // instead of being a fourth copy of the same value kept in sync by hand.
+    let renderer = HumanRenderer::with_opts(opts.use_color, Some(&opts));
     let mut emitter = Emitter::new(renderer, sink::stderr_buffered(), opts);
     // One implementation of the audit → filter → verdicts → humanize → prefiltered-emit →
     // mark-all-reported protocol: `DiagCtxt::emit`.  The copy this function used to carry passed
@@ -4190,6 +4227,9 @@ pub fn emit_collector(collector: &mut DiagCtxt<'_>, use_color: bool) {
     // recount.
     collector.recount_derived_state();
     #[cfg(debug_assertions)]
+    // Not dead code: `summary()` recomputes the derived tallies, and in debug builds its internal
+    // assertions are the last checkpoint that the emit protocol left them consistent.  Do not
+    // delete this as an unused value — the call IS the effect.
     swallow_it::swallow!(collector.summary());
     swallow_it::swallow!(result);
 }
@@ -4210,7 +4250,9 @@ where
 {
     let mut opts = detected_opts();
     opts.use_color = use_color;
-    let renderer = HumanRenderer::with_opts(use_color, Some(&opts));
+    // Single source: the renderer's colour override is read from the very `opts` it receives,
+    // instead of being a fourth copy of the same value kept in sync by hand.
+    let renderer = HumanRenderer::with_opts(opts.use_color, Some(&opts));
     let mut emitter = Emitter::new(renderer, sink::stderr_buffered(), opts);
     emitter.emit_all_iter(diags)
 }
@@ -5062,8 +5104,9 @@ fn new_display_cols()
 ///
 /// Used as the cross-batch identity of a source's text (the emitter's
 /// `file_index_cache` key).  It must be a *content* hash — the cheap
-/// `source_fingerprint` (first/last 8 + len) is only an ABA tripwire, and a
-/// middle-only edit preserves it.  No cryptographic strength is needed: the
+/// `source_fingerprint` (eight evenly spaced 8-byte windows plus the length: at most 64 bytes, and
+/// every byte once `len <= 64`) is only an ABA tripwire for long sources, where a same-length edit
+/// at an unsampled offset can preserve it.  No cryptographic strength is needed: the
 /// cache is also keyed by `FileId`.
 ///
 /// [`scan_line_starts_and_ascii`] accumulates this exact function while it is
@@ -5162,6 +5205,8 @@ fn content_hash_finish(lanes: [u64; 4]) -> u64 {
 /// mean "unknown") and every later render of that file silently reverted to
 /// per-query builds for *all* lines, the pre-fusion cost.
 #[derive(Clone, Debug, Default)]
+/// Cloning this is **O(1)**: both tables are `Arc`-shared, which is what makes the per-backfill
+/// `char_prefixes.clone()` in `render.rs` cheap rather than an O(source_len) deep copy.
 pub(crate) struct LinePrefixTables {
     /// Concatenated per-line sparse tables (`(start_byte, cumulative_extra)`).
     ///
@@ -5224,13 +5269,38 @@ impl LinePrefixTables {
 const MAX_PREFIX_HIGH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Bytes of continuation following the lead byte at `p` (0..=3).
+///
+/// UTF-8 validity makes this a pure function of the LEAD byte — a `&str` cannot be truncated
+/// mid-character — so it is one indexed load: `C2..=DF` → 1, `E0..=EF` → 2, `F0..=F4` → 3, and
+/// every other byte (ASCII, continuation `80..=BF`, invalid leads) → 0.  The previous form counted
+/// the continuation bytes actually present, which gave the same answer on valid input while paying
+/// a bounds-checked branch per byte; this runs at every non-ASCII lead in both scan kernels, i.e.
+/// on the hottest CJK-dense path.  (`build_line_sparse` does NOT call it — that path uses
+/// `chars().next()`/`len_utf8`.)  Pinned directly by `continuation_len_matches_the_lead_byte_table`
+/// and indirectly by the AVX2↔SWAR differential.
+const UTF8_CONT: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0xC2;
+    while b <= 0xDF {
+        table[b] = 1;
+        b += 1;
+    }
+    let mut b = 0xE0;
+    while b <= 0xEF {
+        table[b] = 2;
+        b += 1;
+    }
+    let mut b = 0xF0;
+    while b <= 0xF4 {
+        table[b] = 3;
+        b += 1;
+    }
+    table
+};
+
 #[inline]
 fn continuation_len(bytes: &[u8], p: usize) -> u32 {
-    let mut k = 0usize;
-    while k < 3 && p + 1 + k < bytes.len() && bytes[p + 1 + k] & 0xC0 == 0x80 {
-        k += 1;
-    }
-    k as u32
+    u32::from(UTF8_CONT[bytes[p] as usize])
 }
 
 fn scan_line_starts_and_ascii(source: &str) -> (Vec<u32>, bool, u64, LinePrefixTables) {
@@ -5618,25 +5688,26 @@ impl<'a> LineIndex<'a> {
         // mismatch (an opaque `SharedSourceTables`), which requires the cache entry type in
         // `emitter` to hold it — a separate, larger change.
         //
-        // **The residual window, stated exactly** (it is the one remaining way this function can
-        // render wrong columns in release): for `source.len() > ASCII_RECHECK_MAX` a stale
-        // `ascii == true` paired with a non-ASCII source is *not* caught, and `ascii` selects the
-        // byte==column shortcut, so every char column on that source is wrong.  Reaching it needs a
-        // cache entry whose `(starts, char_prefixes)` describe one source while the reused `ascii`
-        // flag describes a different, all-ASCII one — i.e. a producer that reuses a `Prebuilt`
-        // across differing content, which the `(ptr, len)` + content-hash keying exists to prevent.
-        // `ascii` cannot simply be derived from `char_prefixes.is_empty()`: that predicate is the
-        // *missing-table* sentinel, not "all ASCII" (an all-ASCII source still has one `spans` slot
-        // per line).  The fix is the opaque-table change named above; until then this is the
-        // documented boundary rather than an unnoticed one.
-        // `len` + `fingerprint` close the last window this function had: a table built for one source
-        // and served for another with a stale `ascii == true` rendered every char column wrong in
-        // **release** for sources above the old 4 KiB recheck bound (`ascii` selects the byte==column
-        // shortcut).  `source_fingerprint` is a pure function of the content, so a mismatch *proves*
-        // the entry belongs to different text and a fresh scan is the correct answer; equality is a
-        // 128-bit trust level, the same one tier-0 grants.  This replaces the former
-        // `ASCII_RECHECK_MAX` split (unconditional for small sources, debug-only above it) with one
-        // unconditional check that is cheaper than the `is_ascii()` scan it subsumes.
+        // **Trust argument, in the right order.**  For safe code a `&str` cannot be mutated in
+        // place, so `(ptr, len)` equality plus the cache keying every entry by its
+        // insertion-time content hash is what establishes content identity; the fingerprint
+        // check below is a tripwire for the paths where that keying is bypassed, not the
+        // primary defense (`source_fingerprint` samples eight evenly spaced 8-byte windows — at most
+        // 64 bytes, and *all* bytes once `len <= 64` — but a long source still has unsampled gaps,
+        // which its own doc records).  `ascii` cannot simply be
+        // derived from `char_prefixes.is_empty()`: that predicate is the *missing-table*
+        // sentinel, not "all ASCII" (an all-ASCII source still has one `spans` slot per line).
+        // Closing the last mismatch window structurally means making the four fields
+        // impossible to mismatch (an opaque `SharedSourceTables` held by the cache entry
+        // type in `emitter`) — a separate, larger change.
+        //
+        // `len` + `fingerprint` close the window this function itself had: a table built for
+        // one source and served for another with a stale `ascii == true` rendered every char
+        // column wrong in **release** above the old 4 KiB recheck bound (`ascii` selects the
+        // byte==column shortcut).  A mismatch *proves* the entry belongs to different text, so
+        // a fresh scan is the correct answer.  This replaces the former `ASCII_RECHECK_MAX`
+        // split (unconditional for small sources, debug-only above it) with one unconditional
+        // check that is cheaper than the `is_ascii()` scan it subsumes.
         if len != source.len()
             || cached_fingerprint != fingerprint
             || starts.first().copied() != Some(0)
@@ -6043,6 +6114,75 @@ mod tests {
             d.message().contains("k2type"),
             "the switch-back served the old kind's view: {:?}",
             d.message()
+        );
+    }
+
+    /// The two-slot `superseded` memo keeps the two most recently stored languages, so a third
+    /// language evicts the older slot.  Pin the En→Zh→Ru→En→Zh cycle: the warm alternation must be
+    /// byte-identical to the fresh derive, and re-deriving a language whose view was evicted must
+    /// produce the same text (the memo is an optimization, never a second source of truth).
+    #[test]
+    fn superseded_third_language_eviction_is_lossless() {
+        use crate::diagnostics::i18n::{Lang, LangGuard, acquire_test_lang_lock};
+
+        let _lang = acquire_test_lang_lock();
+        let span = crate::ast::Span::new(crate::ast::FileId::DUMMY, 0, 1);
+        let kind = || crate::diagnostics::kind::DiagnosticKind::TypeMismatch {
+            expected: "k1type".into(),
+            found: "string".into(),
+            span,
+            found_span: None,
+            reason: None,
+            context: None,
+        };
+        let snapshot = |d: &Diagnostic<'_>| {
+            (
+                d.message().to_owned(),
+                d.labels().len(),
+                d.help().map(str::to_owned),
+            )
+        };
+        let mut d = Diagnostic::error_kind(kind());
+        let mut at = |d: &mut Diagnostic<'_>, lang: Lang| {
+            let _g = LangGuard::new(lang);
+            d.humanize();
+            snapshot(d)
+        };
+        let en1 = at(&mut d, Lang::En);
+        let zh1 = at(&mut d, Lang::Zh);
+        let ru1 = at(&mut d, Lang::Ru); // evicts En
+        let en2 = at(&mut d, Lang::En); // re-derived, not restored
+        let zh2 = at(&mut d, Lang::Zh); // re-derived after the eviction cascade
+        assert_eq!(en2, en1, "a re-derived En view must match the fresh derive");
+        assert_eq!(ru1.0.is_empty(), false, "the third language must render");
+        assert_eq!(zh2, zh1, "warm alternation must be byte-identical");
+        // With no third language, the two slots serve both directions as restores.
+        let en3 = at(&mut d, Lang::En);
+        let zh3 = at(&mut d, Lang::Zh);
+        assert_eq!((en3, zh3), (en1, zh1));
+        assert!(
+            d.has_superseded(),
+            "a warm restore must leave the opposite language stored, or the next switch re-derives"
+        );
+    }
+
+    /// The length-prefix discipline in `compute_stable_id` is what stops NUL-containing fields
+    /// from shifting the field boundaries (`message = "a\0b", file = "c"` vs `message = "a"`,
+    /// `file = "b\0c"` used to collide).  A "simplification" back to NUL separation would pass
+    /// every other test and silently re-merge distinct findings in downstream dedup sets.
+    #[test]
+    fn stable_id_length_prefix_separates_nul_containing_fields() {
+        let a = Diagnostic::error("a\u{0}b").with_file_name("c");
+        let b = Diagnostic::error("a").with_file_name("b\u{0}c");
+        assert_ne!(
+            a.stable_id(),
+            b.stable_id(),
+            "field boundaries must not shift through a NUL"
+        );
+        assert_ne!(
+            Diagnostic::error("a\u{0}").stable_id(),
+            Diagnostic::error("a").stable_id(),
+            "the tail's own length tag must separate a trailing NUL"
         );
     }
 
@@ -6641,6 +6781,52 @@ mod tests {
         assert!(
             out.contains('\u{FFFD}'),
             "control char not replaced: {out:?}"
+        );
+    }
+
+    /// The `--explain` surface localizes its chrome ("See also:") over registry-English titles and
+    /// bodies.  That split is deliberate (localizing ~450 bodies is a codegen effort), but nothing
+    /// pinned it, so a future edit could localize only one half and ship a mixed-language body.
+    /// This pins both halves and their coexistence.
+    #[test]
+    fn explain_chrome_is_localized_but_the_body_is_registry_english() {
+        let _lang_lock = crate::diagnostics::i18n::acquire_test_lang_lock();
+        let code = crate::diagnostics::error_code::ErrCode::try_new("E030").unwrap();
+        // The body is word-wrapped by `push_explain_body`, so raw substrings break across lines;
+        // a long word from the registry text is the stable, wrap-insensitive witness.
+        let body_word = code
+            .explain()
+            .split_whitespace()
+            .filter(|w| w.len() >= 6)
+            .max_by_key(|w| w.len())
+            .expect("the fixture body must contain a word worth matching")
+            .to_owned();
+        let title = code.title().to_owned();
+        let render = |lang| {
+            let _guard = crate::diagnostics::i18n::LangGuard::new(lang);
+            explain_error_code_with_depth("E030", false, term::ColorDepth::Sixteen, 100, 4)
+        };
+        let en = render(crate::diagnostics::i18n::Lang::En);
+        let zh = render(crate::diagnostics::i18n::Lang::Zh);
+        assert!(
+            en.contains(&title)
+                && zh.contains(&title)
+                && en.contains(&body_word)
+                && zh.contains(&body_word),
+            "the explain title/body are registry English data in every locale: en={en:?} zh={zh:?}"
+        );
+        let see_also = {
+            let _guard =
+                crate::diagnostics::i18n::LangGuard::new(crate::diagnostics::i18n::Lang::Zh);
+            crate::diagnostics::i18n::fluent::see_also()
+        };
+        assert!(
+            zh.contains(see_also.as_ref()),
+            "the chrome is Fluent-resolved under Zh: {zh:?}"
+        );
+        assert_ne!(
+            en, zh,
+            "the surface must differ by locale — that difference is the localized chrome"
         );
     }
 
@@ -7466,6 +7652,29 @@ mod tests {
         }
     }
 
+    /// The lead-byte table must agree with actual UTF-8 encoding for every width, and must map every
+    /// non-lead (ASCII, continuation, invalid lead) to 0 — the precondition the kernels rely on when
+    /// they only call it at a lead byte of a valid `&str`.
+    #[test]
+    fn continuation_len_matches_the_lead_byte_table() {
+        for ch in ['\u{7F}', '\u{80}', 'é', '中', '😀', '\u{10FFFF}'] {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            assert_eq!(
+                continuation_len(s.as_bytes(), 0),
+                (s.len() - 1) as u32,
+                "lead byte of {ch:?} ({} bytes)",
+                s.len()
+            );
+        }
+        for b in 0u8..=0xFF {
+            let is_lead = (0xC2..=0xF4).contains(&b);
+            if !is_lead {
+                assert_eq!(UTF8_CONT[b as usize], 0, "byte {b:#04x} must map to 0");
+            }
+        }
+    }
+
     /// The AVX2 chunk loop must produce exactly the SWAR loop's line table, ASCII flag
     /// and fused content hash.
     ///
@@ -7505,7 +7714,6 @@ mod tests {
             ));
         }
         for src in &corpus {
-            std::sync::atomic::Ordering::Relaxed;
             FORCE_SWAR_SCAN.store(true, std::sync::atomic::Ordering::Relaxed);
             let (starts_swar, ascii_swar, hash_swar, tables_swar) =
                 scan_line_starts_and_ascii_capped(src, usize::MAX);
@@ -9214,8 +9422,8 @@ mod tests {
             "switching back restores the earlier view"
         );
         assert!(
-            !diag.has_superseded(),
-            "the restore consumes the memo instead of re-deriving and re-storing"
+            diag.has_superseded(),
+            "the restore stores the view it replaces, so the alternation stays warm both ways"
         );
 
         // A user label makes the view no longer a pure function of `(kind, lang)`, so nothing is

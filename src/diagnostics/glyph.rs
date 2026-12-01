@@ -515,6 +515,11 @@ impl GlyphRenderer {
             Some(o) => o.tab_width.max(1),
             None => DEFAULT_TAB_WIDTH,
         };
+        // With `opts` supplied, `use_color` is an OVERRIDE, not a duplicate of `opts.use_color`:
+        // `GlyphRenderer::with_opts(true, Some(&opts))` is a supported way to force colour with the rest
+        // of the options, and the tests rely on it.  Do NOT add a `debug_assert_eq!` here — it was tried
+        // and it fired on every such caller.  The `emit_*` convenience functions derive their bool from
+        // the same `opts` they pass, which is where the single-source discipline belongs.
         GlyphRenderer {
             use_color,
             context_lines,

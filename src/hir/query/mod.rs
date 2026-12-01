@@ -695,6 +695,12 @@ pub struct QueryDescriptor {
     /// shards or nodes — the same number bounds the thread-local memo map,
     /// whose victim is chosen FIFO by first insertion from the `VecDeque`
     /// queue beside the map, never by `keys()` order.
+    ///
+    /// One exception to the "entries" reading: a query backed by `DefIdCache`
+    /// applies this budget to its **overflow tier** only; its dense tier is bounded
+    /// separately by `DEFID_DENSE_LIMIT` (≤65536 slots).  See
+    /// [`QueryCacheType::from_capacity`].  Every production query uses
+    /// `DefaultCache`, so this only matters if a future one opts into `DefIdCache`.
     pub cache_capacity: usize,
     /// Untracked memo query: skips dep-graph recording entirely (no node
     /// index, no active-set entry, no read edges, no durability/fingerprint
@@ -1853,6 +1859,13 @@ where
 
     /// Estimated access frequency from a precomputed digest: row minimum,
     /// Count-Min style.
+    ///
+    /// Test-only since the lock-scope split: production reaches the sketch through
+    /// [`Self::estimate_hash_no_flush`] (called inside the shard write lock), and this
+    /// flush-then-read form exists so tests can ask "what would the estimate be once every
+    /// sampled access is visible".  Removing the attribute is the signal that a production
+    /// caller needs the flushed semantics.
+    #[cfg(test)]
     #[inline]
     fn estimate_hash(&self, h: u64) -> u8 {
         // Apply the thread's deferred samples for this cache first: the admission gate is a cold
@@ -1865,8 +1878,15 @@ where
 
     /// [`Self::estimate_hash`] without the TLS flush — for callers already inside a cache write
     /// lock, where `flush_admit_pending`'s CAS loop would stretch the critical section (the
-    /// invariant `flush_admit_pending`'s doc states).  `stage_inner` flushes via `admit_tick`
-    /// *before* taking the shard lock, so the only pending samples at that point are none.
+    /// invariant `flush_admit_pending`'s doc states).
+    ///
+    /// **One pending sample can survive into the lock.**  `stage_inner` flushes via `admit_tick`
+    /// and then calls `note_access_hash` for the newcomer, so if that sampling tick landed, the
+    /// newcomer's own sample is still queued here and is *not* visible to this decision.  That is
+    /// deliberate and direction-safe: it can only make the newcomer's estimate colder (more likely
+    /// to be rejected), never hotter, and when the victim shares the key both sides read the same
+    /// rows without the sample, so the comparison cannot flip.  `admit_tick` applies it on the way
+    /// out.
     fn estimate_hash_no_flush(&self, h: u64) -> u8 {
         let mut m = u8::MAX;
         for (r, i) in Self::admit_rows_of_hash(h).into_iter().enumerate() {
@@ -3466,11 +3486,11 @@ impl<V: Clone + std::fmt::Debug> DefIdCache<V> {
 
     /// `capacity` bounds the overflow tier's staged values (`0` = unlimited).
     pub fn with_capacity(capacity: usize) -> Self {
-        // Start with a modest slab and grow geometrically.
-        // A full pre-size cost ~1 MiB per instance even for a system that
-        // touches a handful of DefIds; geometric growth keeps a first
-        // high-index touch O(idx) once and amortized O(1) per later slot,
-        // while never zeroing more than the touched prefix.
+        // Start with one chunk and grow by WHOLE chunks on first touch of a higher
+        // index (see `ensure_dense_len`): a single in-lock resize zeroes at most
+        // `DEFID_DENSE_CHUNK` slots (~64 KiB for typical entries), never the whole
+        // prefix, so a first high-index touch costs one chunk rather than an
+        // up-to-1 MiB geometric resize under the lock.  Amortized O(1) per slot.
         // `Option<DefIdEntry<V>>` has no `Clone` to spare (V may not be
         // Clone), so grow via `resize_with`.
         let mut entries = Vec::new();
@@ -3553,8 +3573,8 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
                 return (entry.node, cached, false, epoch);
             }
             // Holes stay outer-`None`: a never-probed DefId has no node, and
-            // probing it later allocates one.  Geometric growth, not a
-            // one-shot `idx + 1` memset.
+            // probing it later allocates one.  Whole-chunk growth (see
+            // `ensure_dense_len`), not a one-shot `idx + 1` memset.
             ensure_dense_len(&mut entries, idx);
             entries[idx] = Some(DefIdEntry {
                 node: fresh_node,
@@ -7468,9 +7488,12 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
         let key = key.into_query_key();
         // Mirror the tracked path's per-thread resolve cache: the untracked
         // path is also hot (every memo hit), and `vtable_or_init` pays an
-        // `ArcSwap::load` + `Arc::clone` on every call.  `resolve_vtable`
-        // serves a borrow out of the cached `Arc` — one TLS slot fetch +
-        // epoch compare, no atomic, no refcount bump.
+        // `ArcSwap::load` + `Arc::clone` on every call.  `resolve_vtable`'s hit
+        // path is one TLS slot fetch + an epoch/TypeId compare **plus one
+        // uncontended `Arc` clone** (the cached entry owns an `Arc`); the miss
+        // path takes a second clone for the cache insert.  (An earlier comment
+        // claimed "no refcount bump" — that was false; the borrow-style
+        // alternative is recorded in the review ledger as measurement-gated.)
         // WORLD-EPOCH GUARD: capture the world epoch BEFORE
         // resolving the vtable and re-resolve while they disagree.  The
         // original order resolved FIRST and loaded the epoch after, so a
@@ -8456,14 +8479,13 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
         // refreshed values are written back through the out-params: the
         // attempt loop re-enters `acquire_key_slot` against the current world
         // (and publishes when computing).
-        // Drop the old `Cached` borrow BEFORE resolving:
-        // assigning the fresh resolve while the old guard is still alive
-        // made its `try_borrow_mut` fail and forced the slow `Owned` path
-        // for every woken waiter (d18).  `release_borrow` drops the guard
-        // in place — the previous shape woke through
-        // `VtableResolve::Owned(vtable_or_init())`, paying an `ArcSwap`
-        // load + `Arc` clone that the very next assignment discarded
-        //.
+        // Drop the old `Cached`/`Owned` `Arc` BEFORE resolving by clearing the slot in place
+        // (`release_borrow`).  Under the previous `Cached(RefCell borrow)` design, assigning the
+        // fresh resolve while the old guard was still alive made its `try_borrow_mut` fail and
+        // forced the slow `Owned` path for every woken waiter (d18).  The current `Cached` arm
+        // holds an `Arc` clone, so no borrow is at stake — but clearing first still avoids
+        // building the new resolve only to overwrite the old one, and keeps the d18 shape the
+        // tests pin.
         vtable.release_borrow();
         *vtable = self.resolve_vtable::<Q>();
         let (node2, cached2, fresh2, capture_epoch) = probe(vtable, &self.dep_graph, key);

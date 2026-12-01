@@ -604,7 +604,7 @@ type Prebuilt = crate::diagnostics::render::PreloadedSource;
 /// house style, and one lock per distinct file per batch is negligible next to the table it guards.
 ///
 /// **Key discipline.**  The key is `(FileId, len, fingerprint)`, and a hit is only *evidence*: the
-/// fingerprint (24 sampled bytes + length) is a pure function of the content, so an inequality soundly
+/// fingerprint (up to eight 8-byte windows + length) is a pure function of the content, so an inequality soundly
 /// proves inequality while equality proves nothing.  Callers must confirm a hit with the full
 /// `source_content_hash` before reusing the table — exactly the discipline the per-emitter snapshot
 /// already uses, which is why this cache cannot serve a stale table for changed content of the same
@@ -1527,7 +1527,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 }
             }
         }
-        // Fingerprint prefilter.  `PreloadedSource::fingerprint` (24 sampled bytes + length) is a
+        // Fingerprint prefilter.  `PreloadedSource::fingerprint` (up to eight 8-byte windows + length) is a
         // pure function of the content, so *inequality* soundly proves content inequality even
         // though equality does not prove identity — which is exactly the asymmetry a prefilter
         // needs.  When no same-length candidate shares the fingerprint, the full

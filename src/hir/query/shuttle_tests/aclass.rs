@@ -123,17 +123,23 @@ fn d5_eval_always_concurrent_same_key_no_inflight_coalescing() {
 /// d9: `clear_all`'s quiescence and `reset`'s hygiene across the three
 /// windows a concurrent reader can occupy.
 ///
-/// COVERAGE GAP — deliberately not covered: WINDOW 1, a slow query
-/// parked INSIDE its compute while `clear_all` lands on another thread
-/// (the actual quiescence window).  `RELEASE` is pre-set below, so
-/// `SlowQ(9)`'s spin never engages and the compute never parks; the
-/// flag exists so the test stays deterministic under shuttle, where a
-/// genuinely parked compute would serialize with the churn thread and
-/// turn the model into a fairness puzzle.  Windows 2 and 3 (a rebuilt
+/// COVERAGE NOTE — what is (and is not) covered here.  `RELEASE` is pre-set
+/// below, so `SlowQ(9)`'s spin never engages and this test's compute never
+/// parks; the flag exists so the test stays deterministic under shuttle,
+/// where a genuinely parked compute would serialize with the churn thread
+/// and turn the model into a fairness puzzle.  Windows 2 and 3 (a rebuilt
 /// node reusing its index without inheriting a stamp, and no stale
-/// `node_to_key` entries) are both covered.  A Window 1 test needs a
-/// second task that parks before `clear_all` is called — worth adding
-/// separately, ideally as its own `check_random` case.
+/// `node_to_key` entries) are covered here.
+///
+/// Window 1 proper — a `clear_all` quiesce-WRITE contending with a parked
+/// compute — is NOT covered by this test, and the separately added
+/// `d9_window1_slow_compute_blocks_clear_all` does not close it either: under
+/// shuttle every task shares one OS thread, so the session is visible to all
+/// tasks and that test exercises the `SESSION.total > 0` DEFERRAL branch of
+/// `mutate_world`, not `quiesce.write()`.  Closing Window 1 needs the
+/// `clear_all` call on a separate OS thread while another thread parks inside
+/// `compute` (the `defense_tests` shape), plus a `--features shuttle` variant
+/// if a scheduling model for it can be built.
 #[test]
 fn d9_clear_all_quiescence_and_reset_hygiene() {
     run_check(|| {
@@ -266,11 +272,18 @@ fn d9_clear_all_quiescence_and_reset_hygiene() {
     });
 }
 
-/// WINDOW 1 (the gap `d9_clear_all_quiescence_and_reset_hygiene`
+/// WINDOW 1 proxy (the gap `d9_clear_all_quiescence_and_reset_hygiene`
 /// documents as uncovered): a SLOW COMPUTE parked inside its own
-/// `compute` while a second task calls `clear_all`.
+/// `compute` while a second task fires a `clear_all`-shaped world mutation.
 ///
-/// This is the one `clear_all` interleaving that needs no injected
+/// Under shuttle every task shares one OS thread's session, so the mutation takes
+/// `mutate_world`'s DEFER branch — this covers the deferral ORDER, not the quiesce
+/// write lock.  The blocking shape (if any) is therefore the lock taken by the
+/// parked getter's quiesce READ guard; see
+/// `defense_tests::d9_window1_os_thread_slow_compute_blocks_clear_all` for the
+/// write-lock twin on real threads.
+///
+/// This is the one interleaving that needs no injected
 /// schedule point, because the blocking is done by the lock rather than
 /// by a choreography: the parked getter holds the quiesce READ guard
 /// (`InFlightGuard::acquire` takes it before `acquire_key_slot` — that
@@ -374,7 +387,7 @@ fn d9_window1_slow_compute_blocks_clear_all() {
                 COMPUTE_ENTERED.store(true, Ordering::SeqCst);
                 // Park until the releaser lets this compute finish.  This
                 // is what holds the getter's quiesce READ guard open, so
-                // the main task's `clear_all` MUST block behind it.
+                // the main task's world mutation MUST block behind it.
                 while ARM_PARK.load(Ordering::SeqCst) && !RELEASE.load(Ordering::SeqCst) {
                     shuttle::thread::yield_now();
                 }
@@ -401,7 +414,7 @@ fn d9_window1_slow_compute_blocks_clear_all() {
         // Warm the path so the getter's get has a stable node and cache
         // entry, and the parked compute below is a RECOMPUTE (which is the
         // interesting shape: a recompute whose result must still be exact
-        // even though a `clear_all` lands behind it).
+        // even though a world mutation lands behind it).
         CONTENT.store(4, Ordering::SeqCst);
         let warm = system.get::<W1Q>(DKey(9), provider).expect("warm get");
         assert_eq!(warm.semantic, 4);
