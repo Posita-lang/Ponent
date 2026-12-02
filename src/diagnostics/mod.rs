@@ -4412,19 +4412,6 @@ where
     emitter.emit_all_iter(diags)
 }
 
-/// Largest char-boundary offset `<= offset` (clamped to `source.len()`).
-///
-/// Spans are byte offsets and may — through arithmetic or malformed input —
-/// land inside a multi-byte character.  Slicing `&source[..offset]` at such
-/// an offset panics, so callers that index by byte must floor first.
-pub(crate) fn floor_char_boundary(source: &str, offset: usize) -> usize {
-    let mut o = std::cmp::min(offset, source.len());
-    while o > 0 && !source.is_char_boundary(o) {
-        o -= 1;
-    }
-    o
-}
-
 /// `char_col = b − cumulative_extra` for non-ASCII chars starting before `b`.
 /// `sparse` is a sorted `[(start_byte, cumulative_extra)]` table; one
 /// `partition_point` + one array read gives the answer in `O(log K)`.
@@ -4479,7 +4466,7 @@ fn char_col_from_sparse(sparse: Option<&[(u32, u32)]>, b: usize) -> usize {
 /// Single source of truth — previously duplicated verbatim in
 /// `glyph::byte_to_linecol` and `label::byte_to_linecol`.
 pub(crate) fn byte_to_linecol(source: &str, byte_offset: usize) -> label::SourcePos {
-    let clamped = floor_char_boundary(source, byte_offset);
+    let clamped = source.floor_char_boundary(byte_offset);
     let prefix = &source[..clamped];
     let line = memchr::memchr_iter(b'\n', prefix.as_bytes()).count();
     let start_of_line = memchr::memrchr(b'\n', prefix.as_bytes())
@@ -5978,7 +5965,7 @@ impl<'a> LineIndex<'a> {
     /// job; the gallop already exploits the renderers' ascending locality, so it is rejected
     /// until a profile shows `to_linecol` as a hotspot on 1M+ line sources.
     pub(crate) fn to_linecol(&self, byte_offset: usize) -> label::SourcePos {
-        let clamped = floor_char_boundary(self.source, byte_offset);
+        let clamped = self.source.floor_char_boundary(byte_offset);
         let line = self.line_of(clamped);
         label::SourcePos {
             line,
@@ -6117,7 +6104,7 @@ impl<'a> LineIndex<'a> {
         // newline, and make a span covering only the last real line report one line past it.
         // In-range and EOF-exact ends are unchanged (`end == len` already lands correctly).
         let end = span.end_as_usize().min(self.source.len());
-        let start_line = self.line_of(floor_char_boundary(self.source, start));
+        let start_line = self.line_of(self.source.floor_char_boundary(start));
         // Normalize a malformed end (< start, constructible via `Span::new`): `end - 1` would put the
         // end line *before* the start line and renderers iterating `first..=last` would silently
         // draw nothing.  For well-formed and zero-width spans this is identical to the old form.
@@ -6126,7 +6113,7 @@ impl<'a> LineIndex<'a> {
         // second lookup gallops from the first answer instead of running an
         // independent `O(log L)` search (`line_of_from` re-anchors when the
         // stream is descending, so it is exact for any input).
-        let end_line = self.line_of_from(floor_char_boundary(self.source, end_offset), start_line);
+        let end_line = self.line_of_from(self.source.floor_char_boundary(end_offset), start_line);
         (start_line, end_line)
     }
 

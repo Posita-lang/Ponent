@@ -3145,7 +3145,7 @@ impl GlyphRenderer {
 /// floored to a char boundary so a span landing inside a multi-byte
 /// character cannot panic the slice.
 pub(crate) fn span_line(span: Span, source: &str) -> usize {
-    let clamped = crate::diagnostics::floor_char_boundary(source, span.start_as_usize());
+    let clamped = source.floor_char_boundary(span.start_as_usize());
     memchr::memchr_iter(b'\n', &source.as_bytes()[..clamped]).count()
 }
 

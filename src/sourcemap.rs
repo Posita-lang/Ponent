@@ -7,7 +7,6 @@
 //! order and lets [`SourceMap::file`] be infallible.
 
 use crate::ast::FileId;
-use crate::diagnostics::floor_char_boundary;
 use crate::diagnostics::label::SourcePos;
 use memchr::memchr_iter;
 
@@ -84,7 +83,7 @@ impl<'a> SourceFile<'a> {
     /// and clamped to the file length. `col` is a byte offset from the
     /// start of the line, matching [`SourcePos`]'s contract.
     pub fn line_col(&self, offset: u32) -> SourcePos {
-        let clamped = floor_char_boundary(self.source, offset as usize);
+        let clamped = self.source.floor_char_boundary(offset as usize);
         let line = match self.line_starts.binary_search(&clamped) {
             Ok(line) => line,
             Err(0) => 0,
