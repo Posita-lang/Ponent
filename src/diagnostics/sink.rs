@@ -881,6 +881,11 @@ impl DiagnosticSink for ChannelSink {
         if rendered.is_empty() {
             return Ok(());
         }
+        // The disconnect check must stay **after** the empty-result check: an empty formatted
+        // result is `Ok` even on a dead channel (pinned by
+        // `empty_write_is_ok_before_and_after_disconnect`).  Hoisting the sticky check above the
+        // format is the obvious-looking "optimization" that would break that contract silently in
+        // release; this ordering is contractual.
         if self.disconnected {
             return Err(broken_pipe());
         }
@@ -1154,14 +1159,34 @@ impl DiagnosticSink for BufferedChannelSink {
             self.buf.push_str(s);
             return Ok(());
         }
-        // Non-literal: the formatted result's emptiness cannot be known before formatting, so
-        // the sticky flag is tested first (matching `ChannelSink`'s interpolated branch).
-        if self.disconnected {
-            return Err(broken_pipe());
-        }
+        // Non-literal: **format first, then decide**.  `ChannelSink`'s interpolated branch keeps a
+        // formatted *empty result* `Ok` even after disconnect (it carries no frame), and the
+        // cross-sink parity contract requires the same answer here — so the sticky flag cannot be
+        // tested before the format runs.  An earlier version hoisted the check and its comment
+        // claimed that matched `ChannelSink`; the comment was the drift.  Testing expiry after the
+        // format is contractual, not accidental: do not "optimize" it back.
+        let before = self.buf.len();
         match self.buf.write_fmt(args) {
-            Ok(()) => Ok(()),
-            Err(_) => Err(io::Error::other("formatter error")),
+            Ok(()) => {
+                if self.buf.len() == before {
+                    return Ok(());
+                }
+                if self.disconnected {
+                    // Roll back the formatted bytes: `send_buffered` short-circuits on a dead
+                    // channel, so they would otherwise sit in a buffer that is never flushed.
+                    // `ChannelSink` formats into a local and drops it; neither sink retains a
+                    // dead write's payload.
+                    self.buf.truncate(before);
+                    return Err(broken_pipe());
+                }
+                Ok(())
+            }
+            Err(_) => {
+                // A partial rendering from a failing `Display` must not become a later frame —
+                // drop what this call appended, matching `ChannelSink`'s local-buffer drop.
+                self.buf.truncate(before);
+                Err(io::Error::other("formatter error"))
+            }
         }
     }
 
@@ -2230,6 +2255,13 @@ mod tests {
             sink.write_fmt(format_args!("")).is_ok(),
             "empty literal write_fmt before the disconnect"
         );
+        // The **interpolated** empty shape must agree with `ChannelSink` too: the result is empty,
+        // so it carries no frame and is `Ok` even once the channel is dead.  This is the shape
+        // neither consistency test enumerated before, which is how the two sinks diverged.
+        assert!(
+            sink.write_fmt(format_args!("{}", "")).is_ok(),
+            "empty interpolated write_fmt before the disconnect"
+        );
         // Buffer something and force the death to be *observed* (`flush` is where a frame goes).
         sink.write_str("x").unwrap();
         assert_eq!(sink.flush().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
@@ -2241,6 +2273,10 @@ mod tests {
         assert!(
             sink.write_fmt(format_args!("")).is_ok(),
             "empty literal write_fmt after the disconnect"
+        );
+        assert!(
+            sink.write_fmt(format_args!("{}", "")).is_ok(),
+            "empty interpolated write_fmt after the disconnect carries no frame"
         );
         assert_eq!(
             sink.write_str("y").unwrap_err().kind(),

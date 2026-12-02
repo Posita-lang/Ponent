@@ -230,6 +230,21 @@ impl FilesSeen {
         // idempotent, so the probe costs nothing when there is nothing to claim.
         if let Some(id) = id {
             if self.last_id() == Some(id) {
+                // Exact-pair memo: when `(id, name)` is already the memo, `add_id_name` would
+                // return without doing anything, and by the `anon ∩ claimed = ∅` invariant
+                // `anonymous_name_seen(name)` is false (a claimed name is removed from `anon`), so
+                // this whole branch is a no-op.  Returning here skips the anonymous hash probe
+                // (Large) / linear `seen` scan (Small) on the hottest repeat-file path.
+                //
+                // Placed **inside** the `last_id` arm deliberately: `last_id` reads the seen-key
+                // index while `last_pair` is an independent memo, so a pair hit alone does not
+                // imply the seen-key memo points at this id.
+                if let Some((pair_id, pair_name)) = &self.last_pair
+                    && *pair_id == id
+                    && pair_name.as_str() == name
+                {
+                    return;
+                }
                 if self.anonymous_name_seen(name) {
                     self.claim_anonymous(name, id);
                 } else {
@@ -964,11 +979,19 @@ fn build_string_pools(workers: usize) -> Vec<crate::diagnostics::sink::BufferPoo
     let workers = workers.max(1);
     let per_pool = (POOL_BYTE_BUDGET / workers).max(POOL_BYTE_BUDGET_MIN);
     let slots = (per_pool / POOL_BYTE_BUDGET_MIN).max(2);
+    // Aggregate oversize ceiling: `POOL_OVERSIZE_CAP` is per-pool and outside every byte budget,
+    // so at P workers the emitter could sit on `P × 1 MiB` idle after one batch where every worker
+    // rendered one large diagnostic (~129 MiB at 128 workers).  Scale it so the aggregate is ≤ 2
+    // MiB at any `P`, while still granting one full oversize slot per worker at the sizes that
+    // matter (≤ 4 workers keeps the original 1 MiB).  This is the bound-not-disclosure discipline
+    // the small-buffer budget already follows.
+    let oversize_cap =
+        POOL_OVERSIZE_CAP.min((2 * 1024 * 1024 / workers).max(POOL_BYTE_BUDGET_MIN));
     (0..workers)
         .map(|_| {
             let pool = BufferPool::with_policy(
                 slots,
-                PoolPolicy::emitter(per_pool, POOL_SMALL_CAP, POOL_OVERSIZE_CAP),
+                PoolPolicy::emitter(per_pool, POOL_SMALL_CAP, oversize_cap),
             );
             // Seed one buffer per worker, for the same reason the sink-side
             // `pooled_string_with_capacity` seeds one: a cold `take(0)` returns a zero-capacity
@@ -1903,25 +1926,36 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // entry, and it used to carry the third copy of "walk the batch evaluating the filter" —
         // the same serial stage the collector's `compute_verdicts_*` family exists to remove.  The
         // tripwire stays a separate debug-only sweep so the hot path is one shared implementation.
-        let verdicts = crate::diagnostics::collector::compute_verdicts_slice(
+        let verdicts = crate::diagnostics::collector::compute_verdicts(
             diags,
             &self.filter,
             crate::diagnostics::collector::verdict_workers(diags.len()),
         );
         #[cfg(debug_assertions)]
-        for (d, verdict) in diags.iter().zip(verdicts.iter().copied()) {
-            // Same tripwire the collector's Phase 1 carries, but with the **precise**
-            // predicate: a diagnostic the filter keeps must be humanized (it is rendered),
-            // while an un-humanized one the filter drops is the state `humanize_pending_for`
-            // deliberately leaves behind — the collector's pinned "a filtered diagnostic must
-            // never be humanized" contract.  Asserting `is_humanized()` alone rejected that
-            // legitimate re-emit and could not distinguish it from the real hazard.
+        Self::debug_assert_humanized_where_kept(diags.iter().zip(verdicts.iter().copied()));
+        self.emit_all_prefiltered(diags, &verdicts)
+    }
+
+    /// The one home for the batch humanization tripwire.
+    ///
+    /// A diagnostic the filter keeps must be humanized (it is rendered), while an un-humanized one
+    /// the filter drops is the state `humanize_pending_for` deliberately leaves behind — the
+    /// collector's pinned "a filtered diagnostic must never be humanized" contract.  Asserting
+    /// `is_humanized()` alone rejected that legitimate re-emit and could not distinguish it from
+    /// the real hazard.  Three hand-copied copies were one predicate change away from disagreeing
+    /// (the `is_shaped_needle` doctrine); the batch entry points now share this one.
+    #[cfg(debug_assertions)]
+    fn debug_assert_humanized_where_kept<'a, 'src, I>(it: I)
+    where
+        'src: 'a,
+        I: Iterator<Item = (&'a Diagnostic<'src>, crate::diagnostics::FilterVerdict)>,
+    {
+        for (d, verdict) in it {
             debug_assert!(
                 d.is_humanized() || !verdict.keeps(),
                 "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
             );
         }
-        self.emit_all_prefiltered(diags, &verdicts)
     }
 
     /// Emit a batch whose filter verdicts were **already computed** by the caller.
@@ -2020,26 +2054,38 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         'src: 'r,
         I: IntoIterator<Item = &'r Diagnostic<'src>>,
     {
+        self.emit_all_refs(diags, false)
+    }
+
+    /// Shared body of [`Self::emit_all_iter`] and [`Self::emit_all_streaming`].
+    ///
+    /// The two differ only in the `streaming` flag handed to the tail, so one implementation keeps
+    /// a future change to the collection/verdict strategy from landing twice (the same
+    /// drift-proofing this file applies to its tripwire and key writers).
+    fn emit_all_refs<'r, 'src, I>(&mut self, diags: I, streaming: bool) -> io::Result<()>
+    where
+        'src: 'r,
+        I: IntoIterator<Item = &'r Diagnostic<'src>>,
+    {
         // Collected once so the verdicts can be built before `emit_ordered` borrows `self` mutably;
         // the alternative was cloning the whole filter (hash sets included) per batch.
         let diags: Vec<&'r Diagnostic<'src>> = diags.into_iter().collect();
-        // Same chunked, steal-unit-parallel verdict pass the collector's `emit` uses: this was the
-        // last serial stage in front of an already-parallel pipeline, one API boundary away.
+        // Same chunked, steal-unit-parallel verdict pass the collector's `emit` uses.  The
+        // worker count goes through `verdict_workers` (the necessity gate), never raw
+        // `parallelism` — a 96-diagnostic publish at parallelism 8 would otherwise spawn three
+        // threads for ~5 µs of predicate work.
         let verdicts = crate::diagnostics::collector::compute_verdicts_refs(
             &diags,
             self.filter(),
-            self.parallelism,
+            crate::diagnostics::collector::verdict_workers(diags.len()),
         );
         #[cfg(debug_assertions)]
-        for (d, verdict) in diags.iter().zip(verdicts.iter()) {
-            debug_assert!(
-                d.is_humanized() || !verdict.keeps(),
-                "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
-            );
-        }
+        Self::debug_assert_humanized_where_kept(
+            diags.iter().map(|d| *d).zip(verdicts.iter().copied()),
+        );
         let mut sink = self.make_sink.make();
         let iter = diags.iter().copied().zip(verdicts.iter().copied());
-        self.emit_ordered(iter, &mut sink, false)
+        self.emit_ordered(iter, &mut sink, streaming)
     }
 
     /// Streaming batch emit: write diagnostics to the sink in batch order as
@@ -2060,22 +2106,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         'src: 'r,
         I: IntoIterator<Item = &'r Diagnostic<'src>>,
     {
-        let diags: Vec<&'r Diagnostic<'src>> = diags.into_iter().collect();
-        let verdicts = crate::diagnostics::collector::compute_verdicts_refs(
-            &diags,
-            self.filter(),
-            self.parallelism,
-        );
-        #[cfg(debug_assertions)]
-        for (d, verdict) in diags.iter().zip(verdicts.iter()) {
-            debug_assert!(
-                d.is_humanized() || !verdict.keeps(),
-                "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
-            );
-        }
-        let mut sink = self.make_sink.make();
-        let iter = diags.iter().copied().zip(verdicts.iter().copied());
-        self.emit_ordered(iter, &mut sink, true)
+        self.emit_all_refs(diags, true)
     }
 
     /// Streaming emit to a caller-provided sink, mirroring
@@ -2136,10 +2167,13 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         streaming: bool,
     ) -> io::Result<()> {
         let mut verdicts = Vec::new();
+        // `verdict_workers`, not raw `parallelism`: the necessity gate belongs to the worker
+        // formula, and this `&mut`/LSP entry is exactly the sub-gate batch shape (tens to low
+        // hundreds per publish) where raw parallelism would spawn for nothing.
         crate::diagnostics::collector::compute_verdicts_into(
             diags,
             self.filter(),
-            self.parallelism,
+            crate::diagnostics::collector::verdict_workers(diags.len()),
             &mut verdicts,
         );
         crate::diagnostics::humanize_slice_parallel_with(
@@ -3251,6 +3285,32 @@ mod tests {
             1,
             "one file registered under two spellings must collapse to one id"
         );
+    }
+
+    /// The pair-memo short-circuit added to `insert` relies on `anon ∩ claimed = ∅`: a claimed
+    /// name is removed from `anon`, so a matching `(id, name)` pair memo implies no anonymous
+    /// entry remains to be claimed.  Pin that invariant across the interleavings the
+    /// short-circuit can observe, so a future claim-path change cannot silently invalidate it.
+    #[test]
+    fn a_claimed_name_is_not_also_anonymous() {
+        use crate::ast::FileId;
+        let id = FileId::from_raw(1);
+        let mut seen = FilesSeen::new();
+        seen.insert("a.rs", None);
+        assert!(seen.anonymous_name_seen("a.rs"), "anonymous entry registered");
+        seen.insert("a.rs", Some(id));
+        assert!(
+            !seen.anonymous_name_seen("a.rs"),
+            "claiming must remove the anonymous spelling"
+        );
+        assert_eq!(seen.len(), 1, "one physical file");
+        // Re-observing the pair after another id takes the memo short-circuit and must not
+        // resurrect the anonymous entry.
+        seen.insert("b.rs", Some(id));
+        assert_eq!(seen.len(), 1);
+        seen.insert("a.rs", Some(id));
+        assert!(!seen.anonymous_name_seen("a.rs"));
+        assert_eq!(seen.len(), 1);
     }
 
     /// `BatchPermit::drop` retired the pool for the emitter's lifetime — one

@@ -249,19 +249,6 @@ pub(crate) fn verdict_workers(len: usize) -> usize {
     if workers < 2 { 1 } else { workers }
 }
 
-/// [`compute_verdicts`] over an owned slice — the `&[Diagnostic]` twin of
-/// [`compute_verdicts_refs`], used by the public `Emitter::emit_all` batch entry so it shares the
-/// same parallelism policy instead of carrying its own serial loop.
-pub(crate) fn compute_verdicts_slice(
-    diags: &[Diagnostic<'_>],
-    filter: &crate::diagnostics::DiagFilter,
-    threads: usize,
-) -> Vec<crate::diagnostics::FilterVerdict> {
-    let mut out = Vec::new();
-    compute_verdicts_by(diags.len(), threads, &mut out, |i| filter.verdict(&diags[i]));
-    out
-}
-
 /// Shared parallel core: fill `verdicts` for `len` items from `verdict_at`.
 ///
 /// `threads == 1` is the reference implementation; `parallel_verdict_computation_matches_the_serial_pass`
@@ -1118,7 +1105,20 @@ impl<'src> DiagCtxt<'src> {
             // A frontier behind the vector means the collector is mid-repair (a truncation or a
             // stale checkpoint); the ordinary entry re-filters rather than slicing a stale offset.
             None if filter_empty => emitter.emit_all_unfiltered(&self.diags[emit_base..])?,
-            None => emitter.emit_all(&self.diags[emit_base..])?,
+            // Unreachable in release: `off = reported_len − base` and
+            // `verdicts.len() = diags.len() − base`, and nothing mutates between the computation
+            // and this match, so `off <= verdicts.len()` always holds on the non-empty-filter path
+            // (`filter_empty` is handled by the arm above).  Kept as a re-filtering fallback rather
+            // than an `unreachable!()` because a release panic on an indexing invariant would
+            // trade "re-filter once" for "abort the batch"; the debug assert below pins the
+            // reachability claim so a future mutation between the two points fails loudly.
+            None => {
+                debug_assert!(
+                    false,
+                    "verdict slice must cover [reported..len] — see the off <= verdicts.len() derivation"
+                );
+                emitter.emit_all(&self.diags[emit_base..])?
+            }
         }
         // Return the scratch for the next emit.  The filter-empty path never took it, and an I/O
         // error returned through `?` above, dropping the capacity — that path ends the emit.

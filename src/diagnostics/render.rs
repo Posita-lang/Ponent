@@ -1834,9 +1834,16 @@ pub trait Renderer: Send + Sync {
         // the generic entry re-ran `is_ftl_slug`'s byte scan on a literal — the split exists for
         // exactly this ("the scan re-derived a known fact on every render"), and the fallback
         // behavior for a known slug is identical.
-        crate::diagnostics::i18n::render_into_slug_ref(
+        // `render_into_count`, not `render_into_slug_ref` with a `to_string()`: this call site was
+        // the last slug-with-count still paying format→`make_value`→`try_number` (a string→number
+        // re-parse), and the total-failure fallback of the string form *drops the count* — the exact
+        // "a fold marker must not lose its information" defect the native-count entry point exists
+        // to fix (`fmt::push_fold_marker` already uses it one file over).  The native value also
+        // gives CLDR the stronger form.
+        crate::diagnostics::i18n::render_into_count(
             "suppressed-note",
-            &[("count", Cow::Owned(count.to_string()))],
+            "count",
+            count as u64,
             out,
         );
         out.push('\n');

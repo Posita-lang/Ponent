@@ -100,7 +100,11 @@ struct Prefetch<'a> {
     /// passes agree on every name, removing the booking-drift class A1 describes.  Only files with
     /// a display name are stored; an absent file keeps the `20`-byte `fileId` fallback in
     /// `esc_for`.
-    foreign_names: Vec<(crate::ast::FileId, &'a str, usize)>,
+    /// `SmallVec`, not `Vec`: the no-foreign case was already allocation-free, but the moment one
+    /// diagnostic names a foreign file (the multi-file compile shape) a `Vec` paid one heap
+    /// allocation per render for 1–2 entries.  Two inline slots cover that shape with the same
+    /// `iter().find(..)` API, matching the file's existing inline-capacity discipline.
+    foreign_names: smallvec::SmallVec<[(crate::ast::FileId, &'a str, usize); 2]>,
 }
 
 impl<'a> Prefetch<'a> {
@@ -110,7 +114,7 @@ impl<'a> Prefetch<'a> {
         let anchor_file = diag.spans.first().map(|s| s.file);
         let anchor_name = anchor_file.and_then(|f| diag.file_name_for(f));
         let anchor_esc = anchor_name.map_or(20, esc);
-        let foreign_names = diag
+        let foreign_names: smallvec::SmallVec<[(crate::ast::FileId, &'a str, usize); 2]> = diag
             .foreign_sources
             .as_deref()
             .map(|sources| {
@@ -341,11 +345,11 @@ impl JsonRenderer {
         // composition was off by one.  `extra` is computed once and passed down, so neither path
         // re-scans.  Pinned by
         // `a_quoted_scalar_needs_no_reallocation_when_reserved_exactly`.
-        let extra = escaped_extra(s.as_bytes());
-        out.reserve(s.len().saturating_add(extra).saturating_add(2));
-        out.push('"');
-        push_json_escaped_body(out, s, extra);
-        out.push('"');
+        //
+        // One reserve/framing implementation: this delegates to `push_json_str_with_extra` so the
+        // `saturating_add(extra).saturating_add(2)` arithmetic and the quote framing cannot drift
+        // between two copies (the off-by-one class above is exactly what a second copy invites).
+        Self::push_json_str_with_extra(out, s, escaped_extra(s.as_bytes()));
     }
 
     /// [`push_json_str`](Self::push_json_str) for a value known clean by
@@ -470,7 +474,12 @@ impl JsonRenderer {
         let anchor_name = pf.anchor_name;
         //   * a span-shaped object: `{start,end,line,column,file}` at 10-digit coordinates;
         //   * a label element: that plus `message` and `kind`.
-        let span_object = |file: crate::ast::FileId| 104usize.saturating_add(pf.esc_for(file));
+        // The top-level `span` object is `{start,end,line,column}` and carries no file; the section
+        // span objects add `file`.  Split so neither over-books the other.
+        let span_object_core = 104usize;
+        let span_object = |file: crate::ast::FileId| {
+            span_object_core.saturating_add(pf.esc_for(file))
+        };
         let label_element = |file: crate::ast::FileId, message: &str| {
             130usize
                 .saturating_add(pf.esc_for(file))
@@ -484,9 +493,13 @@ impl JsonRenderer {
             .saturating_add(fname)
             .saturating_add(64);
         // The top-level `span` object (`{start, end, line, column}`) had no term of its own until
-        // the capacity pin caught it leaning on the 64-byte slack.
+        // the capacity pin caught it leaning on the 64-byte slack.  It carries **no `file` field**
+        // (the file lives in the top-level `file` key and in the section span objects), so booking
+        // `span_object` here over-reserved `esc_for(anchor)` on every spanned diagnostic.  `104` is
+        // the file-free worst case (`{"start": <10>, "end": <10>, "line": <20>, "column": <20>}` =
+        // 102), so the "computed exactly" claim holds without the inflation.
         if !pf.primary.is_empty() {
-            cap = cap.saturating_add(span_object(pf.primary[0].file));
+            cap = cap.saturating_add(span_object_core);
         }
         // The fixed part of a label element is ~94 bytes at 1-digit coordinates — the width the
         // original 96 was calibrated at — and ~130 at 10-digit offsets/coordinates, which a
@@ -500,11 +513,12 @@ impl JsonRenderer {
             .map(|l| label_element(l.span.file, &l.message))
             .fold(0usize, |a, b| a.saturating_add(b));
         cap = cap.saturating_add(label_bytes);
-        // A code contributes its **own escaped spelling** (`"code": "…"` plus the key and quotes),
-        // which used to be booked only through the registry `title` term — so an unregistered code
-        // (`with_code_str` accepts arbitrary untrusted strings by design) booked zero for a payload
-        // that can be hundreds of bytes.  A registered code also contributes its prose title.
-        let code = diag.code();
+        // The writer emits **nothing** for an empty code (`if let Some(code) && !code.code().is_empty()`,
+        // matching `relatedErrors` and `short.rs`), so an empty code books zero here too.  Booking
+        // the `+12` key term and the `+34` null term for `unknown("")` over-reserved 46 bytes and
+        // falsified the "computed exactly" claim — in the harmless direction, which is why the
+        // `capacity == estimate` oracle (it pins reserve, not inflation) could not see it.
+        let code = diag.code().filter(|c| !c.code().is_empty());
         cap = cap.saturating_add(code.map_or(0, |c| esc(c.code()).saturating_add(12)));
         cap = cap.saturating_add(code.and_then(|c| c.entry()).map_or(0, |e| {
             esc(e.title)
@@ -515,9 +529,9 @@ impl JsonRenderer {
                 .saturating_add(e.category.key().len())
                 .saturating_add(14)
         }));
-        // An unregistered code still writes `"title": null` and `"category": null` (15 + 18
-        // bytes); booking it explicitly keeps the base constant's slack from silently becoming
-        // load-bearing in the `capacity == estimate` oracle.
+        // An unregistered non-empty code still writes `"title": null` and `"category": null`
+        // (15 + 18 bytes); booking it explicitly keeps the base constant's slack from silently
+        // becoming load-bearing in the `capacity == estimate` oracle.
         if code.is_some_and(|c| c.entry().is_none()) {
             cap = cap.saturating_add(34);
         }
@@ -1420,6 +1434,14 @@ impl<'a> JsonContainer<'a> {
 
     /// `[` … `]` whose elements sit at `elem_ind` and whose bracket closes at
     /// `close_ind`.
+    ///
+    /// **No `open_ind` before `[` (unlike [`Self::object`]), and that asymmetry is deliberate.**
+    /// `object`'s leading `open_ind` is for containers that *are* array elements (the batch
+    /// array's diagnostic objects), whose brace must sit on its own indented line.  Every `array`
+    /// caller opens immediately after an `obj.key("…")` write, which already emitted the newline
+    /// plus the element indent — pushing `open_ind` here would double it.  A future "symmetrize
+    /// the constructors" cleanup would only break pretty layout (validity oracles still pass), so
+    /// the reason is recorded rather than left to be rediscovered.
     fn array(out: &'a mut String, elem_ind: &'a str, close_ind: &'a str, pretty: bool) -> Self {
         out.push('[');
         Self {

@@ -269,7 +269,16 @@ impl DiagOpts {
     /// tab stop, and 4096 is far past any real terminal.
     pub fn clamp_layout(&mut self) -> &mut Self {
         self.tab_width = self.tab_width.clamp(1, Self::MAX_TAB_WIDTH);
-        self.max_width = self.max_width.clamp(1, Self::MAX_LAYOUT_WIDTH);
+        // Floor at the renderer's `MIN_WIDTH`, not at 1: a width of 1 is precisely the
+        // one-word-per-line degenerate shape this model clamp exists to prevent, and the
+        // renderer's own clamp (`[MIN_WIDTH, 8 * DEFAULT_MAX_WIDTH]`) is weaker than the model's
+        // ceiling.  Using one floor at every layer is what "the model states one bound for every
+        // consumer" means; the ceiling stays `MAX_LAYOUT_WIDTH` and `glyph` re-clamps to its own
+        // 8×default.
+        self.max_width = self.max_width.clamp(
+            crate::diagnostics::glyph::GlyphRenderer::MIN_WIDTH,
+            Self::MAX_LAYOUT_WIDTH,
+        );
         // Not layout in the width sense, but the same threat model: a caller-supplied struct can
         // drive O(context_lines) per-diagnostic line copies in every renderer, so the model is the
         // only place that can declare the bound.
@@ -1468,6 +1477,14 @@ const _: () = assert!(
     crate::diagnostics::i18n::N_LANGS == SUPERSEDED_SLOTS + 1,
     "the superseded-view memo must hold every language except the live one"
 );
+// `humanized_lang` is a `u8` (`Lang::current() as u8`), and `i18n.rs` pins only that no language
+// uses discriminant 0 — not that the language *count* fits in a byte.  A 257th language would
+// silently truncate discriminants, so two languages alias and the superseded-view memo serves the
+// wrong language's view.  Pin the width where the field that depends on it is defined.
+const _: () = assert!(
+    crate::diagnostics::i18n::N_LANGS <= u8::MAX as usize + 1,
+    "humanized_lang is a u8: it cannot represent every language discriminant"
+);
 
 /// Sentinel for [`Diagnostic::kind_derived_labels`]: the derived/user boundary is no longer a
 /// trustworthy count because the caller mutated `labels` through [`Diagnostic::labels_mut`].
@@ -1760,7 +1777,9 @@ impl<'src> Diagnostic<'src> {
     /// `set_level` is absent from the invalidation list below).  Consumers that
     /// need to distinguish them must key on `(stable_id, level)`.
     ///
-    /// Computed once with FNV-1a and cached in an [`AtomicU64`]; when the
+    /// Computed once with the word-at-a-time mixer (the same core as
+    /// `content_hash_of`; the per-byte FNV-1a walk this doc used to cite is retired) and cached in
+    /// an [`AtomicU64`]; when the
     /// inputs are unchanged, a second call is just a relaxed load. Every
     /// entry point that can mutate the fields above
     /// ([`with_code`](Self::with_code), [`with_code_str`](Self::with_code_str),
@@ -2223,7 +2242,14 @@ where
         // Gate on the **work granularity** ([`PARALLEL_STEAL_UNIT`]), not on the spawn cutoff: a
         // 100-diagnostic batch has 4 steal units and (say) 8 workers, but `len / MIN == 1` ran it
         // single-threaded — the claim loop never got units to balance.  Two units per worker keeps
-        // the worst case at one idle worker; `PARALLEL_HUMANIZE_MIN` stays the serial cutoff.
+        // the worst case at one idle worker.
+        //
+        // **The effective serial cutoff is `2 * PARALLEL_STEAL_UNIT + 1` (97), not
+        // `PARALLEL_HUMANIZE_MIN` (64):** `units / 2 == 1` for `len ∈ [64, 96]`, so `MIN` is only
+        // a *necessary* floor, not the point where parallelism begins.  The behavior is correct
+        // (spawning one worker for one unit is a loss, which the `threads == 1` branch below
+        // handles); this note exists so the next person tuning the constant does not "fix" the
+        // comparison and silently reintroduce the loss window.
         let units = diags.len().div_ceil(PARALLEL_STEAL_UNIT);
         workers.min(units / 2).max(1)
     } else {
@@ -3944,14 +3970,14 @@ fn suggest_code(input: &str, use_color: bool) -> CompactString {
         let help_label = DiagnosticLevel::Help.label();
         if use_color {
             format_compact!(
-                "\x1b[1;34m{help_label}\x1b[0m: {valid_codes} — \n       {hint}",
+                "\x1b[1;34m{help_label}\x1b[0m: {valid_codes}\n       {hint}",
                 valid_codes =
                     crate::diagnostics::i18n::fluent::help_valid_codes(known_code_ranges()),
                 hint = crate::diagnostics::i18n::fluent::run_explain_hint_example(),
             )
         } else {
             format_compact!(
-                "{help_label}: {valid_codes} — \n       {hint}",
+                "{help_label}: {valid_codes}\n       {hint}",
                 valid_codes =
                     crate::diagnostics::i18n::fluent::help_valid_codes(known_code_ranges()),
                 hint = crate::diagnostics::i18n::fluent::run_explain_hint_example(),

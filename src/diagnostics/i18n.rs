@@ -134,7 +134,7 @@ pub(crate) fn join_with_or<'a>(
     {
         static PRESENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         debug_assert!(
-            *PRESENT.get_or_init(|| bundles()[0].get_message("suggestion-or").is_some()),
+            *PRESENT.get_or_init(|| bundle_at(0).get_message("suggestion-or").is_some()),
             "join_with_or: `suggestion-or` is missing from the English fallback bundle — the \
              list would render as the slug itself"
         );
@@ -189,18 +189,31 @@ impl<'a, 'src: 'a> LiftCow<'a> for Cow<'src, str> {
 // substituted text.  Order is [en, ru, zh] — index 0 is the fallback.
 type Bundle = fluent_bundle::concurrent::FluentBundle<&'static FluentResource>;
 
-static BUNDLES: OnceLock<[Bundle; N_LANGS]> = OnceLock::new();
+static BUNDLES: [OnceLock<Bundle>; N_LANGS] = [const { OnceLock::new() }; N_LANGS];
 
-fn bundles() -> &'static [Bundle; N_LANGS] {
-    BUNDLES.get_or_init(|| {
+/// The `index`-th locale's bundle, parsing that locale's `.ftl` on first use.
+///
+/// **Lazy on purpose.**  The table used to be a single `OnceLock<[Bundle; N_LANGS]>`, so the
+/// first render — regardless of language — parsed **all three** `.ftl` files
+/// (`FluentResource::try_new(src.to_owned())` each).  Every short-lived CLI invocation
+/// (`--explain`, `--list-codes`, a single `LANG=en_US` compile) paid the ru and zh parses for text
+/// it would never render.  Index 0 (`en`) is the mandated fallback and is needed by every walk, so
+/// in practice it is built on first use too; 1/2 are built only when a render actually selects
+/// them.  The slot per index also keeps the `ptr::eq` identity checks (`walk_chain`,
+/// `primary_is_current`) exact — each slot has one stable address once initialized.
+fn bundle_at(index: usize) -> &'static Bundle {
+    BUNDLES[index].get_or_init(|| {
         const EN_FTL: &str = include_str!("../../locales/en.ftl");
         const RU_FTL: &str = include_str!("../../locales/ru.ftl");
         const ZH_FTL: &str = include_str!("../../locales/zh.ftl");
-        [
-            make_bundle(langid!("en"), EN_FTL),
-            make_bundle(langid!("ru"), RU_FTL),
-            make_bundle(langid!("zh"), ZH_FTL),
-        ]
+        // Mirrors `bundle_index_for` / `lang_id_at`; `bundle_registry_mappings_agree` pins the
+        // agreement, and `N_LANGS` makes a fourth locale a compile error in the array type.
+        match index {
+            0 => make_bundle(langid!("en"), EN_FTL),
+            1 => make_bundle(langid!("ru"), RU_FTL),
+            2 => make_bundle(langid!("zh"), ZH_FTL),
+            _ => unreachable!("bundle index {index} is out of range 0..{N_LANGS}"),
+        }
     })
 }
 
@@ -286,9 +299,15 @@ fn format_slug_into(
     args: Option<&FluentArgs>,
     out: &mut String,
 ) -> bool {
-    let bundles = bundles();
     let lang_idx = bundle_index_for(lang);
-    format_slug_in_into(&bundles[lang_idx], &bundles[0], lang_idx, slug, args, out)
+    format_slug_in_into(
+        bundle_at(lang_idx),
+        bundle_at(0),
+        lang_idx,
+        slug,
+        args,
+        out,
+    )
 }
 
 /// Walk the `primary -> en` chain, retrying on the next bundle when a bundle
@@ -395,7 +414,7 @@ fn format_slug_in_into(
     // (`label_expected`, `label_declared_here`, `found`).  The memo policy used to be
     // split — memoized on the borrowed message path, live on the owned one and on
     // every label — which is the "they agreed by maintenance" drift shape.
-    let primary_is_current = std::ptr::eq(primary, &bundles()[lang_idx]);
+    let primary_is_current = std::ptr::eq(primary, bundle_at(lang_idx));
     // Simple slugs (literal text plus `{ $var }` string substitutions) skip Fluent
     // entirely — no argument map, no `format_pattern`, no `Cow`.  Only for the *current*
     // language's own pattern: the retry-to-`en` walk below is Fluent's job.
@@ -998,9 +1017,8 @@ pub fn render_into_count(msg: &str, key: &'static str, n: u64, out: &mut String)
             return;
         }
         let lang_idx = Lang::current().index();
-        let bundles = bundles();
-        let primary = &bundles[lang_idx];
-        let en = &bundles[0];
+        let primary = bundle_at(lang_idx);
+        let en = bundle_at(0);
         // Built lazily, like the `tr!` paths: an unknown slug (the
         // fallback-to-raw path) used to allocate the single-entry map for
         // nothing, and this runs once per fold marker.
@@ -1203,7 +1221,7 @@ fn cached_primary_pattern(lang_idx: usize, msg: &str) -> Option<&'static Pattern
     });
     if let Some(idx) = fluent::slug_index(msg) {
         return *PRIMARY_PATTERN_SLOTS[idx][slot_lang(lang_idx)]
-            .get_or_init(|| bundles()[lang_idx].get_message(msg).and_then(|m| m.value()));
+            .get_or_init(|| bundle_at(lang_idx).get_message(msg).and_then(|m| m.value()));
     }
     let cache = &caches[lang_idx];
     if let Some(hit) = cache
@@ -1213,7 +1231,7 @@ fn cached_primary_pattern(lang_idx: usize, msg: &str) -> Option<&'static Pattern
     {
         return *hit;
     }
-    let pattern = bundles()[lang_idx].get_message(msg).and_then(|m| m.value());
+    let pattern = bundle_at(lang_idx).get_message(msg).and_then(|m| m.value());
     cache
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1248,9 +1266,8 @@ fn try_fluent_into_with<'msg, 'src>(
     out: &mut String,
     lang_idx: usize,
 ) -> bool {
-    let bundles = bundles();
-    let primary = &bundles[lang_idx];
-    let en = &bundles[0];
+    let primary = bundle_at(lang_idx);
+    let en = bundle_at(0);
     if pairs.is_empty() {
         // Zero-argument fast path: one lookup per bundle attempt, no argument
         // map.  The "known slug that fails to format" tripwire must run here
@@ -1493,9 +1510,8 @@ fn try_fluent_owned_into_with<'msg, 'src>(
     out: &mut String,
     lang_idx: usize,
 ) -> bool {
-    let bundles = bundles();
-    let primary = &bundles[lang_idx];
-    let en = &bundles[0];
+    let primary = bundle_at(lang_idx);
+    let en = bundle_at(0);
     if pairs.is_empty() {
         let ok = format_slug_in_into(primary, en, lang_idx, msg, None, out);
         // Mirrors `known_slug_without_required_arguments_trips_the_tripwire` on
@@ -2028,7 +2044,7 @@ mod tests {
         for lang in [Lang::En, Lang::Ru, Lang::Zh] {
             let _guard = LangGuard::new(lang);
             let lang_idx = lang.index();
-            let bundle = &bundles()[lang_idx];
+            let bundle = bundle_at(lang_idx);
             for (i, slug) in fluent::SLUG_NAMES.iter().enumerate() {
                 let vars = fluent::SLUG_ARGS[i];
                 // Distinctive values so a substitution bug cannot hide behind a
@@ -2219,11 +2235,12 @@ mod tests {
         // but not `bundles()`' order: swapping the ru and zh entries there
         // compiled and passed everything, serving zh text to ru users.  Pin the
         // array so order drift fails independently of which slugs happen to differ.
-        for (i, bundle) in bundles().iter().enumerate() {
+        for i in 0..N_LANGS {
+            let bundle = bundle_at(i);
             assert_eq!(
                 bundle_index_for(bundle.locales[0].as_ref()),
                 i,
-                "bundles()[{i}] is not the bundle for that locale"
+                "bundle_at({i}) is not the bundle for that locale"
             );
         }
     }
