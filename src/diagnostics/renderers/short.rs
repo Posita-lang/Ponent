@@ -364,17 +364,18 @@ fn push_sanitized_flattened_unchecked(out: &mut String, msg: &str) {
     );
 }
 
-/// Flatten one untrusted single-line component (`file` name, unknown code),
+/// Flatten one untrusted single-line component (`file` name, unknown code, **and** the message),
 /// borrowing when it is already clean.
 ///
-/// The message path flattens inline (one pass straight into `out`); these two
-/// components need the same rule but are also *measured* for the reservation,
-/// so they materialize only when a break/control/bidi byte is present.  Clean
-/// input — the dominant case — stays borrowed and allocation-free, and the
-/// break-collapsing rules live in exactly one function
+/// All three components go through this function; on a dirty component they **materialize** (one
+/// pass into an owned `String`) so the reservation can be sized from the exact flattened length.
+/// An earlier version of this doc claimed the message path "flattens inline (one pass straight into
+/// `out`)" — that was true before the exact-reservation pass landed, and is false now: `render_into`
+/// calls `flatten_component(&raw_msg)` and copies the `Cow` into `out`.  Clean input remains
+/// borrowed and allocation-free, and the break-collapsing rules live in exactly one function
 /// (`push_sanitized_flattened_unchecked`, the production state machine;
-/// `push_sanitized_flattened` is its gate-wrapped test twin) instead of being
-/// implied by the sanitizer's break semantics.
+/// `push_sanitized_flattened` is its gate-wrapped test twin) instead of being implied by the
+/// sanitizer's break semantics.
 fn flatten_component(s: &str) -> Cow<'_, str> {
     // The same byte predicate the message fast path uses, instead of a char-decode
     // pass: `needs_flatten_or_sanitize` is a superset of the old conditions (C0/DEL,
@@ -535,7 +536,12 @@ impl Renderer for ShortRenderer {
             // left over from a stale "upper bound" note; the top-of-function "size the reservation
             // exactly" claim is only true for the arms that are exact, so the end-of-function
             // `debug_assert!(out.len() <= len)` pins the lockstep.)
-            (None, Some(_)) => {
+            // Byte-range fallback: `push_uint(start) + ".." + push_uint(end) + ": "`.  Both
+            // offsets are `u32`-sized (json.rs pins that; `push_u32` exists because of it), so
+            // each is ≤ 10 digits — an exact bound of `digits + 4`, not the stale "2×20 digits"
+            // 44 that assumed u64 coordinates.  With this arm exact, every reservation arm is,
+            // so the lockstep assert below upgrades to `==`.
+            (None, Some(span)) => {
                 // A corrupt span with `start > end` is printed in the order given.  This branch
                 // is a backstop for malformed input, and echoing the values unchanged is the
                 // honest diagnostic (normalising would hide a producer bug behind plausible
@@ -543,7 +549,10 @@ impl Renderer for ShortRenderer {
                 if !file.is_empty() {
                     len = len.saturating_add(file.len()).saturating_add(1);
                 }
-                len = len.saturating_add(44); // "start..end: " upper bound (2×20 digits + ".." + ": ")
+                len = len
+                    .saturating_add(fmt::dec_digits(span.start_as_usize() as u64))
+                    .saturating_add(fmt::dec_digits(span.end_as_usize() as u64))
+                    .saturating_add(4); // ".." + ": "
             }
             (None, None) => {
                 if src.is_some() && !file.is_empty() {
@@ -637,13 +646,15 @@ impl Renderer for ShortRenderer {
         // `\r` would make a terminal redraw the line.
         out.push_str(flat_msg.as_ref());
         out.push('\n');
-        // Pin the reservation/write lockstep: the two `match` blocks above must mirror each other,
-        // and a drift in the write side silently becomes a mid-render realloc inside what the
-        // comments call an exact reserve.  `<=` (not `==`): the byte-range arm reserves an upper
-        // bound by design.  The message arm is exact because `flat_msg.len()` is what is appended.
-        debug_assert!(
-            out.len() <= len,
-            "short reservation under-booked: reserved {len}, wrote {}",
+        // Pin the reservation/write lockstep.  Every arm above is now exact (the byte-range term
+        // computes both digit widths instead of the stale 44-byte upper bound), so this is `==`:
+        // a drift on either side becomes a debug failure, and — because `reserve` from an empty
+        // buffer allocates exactly the requested capacity — the test
+        // `reservation_is_exact_and_never_reallocates` can also pin `capacity == len`.
+        debug_assert_eq!(
+            out.len(),
+            len,
+            "short reservation drifted: reserved {len}, wrote {}",
             out.len()
         );
     }
@@ -972,6 +983,73 @@ mod tests {
         let opts = DiagOpts::default();
         let out = ShortRenderer::new().render(&diag, &ctx(&opts));
         assert_eq!(out, "<input>:0..3: error: boom\n", "{out}");
+    }
+
+    /// The short renderer's reservation is exact on every arm: rendering into a fresh buffer must
+    /// not reallocate.  `reserve` from an empty `String` allocates exactly the requested capacity
+    /// and every write is accounted for, so `capacity == len` is the mechanical witness — the
+    /// short.rs counterpart to json.rs's `capacity == estimate` oracle.
+    #[test]
+    fn reservation_is_exact_and_never_reallocates() {
+        use crate::diagnostics::render::Renderer as _;
+        let span = Span::new(FileId::DUMMY, 3, 7);
+        let opts = DiagOpts::default();
+        let mut cases: Vec<(Diagnostic<'_>, bool)> = vec![
+            // line/column arm
+            (
+                Diagnostic::error("boom")
+                    .with_file_name("src/main.pn")
+                    .with_source("abc\n")
+                    .with_span(span),
+                false,
+            ),
+            // dirty message: control bytes and a quote
+            (
+                Diagnostic::error("a\tb\"c\nd")
+                    .with_file_name("src/main.pn")
+                    .with_source("abc\n")
+                    .with_span(span),
+                false,
+            ),
+            // byte-range fallback (no source attached)
+            (
+                Diagnostic::error("boom")
+                    .with_file_name("src/main.pn")
+                    .with_span(Span::new(FileId::DUMMY, 12, 4096)),
+                false,
+            ),
+            // source attached, no span
+            (
+                Diagnostic::error("boom")
+                    .with_file_name("src/main.pn")
+                    .with_source("abc\n"),
+                false,
+            ),
+            // coloured tag with a code
+            (
+                Diagnostic::error("boom")
+                    .with_code_str(ErrCode::E030)
+                    .with_file_name("src/main.pn")
+                    .with_source("abc\n")
+                    .with_span(span),
+                true,
+            ),
+        ];
+        for (diag, color) in cases.drain(..) {
+            let cx = ctx(&opts);
+            let renderer = if color {
+                ShortRenderer::colored()
+            } else {
+                ShortRenderer::new()
+            };
+            let mut out = String::new();
+            renderer.render_into(&diag, &cx, &mut out);
+            assert_eq!(
+                out.capacity(),
+                out.len(),
+                "short renderer reallocated for {out:?}"
+            );
+        }
     }
 
     #[test]

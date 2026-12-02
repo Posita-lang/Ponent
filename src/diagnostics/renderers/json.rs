@@ -86,17 +86,75 @@ struct Prefetch<'a> {
     /// `push_json_str` would scan it again to escape.
     message_esc: usize,
     primary: std::borrow::Cow<'a, [crate::ast::Span]>,
+    /// The anchor file (first primary span's file) and its resolved display name, resolved once.
+    anchor_file: Option<crate::ast::FileId>,
+    anchor_name: Option<&'a str>,
+    /// Escaped length of the anchor's display name (`20` = the `fileId` fallback literal).
+    anchor_esc: usize,
+    /// Every **foreign** file this diagnostic names, resolved once: `(file, name, escaped_len)`.
+    ///
+    /// The writer and the estimator both resolved `file_name_for(sp.file)` per span-shaped object
+    /// — a spans-first check plus a `foreign_sources` linear scan, run once per object in **each**
+    /// pass.  Resolving the foreign set here (a diagnostic names 1–2 foreign files at most) turns
+    /// both closures into a short scan over an already-resolved table **and** guarantees the two
+    /// passes agree on every name, removing the booking-drift class A1 describes.  Only files with
+    /// a display name are stored; an absent file keeps the `20`-byte `fileId` fallback in
+    /// `esc_for`.
+    foreign_names: Vec<(crate::ast::FileId, &'a str, usize)>,
 }
 
 impl<'a> Prefetch<'a> {
     fn of(diag: &'a Diagnostic<'_>) -> Self {
         let message = diag.display_message();
         let message_esc = escaped_extra(message.as_bytes());
+        let anchor_file = diag.spans.first().map(|s| s.file);
+        let anchor_name = anchor_file.and_then(|f| diag.file_name_for(f));
+        let anchor_esc = anchor_name.map_or(20, esc);
+        let foreign_names = diag
+            .foreign_sources
+            .as_deref()
+            .map(|sources| {
+                sources
+                    .iter()
+                    .map(|(file, name, _)| (*file, name.as_ref(), esc(name.as_ref())))
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             message,
             message_esc,
             primary: diag.spans.primary_ref(),
+            anchor_file,
+            anchor_name,
+            anchor_esc,
+            foreign_names,
         }
+    }
+
+    /// Resolved display name for `file` (anchor or foreign), matching `Diagnostic::file_name_for`.
+    #[inline]
+    fn name_for(&self, file: crate::ast::FileId) -> Option<&'a str> {
+        if Some(file) == self.anchor_file {
+            return self.anchor_name;
+        }
+        self.foreign_names
+            .iter()
+            .find(|(f, _, _)| *f == file)
+            .map(|(_, name, _)| *name)
+    }
+
+    /// Escaped length the estimate must book for a span-shaped object in `file`.
+    ///
+    /// `20` is the `"fileId": <u32>` fallback literal's length (largest id is `4294967295`).
+    #[inline]
+    fn esc_for(&self, file: crate::ast::FileId) -> usize {
+        if Some(file) == self.anchor_file {
+            return self.anchor_esc;
+        }
+        self.foreign_names
+            .iter()
+            .find(|(f, _, _)| *f == file)
+            .map_or(20, |(_, _, extra)| *extra)
     }
 }
 
@@ -311,7 +369,9 @@ impl JsonRenderer {
         debug_assert!(
             s.bytes()
                 .all(|b| (0x20..0x7F).contains(&b) && b != b'"' && b != b'\\'),
-            "push_json_str_static called with a value that needs escaping: {s:?}"
+            "push_json_str_static called with a value outside the printable-ASCII vocabulary \
+             (0x20..0x7F): a runtime spelling must go through push_json_str instead of being \
+             assumed escape-free"
         );
         out.reserve(s.len() + 2);
         out.push('"');
@@ -367,7 +427,22 @@ impl JsonRenderer {
     /// proportional instead of a blanket multiplier, and it can only over-book (which costs bytes, not
     /// correctness) because pretty output is allowed to be larger than the compact estimate.
     fn pretty_overhead(diag: &Diagnostic<'_>, pf: &Prefetch<'_>) -> usize {
-        let elements = 8usize
+        // Count the top-level keys explicitly instead of folding them into a base constant.  The
+        // former base of 8 had only ~2 keys of headroom under the `24·elements + 64` absorber, so
+        // adding one top-level section silently broke the "can only over-book" claim — and pretty
+        // mode is the one mode with no exactness oracle to catch it.  This is now a derived bound,
+        // not an accidental one.
+        let top_level_keys = 4usize // id, level, message, file
+            + if diag.code().is_some() { 3 } else { 0 } // code, title, category
+            + usize::from(!pf.primary.is_empty()) // span
+            + usize::from(pf.primary.len() > 1) // additionalSpans
+            + usize::from(!diag.labels().is_empty())
+            + usize::from(!diag.related_errors.is_empty())
+            + usize::from(!diag.suggestions().is_empty())
+            + usize::from(!diag.children().is_empty())
+            + usize::from(diag.help().is_some())
+            + usize::from(diag.call_chain.as_ref().is_some_and(|c| !c.is_empty()));
+        let elements = top_level_keys
             .saturating_add(diag.labels().len())
             .saturating_add(diag.suggestions().len())
             .saturating_add(diag.related_errors.len())
@@ -388,35 +463,17 @@ impl JsonRenderer {
         // Escaped length of the file name: the writer emits it once at top level and once per
         // span-shaped object, so it is escaped once here and reused.
         let fname = esc(diag.file_name());
-        // Mirrors the writer's `name_for`: a span-shaped object emits `name_for(span.file)`, which for
-        // a **foreign** span is a different (possibly much longer) string.  Booking the anchor's name
-        // for every object under-reserved exactly the multi-file shape `human.rs` tests and this
-        // module had no fixture for.
-        let anchor_file = diag.spans.first().map(|s| s.file);
-        let anchor_name = anchor_file.and_then(|f| diag.file_name_for(f));
-        // Hoisted: `fname_for` runs once per span-shaped object, so the anchor branch would
-        // otherwise rescan the same name for every one of them.  (The full memo is declined —
-        // see `Prefetch::message_esc` — but this part is free.)
-        let anchor_esc = anchor_name.map_or(20, esc);
-        let fname_for = |file: crate::ast::FileId| -> usize {
-            if Some(file) == anchor_file {
-                anchor_esc
-            } else {
-                // A span whose file has no display name emits `"fileId": D` instead.  The
-                // largest possible id is `4294967295`, so the whole literal is 20 bytes; the old
-                // floor of 16 under-booked exactly that degraded shape.
-                diag.file_name_for(file).map_or(20, esc)
-            }
-        };
-        // The two repeated shapes have one booking each, so the top-level and the
-        // children/related/chain terms cannot be calibrated independently — the old child
-        // constants stayed at 1-digit widths while the top-level label term moved to ~130.
+        // The writer resolves every span-shaped object's name through `Prefetch::name_for`, and
+        // this mirrors it through `Prefetch::esc_for` — one resolved table shared by both passes,
+        // so a foreign-span name can never be booked from one resolution and written from another.
+        let anchor_file = pf.anchor_file;
+        let anchor_name = pf.anchor_name;
         //   * a span-shaped object: `{start,end,line,column,file}` at 10-digit coordinates;
         //   * a label element: that plus `message` and `kind`.
-        let span_object = |file: crate::ast::FileId| 104usize.saturating_add(fname_for(file));
+        let span_object = |file: crate::ast::FileId| 104usize.saturating_add(pf.esc_for(file));
         let label_element = |file: crate::ast::FileId, message: &str| {
             130usize
-                .saturating_add(fname_for(file))
+                .saturating_add(pf.esc_for(file))
                 .saturating_add(esc(message))
         };
         // The message's escaped extra was already computed by `Prefetch::of` for the writer;
@@ -554,16 +611,32 @@ impl JsonRenderer {
             .iter()
             .skip(1)
             .fold(cap, |acc, sp| acc.saturating_add(span_object(sp.file)));
-        // Hold on: a spanned chain entry emits a `file` field **and** a `location` object that
-        // carries the escaped name again (`flat_location` reserves `2*file + 44`).
+        // A spanned chain entry emits a `file`/`fileId` field **and** (when its coordinates
+        // resolve) a `location` object carrying the escaped name again.  `flat_location` uses
+        // `entry_file.unwrap_or(file_name)` — and `entry_file` is `None` exactly when the entry's
+        // file is the anchor but the anchor has no resolvable display name.  Booking
+        // `fname_for * 2` for that corner under-reserved by `esc(diag.file_name()) - 20`, i.e. it
+        // broke the single-allocation guarantee for a ≥64-byte clean fallback name (or a short
+        // C0-dense one).  Book the name the writer actually emits:
         cap.saturating_add(diag.call_chain.as_ref().map_or(0, |c| {
             c.entries()
                 .iter()
                 .map(|e| {
                     let mut bytes = 96usize.saturating_add(esc(&e.message));
                     if let Some(sp) = e.span {
+                        // `file`/`fileId` books the resolved name (or the fileId literal).
+                        let field_esc = pf.esc_for(sp.file);
+                        // `location` repeats the name only when `anchor_linecol` succeeds; when it
+                        // does, the emitted spelling is the entry's name, except in the unresolved
+                        // anchor corner where the writer falls back to the top-level `file_name`.
+                        let loc_esc = if Some(sp.file) == anchor_file && anchor_name.is_none() {
+                            fname
+                        } else {
+                            field_esc
+                        };
                         bytes = bytes
-                            .saturating_add(fname_for(sp.file).saturating_mul(2))
+                            .saturating_add(field_esc)
+                            .saturating_add(loc_esc)
                             .saturating_add(44);
                     }
                     bytes
@@ -644,19 +717,12 @@ impl JsonRenderer {
             "spans.first() and primary_ref().first() are different spans — the JSON \
              section layout assumes one sorted view"
         );
-        let anchor_file = diag.spans.first().map(|s| s.file);
-        // `file_name_for` is a spans-first check plus a `foreign_sources` scan, and the
-        // overwhelming majority of the labels/spans/children/suggestions/related errors
-        // below belong to the anchor file — so the same answer was recomputed once per
-        // object.  One resolution, reused for the anchor case.
-        let anchor_name: Option<&str> = anchor_file.and_then(|f| diag.file_name_for(f));
-        let name_for = |file: crate::ast::FileId| -> Option<&str> {
-            if Some(file) == anchor_file {
-                anchor_name
-            } else {
-                diag.file_name_for(file)
-            }
-        };
+        let anchor_file = pf.anchor_file;
+        // One resolved table shared with `estimate_cap` (see `Prefetch::foreign_names`): the
+        // estimator booked every span-shaped object's name from exactly this table, so a foreign
+        // name can never be sized from one resolution and written from another — the drift class
+        // the exactness oracle exists to catch is removed by construction, not by discipline.
+        let name_for = |file: crate::ast::FileId| -> Option<&str> { pf.name_for(file) };
         // Every coordinate consumer — the primary span, additional spans, related
         // errors, the call chain, *and* labels/suggestions/children — resolves its
         // `line`/`column` through `anchor_linecol`, which returns `None` unless
@@ -1205,6 +1271,7 @@ impl JsonRenderer {
 /// exactly the loops that scale with label/related/suggestion count.  The
 /// byte shapes are pinned identical to `compact_object` (`"` + key +
 /// `": "`, `", "` separators) — the JSON snapshots hold this.
+#[inline]
 fn flat_key(out: &mut String, key: &str) {
     // One reserve for `key` plus the punctuation, so the pushes below do not
     // each re-check capacity; this runs once per field of every related error,
@@ -1228,6 +1295,7 @@ fn flat_key(out: &mut String, key: &str) {
 /// the key emission were two edits at each site.  One call site per field makes
 /// that impossible; `flat_key`/`flat_key0` remain for the fields whose position
 /// is statically known.
+#[inline]
 fn flat_key_dyn(out: &mut String, first: &mut bool, key: &str) {
     if *first {
         *first = false;
@@ -1238,6 +1306,7 @@ fn flat_key_dyn(out: &mut String, first: &mut bool, key: &str) {
 }
 
 /// First field of a flat object: no separator (the `{` was just pushed).
+#[inline]
 fn flat_key0(out: &mut String, key: &str) {
     // One reserve for `key` plus the punctuation, so the pushes below do not
     // each re-check capacity; this runs once per field of every related error,
@@ -1562,21 +1631,24 @@ impl Drop for JsonContainer<'_> {
         if self.closed {
             return;
         }
+        if std::thread::panicking() {
+            // A render panic is contained by `render_internal_error`, which **discards** this
+            // buffer, so repairing it here would only risk a reallocation during unwinding —
+            // allocation failure while panicking aborts the process, defeating the containment
+            // the panic path exists for.  (The repair pushes cannot allocate today only because
+            // `write_diagnostic` reserved the full estimate up front; the placeholder path does
+            // not, so that argument is not universal.  Not relying on it makes the safety
+            // structural instead of contingent.)  The tripwire is suppressed for the same reason.
+            return;
+        }
         // A forgotten `close()` (an early `return`/`?` between `open` and
         // `close`) used to emit an unclosed bracket — invalid JSON on the wire.
         // Auto-close instead: the degradation becomes *valid* (empty) JSON, and
         // the debug assert still makes the bug loud in development.
-        // Not while unwinding: a render panic (the very thing
-        // `render_internal_error` contains) unwinds through the live containers,
-        // and an assert *panicking during unwinding* aborts the process,
-        // destroying that containment.  A forgotten `close()` in normal control
-        // flow still trips.
-        if !std::thread::panicking() {
-            debug_assert!(
-                false,
-                "JsonContainer dropped without close() — auto-closing to keep the stream valid"
-            );
-        }
+        debug_assert!(
+            false,
+            "JsonContainer dropped without close() — auto-closing to keep the stream valid"
+        );
         // A key whose value never arrived would auto-close as `"x": }`, which does
         // not parse; `null` keeps the degradation valid.  A trailing *element* with no
         // content is rolled back the same way (its separator/indent is removed), so the
@@ -1800,6 +1872,7 @@ fn esc(s: &str) -> usize {
     s.len().saturating_add(escaped_extra(s.as_bytes()))
 }
 
+#[inline]
 fn escaped_extra(bytes: &[u8]) -> usize {
     const NEWLINE: u64 = 0x0A0A_0A0A_0A0A_0A0A;
     const CR: u64 = 0x0D0D_0D0D_0D0D_0D0D;
@@ -1842,13 +1915,26 @@ fn escaped_extra(bytes: &[u8]) -> usize {
 /// composes (see `push_json_str`, which adds the quotes to the same reservation).
 fn push_json_escaped_str(out: &mut String, s: &str) {
     let extra = escaped_extra(s.as_bytes());
+    // Size here so the body is a pure write: all three entry points now reserve exactly before
+    // delegating, which lets `push_json_escaped_body` drop its capacity branch (see its doc).
+    out.reserve(s.len().saturating_add(extra));
     push_json_escaped_body(out, s, extra);
 }
 
-/// [`push_json_escaped_str`] with the escape cost already known, for a caller that sized the
-/// buffer itself (`push_json_str` adds the quotes to the same reservation).
+/// [`push_json_escaped_str`] with the escape cost already known.
+///
+/// **Contract:** the caller has already reserved `s.len() + extra` bytes of spare capacity (the
+/// quoted callers reserve `len + extra + 2` so the surrounding quotes fit too).  Every existing
+/// caller — `push_json_str`, `push_json_str_with_extra`, `push_json_escaped_str` — does, so the
+/// body no longer re-checks capacity on the dirty path (the branch was paid once per escaped
+/// string on the hottest text path).
+#[inline]
 fn push_json_escaped_body(out: &mut String, s: &str, extra: usize) {
     let bytes = s.as_bytes();
+    debug_assert!(
+        out.capacity() - out.len() >= bytes.len().saturating_add(extra),
+        "push_json_escaped_body callers must reserve s.len() + extra"
+    );
     // One scanner, one pass.  This used to fork: the fused SWAR scan at `<= SHORT_FUSED_MAX`
     // and, above it, a **merged** `memchr2` + `CtrlIter` loop.  The merge never shortened
     // either scan — both iterators walked all `n` bytes — so every long string paid
@@ -2004,6 +2090,7 @@ const C0_ESCAPED: [&str; 32] = [
 /// the set is pinned by construction.  The doc had also drifted to the wrong item — it was left
 /// stacked above the `C0_ESCAPED` table it describes the consumer of, so a reader auditing the
 /// escape path never saw it.)
+#[inline]
 fn push_json_escaped(out: &mut String, b: u8) {
     // The scanner (`EscapeIter`) only ever *selects bytes*: `"`, `\`, or a byte < 0x20.  (The
     // old text named `next_escape_swar` and the long path's `memchr2` fork; both are gone, and a
@@ -2418,15 +2505,24 @@ mod tests {
         }
 
         let span = Span::new(FileId::DUMMY, 1, 3);
+        // A **foreign** file with a dirty name.  The corpus used to put every span on the anchor,
+        // so `fname_for`'s foreign branch (and now `Prefetch`'s shared name table) was exercised
+        // essentially never; a dirty foreign name is also the shape where an estimate/write
+        // disagreement on the resolved name actually changes the byte count.
+        let foreign = FileId::from_raw(7);
+        let foreign_span = Span::new(foreign, 1, 3);
         let opts = crate::diagnostics::DiagOpts::default();
         let cx = crate::diagnostics::render::RenderCtx::new(&opts, None);
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
         for round in 0..200usize {
             let mut chain = CallChain::new();
-            for _ in 0..(round % 4) {
+            for i in 0..(round % 4) {
+                // Alternate anchor and foreign spans so both name resolutions are booked and
+                // written on every chain length.
+                let entry_span = if i % 2 == 0 { span } else { foreign_span };
                 chain.push(ChainEntry::new(
                     ChainEntryKind::Call,
-                    Some(span),
+                    Some(entry_span),
                     dirty(&mut state, 24),
                 ));
             }
@@ -2434,7 +2530,11 @@ mod tests {
                 .with_code_str(ErrCode::E030)
                 .with_file_name(dirty(&mut state, 40))
                 .with_source("fn main() {}\n")
+                // Foreign source name is dirty: `Prefetch::name_for`/`esc_for` must resolve it to
+                // the same escaped length in the estimate and the write pass.
+                .with_foreign_source(foreign, dirty(&mut state, 40), "fn g() {}\n")
                 .with_span(span)
+                .with_additional_span(foreign_span)
                 .with_label(span, dirty(&mut state, 24))
                 .with_help(dirty(&mut state, 24))
                 .with_suggestions(vec![crate::diagnostics::Suggestion {
@@ -2447,7 +2547,7 @@ mod tests {
                 .with_related(crate::diagnostics::RelatedError {
                     code: Some(ErrCode::new("E030")),
                     message: dirty(&mut state, 24).into(),
-                    span: Some(span),
+                    span: Some(foreign_span),
                     label: Some(dirty(&mut state, 16).into()),
                 })
                 .with_call_chain(chain);

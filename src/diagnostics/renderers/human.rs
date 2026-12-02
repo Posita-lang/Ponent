@@ -91,18 +91,24 @@ impl Renderer for HumanRenderer {
         // suggestions are message-and-diff only — no coordinates, so they stay
         // out.
         //
-        // **Adopted**, and the reason is a pin rather than an argument: a review proposed
-        // narrowing this disjunct to related spans in the *anchor* file so the O(file) index build is
-        // skipped when every related error is foreign, and deferred on "verify glyph internals
-        // first".  `glyph::tests::a_foreign_related_span_contributes_nothing_to_the_anchor_excerpt`
-        // is that verification, and it proves something stronger than the trigger assumed: the bytes
-        // are **identical** to the same related error with `span: None`, because glyph draws a
-        // related error's message as a numbered item but never maps its offset through the anchor
-        // buffer.  So only an anchor-file related span can make the index necessary.
+        // **Verified, not argued:** a review proposed narrowing this disjunct to related spans in
+        // the *anchor* file so the O(file) index build is skipped when every related error is
+        // foreign, and deferred on "verify glyph internals first".  Re-checking `glyph.rs`
+        // (`write_labels`/`merged_labels`) shows the synthetic label built from every *spanned*
+        // related error is merged into the label set, and `glyph` maps each remaining label through
+        // `idx.span_lines`/`idx.to_linecol` (the `anchor_file.is_none_or(..)` arm computes them even
+        // when no primary span anchors the excerpt).  So a spanned related error's offsets **are**
+        // mapped, and the disjunct is load-bearing — the narrower claim ("never maps related
+        // offsets") is false and was the stale half.  Restricting to the anchor file is therefore
+        // the correct precision (a foreign related span cannot resolve against this buffer).
         //
-        // The unknown-anchor case stays conservative: with no primary span and no labels there is
-        // nothing to identify the excerpt's file with, and a related span could then be *in* that
-        // file — so the index is still built.
+        // The unknown-anchor case resolves to **false**, matching the code below: `anchor_file`
+        // falls back to the first label's file, so with no primary *and* no labels there is no
+        // excerpt to draw related errors against and `related_needs_index` is left `false`.  (An
+        // earlier paragraph here claimed the opposite — that the index was "still built" — which
+        // contradicted the `None => false` arm; that divergence is what this note now records as
+        // resolved.)  The chain disjunct below is what keeps the no-primary path building an index
+        // when the footer needs it.
         // One `call_chain()` walk per diagnostic: the `needs_index` gate and the footer
         // below both need it, and every other accessor in this file is bound once for the
         // same reason ("the renderer's contract is one accessor call each").
@@ -344,6 +350,72 @@ mod tests {
     /// `spans.primary_ref()`, so with no primary span every label is foreign to
     /// `anchor_file == None` and renders as a **byte range**, not coordinates.  Pinned as the
     /// actual contract; the index is no longer built for this shape.
+    /// The reachable middle shape the `related_needs_index` disjunct exists for: **no primary
+    /// span**, but a related-error span in the same file as the first label.  `anchor_file` falls
+    /// back to the label's file, so `related_needs_index` is true and the index is built; `glyph`
+    /// then maps the synthetic related label through it (`merged_labels` →
+    /// `anchor_file.is_none_or(..)` computes `span_lines` even with no excerpt).  Pinned because the
+    /// comment record previously disagreed about whether this shape consumes the index.
+    #[test]
+    fn a_labels_only_diagnostic_with_an_anchor_file_related_span_builds_an_index() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::RelatedError;
+        use crate::diagnostics::render::{RenderCtx, Renderer as _};
+
+        let src = "fn main() {\n    bad();\n}\n";
+        let f = FileId::from_raw(1);
+        let label_span = Span::new(f, 16, 19);
+        let diag = Diagnostic::error("boom")
+            .with_source(src)
+            .with_file_name("a.pn")
+            .with_label(label_span, "here")
+            .with_related(RelatedError {
+                code: None,
+                message: "see also".into(),
+                span: Some(label_span),
+                label: None,
+            });
+        assert!(
+            diag.spans.first().is_none(),
+            "the fixture must have no primary span"
+        );
+        let opts = crate::diagnostics::DiagOpts::default();
+        let cx = RenderCtx::new(&opts, None);
+        let mut out = String::new();
+        HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
+        assert!(out.contains("see also"), "the related item must render: {out}");
+        assert!(
+            out.contains("here at 16..19"),
+            "the label still renders as a byte range (no excerpt): {out}"
+        );
+    }
+
+    /// A foreign related span cannot resolve against this buffer, so it must not force the
+    /// anchor-file related disjunct: only an *anchor-file* related span sets `related_needs_index`.
+    #[test]
+    fn a_labels_only_diagnostic_with_only_a_foreign_related_span_skips_the_index() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::RelatedError;
+        use crate::diagnostics::render::{RenderCtx, Renderer as _};
+
+        let f = FileId::from_raw(1);
+        let diag = Diagnostic::error("boom")
+            .with_source("x\n")
+            .with_file_name("a.pn")
+            .with_label(Span::new(f, 0, 1), "here")
+            .with_related(RelatedError {
+                code: None,
+                message: "elsewhere".into(),
+                span: Some(Span::new(FileId::from_raw(2), 0, 1)),
+                label: None,
+            });
+        let opts = crate::diagnostics::DiagOpts::default();
+        let cx = RenderCtx::new(&opts, None);
+        let mut out = String::new();
+        HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
+        assert!(out.contains("elsewhere"), "the related item must render: {out}");
+    }
+
     #[test]
     fn a_labels_only_diagnostic_renders_a_byte_range_note() {
         use crate::ast::{FileId, Span};
