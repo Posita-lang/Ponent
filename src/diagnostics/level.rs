@@ -131,8 +131,10 @@ impl DiagnosticLevel {
     /// addition (every other accessor is exhaustive by construction).
     pub const fn ansi_bold_color(&self) -> &'static str {
         match self {
-            // Keep Fatal visually consistent with `ansi_color` (white on red),
-            // just bold: bright-white text on a red background.
+            // Fatal is bold **plus** a step to bright-white (SGR 1;41;97) for contrast on the red
+            // background — deliberately not `1;41;37`, which is what a literal reading of "keep
+            // `ansi_color`'s white, just bold" would produce.  `ansi_goldens_are_pinned` pins this
+            // exact sequence, so changing it is a policy change, not a refactor.
             DiagnosticLevel::Fatal => "\x1b[1;41;97m",
             DiagnosticLevel::Error => "\x1b[31;1m",
             DiagnosticLevel::Warning => "\x1b[33;1m",

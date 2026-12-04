@@ -530,6 +530,22 @@ impl FilesSeen {
     /// alias) **before** anonymous names, so an id claiming a name from another chunk wins over that
     /// chunk's anonymous entry.
     fn merge(&mut self, other: &FilesSeen) {
+        self.union_from(other);
+        self.rebuild_seen();
+    }
+
+    /// Union `other`'s ids/aliases and anonymous names into `self`, leaving the key set **stale**
+    /// (call [`Self::rebuild_seen`] before reading `len()`).
+    ///
+    /// Merging an empty set is identity and returns *before* the representation promotion: that
+    /// promotion builds an `IndexSet` plus three hash containers and clones every name, so the old
+    /// "an empty merge is a no-op" claim was false — and the serial path (one chunk, whose
+    /// `pass.files` was already moved out) hit exactly that case on every sub-`PARALLEL_PHASE1_MIN`
+    /// batch.
+    fn union_from(&mut self, other: &FilesSeen) {
+        if other.len() == 0 {
+            return;
+        }
         // One set union, not a replay through `insert`: the replay paid the whole `insert` state
         // machine (memo check, `name_seen` probe, anonymous probe, key insert, `claimed` probe,
         // bucket probe — about six hashes) for every pair, and `merge` only runs on the parallel
@@ -597,18 +613,27 @@ impl FilesSeen {
         // 3. An id claim dominates any anonymous entry (the replay's ids-before-anonymous order).
         let claimed = &names.claimed;
         names.anon.retain(|name| !claimed.contains(name.as_str()));
-        // 4. One key set, rebuilt: one `Id` key per id, one `Name` key per surviving anonymous name.
-        // `IndexSet` order is not load-bearing (`len` and `get_index` are its only readers).
+        // `last`/`last_pair` described the *old* store: a stale index could let the memo answer for a
+        // different file, and a stale pair could early-return an alias the union just added.
+        self.last = None;
+        self.last_pair = None;
+    }
+
+    /// Rebuild the key set from the united name indexes ([`Self::union_from`] leaves it stale).
+    ///
+    /// One `Id` key per id, one `Name` key per surviving anonymous name.  `IndexSet` order is not
+    /// load-bearing (`len` and `get_index` are its only readers).  `Small` needs nothing: there
+    /// `seen` *is* the store, and every mutation path keeps it current.
+    fn rebuild_seen(&mut self) {
+        let FilesSeenInner::Large { seen, names } = &mut self.seen else {
+            return;
+        };
         *seen = names
             .id_names
             .keys()
             .map(|id| FileKey::Id(*id))
             .chain(names.anon.iter().cloned().map(FileKey::Name))
             .collect();
-        // `last`/`last_pair` described the *old* store: a stale index could let the memo answer for a
-        // different file, and a stale pair could early-return an alias the union just added.
-        self.last = None;
-        self.last_pair = None;
     }
 
     /// Union one `(FileId, alias)` pair into `names`, with `add_id_name`'s probe-before-allocate rule.
@@ -985,13 +1010,17 @@ struct BatchShared<'a, 'src, R: Renderer> {
 ///   `phase1_matches_between_serial_and_chunked`, which compares the merged outcome under
 ///   adversarial alias orderings.  The risk was (b); the merge was made order-free and pinned
 ///   there rather than leaving the entry open.
-/// * **Cross-`Emitter` line-table cache.** Not done.  `file_index_cache` is per-emitter (8-entry
-///   FIFO), so a dual-surface process pays the O(source) `source_content_hash` warm check per
-///   emitter per publish — ~0.5–1 ms per keystroke for a 1 MB source.  The `BufferPool` precedent
-///   says a process-wide sharded `RwLock<FxHashMap<(FileId, len), (u64, Prebuilt)>>` is house
-///   style; one lock per distinct file per batch is negligible.  Blocked on the same product
-///   decision as the shared pool: whether long-lived multi-emitter processes are a first-class
-///   target.
+/// * **Cross-`Emitter` line-table cache — resolved, shipped as `shared_index_shards`.**  This entry
+///   used to say "Not done", which was false: the process-wide sharded
+///   `RwLock<FxHashMap<(FileId, len), (u64, Prebuilt)>>` described here *is* the shipped
+///   `shared_index_shards`/`shared_lookup`/`shared_insert` pair, used by both
+///   `prebuilt_for_single_inner` and `build_prebuilt` and pinned by
+///   `shared_index_cache_is_keyed_by_length_and_fingerprint` plus
+///   `a_second_emitter_reuses_the_first_ones_line_table`.  The product gate this entry named was
+///   safe to cross without a separate decision because the cache is correctness-neutral by
+///   construction (a hit is *evidence*, confirmed against the full content hash before reuse, so it
+///   cannot serve a stale table) and best-effort (clear-on-full eviction) — it carries none of the
+///   shutdown-semantics risk that legitimately defers the shared *worker pool*.
 /// * **Coalescing sink calls across the stitch.** Not done.  The natural scratch (the
 ///   `SectionScratch`/`render_buf` the emitter already owns) is `!Sync`; a shared one needs a
 ///   per-worker pool, which is the same plumbing as "one process-wide pool" above.  Until then each
@@ -1495,7 +1524,21 @@ fn phase1_chunk<'r, 'src>(
             // twice — so the printed file count could differ between a masked and an unmasked run.
             // A kind-built diagnostic has no spans before humanization, so it stays `None`: the one
             // residual asymmetry, and it only affects the alias/two-id edge shapes.
-            let first_file = diag.spans.primary_ref().first().map(|s| s.file);
+            // **Same identity key as the unmasked path** (`classify`'s `first_file`): the primary
+            // span's file.  A kind-built diagnostic has no `spans` before humanization — but the
+            // *kind already carries* its primary span, so read that instead of accepting a
+            // different key.  Without this, two kind-built errors on one file counted as two files
+            // when one was budget-suppressed and one when nothing was, i.e. the summary's file count
+            // depended on which entry point ran.  `primary_spans` is a field read: no Fluent work.
+            let first_file = diag
+                .spans
+                .primary_ref()
+                .first()
+                .map(|s| s.file)
+                .or_else(|| {
+                    diag.kind()
+                        .and_then(|k| k.primary_spans().first().map(|s| s.file))
+                });
             if track_files && (is_error || is_warning) {
                 files.insert(diag.file_name(), first_file);
             }
@@ -1637,9 +1680,15 @@ fn phase1<'r, 'src>(
             out.total_weight += class.weight;
             weights.push(class.weight);
         }
-        out.files.merge(&pass.files);
+        // Per chunk: union only (no key-set rebuild), and `union_from` returns before the
+        // representation promotion when the operand is empty — which is exactly the serial shape,
+        // where `pass.files` was moved out above.  The old comment claimed an empty merge was a
+        // no-op; it was not (it promoted `out.files` to Large and rebuilt the whole `IndexSet`).
+        out.files.union_from(&pass.files);
         base += items_chunk.len();
     }
+    // One key-set rebuild for the whole batch, not one per chunk.
+    out.files.rebuild_seen();
     // `emitted` is the loop's own admission counter — exactly the budget consumed.  Re-deriving it
     // as `min(errors, limit)` is equivalent today but one edit away from divergence (e.g. if a
     // warning class ever became budget-eligible); take what the loop counted and pin the
@@ -1913,6 +1962,12 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                     fingerprint,
                 };
                 if let Some(id) = file_id {
+                    // The hash fallback below cannot be a wasted pass: `hash` is `Some` only when
+                    // the `cached` branch above computed it, and that branch either had candidates
+                    // to compare it against or a shared entry to confirm — both of which read it.
+                    // With `file_id == None` and no candidates the branch is skipped entirely
+                    // (`shared_lookup` needs an id, so `shared_may_match` is false), so no
+                    // FileId-less source pays for a hash nothing consumes.
                     // Same bound and eviction as the batch path: newest at the
                     // front, oldest dropped from the back (FIFO by insertion —
                     // the *render* path's `line_cache` is the real LRU, keyed by
@@ -2543,6 +2598,10 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         }
         let mut batch = std::mem::take(&mut self.batch);
         batch.weights.clear();
+        // `items.len()` is an upper bound, not the exact size: `weights` only ever gains
+        // `filtered.len()` entries.  Sizing it after Phase 1 would mean a second pass or a resized
+        // buffer on every batch; the over-reserve is one `usize` per *filtered-out* diagnostic, and
+        // the buffer is pooled (the capacity is reused by every later batch), so it is paid once.
         batch.weights.reserve(items.len());
 
         // The distinct-file set feeds only the summary line, which is gated on
@@ -2603,42 +2662,56 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // `spawn`/`join` for work that barely amortises.
         let num_threads = num_threads.min((num_renderable / MIN_CHUNK).max(1));
         let pool_usable = !self.pool_retired.load(std::sync::atomic::Ordering::Relaxed);
-        let render_result = if streaming
-            && pool_usable
-            && num_renderable >= PARALLEL_THRESHOLD
-            && total_weight >= WEIGHT_THRESHOLD
-            && num_threads > 1
-        {
-            self.render_streaming(filtered.as_slice(), &mut batch, sink, num_threads)
-        } else if pool_usable
-            && num_renderable >= PARALLEL_THRESHOLD
-            && total_weight >= WEIGHT_THRESHOLD
-            && num_threads > 1
-        {
-            self.render_dynamic(filtered.as_slice(), &mut batch, sink, num_threads)
-        } else {
-            // Opportunistic content-keyed reuse, on the serial path too.
-            //
-            // This used to be gated on the cache already being non-empty, which
-            // made the mechanism dead for workloads that never reach the parallel
-            // threshold and never call `emit` (an LSP re-publish loop over a small
-            // batch): it stayed cold forever and rescanned every source per batch.
-            // The gate's premise was also wrong — the cold branch below uses the
-            // fused `LineIndex::new_hashed`, so prebuilding is scan-neutral and
-            // strictly better once a batch touches one file several times.
-            // Entries only: this path never shares them across threads, so the
-            // `SharedSources` wrapper (one `Arc` allocation + a refcount per entry)
-            // was pure waste on the most common branch.
-            let mut prebuilt = self.prebuild_entries(&filtered[..], &batch.weights);
-            // Sorted for the tier-0 `binary_search` in `RenderCtx::line_index`.
-            // The single path always has exactly one entry (`prebuilt_for_single`), so this
-            // is a one-element no-op there; it is load-bearing for the batch path, whose
-            // tier-0 hit ordering must not depend on the prebuild's emission order.
-            prebuilt.sort_unstable_by_key(|e| (e.ptr, e.len));
-            let cx = RenderCtx::hoisted_with_prebuilt(&self.opts, None, &self.shared, &prebuilt);
-            self.render_sequential(filtered.as_slice(), sink, &cx)
-        };
+        // A third-party sink or renderer can panic mid-render.  Catching and re-raising here restores
+        // the pooled scratch first — the same shape `render_streaming` already uses around its
+        // consumer loop — so the one remaining take/restore in this file is no longer the only
+        // resource without an unwind story.  Phase 1's own chunk `resume_unwind` runs before this
+        // point and is not covered.
+        let render_window = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if streaming
+                && pool_usable
+                && num_renderable >= PARALLEL_THRESHOLD
+                && total_weight >= WEIGHT_THRESHOLD
+                && num_threads > 1
+            {
+                self.render_streaming(filtered.as_slice(), &mut batch, sink, num_threads)
+            } else if pool_usable
+                && num_renderable >= PARALLEL_THRESHOLD
+                && total_weight >= WEIGHT_THRESHOLD
+                && num_threads > 1
+            {
+                self.render_dynamic(filtered.as_slice(), &mut batch, sink, num_threads)
+            } else {
+                // Opportunistic content-keyed reuse, on the serial path too.
+                //
+                // This used to be gated on the cache already being non-empty, which
+                // made the mechanism dead for workloads that never reach the parallel
+                // threshold and never call `emit` (an LSP re-publish loop over a small
+                // batch): it stayed cold forever and rescanned every source per batch.
+                // The gate's premise was also wrong — the cold branch below uses the
+                // fused `LineIndex::new_hashed`, so prebuilding is scan-neutral and
+                // strictly better once a batch touches one file several times.
+                // Entries only: this path never shares them across threads, so the
+                // `SharedSources` wrapper (one `Arc` allocation + a refcount per entry)
+                // was pure waste on the most common branch.
+                let mut prebuilt = self.prebuild_entries(&filtered[..], &batch.weights);
+                // Sorted for the tier-0 `binary_search` in `RenderCtx::line_index`.
+                // The single path always has exactly one entry (`prebuilt_for_single`), so this
+                // is a one-element no-op there; it is load-bearing for the batch path, whose
+                // tier-0 hit ordering must not depend on the prebuild's emission order.
+                prebuilt.sort_unstable_by_key(|e| (e.ptr, e.len));
+                let cx =
+                    RenderCtx::hoisted_with_prebuilt(&self.opts, None, &self.shared, &prebuilt);
+                self.render_sequential(filtered.as_slice(), sink, &cx)
+            }
+        }));
         self.batch = batch;
+        let render_result = match render_window {
+            Ok(result) => result,
+            // The scratch is already back in `self`; re-raise so the diagnosis is preserved rather
+            // than folded into a message-less `io::Error`.
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
         if let Err(err) = render_result {
             return self.finish_batch_on_error(sink, err);
         }
@@ -2927,9 +3000,10 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             if slot.1 {
                 continue;
             }
-            debug_assert!(!slot.1, "the flag check above already returned");
             slot.1 = true;
-            // Scoped: the push is the whole body of the "first sight of this key" arm.
+            // Scoped: the push is the whole body of the "first sight of this key" arm.  (A
+            // `debug_assert!(!slot.1)` used to sit here; the `continue` above already guarantees it,
+            // so the assert could never fire — the guard's own condition is the pin.)
             {
                 pending.push((key, diag.spans.primary_ref().first().map(|s| s.file), src));
             }
@@ -4574,6 +4648,57 @@ mod tests {
             unmasked.files.len(),
             "the masked path must count the same distinct files"
         );
+    }
+
+    /// The masked pre-pass must derive the **same** file identity as the unmasked path even for
+    /// kind-built diagnostics, whose `spans` stay empty until humanization.
+    ///
+    /// The older pin humanized every entry up front, so it could not build the shape that diverges:
+    /// a budget-suppressed kind-built survivor.  Before the fix the masked branch read only `spans`,
+    /// so that survivor registered `FileKey::Name("")` while its humanized twin registered
+    /// `FileKey::Id(..)` — two kind-built errors on one file counted as **1 file unmasked and 2
+    /// masked**, i.e. the "N files" summary depended on which entry point ran.  The kind already
+    /// carries its primary span, so the masked branch reads it from there.
+    #[test]
+    fn masked_file_identity_matches_for_kind_built_diagnostics() {
+        use crate::diagnostics::FilterVerdict;
+        let span = crate::ast::Span::new(crate::ast::FileId::DUMMY, 0, 1);
+        let mk = |m: &'static str| {
+            Diagnostic::error_kind(crate::diagnostics::kind::DiagnosticKind::TypeMismatch {
+                expected: m.into(),
+                found: "other".into(),
+                span,
+                found_span: None,
+                reason: None,
+                context: None,
+            })
+        };
+
+        // Baseline: every entry humanized, budget 1, no mask.
+        let mut base = vec![mk("int"), mk("int")];
+        for d in &mut base {
+            d.humanize();
+        }
+        let items: Vec<(&Diagnostic<'static>, FilterVerdict)> =
+            base.iter().map(|d| (d, FilterVerdict::KEPT)).collect();
+        let mut w = Vec::new();
+        let unmasked = phase1(&items, false, true, None, Some(1), 1, &mut w);
+
+        // Shipped shape: only the admitted entry is humanized; the suppressed one arrives raw.
+        let mut diags = vec![mk("int"), mk("int")];
+        diags[0].humanize();
+        let mask = [true, false];
+        let items: Vec<(&Diagnostic<'static>, FilterVerdict)> =
+            diags.iter().map(|d| (d, FilterVerdict::KEPT)).collect();
+        let mut w2 = Vec::new();
+        let masked = phase1(&items, false, true, Some(&mask), Some(1), 1, &mut w2);
+
+        assert_eq!(
+            masked.files.len(),
+            unmasked.files.len(),
+            "a kind-built suppressed entry must count as the same file as its humanized twin"
+        );
+        assert_eq!(masked.files.len(), 1, "both errors live in one file");
     }
 
     /// A `max_errors`-suppressed diagnostic must never be humanized.

@@ -238,6 +238,13 @@ pub struct Traceback {
 }
 
 /// The retained window: a fixed head, a fixed tail, and exact counts.
+///
+/// **Equality is structural, counters included**: two tracebacks showing the identical frames but
+/// with different elision histories (`dropped` 5 vs 9) compare *unequal*.  That is the deliberate
+/// choice — the counters are part of what the value reports ("… and N more"), not incidental state —
+/// and it is stated here so the first future consumer does not inherit the derived semantics by
+/// accident.  A consumer that needs "same visible frames" must compare `head`/`tail` itself rather
+/// than expect a second `PartialEq`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct TracebackInner {
     /// Most recent first: the frames the header prints first.

@@ -164,7 +164,16 @@ impl<W: Write> DiagnosticSink for W {
     }
 
     fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> io::Result<()> {
-        // Write directly into the underlying stream; no `String` detour.
+        // Literal fast path, matching every dedicated sink (`StringSink`, both channel sinks,
+        // `CoalescingSink`, `PooledStringSink`): renderers emit many bare literals (gutters,
+        // newlines, headers), and without this the blanket impl — which serves plain `stderr()`
+        // (unbuffered, one syscall per write) and every third-party `io::Write` — formatted each one
+        // through the full `Formatter` machinery.  A literal's formatted output *is* the literal, so
+        // this is byte-identical.
+        if let Some(s) = args.as_str() {
+            return self.write_all(s.as_bytes());
+        }
+        // Otherwise write directly into the underlying stream; no `String` detour.
         Write::write_fmt(self, args)
     }
 
@@ -2136,6 +2145,46 @@ mod tests {
             stuck.write_parts(&["a", "b"]).unwrap_err().kind(),
             io::ErrorKind::WriteZero
         );
+    }
+
+    /// The blanket `write_parts` retries `Interrupted` instead of surfacing it: a signal restart
+    /// (EINTR) must not fail a render.  That arm (`Err(e) if e.kind() == Interrupted => {}`) was the
+    /// one branch of the advance loop with no test — `WriteZero`, over-reporting and trickle
+    /// advancement were all covered.
+    #[test]
+    fn write_parts_retries_an_interrupted_write_once() {
+        use std::io::{IoSlice, Write};
+        struct OnceInterrupted {
+            buf: Vec<u8>,
+            interrupted: bool,
+        }
+        impl Write for OnceInterrupted {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                self.buf.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+                // No real vectored support: the default contract writes the first slice only.
+                match bufs.first() {
+                    Some(first) => self.write(first),
+                    None => Ok(0),
+                }
+            }
+        }
+        let mut sink = OnceInterrupted {
+            buf: Vec::new(),
+            interrupted: false,
+        };
+        sink.write_parts(&["a", "bb"]).unwrap();
+        assert_eq!(sink.buf, b"abb", "the retry must resume, not restart");
+        assert!(sink.interrupted, "the interrupt must have been consumed");
     }
 
     #[test]

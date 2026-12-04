@@ -162,6 +162,29 @@ pub fn light_css() -> &'static str {
     LIGHT_HTML_CSS
 }
 
+/// Every occurrence of `{var}:` in `css`, sliced up to the next `;`.
+///
+/// The declaration text is what the value pins inspect; `DARK_HTML_CSS` carries each variable twice
+/// (`:root` plus the `html.light` override), so this returns every occurrence.  Module-level rather
+/// than a nested helper inside `mod tests`: the test-attribute guard flags nested `fn`s that are not
+/// `#[test]`s, which would report this one as an orphaned test body.
+#[cfg(all(test, not(feature = "shuttle")))]
+fn declaration_values<'a>(css: &'a str, var: &str) -> Vec<&'a str> {
+    let needle = format!("{var}:");
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(pos) = css[i..].find(&needle) {
+        let start = i + pos + needle.len();
+        let end = start
+            + css[start..]
+                .find(';')
+                .expect("every declaration must terminate with `;`");
+        out.push(&css[start..end]);
+        i = end;
+    }
+    out
+}
+
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use super::*;
@@ -245,6 +268,65 @@ mod tests {
             .and_then(|(_, rest)| rest.strip_suffix('}'))
             .expect("dark stylesheet shape changed");
         assert_eq!(root, override_body);
+    }
+
+    /// The **value** direction of the silent-drop class the name pins cover.
+    ///
+    /// Nothing above looks at values: `--bg => bg => "" => ""` and `--bg => bg => "#fff}" => "#fff}"`
+    /// pass every existing pin (names valid, declaration text present twice/once, compact, `;`
+    /// count unchanged because the macro supplies its own `;`).  Both ship broken CSS silently — an
+    /// empty value is dropped by the browser (unstyled variable), and a `}` closes `:root` early and
+    /// strands the remaining declarations outside any rule.  The served bytes are CSP-hashed, so a
+    /// broken value ships with a matching hash and no error anywhere; this pin is the only defence.
+    #[test]
+    fn every_theme_var_has_a_well_formed_value() {
+        for var in THEME_VARS {
+            for (label, css) in [("dark", DARK_HTML_CSS), ("light", LIGHT_HTML_CSS)] {
+                let values = declaration_values(css, var);
+                assert!(
+                    !values.is_empty(),
+                    "{var} is missing from the {label} stylesheet"
+                );
+                for value in values {
+                    assert!(
+                        !value.is_empty(),
+                        "{var} has an empty value in the {label} stylesheet — CSS drops the \
+                         declaration and the variable silently loses its style"
+                    );
+                    assert!(
+                        !value.contains(';') && !value.contains('{') && !value.contains('}'),
+                        "{var} value {value:?} in the {label} stylesheet would terminate the \
+                         declaration or the rule early"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A copy-paste that put the dark column into the light column would pass every other pin (names
+    /// counted, `root == override_body` trivially, compact, counts exact) and reduce the theme toggle
+    /// to the visual no-op the `color-scheme` doc describes.  Only "at least one variable differs" is
+    /// asserted — `--help-border`/`--help-text` legitimately share a value across both palettes.
+    #[test]
+    fn the_two_palettes_are_not_identical() {
+        let mut any_differs = false;
+        for var in THEME_VARS {
+            let light = declaration_values(LIGHT_HTML_CSS, var);
+            let dark = declaration_values(DARK_HTML_CSS, var);
+            assert_eq!(dark.len(), 2, "{var}: expected `:root` plus `html.light`");
+            assert_eq!(light.len(), 1, "{var}: expected one light root declaration");
+            assert_eq!(
+                dark[1], light[0],
+                "{var}: the `html.light` override must equal the light root"
+            );
+            if dark[0] != light[0] {
+                any_differs = true;
+            }
+        }
+        assert!(
+            any_differs,
+            "the dark and light palettes are identical — the theme toggle is a no-op"
+        );
     }
 
     /// The generators emit compact CSS directly: no newlines, no indentation,

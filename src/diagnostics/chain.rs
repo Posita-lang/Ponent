@@ -366,6 +366,12 @@ struct ChainFacts {
     entry_count: usize,
     message_bytes: usize,
     indent_bytes: usize,
+    /// Tab bytes per entry, summed: `expand_message_tabs` turns each message tab into up to
+    /// `tab_width - 1` spaces, and nothing booked that growth — the reserve under-reserved every
+    /// tab-dense message, which is precisely the input that function exists for.  Stored as a
+    /// *count* (not bytes) because `tab_width` is a render parameter, so the multiplication belongs
+    /// in `reserve_estimate`.
+    tab_count: usize,
 }
 
 impl ChainFacts {
@@ -643,7 +649,12 @@ impl<'src> CallChain<'src> {
     /// Extracted so [`Self::reserve_covers_the_rendered_bytes`] can pin the real property —
     /// `estimate >= rendered bytes` — instead of an exact capacity, which would depend on the
     /// process-global hyperlink probe.  `url_len` is 0 when the chain renders no OSC 8 wrapper.
-    fn reserve_estimate(facts: ChainFacts, file_cols: usize, url_len: usize) -> usize {
+    fn reserve_estimate(
+        facts: ChainFacts,
+        file_cols: usize,
+        url_len: usize,
+        tab_width: usize,
+    ) -> usize {
         // 64 covers the gutter, the depth marker and short kind labels; `file_cols` the sanitized
         // file name; 20 the `:line:col` digits at u64::MAX; 8 the OSC 8 opener/closer pair around a
         // URL (`\x1b]8;;` + `\x1b\\`).
@@ -651,7 +662,15 @@ impl<'src> CallChain<'src> {
             .saturating_add(file_cols)
             .saturating_add(20)
             .saturating_add(url_len.saturating_add(8));
+        // Tab expansion is the one render-time growth nothing booked: `expand_message_tabs` replaces
+        // each `\t` with up to `tab_width - 1` spaces, so a tab-dense message under-reserved by
+        // `tabs × (tab_width - 1)` bytes — the exact input that function exists for.  Over-booked
+        // when the entry's start column is tab-aligned (no expansion then): memory, not correctness.
+        let tab_bytes = facts
+            .tab_count
+            .saturating_mul(tab_width.max(1).saturating_sub(1));
         (64 + facts.message_bytes
+            + tab_bytes
             + facts.indent_bytes
             + facts.entry_count.saturating_mul(per_entry))
         .min(MAX_RENDER_BYTES)
@@ -663,6 +682,7 @@ impl<'src> CallChain<'src> {
         let mut first_file: Option<FileId> = None;
         let mut message_bytes = 0usize;
         let mut indent_bytes = 0usize;
+        let mut tab_count = 0usize;
         let mut visited = 0usize;
         // Frame = (chain, depth, next child index).  Processing one entry,
         // then its children, then the remaining siblings reproduces
@@ -740,6 +760,12 @@ impl<'src> CallChain<'src> {
             } else {
                 message_len.saturating_mul(3)
             };
+            // `expand_message_tabs` turns each tab into up to `tab_width - 1` spaces; booking the
+            // count here (the walk already touches every byte) lets `reserve_estimate` add the
+            // growth, which nothing did — the reserve under-reserved exactly the tab-dense messages
+            // that function exists for.
+            tab_count = tab_count
+                .saturating_add(memchr::memchr_iter(b'\t', entry.message.as_bytes()).count());
             message_bytes = message_bytes
                 .saturating_add(booked)
                 .min(MAX_RESERVE_MESSAGE_BYTES);
@@ -767,6 +793,7 @@ impl<'src> CallChain<'src> {
             entry_count: visited,
             message_bytes,
             indent_bytes,
+            tab_count,
         }
     }
 
@@ -1065,6 +1092,7 @@ impl<'src> CallChain<'src> {
             facts,
             file_cols,
             file_url.as_deref().map_or(0, str::len),
+            tab_width,
         ));
         let capped = std::cell::Cell::new(false);
         let rendered = std::cell::Cell::new(0usize);
@@ -1962,11 +1990,14 @@ mod tests {
         let idx = LineIndex::new(src);
         let long_name =
             "some/deeply/nested/directory/structure/with/a/fairly/long/module_file_name.ps";
-        // Control-dense, wrapping and plain messages, so the estimate meets all three bookings
-        // (`3x` for `Other`-class, the indent-per-row term, and the plain path).
+        // Control-dense, wrapping, tab-dense and plain messages, so the estimate meets all four
+        // bookings (`3x` for `Other`-class, the indent-per-row term, the tab-expansion term, and the
+        // plain path).  The tab payload is the case nothing booked before: `expand_message_tabs`
+        // turns each `\t` into up to `tab_width - 1` spaces.
         let payloads = [
             "called from here, with a message long enough to matter on a 40-column measure",
             "\u{1b}[31mred\u{1b}[0m \u{7}bell \u{0}nul",
+            "tab\tseparated\tfields\twith\tenough\tof\tthem\tto\tadd\tup",
             "x",
         ];
         for payload in payloads {
@@ -1988,6 +2019,8 @@ mod tests {
                     facts,
                     visible_width(&crate::diagnostics::sanitize_filename(long_name)),
                     url_len,
+                    // The render above uses `tab_width = 4`.
+                    4,
                 );
                 assert!(
                     estimate >= rendered.len(),

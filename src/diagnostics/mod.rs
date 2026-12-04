@@ -580,7 +580,11 @@ impl DiagFilter {
             let mut slots = SlotSet::default();
             let mut verbatim: rustc_hash::FxHashSet<CompactString> =
                 rustc_hash::FxHashSet::default();
-            for pat in pats.iter().filter(|p| !p.is_empty()) {
+            // `trim()` before the emptiness test: `--allow "e030 "` (a trailing space from a script)
+            // produced a verbatim pattern no code equals — the same "reports itself active while
+            // matching nothing" class the empty-drop exists for, one character later.  Only the code
+            // lists are trimmed; `only_files` substrings may legitimately contain spaces.
+            for pat in pats.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
                 match crate::diagnostics::error_code::lookup_uppercased(pat) {
                     Some(e) => {
                         slots.insert(e.slot);
@@ -590,7 +594,7 @@ impl DiagFilter {
                         // allocated a `String` and then copied it into the
                         // `CompactString`.  This idiom already exists in
                         // `suggest_code`.
-                        let mut upper = CompactString::from(pat.as_str());
+                        let mut upper = CompactString::from(pat);
                         upper.as_mut_str().make_ascii_uppercase();
                         verbatim.insert(upper);
                     }
@@ -1647,7 +1651,12 @@ impl<'src> Clone for Diagnostic<'src> {
             humanized: self.humanized,
             humanized_lang: self.humanized_lang,
             poisoned: self.poisoned,
-            superseded: self.superseded.clone(),
+            // Reset, not clone: `SupersededView` is an optimization, never a second source of truth
+            // (`three_language_rotation_is_lossless` pins that any view is reconstructible byte for
+            // byte).  Deep-copying it made cloning a multi-language humanized diagnostic O(view) —
+            // message, labels, help and suggestions per stored language — which is exactly what
+            // `MultiSpan::clone` refuses to do with `sorted_cache`.
+            superseded: std::array::from_fn(|_| None),
             stable_id_cache: AtomicU64::new(self.stable_id_cache.load(Ordering::Relaxed)),
         }
     }
@@ -2388,7 +2397,9 @@ where
         // unit; the spawn count stays capped at `workers`/`threads`, and the lock is off every
         // per-diagnostic path (one pop per unit, at most `len / 32` of them).
         let units = steal_units_mut(diags);
-        let threads = threads.min(units.len()).max(1);
+        // `threads` is already `min(units / 2)`, so it can never exceed `units.len()`; the old
+        // `.min(units.len())` was dead and made the tuning note read as if it mattered.
+        let threads = threads.max(1);
         if threads == 1 {
             // Too few units to split: run them serially rather than spawning one worker to do all
             // of it.
@@ -3058,21 +3069,23 @@ impl<'src> Diagnostic<'src> {
         if self.kind.is_some() && !self.humanized {
             self.invalidate_stable_id();
         }
-        let Some(kind_arc) = self.kind.as_ref().map(std::sync::Arc::clone) else {
+        let Some(kind) = self.kind.as_deref() else {
             // No kind: message/labels were set manually.  Latch so later
             // calls skip the `kind` lookup entirely.
             self.humanized = true;
             self.humanized_lang = lang;
             return;
         };
-        // `kind` stays installed throughout — no `mem::take`, no restore guard.  The
-        // derive reads through a cheap `Arc` clone and its four accessors are
-        // infallible field reads, so the fallible work (Fluent `render_into_owned`)
-        // runs after this borrow ends.  The `RestoreKindOnDrop` guard that used to
-        // live here protected a region that cannot panic from machinery
-        // (`humanize_into`) that is no longer on this path at all.
-        let message = kind_arc.message();
-        let labels = kind_arc.labels();
+        // `kind` stays installed throughout — no `mem::take`, no restore guard.  This is a plain
+        // **borrow**, not an `Arc` clone: all four accessors return owned (or `'src`) data, so the
+        // borrow ends at the last read below and needs neither the clone's atomic increment nor its
+        // matching decrement.  Under a batch that shares kinds (cloned diagnostics, an LSP
+        // re-derive across workers) those two RMWs contended on the kind's control block for every
+        // diagnostic, and the `drop(kind_arc)` this replaced was immediately after the reads — the
+        // clone bought nothing.  The `RestoreKindOnDrop` guard that used to live here protected a
+        // region that cannot panic from machinery (`humanize_into`) that is no longer on this path.
+        let message = kind.message();
+        let labels = kind.labels();
         // Skipped when the caller overrode the field: `help()` runs the payload cap,
         // `join_with_or` and the Fluent `did_you_mean` chain (several allocations) and
         // `suggestions()` builds a vector — both were then discarded by the
@@ -3080,16 +3093,17 @@ impl<'src> Diagnostic<'src> {
         let help = if self.help_user_set {
             None
         } else {
-            kind_arc.help()
+            kind.help()
         };
         let suggestions = if self.suggestions_user_set {
             // `suggestions()` yields an owned `Vec`; the guard below discards it, so
             // skipping the derive means never building it in the first place.
             Vec::new()
         } else {
-            kind_arc.suggestions()
+            kind.suggestions()
         };
-        drop(kind_arc);
+        // No `drop(kind_arc)`: the borrow above ends here on its own (every accessor returned owned
+        // data), which is the point of not cloning the `Arc`.
         // Static messages move straight into `message`: a borrowed static
         // stays borrowed (zero allocation), an owned one is moved — only
         // the Fluent-slug path needs the render buffer.
@@ -3299,6 +3313,14 @@ impl<'src> Diagnostic<'src> {
         }
         if self.source.is_none() {
             self.source = other.source;
+            // `(source, source_file)` is one pair: `source_file` exists so renderers can assert that
+            // a span's file matches the retained source's file, because a wrong snippet looks exactly
+            // like a right one.  `augment` is precisely the cross-pass path where spans and sources
+            // come from different diagnostics, so copying the text without its anchor withdrew the
+            // check on the highest-risk shape — self's span (file X) rendered from other's source
+            // (file Y).  With the pair adopted, a genuinely mixed augmentation makes the renderers'
+            // assert fire instead of rendering silently wrong coordinates.
+            self.source_file = other.source_file;
         }
         if self.call_chain.is_none() {
             self.call_chain.clone_from(&other.call_chain);
@@ -3739,12 +3761,17 @@ fn push_explain_body(
     use std::fmt::Write;
 
     // `--width` / `--tab-width` are caller-supplied and reach a public entry
-    // point directly.  `DiagOpts::detect` clamps its own copy, but a zero width
-    // would make `wrap_optimal` emit one word per line and a zero tab width
-    // would make the display-column math divide by zero; clamp at the sole
-    // consumer so the guarantee does not depend on every caller remembering.
-    let max_width = max_width.max(1);
-    let tab_width = tab_width.max(1);
+    // point directly.  A bare `.max(1)` prevented only the division by zero, not
+    // the degenerate shape: width 1 is one-word-per-line, which is precisely what
+    // `clamp_layout` exists to prevent, and `clamp_layout`'s comment says "using one
+    // floor at every layer is what 'the model states one bound for every consumer'
+    // means".  Use the same bounds here so the guarantee does not depend on every
+    // caller remembering.
+    let max_width = max_width.clamp(
+        crate::diagnostics::glyph::GlyphRenderer::MIN_WIDTH,
+        DiagOpts::MAX_LAYOUT_WIDTH,
+    );
+    let tab_width = tab_width.clamp(1, DiagOpts::MAX_TAB_WIDTH);
 
     let mut in_code_block = false;
     // Dark background for code blocks: 256-colour dark gray, or reverse on
@@ -3862,6 +3889,11 @@ fn osa_distance(a: &str, b: &str) -> usize {
 /// `None` from this function does *not* pin the distance to ≥ 2 for needles
 /// longer than 8 chars by itself — callers with `max_dist > 1` must fall
 /// back to [`osa_distance`] (which `suggest_code` does).
+/// Production callers route through [`osa_dist_le_1_prepared`] (both scan branches collect the
+/// needle once); this wrapper is the differential oracle.  Marked the way `format_code_ranges` and
+/// `has_c1_sequence` are: unmarked it is either a `dead_code` warning in release builds or an
+/// accidental-deletion hazard for the oracle.
+#[cfg_attr(not(test), allow(dead_code))]
 fn osa_dist_le_1(a: &str, b: &str) -> Option<usize> {
     const INLINE: usize = 8;
     let a: SmallVec<[char; INLINE]> = a.chars().collect();
@@ -9327,10 +9359,10 @@ mod tests {
             0,
             0,
         );
-        // A zero width is clamped to 1, and width 1 legitimately degenerates
-        // (no word fits) — the contract pinned here is totality: no panic, and
-        // nothing dropped.  A caller asking for width 0 gets the same body as
-        // width 1 rather than an error or a missing character.
+        // A zero width clamps to the **model floor** (`clamp_layout`'s `GlyphRenderer::MIN_WIDTH`),
+        // not to 1: width 1 is precisely the one-word-per-line degenerate shape the model clamp
+        // exists to prevent, so clamping to it produced exactly what the bound forbids.  The
+        // contract pinned here stays totality — no panic, nothing dropped — plus the model floor.
         let mut one = String::new();
         push_explain_body(
             &mut one,
@@ -9340,12 +9372,29 @@ mod tests {
             1,
             1,
         );
-        assert_eq!(out, one, "width 0 must clamp to width 1");
-        let joined: String = out.chars().filter(|c| *c != '\n').collect();
+        assert_eq!(
+            out, one,
+            "width 0 and width 1 both clamp to the model floor"
+        );
+        let joined: String = out.chars().filter(|c| !c.is_whitespace()).collect();
         assert_eq!(
             joined, "alphabetagamma",
             "clamping must not drop characters: {out:?}"
         );
+        assert!(
+            out.lines().count() < 3,
+            "the model floor must not degenerate to one word per line: {out:?}"
+        );
+        let mut zero_tab = String::new();
+        push_explain_body(
+            &mut zero_tab,
+            "alpha beta gamma\n",
+            false,
+            term::ColorDepth::Sixteen,
+            0,
+            0,
+        );
+        assert_eq!(zero_tab, one, "tab width 0 clamps to tab width 1");
     }
 
     #[test]
