@@ -270,7 +270,10 @@ fn signature_facts_of(
     return_type: Option<&crate::ast::Type<'_>>,
     body: Option<&[Stmt<'_>]>,
 ) -> FnSignatureFacts {
-    let param_refs: Vec<(Symbol, bool, bool, Option<Symbol>)> = params
+    // `SmallVec`, not `Vec`: these are per-compute temporaries consumed as slices by
+    // `extract_borrow_signature` / `derive_output_origins_ast`, and a function with ≤ 8 parameters —
+    // the overwhelming majority — now allocates neither of them.
+    let param_refs: SmallVec<[(Symbol, bool, bool, Option<Symbol>); 8]> = params
         .iter()
         .map(|p| match p.ty.as_ref() {
             Some(crate::ast::Type::Reference {
@@ -281,7 +284,7 @@ fn signature_facts_of(
         .collect();
     let return_refs = return_type.map(count_return_refs_ast).unwrap_or(0);
     let sig = extract_borrow_signature(&param_refs, return_refs);
-    let param_names: Vec<Symbol> = params.iter().map(|p| p.name).collect();
+    let param_names: SmallVec<[Symbol; 8]> = params.iter().map(|p| p.name).collect();
     let deriving =
         crate::hir::checker::derive_output_origins_ast(body.unwrap_or(&[]), &param_names);
     let facts = signature_facts(&sig, &deriving);
@@ -530,25 +533,26 @@ fn hash_ast_expr_leaf(h: &mut FxHasher, e: &crate::ast::Expr<'_>) {
 // A comment/whitespace edit that merely shifts byte offsets cannot flip a
 // fingerprint through this layer — the two-channel trivia invariance the
 // `CheckFnBody` hash achieves for HIR bodies now holds here too.  The only
-// remaining span sensitivity is the `hash_debug` fallback, whose `Debug`
-// output embeds spans; it is sound-direction only (forces a recompute,
-// never suppresses one).
+// remaining span sensitivity in this layer is the `hash_debug` fallback for
+// the explicitly listed HIR fragments (`hints` and `where_clause` contents);
+// it is sound-direction only (forces a recompute, never suppresses one).
 //
 // Any change to the hashed field set or its ORDER is
 // a fingerprint change for every value carrying these types (sound
 // direction: one bulk recompute, never a suppressed one).
 //
-// NOT FULLY SPAN-FREE, deliberately: `hash_ast_type`'s
-// `T::Expr` arm routes through `hash_ast_expr_leaf`, which covers
-// `Literal`/`Ident`/`BinaryOp`/`UnaryOp`/`Path` span-free but falls back to
-// `hash_debug` for anything more complex.  That fallback is sound-direction
-// (over-invalidation) — do not claim `hash_ast_type` is span-free for
-// arbitrary `T::Expr` leaves, and do not try to "fix" it without a typed
-// expression walker (which this module deliberately does not have).
+// `hash_ast_type`'s `T::Expr` arm routes through `hash_ast_expr_leaf`, whose
+// fallback is `hash_ast_expr` — that walker is exhaustive and every `Span`
+// field is `span: _`, so **no** `T::Expr` leaf can smuggle a span into the
+// fingerprint.  Do NOT "restore" a `hash_debug` fallback here (an older
+// revision did, and the doc used to describe it): that would regress trivia
+// invariance for every type definition, measured at 100% false-invalidation on
+// comment/whitespace edits.
 //
-// Deliberately NOT typed here: `ast::Expr` — walking it would duplicate the
-// expression grammar into hashers for no measured win, so `Expr` internals
-// stay on the `hash_debug` fallback wherever they appear as a leaf.
+// `ast::Expr` is handled by the typed `hash_ast_expr` walker (via
+// `hash_ast_expr_leaf`'s fallback) — an earlier revision left it on
+// `hash_debug` and this note described that.  The remaining `hash_debug`
+// leaves are the HIR `hints` and the `where_clause` contents only.
 // `TypeDefinition` HAS since been typed (`hash_type_definition` below): type
 // definitions are frequent in real programs, and a comment/whitespace edit
 // inside a definition body must not invalidate dependents (the two-channel
@@ -682,8 +686,11 @@ fn hash_generic_arg(h: &mut FxHasher, ga: &crate::ast::GenericArg<'_>) {
         }
         G::Const(ac) => {
             h.write_u8(2);
+            // Destructured so a new `AnonConst` field becomes a compile error here instead of a
+            // silently unhashed semantic field.  `span` is trivia; anything else is load-bearing.
+            let crate::ast::AnonConst { value, span: _ } = ac;
             // `ast::Expr` leaf: span-free on covered shapes.
-            hash_ast_expr_leaf(h, ac.value);
+            hash_ast_expr_leaf(h, value);
         }
     }
 }
@@ -695,9 +702,17 @@ fn hash_generic_arg(h: &mut FxHasher, ga: &crate::ast::GenericArg<'_>) {
 /// routes `#[doc]`-style text here, a doc-only edit would flip the semantic
 /// fingerprint through this path and defeat the two-channel invariance.
 fn hash_attribute(h: &mut FxHasher, a: &crate::ast::Attribute<'_>) {
-    a.name.hash(h);
-    hash_seq(h, &a.args, |h, e| hash_ast_expr_leaf(h, e));
-    hash_seq(h, &a.named_args, |h, (name, e)| {
+    // Destructured: a new `Attribute` field must be a compile error here, not a silently
+    // unhashed semantic field.
+    let crate::ast::Attribute {
+        name,
+        args,
+        named_args,
+        span: _,
+    } = a;
+    name.hash(h);
+    hash_seq(h, args, |h, e| hash_ast_expr_leaf(h, e));
+    hash_seq(h, named_args, |h, (name, e)| {
         name.hash(h);
         hash_ast_expr_leaf(h, e);
     });
@@ -820,23 +835,38 @@ fn hash_contract(h: &mut FxHasher, c: &crate::ast::Contract<'_>) {
 }
 
 fn hash_type_param(h: &mut FxHasher, tp: &crate::ast::TypeParam<'_>) {
-    tp.name.hash(h);
-    hash_seq(h, tp.bounds, hash_ast_type);
-    match tp.kind {
+    // Destructured: a new `TypeParam` field is a compile error here, not a silently unhashed
+    // semantic field (`span` is the only trivia).
+    let crate::ast::TypeParam {
+        name,
+        bounds,
+        kind,
+        span: _,
+    } = tp;
+    name.hash(h);
+    hash_seq(h, bounds, hash_ast_type);
+    match kind {
         crate::ast::TypeParamKind::Type => h.write_u8(0),
         crate::ast::TypeParamKind::Lifetime => h.write_u8(1),
         crate::ast::TypeParamKind::Const { ty, default } => {
             h.write_u8(2);
-            hash_ast_type(h, &ty);
-            hash_opt(h, &default, |h, e| hash_ast_expr_leaf(h, e));
+            hash_ast_type(h, ty);
+            hash_opt(h, default, |h, e| hash_ast_expr_leaf(h, e));
         }
     }
 }
 
 fn hash_ast_param(h: &mut FxHasher, p: &crate::ast::Param<'_>) {
-    p.name.hash(h);
-    hash_opt(h, &p.ty, hash_ast_type);
-    hash_opt(h, &p.default, |h, e| hash_ast_expr_leaf(h, e));
+    // Destructured for the same reason as `hash_type_param`.
+    let crate::ast::Param {
+        name,
+        ty,
+        default,
+        span: _,
+    } = p;
+    name.hash(h);
+    hash_opt(h, ty, hash_ast_type);
+    hash_opt(h, default, |h, e| hash_ast_expr_leaf(h, e));
 }
 
 fn hash_trait_method(h: &mut FxHasher, m: &crate::ast::TraitMethod<'_>) {
@@ -1055,12 +1085,19 @@ fn hash_where_clause(h: &mut FxHasher, wc: &Option<crate::ast::WhereClause<'_>>)
         None => h.write_u8(0),
         Some(wc) => {
             h.write_u8(1);
-            hash_seq(h, wc.predicates, hash_where_predicate);
-            hash_seq(h, wc.equalities, |h, e| {
+            // Destructured: a new `WhereClause` field must be a compile error here, not a
+            // silently unhashed constraint set.
+            let crate::ast::WhereClause {
+                predicates,
+                equalities,
+                lifetime_outlives,
+            } = wc;
+            hash_seq(h, predicates, hash_where_predicate);
+            hash_seq(h, equalities, |h, e| {
                 hash_ast_type(h, &e.left);
                 hash_ast_type(h, &e.right);
             });
-            hash_seq(h, wc.lifetime_outlives, |h, (a, bs)| {
+            hash_seq(h, lifetime_outlives, |h, (a, bs)| {
                 a.hash(h);
                 hash_seq(h, *bs, |h, s| s.hash(h));
             });
@@ -1556,9 +1593,15 @@ fn hash_ast_match_arm(h: &mut FxHasher, a: &crate::ast::MatchArm<'_>) {
 }
 
 fn hash_ast_type_scheme(h: &mut FxHasher, s: &crate::ast::TypeScheme<'_>) {
+    // Destructured so a new `TypeScheme` field is a compile error, not silently unhashed.
+    let crate::ast::TypeScheme {
+        quantifiers,
+        body,
+        span: _,
+    } = s;
     // Quantifier SPANS are diagnostic-only; hash the bound names.
-    hash_seq(h, s.quantifiers, |h, (_, sym)| sym.hash(h));
-    hash_ast_type(h, s.body);
+    hash_seq(h, quantifiers, |h, (_, sym)| sym.hash(h));
+    hash_ast_type(h, body);
 }
 
 fn hash_impl_method(h: &mut FxHasher, m: &crate::ast::ImplMethod<'_>) {
@@ -1594,8 +1637,10 @@ fn hash_impl_method(h: &mut FxHasher, m: &crate::ast::ImplMethod<'_>) {
 /// function bodies.
 ///
 /// `ast::Expr` leaves (field defaults, `Default`/`Validate` modifiers) go
-/// through `hash_ast_expr_leaf` — span-free on its covered shapes,
-/// `hash_debug` fallback otherwise (see the typed-leaf block note above).
+/// through `hash_ast_expr_leaf`, whose fallback is the exhaustive,
+/// fully span-free `hash_ast_expr` walker — so these leaves are span-free for
+/// **all** shapes (see the typed-leaf block note above), not just the covered
+/// ones.
 ///
 /// Impl-method bodies are hashed SPAN-FREE via `hash_ast_stmts`
 /// (`hash_impl_method` above) — the previous "KNOWN GAP" note claiming they
@@ -1655,27 +1700,39 @@ fn hash_type_definition(h: &mut FxHasher, d: &crate::ast::TypeDefinition<'_>) {
 }
 
 fn hash_struct_field(h: &mut FxHasher, f: &crate::ast::StructField<'_>) {
-    // COVERAGE NOTE: field set verified against the current AST definition;
-    // `default` is an `ast::Expr` leaf, hashed with the span-free leaf
-    // hasher — a comment/whitespace edit in a default no
+    // COVERAGE NOTE: destructured so a new `StructField` field is a compile error here
+    // instead of a silently unhashed semantic field.  `default` is an `ast::Expr` leaf,
+    // hashed with the span-free leaf hasher — a comment/whitespace edit in a default no
     // longer flips the enclosing type definition's fingerprint.
-    f.name.hash(h);
-    hash_ast_type(h, &f.ty);
-    hash_opt(h, &f.default, |h, e| hash_ast_expr_leaf(h, e));
+    let crate::ast::StructField {
+        name,
+        ty,
+        default,
+        span: _,
+    } = f;
+    name.hash(h);
+    hash_ast_type(h, ty);
+    hash_opt(h, default, |h, e| hash_ast_expr_leaf(h, e));
 }
 
 fn hash_enum_variant(h: &mut FxHasher, v: &crate::ast::EnumVariant<'_>) {
-    // COVERAGE NOTE: field set verified against the current AST definition
-    // (GADT `eq_spec` and `exists_params` are semantic — they MUST be
-    // hashed, a `when` clause edit flips the fingerprint).
-    v.name.hash(h);
-    hash_opt(h, &v.payload, hash_ast_type);
-    h.write_usize(v.eq_spec.len());
-    for (name, ty) in &v.eq_spec {
+    // COVERAGE NOTE: destructured for the same reason (GADT `eq_spec` and `exists_params`
+    // are semantic — a new field must fail the build here, not go unhashed).
+    let crate::ast::EnumVariant {
+        name,
+        payload,
+        eq_spec,
+        exists_params,
+        span: _,
+    } = v;
+    name.hash(h);
+    hash_opt(h, payload, hash_ast_type);
+    h.write_usize(eq_spec.len());
+    for (name, ty) in eq_spec {
         name.hash(h);
         hash_ast_type(h, ty);
     }
-    hash_seq(h, &v.exists_params, |h, s| s.hash(h));
+    hash_seq(h, exists_params, |h, s| s.hash(h));
 }
 
 fn hash_type_modifier(h: &mut FxHasher, m: &crate::ast::TypeModifier<'_>) {
@@ -1750,17 +1807,31 @@ fn hash_literal(h: &mut FxHasher, lit: &crate::ast::Literal) {
 }
 
 fn hash_hir_param(h: &mut FxHasher, p: &crate::hir::hir::HirParam<'_>) {
-    p.name.hash(h);
-    p.ty.hash(h);
+    // Destructured: a new `HirParam` field must fail the build here, not go unhashed.
+    let crate::hir::hir::HirParam {
+        name,
+        ty,
+        default,
+        span: _,
+    } = p;
+    name.hash(h);
+    ty.hash(h);
     // `default` is an AST fragment: the typed leaf hasher covers the
-    // trivially-walkable shapes span-free; complex exprs fall back to
-    // `hash_debug` (sound-direction over-invalidation only).
-    hash_opt(h, &p.default, |h, e| hash_ast_expr_leaf(h, e));
+    // trivially-walkable shapes span-free, and complex exprs fall back to the
+    // exhaustive, span-free `hash_ast_expr` walker — no `hash_debug` here, so a
+    // comment/whitespace edit cannot over-invalidate through it.
+    hash_opt(h, default, |h, e| hash_ast_expr_leaf(h, e));
 }
 
 fn hash_capture(h: &mut FxHasher, c: &crate::ast::Capture) {
-    c.name.hash(h);
-    h.write_u8(c.mode as u8);
+    // Destructured: a new `Capture` field must fail the build here.
+    let crate::ast::Capture {
+        name,
+        mode,
+        span: _,
+    } = c;
+    name.hash(h);
+    h.write_u8(*mode as u8);
 }
 
 fn hash_pattern(h: &mut FxHasher, p: &crate::hir::hir::HirPattern<'_>) {
@@ -2476,15 +2547,16 @@ fn hash_stmt(h: &mut FxHasher, s: &crate::hir::hir::HirStmt<'_>) {
             span: _,
         } => {
             h.write_u8(19);
-            // Capture-list spans point at the capture list for errors;
-            // only the names (+ mode) are semantic.  The tuple's second
-            // element is a `Span`, NOT a type — a type there would make
-            // this a silent under-hash.
-            const _: () = {
-                fn assert_second_is_span<'i>(c: &(Symbol, crate::ast::Span)) {}
-                let _ = assert_second_is_span;
-            };
-            hash_seq(&mut *h, captures, |h, (name, _)| name.hash(h));
+            // Capture-list spans point at the capture list for errors; only the names (+ mode) are
+            // semantic.  The tuple's second element is a `Span`, NOT a type.  This is a **real**
+            // type pin — annotating the destructured binding, so a future change to the second
+            // element's type fails to compile instead of silently under-hashing it.  (The previous
+            // const block declared an unused function with a fixed signature and never touched
+            // `captures`, so it pinned nothing while its comment claimed it did.)
+            hash_seq(&mut *h, captures, |h, (name, span)| {
+                let _: &crate::ast::Span = span;
+                name.hash(h);
+            });
             h.write_u8(*trusted as u8);
             hash_stmts(&mut *h, body);
             ty.hash(&mut *h);
@@ -2575,10 +2647,11 @@ impl<'input> StableHash for FnBodyCheck<'input> {
     /// Every variant match above is exhaustive (no wildcards): a new HIR
     /// variant breaks compilation here and forces a hashing decision, so a
     /// missed field cannot silently become a stale cache hit.  The only
-    /// span-sensitive leaves left are the `hash_debug` fallbacks (nested
-    /// `ast::Expr` fragments and impl-method bodies, whose `Debug` output
-    /// embeds spans) — each is sound-direction (forces a recompute, never
-    /// suppresses one).
+    /// span-sensitive leaves left are the `hash_debug` uses for the HIR
+    /// `hints` and the `where_clause` contents — both sound-direction (force a
+    /// recompute, never suppress one).  Nested `ast::Expr` fragments and
+    /// impl-method bodies are span-free (the typed `hash_ast_expr` walker and
+    /// `hash_impl_method`); an older note claimed they used `hash_debug`.
     ///
     /// Beyond the body, every other field is hashed: `function_finally`
     /// keys are sorted first (`HashMap` order is nondeterministic), the
@@ -2720,6 +2793,13 @@ impl<'q, 'src: 'q> Query<'q, 'src> for CheckFnBody {
             "check_fn_body",
             "Type-checked body of one free function (HIR + salvaged obligations)",
         )
+        // Sized to a large crate, not the 4096 default.  `CheckFnBody` is the most expensive
+        // recompute in the system (a full body check) and is tracked with CLOCK eviction, so a
+        // crate with >4096 free functions used to evict green values and force full re-checks —
+        // the documented cliff the `cache_capacity` field warns about.  The per-shard soft cap
+        // makes oversizing cheap (memory is allocated per live entry, not per declared slot), and
+        // each staged value is one `Arc<FnBodyCheck>`.
+        .with_cache_capacity(32 * 1024)
     }
 
     fn into_tagged(key: &FnId) -> TaggedQueryKey {

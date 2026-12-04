@@ -5,12 +5,15 @@
 /// key (`type-mismatch`) through the active language's bundle — with
 /// `en.ftl` as fallback — and returns any other key verbatim.
 ///
-/// Language selection (in priority order, POSIX precedence):
+/// Language selection (in priority order; gettext precedence for the environment, with
+/// `PONENT_LANG` as the explicit override above all of it):
 ///   1. `PONENT_LANG` environment variable (e.g. `en`, `ru`, `zh`)
-///   2. `LC_ALL`
-///   3. `LC_MESSAGES`
-///   4. `LANG` (system locale, e.g. `en_US.UTF-8`)
-///   5. English (default)
+///   2. `LANGUAGE` (first tag of the `:`-separated list; ignored when `LC_ALL`/`LC_MESSAGES`
+///      is an explicit `C`/`POSIX`, matching gettext)
+///   3. `LC_ALL`
+///   4. `LC_MESSAGES`
+///   5. `LANG` (system locale, e.g. `en_US.UTF-8`)
+///   6. English (default)
 ///
 /// A variable set to the empty string is treated as unset, and a language
 /// without a bundle (`de_DE`) falls back to English rather than failing.
@@ -253,7 +256,7 @@ fn make_bundle(lang: LanguageIdentifier, src: &'static str) -> Bundle {
         // emit diagnostics because a translation is broken: Fluent adds every
         // non-conflicting message and reports the clash, so the recovered bundle keeps
         // working and a slug it lacks falls back to English.  Panicking here aborted the
-        // process at first `bundles()` init — in release, over a locale problem, which
+        // process at first `bundle_at(..)` init — in release, over a locale problem, which
         // is the worst possible trade for a diagnostic system.  `validate_locales`
         // rejects duplicates at build time, so this is the runtime-only last resort.
         debug_assert!(
@@ -300,14 +303,7 @@ fn format_slug_into(
     out: &mut String,
 ) -> bool {
     let lang_idx = bundle_index_for(lang);
-    format_slug_in_into(
-        bundle_at(lang_idx),
-        bundle_at(0),
-        lang_idx,
-        slug,
-        args,
-        out,
-    )
+    format_slug_in_into(bundle_at(lang_idx), bundle_at(0), lang_idx, slug, args, out)
 }
 
 /// Walk the `primary -> en` chain, retrying on the next bundle when a bundle
@@ -821,23 +817,52 @@ impl Lang {
 fn detect_from_env() -> Lang {
     detect_from_values(
         std::env::var("PONENT_LANG").ok(),
+        std::env::var("LANGUAGE").ok(),
         std::env::var("LC_ALL").ok(),
         std::env::var("LC_MESSAGES").ok(),
         std::env::var("LANG").ok(),
     )
 }
 
+/// First tag of gettext's `:`-separated `LANGUAGE` preference list (`"ru:en"` → `ru`).
+fn first_language_tag(v: &str) -> &str {
+    v.split(':').next().unwrap_or(v)
+}
+
 fn detect_from_values(
     explicit: Option<String>,
+    language: Option<String>,
     lc_all: Option<String>,
     lc_messages: Option<String>,
     lang: Option<String>,
 ) -> Lang {
     let explicit = explicit.as_deref().filter(|s| !s.is_empty());
-    let fallback = [lc_all, lc_messages, lang]
-        .into_iter()
-        .flatten()
-        .find(|s| !s.is_empty());
+    // gettext's `LANGUAGE` refinement: `LANGUAGE` is ignored when the **effective** locale is
+    // `C`/`POSIX`, where "effective" is gettext's own precedence — the first set of `LC_ALL`,
+    // `LC_MESSAGES`, `LANG`.  Checking only the first two left `LANG=C LANGUAGE=ru` localizing a
+    // C-locale session (the common "force untranslated output" shape), so all three participate.
+    let effective = lc_all
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| lc_messages.as_deref().filter(|s| !s.is_empty()))
+        .or_else(|| lang.as_deref().filter(|s| !s.is_empty()));
+    let c_locale = |v: &str| v == "C" || v == "POSIX";
+    let language = language.filter(|_| !effective.is_some_and(c_locale));
+    // gettext precedence: `LANGUAGE` outranks `LC_ALL`/`LC_MESSAGES`/`LANG` on every GNU/Linux
+    // system.  `PONENT_LANG` stays above all of them as the explicit override.  Only the first tag
+    // of `LANGUAGE` is used (the rest is a preference order that `Lang` has no notion of).
+    let fallback = [
+        language
+            .as_deref()
+            .map(first_language_tag)
+            .map(str::to_owned),
+        lc_all,
+        lc_messages,
+        lang,
+    ]
+    .into_iter()
+    .flatten()
+    .find(|s| !s.is_empty());
     detect_from_pair(explicit, fallback.as_deref())
 }
 
@@ -1192,8 +1217,8 @@ type Pattern = fluent_syntax::ast::Pattern<&'static str>;
 /// Memoized per-`(language, slug)` pattern from the **primary** bundle.
 ///
 /// `Bundle::get_message` hashes the slug with `std`'s hasher into the bundle's
-/// entry map on *every* render.  The pattern is immutable (`bundles()` returns
-/// `&'static [Bundle; N_LANGS]`), so the primary lookup is memoized here; `None`
+/// entry map on *every* render.  The pattern is immutable (`bundle_at` returns
+/// a stable `&'static Bundle` per locale), so the primary lookup is memoized here; `None`
 /// records "this language's bundle has no such message", which is the same answer
 /// every time.
 ///
@@ -2192,9 +2217,11 @@ mod tests {
         assert_eq!(detect_from_pair(None, Some("zho_CN")), Lang::Zh);
         assert_eq!(detect_from_pair(Some(""), Some("ru")), Lang::Ru);
         assert_eq!(detect_from_pair(None, None), Lang::En);
-        // POSIX precedence inside the fallback chain.
+        // POSIX/gettext precedence inside the fallback chain: `LANGUAGE` > `LC_ALL` >
+        // `LC_MESSAGES` > `LANG`, with `PONENT_LANG` above all of it.
         assert_eq!(
             detect_from_values(
+                None,
                 None,
                 Some("zh_TW".into()),
                 Some("ru_RU".into()),
@@ -2203,19 +2230,57 @@ mod tests {
             Lang::Zh
         );
         assert_eq!(
-            detect_from_values(None, None, Some("ru_RU".into()), Some("en".into())),
+            detect_from_values(None, None, None, Some("ru_RU".into()), Some("en".into())),
             Lang::Ru
         );
         assert_eq!(
-            detect_from_values(None, None, None, Some("ru_RU".into())),
+            detect_from_values(None, None, None, None, Some("ru_RU".into())),
             Lang::Ru
         );
         assert_eq!(
-            detect_from_values(Some("en".into()), Some("ru".into()), None, None),
+            detect_from_values(Some("en".into()), None, Some("ru".into()), None, None),
             Lang::En
         );
         assert_eq!(
-            detect_from_values(Some(String::new()), None, None, Some("ru".into())),
+            detect_from_values(Some(String::new()), None, None, None, Some("ru".into())),
+            Lang::Ru
+        );
+        // gettext precedence: `LANGUAGE` outranks `LC_ALL`/`LC_MESSAGES`/`LANG` (the
+        // `LANG=en_US` desktop default must not hide a `LANGUAGE=ru` choice), and only its first
+        // tag is used.
+        assert_eq!(
+            detect_from_values(
+                None,
+                Some("ru:en".into()),
+                None,
+                None,
+                Some("en_US.UTF-8".into())
+            ),
+            Lang::Ru
+        );
+        assert_eq!(
+            detect_from_values(None, Some("zh_CN".into()), Some("ru_RU".into()), None, None),
+            Lang::Zh
+        );
+        // ... but an explicit `C`/`POSIX` in `LC_ALL`/`LC_MESSAGES` means "no translation", so
+        // `LANGUAGE` is ignored there (gettext's refinement) and English wins.
+        assert_eq!(
+            detect_from_values(None, Some("ru".into()), Some("C".into()), None, None),
+            Lang::En
+        );
+        assert_eq!(
+            detect_from_values(None, Some("ru".into()), None, Some("POSIX".into()), None),
+            Lang::En
+        );
+        // ... and the effective locale can be `LANG` alone: `LANG=C LANGUAGE=ru` is the common
+        // "force untranslated output" shape, so `LANGUAGE` must not resurrect Russian there.
+        assert_eq!(
+            detect_from_values(None, Some("ru".into()), None, None, Some("C".into())),
+            Lang::En
+        );
+        // Empty and unset `LANGUAGE` fall through.
+        assert_eq!(
+            detect_from_values(None, Some(String::new()), None, None, Some("ru".into())),
             Lang::Ru
         );
     }
@@ -2225,14 +2290,14 @@ mod tests {
     /// generated table ever latched a single language, this fails.
     #[test]
     fn bundle_registry_mappings_agree() {
-        // `bundle_index_for`, `lang_id_at` and the `bundles()` array order must
+        // `bundle_index_for`, `lang_id_at` and the `bundle_at` index order must
         // agree: a stale index compiles fine and silently serves the wrong
         // locale, which is exactly the bug class `N_LANGS`'s doc records.
         for i in 0..N_LANGS {
             assert_eq!(bundle_index_for(lang_id_at(i)), i);
         }
-        // ... and the array literal itself.  That loop pins the *string* mapping
-        // but not `bundles()`' order: swapping the ru and zh entries there
+        // ... and the per-index construction itself.  That loop pins the *string* mapping
+        // but not `bundle_at`'s order: swapping the ru and zh arms there
         // compiled and passed everything, serving zh text to ru users.  Pin the
         // array so order drift fails independently of which slugs happen to differ.
         for i in 0..N_LANGS {

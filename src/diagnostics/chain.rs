@@ -408,6 +408,15 @@ struct RenderEnv<'a> {
     /// Fluent label and rescanning its width per entry was pure repetition —
     /// the same consistency argument `label_width` already makes.
     kind_labels: [(&'static str, usize); 4],
+    /// `out.len()` when this chain's own rendering began.
+    ///
+    /// `MAX_RENDER_BYTES` bounds *this chain's* output, and `render_into_parts` is handed buffers
+    /// with two very different histories: `render_with_index` passes a fresh `String`, while
+    /// `human.rs` passes the diagnostic body already rendered into `out`.  Measuring `out.len()`
+    /// directly therefore charged the cap for unrelated content — a body ≥ the cap silently replaced
+    /// the whole "referenced by" footer with a single `"..."` row, while the same chain rendered
+    /// through `render_with_index` printed every entry.  All cap checks subtract this origin.
+    byte_origin: usize,
 }
 
 /// Iterative teardown.  The derived drop glue recurses one stack frame per
@@ -816,9 +825,11 @@ impl<'src> CallChain<'src> {
         // entry is a deliberate over-estimate to avoid reallocation on the
         // coloured path.
         let facts = self.scan();
-        let mut out = String::with_capacity(
-            64 + facts.message_bytes + facts.indent_bytes + facts.entry_count * 64,
-        );
+        // No `with_capacity` here: `render_into_with_facts` reserves `reserve_estimate`, whose
+        // per-entry term (`64 + file_cols + 20 + url_len + 8`) is ≥ the `64` this used to book, so
+        // the first buffer was allocated and then immediately replaced by `String::reserve` — one
+        // malloc/free per call for nothing.
+        let mut out = String::new();
         self.render_into_with_facts(
             use_color,
             source,
@@ -827,13 +838,13 @@ impl<'src> CallChain<'src> {
             max_width,
             tab_width,
             None,
-            // Derive the anchor instead of assuming every span belongs to
-            // `file_name`: a foreign span then falls back to its kind label
-            // rather than printing this file's name with another file's
-            // line/column (the legacy `anchor = None` hazard).  `facts` already
-            // carries the pre-order first spanned file, computed with the same
-            // caps as the renderer, so the anchor costs no second walk and can
-            // never name an entry the render truncates away.
+            // The anchor is the chain's pre-order first spanned file, computed with the
+            // same caps as the renderer, so it costs no second walk and can never name an entry the
+            // render truncates away.  This entry point has no `FileId` for `source`, so it *cannot*
+            // verify that the anchor is the file `source` holds: the precondition is therefore the
+            // documented same-file one — `source` must be the file the entries live in.  A caller
+            // with a real `FileId` that needs mixed-file safety passes it to `render_into*`
+            // (human.rs does exactly that); a foreign span then falls back to its kind label.
             facts.first_file,
             facts,
             &mut out,
@@ -1082,6 +1093,7 @@ impl<'src> CallChain<'src> {
                 file_cols,
                 anchor,
                 kind_labels,
+                byte_origin: out.len(),
             },
             0,
             out,
@@ -1157,6 +1169,7 @@ impl<'src> CallChain<'src> {
             file_cols,
             anchor,
             kind_labels,
+            byte_origin,
         } = *env;
         // Bound the recursion: a pathological/fuzzer-generated chain thousands
         // of levels deep must not overflow the stack.  Real chains are shallow.
@@ -1212,7 +1225,7 @@ impl<'src> CallChain<'src> {
             // The bound is `MAX_RENDER_BYTES` plus the entry in flight, so it is structural rather
             // than emergent (the old `hostile_wide_chain` `< 8 << 20` assertion held only by
             // accident of that test's small messages).
-            if out.len() >= MAX_RENDER_BYTES {
+            if out.len() - byte_origin >= MAX_RENDER_BYTES {
                 if !capped.replace(true) {
                     super::renderers::fmt::push_spaces(out, indent_cols);
                     out.push_str("...\n");

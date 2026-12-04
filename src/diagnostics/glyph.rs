@@ -3753,10 +3753,11 @@ fn line_needs_sanitize(line: &str) -> bool {
         return true;
     }
 
-    // 4) Bidi overrides / isolates — exact byte predicate from `mod.rs`, gated on
-    // the `0xE2` flag the control scan already computed (every override is a
-    // leading-`0xE2` sequence), so a Cyrillic/CJK line skips the `memchr` pass.
-    scan.has_e2 && super::has_bidi_override_bytes(bytes)
+    // 4) Bidi overrides / isolates — exact byte predicate from `mod.rs`, gated on the
+    // `has_bidi_lead` flag the control scan already computed (every override is an `0xE2`-lead
+    // sequence except U+061C, which is `D8 9C`; both leads are covered), so a Cyrillic/CJK line
+    // skips the `memchr` pass.
+    scan.has_bidi_lead && super::has_bidi_override_bytes(bytes)
 }
 
 /// Emit bytes `[a, b)` of a printable-ASCII+tab line, splitting at tabs:

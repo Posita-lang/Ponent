@@ -15,9 +15,10 @@
 //! The palette literals appear **once**: `theme_css!` emits the CSS *and* both
 //! [`Stylesheet::dark`] / [`Stylesheet::light`] constructors from the same `$dark`/`$light` values,
 //! so one edit per colour.  (They used to be hand-written literals duplicated beside the macro list,
-//! pinned by a per-entry `const` assert; generating both sides retired that design.)  What the
-//! `const` block still pins is *completeness* — a field added to [`Stylesheet`] without a macro entry
-//! is E0063 in every constructor, i.e. a build failure — not pairing.
+//! pinned by a per-entry `const` assert; generating both sides retired that design.)  Completeness is
+//! a type fact, not an assert: a field added to [`Stylesheet`] without a macro entry leaves both
+//! generated constructors incomplete (E0063) and fails the build.  The separate `const` block that
+//! restated that was deleted — it carried no failure mode the constructors did not.
 //!
 //! The explain server hashes the exact bytes it serves into
 //! `Content-Security-Policy` (`style-src`), which is why the served string must
@@ -115,20 +116,11 @@ macro_rules! theme_css {
             }
         }
 
-        const _: () = {
-            // Completeness, at compile time: the literals are built *from the
-            // palette*, so a `Stylesheet` field with no palette line leaves this
-            // initializer incomplete and is a hard compile error (E0063).  That was
-            // previously the pairing check — a field without a palette entry was
-            // silently unstyled (its `var(--x)` consumers just lost the property) with
-            // no build or test signal.
-            //
-            // The *value* direction no longer needs an assert: `Stylesheet::dark()` /
-            // `light()` are generated from the same `$dark`/`$light` literals (see the
-            // impl above), so there is one home to drift from.
-            let _dark = Stylesheet { $($field: $dark,)+ };
-            let _light = Stylesheet { $($field: $light,)+ };
-        };
+        // No separate completeness `const` block: the two constructors above are the check.  A
+        // `Stylesheet` field with no palette line leaves *both* generated initializers incomplete
+        // (E0063) and fails the build.  The `let _dark`/`let _light` block that used to sit here
+        // restated exactly that with no additional failure mode, so it was deleted rather than kept
+        // as a belt identical to the constructor beside it.
     };
 }
 

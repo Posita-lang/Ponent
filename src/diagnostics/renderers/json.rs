@@ -477,9 +477,8 @@ impl JsonRenderer {
         // The top-level `span` object is `{start,end,line,column}` and carries no file; the section
         // span objects add `file`.  Split so neither over-books the other.
         let span_object_core = 104usize;
-        let span_object = |file: crate::ast::FileId| {
-            span_object_core.saturating_add(pf.esc_for(file))
-        };
+        let span_object =
+            |file: crate::ast::FileId| span_object_core.saturating_add(pf.esc_for(file));
         let label_element = |file: crate::ast::FileId, message: &str| {
             130usize
                 .saturating_add(pf.esc_for(file))

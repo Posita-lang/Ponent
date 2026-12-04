@@ -507,6 +507,11 @@ impl<'a> RenderCtx<'a> {
     /// should therefore build **one** ctx and render them all through it rather
     /// than calling this per diagnostic.
     pub fn new(opts: &'a DiagOpts, uri: Option<&'a str>) -> Self {
+        // The single chokepoint every renderer passes through.  `detect()` clamps and `Default` is
+        // safe, but a struct-literal `DiagOpts` skips `clamp_layout`; the consumers that do
+        // arithmetic *before* re-clamping (the `display_col` slot key, the wrap budget) would then
+        // see an out-of-model value.  Debug-only, three integer compares.
+        opts.debug_validate();
         Self {
             opts,
             uri,
@@ -532,6 +537,11 @@ impl<'a> RenderCtx<'a> {
         uri: Option<&'a str>,
         shared: &'a SharedRenderState,
     ) -> Self {
+        // The production emit paths build their ctx here (not through `new`), so the model
+        // validation has to be applied at every constructor: a struct-literal `DiagOpts` skips
+        // `clamp_layout`, and these are exactly the paths whose consumers do arithmetic before
+        // re-clamping.  Debug-only, three integer compares.
+        opts.debug_validate();
         Self {
             opts,
             uri,
@@ -555,6 +565,8 @@ impl<'a> RenderCtx<'a> {
         prebuilt: &'a [PreloadedSource],
     ) -> Self {
         debug_assert_prebuilt_sorted(prebuilt);
+        // Same model validation as `new`/`hoisted`: this is the serial batch path's constructor.
+        opts.debug_validate();
         Self {
             opts,
             uri,
@@ -723,7 +735,15 @@ impl<'a> RenderCtx<'a> {
             // so the scan is O(1) average.
             let key = (ptr, len);
             let lo = prebuilt.partition_point(|e| (e.ptr, e.len) < key);
-            let hi = prebuilt.partition_point(|e| (e.ptr, e.len) <= key);
+            // One search, then a forward scan while the key stays equal.  The equal range is 0 or 1
+            // long in practice, so this is O(1) and drops the second `partition_point` — two
+            // searches over the same traversal, which this module's "one content, one traversal"
+            // rule forbids.
+            let hi = lo
+                + prebuilt[lo..]
+                    .iter()
+                    .take_while(|e| (e.ptr, e.len) == key)
+                    .count();
             if lo == hi {
                 None
             } else {
@@ -1840,12 +1860,7 @@ pub trait Renderer: Send + Sync {
         // "a fold marker must not lose its information" defect the native-count entry point exists
         // to fix (`fmt::push_fold_marker` already uses it one file over).  The native value also
         // gives CLDR the stronger form.
-        crate::diagnostics::i18n::render_into_count(
-            "suppressed-note",
-            "count",
-            count as u64,
-            out,
-        );
+        crate::diagnostics::i18n::render_into_count("suppressed-note", "count", count as u64, out);
         out.push('\n');
     }
 

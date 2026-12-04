@@ -293,14 +293,22 @@ jobs:
         run: |
           cargo bench --bench alloc_counts --locked | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Diagnostic hot paths (ignored measurement probes)
-        # Scoped to `diagnostics::` so the query-engine perf probes (12 ignored
-        # tests under `hir::query::defense_tests`) do not run in this job.
-        # Includes `perf_wrap_optimal`, the only measurement of the
-        # Larmore-Schieber crossover (`n* ~ 10-15` words) the wrap comment
-        # derives but does not measure.
+        # Scoped to `diagnostics::`; the query-engine probes run in the next step so each
+        # subsystem's output stays separate.  Includes `perf_wrap_optimal`, the only measurement
+        # of the Larmore-Schieber crossover (`n* ~ 10-15` words) the wrap comment derives but
+        # does not measure, and `perf_emit_batch_shapes`, the baseline for the emitter's batch
+        # constants (`PARALLEL_THRESHOLD`/`WEIGHT_THRESHOLD`/`MIN_CHUNK`/`PARALLEL_PHASE1_MIN`).
         run: >
           cargo test --bin ponent --release --locked --
           --ignored --nocapture --test-threads=1 diagnostics::
+      - name: Query-engine hot paths (ignored measurement probes)
+        # The publish-scaling probes (`bench_publish_thread_scaling`,
+        # `bench_publish_thin_scaling`, both warm-registered so T=1 is representative) plus the
+        # rest of `hir::query`'s perf probes.  Data, not gates: shared runners are too noisy to
+        # assert wall-clock, so the numbers are printed for the reviewer to diff.
+        run: >
+          cargo test --bin ponent --release --locked --
+          --ignored --nocapture --test-threads=1 hir::query::defense_tests::
       - name: ASCII dispatch at the decision lengths
         # The kernel thresholds are tuned at exactly these lengths: the tier
         # boundaries (16/32/64/128) plus the lengths the overlap tails changed

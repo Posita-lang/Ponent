@@ -125,10 +125,11 @@ struct FilesSeen {
     /// of comparisons instead of a linear scan over every distinct pair (that
     /// scan is `O(diagnostics x files)` across a batch).
     ///
-    /// It is **not** invalidated by `claim_anonymous` (this said it was).  The property that makes a
-    /// stale pair safe is different and weaker to maintain: `claim_anonymous` always records
-    /// `(id, name)` before it returns, so a stale memo can only produce a correct early return or a
-    /// probe that misses and falls through to the scan — never a wrong pair.
+    /// It is **not** invalidated by `claim_anonymous`.  A stale pair is safe for a different and
+    /// weaker reason: `last_pair` is written only by `add_id_name`, which records the pair in
+    /// `seen`/`claimed` first, so a stale entry already names a recorded file; `claim_anonymous` may
+    /// leave the entry stale, which is harmless (a miss falls through to the scan, never a wrong
+    /// pair), and `insert`'s `name_seen` guard stops a recorded name from being re-added anonymously.
     last_pair: Option<(crate::ast::FileId, CompactString)>,
     seen: FilesSeenInner,
 }
@@ -245,8 +246,11 @@ impl FilesSeen {
                 {
                     return;
                 }
-                if self.anonymous_name_seen(name) {
-                    self.claim_anonymous(name, id);
+                if let Some(pos) = self.anonymous_name_pos(name) {
+                    self.claim_anonymous(name, id, Some(pos));
+                } else if self.anonymous_name_seen(name) {
+                    // Large representation: the claim is a hash removal, no position to reuse.
+                    self.claim_anonymous(name, id, None);
                 } else {
                     self.add_id_name(id, name);
                 }
@@ -272,11 +276,12 @@ impl FilesSeen {
         // same display name arrives: claim the anonymous entry in place.  This
         // is essential: leaving `Name` in `seen` would make a later, distinct
         // `FileId` merge into the same anonymous name again.
-        if let Some(id) = id
-            && self.anonymous_name_seen(name)
-        {
-            self.claim_anonymous(name, id);
-            return;
+        if let Some(id) = id {
+            let pos = self.anonymous_name_pos(name);
+            if pos.is_some() || self.anonymous_name_seen(name) {
+                self.claim_anonymous(name, id, pos);
+                return;
+            }
         }
         let last = self.insert_seen_key(key);
         if let Some(id) = id {
@@ -318,7 +323,11 @@ impl FilesSeen {
 
     /// Replace an anonymous `Name(name)` entry with `Id(id)` without changing
     /// the summary length, and update the name indexes.
-    fn claim_anonymous(&mut self, name: &str, id: crate::ast::FileId) {
+    /// `found` is the caller's already-located anonymous-key position in the Small representation
+    /// (see [`Self::anonymous_name_pos`]): the memoized claim path asked that question one line ago,
+    /// and rescanning the same vector for the same predicate was a second linear pass per claim.
+    /// `None` (Large, or a caller without a position) falls back to locating it here.
+    fn claim_anonymous(&mut self, name: &str, id: crate::ast::FileId, found: Option<usize>) {
         let last_index;
         match &mut self.seen {
             FilesSeenInner::Small { seen, id_names } => {
@@ -326,10 +335,10 @@ impl FilesSeen {
                 // only ever compared, so every claim in a repeat-heavy inline batch paid a
                 // construct+drop for nothing (`FileKey` cannot implement `Borrow<str>`, so the
                 // owned key cannot be avoided in the Large arm below).
-                let Some(pos) = seen
-                    .iter()
-                    .position(|key| matches!(key, FileKey::Name(k) if k.as_str() == name))
-                else {
+                let Some(pos) = found.or_else(|| {
+                    seen.iter()
+                        .position(|key| matches!(key, FileKey::Name(k) if k.as_str() == name))
+                }) else {
                     unreachable!("claim_anonymous called without an anonymous entry")
                 };
                 // Remove first, then insert with de-duplication — exactly what the
@@ -475,6 +484,21 @@ impl FilesSeen {
         }
     }
 
+    /// Position of the anonymous `Name` key in the Small representation.
+    ///
+    /// The memoized claim path already asks [`Self::anonymous_name_seen`] (a linear scan in Small
+    /// mode) and then `claim_anonymous` scanned the same vector again for the same predicate.  This
+    /// returns the position once so the claim can use it directly.  `None` for Large (whose claim is
+    /// a hash removal, not a scan) and for "not present".
+    fn anonymous_name_pos(&self, name: &str) -> Option<usize> {
+        match &self.seen {
+            FilesSeenInner::Small { seen, .. } => seen
+                .iter()
+                .position(|key| matches!(key, FileKey::Name(known) if known == name)),
+            FilesSeenInner::Large { .. } => None,
+        }
+    }
+
     fn name_seen(&self, name: &str) -> bool {
         match &self.seen {
             FilesSeenInner::Small { seen, id_names } => {
@@ -506,33 +530,102 @@ impl FilesSeen {
     /// alias) **before** anonymous names, so an id claiming a name from another chunk wins over that
     /// chunk's anonymous entry.
     fn merge(&mut self, other: &FilesSeen) {
+        // One set union, not a replay through `insert`: the replay paid the whole `insert` state
+        // machine (memo check, `name_seen` probe, anonymous probe, key insert, `claimed` probe,
+        // bucket probe — about six hashes) for every pair, and `merge` only runs on the parallel
+        // path, where both operands are already materialised.  Both sides are united in the `Large`
+        // representation (a superset of `Small`; nothing requires the merged set to stay inline) and
+        // the key set is rebuilt once from the union instead of being maintained per pair.  The
+        // confluence property is unchanged and still pinned by
+        // `phase1_matches_between_serial_and_chunked`.
+        //
+        // Promote `self` first: `Small` keeps anonymous names inside `seen` rather than in
+        // `NameIndex`, and the union mutates hash sets.
+        if matches!(self.seen, FilesSeenInner::Small { .. }) {
+            let (set, names) = match &self.seen {
+                FilesSeenInner::Small { seen, id_names } => {
+                    // The index is derived from the *promoted* set, not from the inline vector:
+                    // `from_seen` keys off an `IndexSet` (the same shape `insert_seen_key`'s spill
+                    // path builds).
+                    let set: indexmap::IndexSet<FileKey, rustc_hash::FxBuildHasher> =
+                        seen.iter().cloned().collect();
+                    let names = NameIndex::from_seen(&set, id_names);
+                    (set, names)
+                }
+                FilesSeenInner::Large { .. } => unreachable!("checked by the guard above"),
+            };
+            self.seen = FilesSeenInner::Large { seen: set, names };
+        }
+        let FilesSeenInner::Large { seen, names } = &mut self.seen else {
+            unreachable!("promoted above")
+        };
+        // 1. Every id and every alias it was seen under.
         match &other.seen {
             FilesSeenInner::Small { id_names, .. } => {
                 for (id, name) in id_names {
-                    self.insert(name.as_str(), Some(*id));
+                    Self::union_id_alias(names, *id, name);
                 }
             }
-            FilesSeenInner::Large { names, .. } => {
-                for (id, aliases) in &names.id_names {
+            FilesSeenInner::Large { names: theirs, .. } => {
+                for (id, aliases) in &theirs.id_names {
                     for name in aliases {
-                        self.insert(name.as_str(), Some(*id));
+                        Self::union_id_alias(names, *id, name);
                     }
                 }
             }
         }
+        // 2. Anonymous names no id claims — which also converts `self`'s own anonymous entries that
+        // step 1 just claimed, exactly what the replay did through `claim_anonymous`.
         match &other.seen {
-            FilesSeenInner::Small { seen, .. } => {
-                for key in seen {
-                    if let FileKey::Name(name) = key {
-                        self.insert(name.as_str(), None);
+            FilesSeenInner::Small { seen: theirs, .. } => {
+                for key in theirs {
+                    if let FileKey::Name(name) = key
+                        && !names.claimed.contains(name.as_str())
+                    {
+                        names.anon.insert(name.clone());
                     }
                 }
             }
-            FilesSeenInner::Large { names, .. } => {
-                for name in &names.anon {
-                    self.insert(name.as_str(), None);
+            FilesSeenInner::Large { names: theirs, .. } => {
+                for name in &theirs.anon {
+                    if !names.claimed.contains(name.as_str()) {
+                        names.anon.insert(name.clone());
+                    }
                 }
             }
+        }
+        // 3. An id claim dominates any anonymous entry (the replay's ids-before-anonymous order).
+        let claimed = &names.claimed;
+        names.anon.retain(|name| !claimed.contains(name.as_str()));
+        // 4. One key set, rebuilt: one `Id` key per id, one `Name` key per surviving anonymous name.
+        // `IndexSet` order is not load-bearing (`len` and `get_index` are its only readers).
+        *seen = names
+            .id_names
+            .keys()
+            .map(|id| FileKey::Id(*id))
+            .chain(names.anon.iter().cloned().map(FileKey::Name))
+            .collect();
+        // `last`/`last_pair` described the *old* store: a stale index could let the memo answer for a
+        // different file, and a stale pair could early-return an alias the union just added.
+        self.last = None;
+        self.last_pair = None;
+    }
+
+    /// Union one `(FileId, alias)` pair into `names`, with `add_id_name`'s probe-before-allocate rule.
+    fn union_id_alias(names: &mut NameIndex, id: crate::ast::FileId, name: &str) {
+        if !names.claimed.contains(name) {
+            names.claimed.insert(CompactString::from(name));
+        }
+        if !names
+            .id_names
+            .get(&id)
+            .is_some_and(|bucket| bucket.iter().any(|known| known == name))
+        {
+            names
+                .id_names
+                .entry(id)
+                .or_default()
+                .push(CompactString::from(name));
         }
     }
 }
@@ -584,6 +677,13 @@ struct BatchScratch {
     /// `prepare_slots` checks.  The stitch reads them through `&mut` (`get_mut`), so
     /// hoisting is a pure win rather than trading an allocation for `n` locks.
     slots: Vec<Padded<std::sync::Mutex<Option<(String, usize)>>>>,
+    /// Reused verdict slice for the two direct batch entries.
+    ///
+    /// `compute_verdicts`/`compute_verdicts_refs` allocate a fresh `Vec` per call, and the direct
+    /// emitter entries are exactly the LSP per-publish path whose doc frames per-call allocation as
+    /// the enemy.  The collector already owns this pattern (`verdict_scratch` take/restore); this
+    /// gives the emitter the same discipline.
+    verdicts: Vec<crate::diagnostics::FilterVerdict>,
 }
 
 impl BatchScratch {
@@ -913,6 +1013,17 @@ const POOL_SMALL_CAP: usize = 64 * 1024;
 /// huge diagnostic cannot evict its size class permanently while worst-case
 /// retention stays `POOL_BYTE_BUDGET + POOL_OVERSIZE_CAP` per pool.
 const POOL_OVERSIZE_CAP: usize = 1024 * 1024;
+/// Smallest per-pool oversize ceiling worth having, and the floor `oversize_ceiling` applies.
+///
+/// **It must stay strictly above `POOL_SMALL_CAP`**: `BufferPool::recycle` classifies a buffer as
+/// oversize when `capacity > small_cap` and then requires `capacity <= ceiling`, so a ceiling at or
+/// below `small_cap` retains *nothing* oversize.  The previous `2 MiB / workers` formula fell into
+/// exactly that degenerate region from 32 workers up (`2 MiB / 32 == 64 KiB == POOL_SMALL_CAP`), so
+/// every oversize buffer failed both tests in the same direction and the slot the policy exists for
+/// (one huge diagnostic per worker, instead of evicting its size class) silently stopped retaining.
+const POOL_OVERSIZE_CAP_MIN: usize = 2 * POOL_SMALL_CAP;
+const _: () = assert!(POOL_OVERSIZE_CAP_MIN > POOL_SMALL_CAP);
+const _: () = assert!(POOL_OVERSIZE_CAP >= POOL_OVERSIZE_CAP_MIN);
 
 /// Byte budget for the *small* buffers one pool retains.
 ///
@@ -974,19 +1085,35 @@ const PREBUILD_MIN_TOTAL_BYTES: usize = 64 * 1024;
 /// and the take/return path is two lock-free operations.  The count bound is the byte budget divided
 /// by the smallest budget unit (a pool can never usefully hold more buffers than that), and the
 /// aggregate residency stays constant rather than growing with `parallelism`.
+/// Per-pool oversize ceiling for `workers` workers.
+///
+/// `POOL_OVERSIZE_CAP` is per-pool and outside every byte budget, so at P workers the emitter could
+/// sit on `P × 1 MiB` idle after a batch where every worker rendered one large diagnostic
+/// (~129 MiB at 128 workers).  Scaling keeps the aggregate near 2 MiB at the worker counts that
+/// matter — the **full 1 MiB survives only at `workers ≤ 2`** (`2 MiB / 2 == 1 MiB`); 3 workers get
+/// 682 KiB, 4 get 512 KiB, and from 16 up the [`POOL_OVERSIZE_CAP_MIN`] floor (128 KiB) holds — while
+/// the floor keeps the slot **usable** at every worker count: without it the formula degenerates to
+/// "no oversize retention at all" from 32 workers up.  The documented aggregate is therefore
+///
+/// ```text
+/// P <= 16:  2 MiB            (the scaled target)
+/// P >  16:  128 KiB * P      (16 MiB at 128 workers)
+/// ```
+///
+/// — a deliberate trade: the previous hard 2 MiB aggregate bought the bound by silently disabling
+/// the retention it was bounding, which is the "documented invariant with an unmarked exception"
+/// shape this codebase removes.  `oversize_ceiling_retains_a_large_buffer_at_every_worker_count`
+/// pins both halves (usable floor, aggregate shape) across 1–256 workers.
+fn oversize_ceiling(workers: usize) -> usize {
+    POOL_OVERSIZE_CAP.min((2 * 1024 * 1024 / workers.max(1)).max(POOL_OVERSIZE_CAP_MIN))
+}
+
 fn build_string_pools(workers: usize) -> Vec<crate::diagnostics::sink::BufferPool> {
     use crate::diagnostics::sink::{BufferPool, PoolPolicy};
     let workers = workers.max(1);
     let per_pool = (POOL_BYTE_BUDGET / workers).max(POOL_BYTE_BUDGET_MIN);
     let slots = (per_pool / POOL_BYTE_BUDGET_MIN).max(2);
-    // Aggregate oversize ceiling: `POOL_OVERSIZE_CAP` is per-pool and outside every byte budget,
-    // so at P workers the emitter could sit on `P × 1 MiB` idle after one batch where every worker
-    // rendered one large diagnostic (~129 MiB at 128 workers).  Scale it so the aggregate is ≤ 2
-    // MiB at any `P`, while still granting one full oversize slot per worker at the sizes that
-    // matter (≤ 4 workers keeps the original 1 MiB).  This is the bound-not-disclosure discipline
-    // the small-buffer budget already follows.
-    let oversize_cap =
-        POOL_OVERSIZE_CAP.min((2 * 1024 * 1024 / workers).max(POOL_BYTE_BUDGET_MIN));
+    let oversize_cap = oversize_ceiling(workers);
     (0..workers)
         .map(|_| {
             let pool = BufferPool::with_policy(
@@ -1058,6 +1185,11 @@ fn worker_render_dynamic<R: Renderer>(
             slot: &'a std::sync::Mutex<Option<(String, usize)>>,
             cv: Option<&'a std::sync::Condvar>,
             worker_idx: usize,
+            /// The pooled render buffer, owned **by the guard** while it is armed: the old shape
+            /// armed before `take(0)` and, on unwind, dropped the pooled `String` and allocated a
+            /// fresh one for the placeholder — an allocation on the panic path (which can abort)
+            /// and a lost pooled buffer exactly when a re-publish wants it back.
+            buf: Option<String>,
             armed: bool,
         }
         impl Drop for FillOnUnwind<'_> {
@@ -1067,7 +1199,11 @@ fn worker_render_dynamic<R: Renderer>(
                 }
                 let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
                 if slot.is_none() {
-                    *slot = Some((String::from(RENDER_PANIC_PLACEHOLDER), self.worker_idx));
+                    // Allocation-free: capacity for the placeholder was reserved at arm time.
+                    let mut buf = self.buf.take().unwrap_or_default();
+                    buf.clear();
+                    buf.push_str(RENDER_PANIC_PLACEHOLDER);
+                    *slot = Some((buf, self.worker_idx));
                     drop(slot);
                     if let Some(cv) = self.cv {
                         cv.notify_one();
@@ -1079,6 +1215,14 @@ fn worker_render_dynamic<R: Renderer>(
             slot: &shared.slots[orig].0,
             cv: shared.streaming.then_some(&shared.slot_cv),
             worker_idx,
+            // Take the pooled buffer here, and reserve the placeholder's bytes while an allocation
+            // is still legal: `drop` then only `clear`s and `push_str`s, so the panic path cannot
+            // allocate.  One `reserve` per worker per batch (the buffers are pooled).
+            buf: {
+                let mut pooled = shared.string_pools[worker_idx].take(0);
+                pooled.reserve(RENDER_PANIC_PLACEHOLDER.len());
+                Some(pooled)
+            },
             armed: true,
         };
         // `worker_idx` is already reduced modulo the pool count by the
@@ -1086,9 +1230,14 @@ fn worker_render_dynamic<R: Renderer>(
         // `shared.string_pools.len() == pool_count`, so this index is in range
         // by construction — the repeated `%` was a division per diagnostic.
         debug_assert!(worker_idx < shared.string_pools.len());
-        // The pool guarantees an empty buffer (`BufferPool::take`), so no clear here.
-        let mut buf = shared.string_pools[worker_idx].take(0);
-        let buf = match &cx {
+        // The guard owns the buffer (`buf: Option<String>`), so a panic anywhere below still leaves
+        // it with the guard, which fills the slot without allocating.  Borrow it here; the normal
+        // path moves it out into the slot below.
+        let mut buf = fill_guard
+            .buf
+            .as_mut()
+            .expect("armed guard owns the pooled buffer");
+        match &cx {
             Some(cx) => {
                 let diag: &Diagnostic<'_> = shared.cells[orig];
                 let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1101,18 +1250,22 @@ fn worker_render_dynamic<R: Renderer>(
                 if rendered.is_err() {
                     fill_internal_error(&*shared.renderer, &mut buf);
                 }
-                buf
             }
             // Setup panic: keep draining the queue so slots/latch cannot stall.
             None => {
                 fill_internal_error(&*shared.renderer, &mut buf);
-                buf
             }
         };
         *shared.slots[orig]
             .0
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((buf, worker_idx));
+            .unwrap_or_else(|e| e.into_inner()) = Some((
+            fill_guard
+                .buf
+                .take()
+                .expect("armed guard owns the pooled buffer"),
+            worker_idx,
+        ));
         fill_guard.armed = false;
         if shared.streaming {
             // Streaming has exactly one waiter (the main consumer), and it is blocked on
@@ -1146,6 +1299,19 @@ pub struct ParallelismGuard<'a, R: Renderer, M: MakeSink> {
     previous_pool: std::sync::OnceLock<crate::pool::WorkerPool>,
     previous_token: std::sync::Mutex<Option<crate::pool::BatchToken>>,
     previous_retired: bool,
+}
+
+impl<R: Renderer, M: MakeSink> std::ops::Deref for ParallelismGuard<'_, R, M> {
+    type Target = Emitter<R, M>;
+    fn deref(&self) -> &Self::Target {
+        self.emitter
+    }
+}
+
+impl<R: Renderer, M: MakeSink> std::ops::DerefMut for ParallelismGuard<'_, R, M> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.emitter
+    }
 }
 
 impl<R: Renderer, M: MakeSink> Drop for ParallelismGuard<'_, R, M> {
@@ -1300,16 +1466,48 @@ struct ChunkPass {
 }
 
 /// Pass A for one chunk: classify and accumulate the file set.
+///
+/// `admitted` is the `max_errors` pre-pass mask for this chunk (`None` when no pre-pass ran).  A
+/// kept-but-unadmitted entry is recorded from **level facts only**: it is dropped by the budget in
+/// the merge loop below, so it needs no humanized state — and asking for it is exactly what the
+/// caller avoided by not humanizing it (`1–5 µs` of Fluent work per suppressed diagnostic).
 fn phase1_chunk<'r, 'src>(
     items: &[(&'r Diagnostic<'src>, crate::diagnostics::FilterVerdict)],
     warn_is_error: bool,
     track_files: bool,
+    admitted: Option<&[bool]>,
 ) -> ChunkPass {
     let mut classified = Vec::with_capacity(items.len());
     // `track_files` is false for a `--quiet` run: the distinct-file set feeds only the summary line,
     // which is gated on the counters, so building it there is pure waste.
     let mut files = FilesSeen::new();
-    for (diag, verdict) in items {
+    for (i, (diag, verdict)) in items.iter().enumerate() {
+        // Suppressed by the `max_errors` pre-pass (and not filter-dropped): level facts are all the
+        // merge loop needs, and the file name still counts toward the summary as it always has
+        // (the derived `first_file` id is only used by a rendered row, which this never becomes).
+        if verdict.keeps() && admitted.is_some_and(|m| !m[i]) {
+            let is_warning = diag.is_warning();
+            let is_error = diag.is_error();
+            // **Same identity key as the unmasked path** (`classify`'s `first_file`): the primary
+            // span's file, read from pre-humanize span data so no Fluent work is reintroduced.  Using
+            // `None` here made the two paths dedupe differently — two `FileId`s under one display
+            // name collapsed into one entry, and an aliased file (one id, two names) was counted
+            // twice — so the printed file count could differ between a masked and an unmasked run.
+            // A kind-built diagnostic has no spans before humanization, so it stays `None`: the one
+            // residual asymmetry, and it only affects the alias/two-id edge shapes.
+            let first_file = diag.spans.primary_ref().first().map(|s| s.file);
+            if track_files && (is_error || is_warning) {
+                files.insert(diag.file_name(), first_file);
+            }
+            classified.push(Some(Classified {
+                is_error,
+                is_warning,
+                promoted: is_warning && warn_is_error,
+                weight: 0,
+                first_file,
+            }));
+            continue;
+        }
         let class = classify(diag, *verdict, warn_is_error);
         if let Some(class) = &class {
             // The silent-wrong-output class this closes: an un-humanized diagnostic keys the file set
@@ -1340,6 +1538,10 @@ fn phase1<'r, 'src>(
     items: &[(&'r Diagnostic<'src>, crate::diagnostics::FilterVerdict)],
     warn_is_error: bool,
     track_files: bool,
+    // `admitted`: `max_errors` pre-pass mask aligned with `items` (`None` when no pre-pass ran).  A
+    // kept entry with `false` is budget-suppressed, so it is recorded from level facts and never
+    // classified — its humanization was skipped for exactly that reason.
+    admitted: Option<&[bool]>,
     max_errors: Option<usize>,
     parallelism: usize,
     // The caller's hoisted scratch: Phase 1 pushes weights straight into it, so a batch pays no
@@ -1361,9 +1563,19 @@ fn phase1<'r, 'src>(
         let mut slots: Vec<Option<ChunkPass>> = (0..chunk_count).map(|_| None).collect();
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunk_count);
+            // The mask is chunked with the *same* split so each worker sees its own slice; it is
+            // aligned with `items` by construction (`humanize_and_emit_to` builds it over the same
+            // emission order).
+            let mut mask_chunks = admitted.map(|m| m.chunks(chunk));
             for (slot, items_chunk) in slots.iter_mut().zip(items.chunks(chunk)) {
+                let chunk_mask = mask_chunks.as_mut().and_then(std::iter::Iterator::next);
                 handles.push(scope.spawn(move || {
-                    *slot = Some(phase1_chunk(items_chunk, warn_is_error, track_files));
+                    *slot = Some(phase1_chunk(
+                        items_chunk,
+                        warn_is_error,
+                        track_files,
+                        chunk_mask,
+                    ));
                 }));
             }
             for handle in handles {
@@ -1377,7 +1589,7 @@ fn phase1<'r, 'src>(
         slots.into_iter().flatten().collect()
     } else {
         // One chunk: this *is* the serial path, not a second copy of it.
-        vec![phase1_chunk(items, warn_is_error, track_files)]
+        vec![phase1_chunk(items, warn_is_error, track_files, admitted)]
     };
 
     // Admission and the merge are fused: both walk chunks in pass order, so a running `emitted`
@@ -1926,36 +2138,16 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // entry, and it used to carry the third copy of "walk the batch evaluating the filter" —
         // the same serial stage the collector's `compute_verdicts_*` family exists to remove.  The
         // tripwire stays a separate debug-only sweep so the hot path is one shared implementation.
-        let verdicts = crate::diagnostics::collector::compute_verdicts(
+        let mut verdicts = std::mem::take(&mut self.batch.verdicts);
+        crate::diagnostics::collector::compute_verdicts_into(
             diags,
             &self.filter,
             crate::diagnostics::collector::verdict_workers(diags.len()),
+            &mut verdicts,
         );
-        #[cfg(debug_assertions)]
-        Self::debug_assert_humanized_where_kept(diags.iter().zip(verdicts.iter().copied()));
-        self.emit_all_prefiltered(diags, &verdicts)
-    }
-
-    /// The one home for the batch humanization tripwire.
-    ///
-    /// A diagnostic the filter keeps must be humanized (it is rendered), while an un-humanized one
-    /// the filter drops is the state `humanize_pending_for` deliberately leaves behind — the
-    /// collector's pinned "a filtered diagnostic must never be humanized" contract.  Asserting
-    /// `is_humanized()` alone rejected that legitimate re-emit and could not distinguish it from
-    /// the real hazard.  Three hand-copied copies were one predicate change away from disagreeing
-    /// (the `is_shaped_needle` doctrine); the batch entry points now share this one.
-    #[cfg(debug_assertions)]
-    fn debug_assert_humanized_where_kept<'a, 'src, I>(it: I)
-    where
-        'src: 'a,
-        I: Iterator<Item = (&'a Diagnostic<'src>, crate::diagnostics::FilterVerdict)>,
-    {
-        for (d, verdict) in it {
-            debug_assert!(
-                d.is_humanized() || !verdict.keeps(),
-                "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
-            );
-        }
+        let result = self.emit_all_prefiltered(diags, &verdicts);
+        self.batch.verdicts = verdicts;
+        result
     }
 
     /// Emit a batch whose filter verdicts were **already computed** by the caller.
@@ -1980,7 +2172,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         );
         let mut sink = self.make_sink.make();
         let iter = diags.iter().zip(verdicts.iter().copied());
-        self.emit_ordered(iter, &mut sink, false)
+        self.emit_ordered(iter, &mut sink, false, None)
     }
 
     /// Emit a batch known to have an **empty** filter: no verdict slice is built.
@@ -1990,6 +2182,15 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     /// pure overhead on the hottest emit path.  `FilterVerdict::KEPT` is supplied on the fly, so
     /// the batch still goes through the same [`Self::emit_ordered`] implementation.
     pub fn emit_all_unfiltered(&mut self, diags: &[Diagnostic<'_>]) -> io::Result<()> {
+        // The contract is an **empty** filter; nothing else enforces it.  A caller that set
+        // `--only-files` and then used this entry would render every diagnostic the filter should
+        // have dropped — the module's named worst failure class.  Release `assert!`, not
+        // `debug_assert!`: this file (and `error_code.rs`, and `SlotSet`) uses a release check for
+        // exactly this "loud at the definition site" shape, and one bool per batch is free.
+        assert!(
+            self.filter.is_empty(),
+            "emit_all_unfiltered requires an empty filter — use emit_all / emit_all_prefiltered"
+        );
         let mut sink = self.make_sink.make();
         self.emit_all_unfiltered_to(diags, &mut sink)
     }
@@ -2001,10 +2202,15 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         diags: &[Diagnostic<'_>],
         sink: &mut S,
     ) -> io::Result<()> {
+        // Release `assert!`, same reason as `emit_all_unfiltered`'s guard.
+        assert!(
+            self.filter.is_empty(),
+            "emit_all_unfiltered_to requires an empty filter — use emit_all / emit_all_prefiltered"
+        );
         let iter = diags
             .iter()
             .map(|d| (d, crate::diagnostics::FilterVerdict::KEPT));
-        self.emit_ordered(iter, sink, false)
+        self.emit_ordered(iter, sink, false, None)
     }
 
     /// Emit a `&mut` batch, humanizing it first with **one predicate evaluation per diagnostic**.
@@ -2031,6 +2237,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         iter: I,
         sink: &mut S,
         streaming: bool,
+        admitted: Option<&[bool]>,
     ) -> io::Result<()>
     where
         S: DiagnosticSink,
@@ -2040,9 +2247,18 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     {
         let iter = iter.into_iter();
         if self.opts.reverse_errors {
-            self.emit_batch_iter(iter.rev(), sink, streaming)
+            // `admitted` is built in **forward** order and `phase1_chunk` indexes it positionally, so
+            // it cannot cross `.rev()`.  `admission_mask` already returns `None` for this shape; the
+            // assert makes that contract local instead of depending on a guarantee two functions
+            // away, where a future caller could mis-index the mask into suppressed-but-rendered
+            // output.
+            debug_assert!(
+                admitted.is_none(),
+                "the max_errors pre-pass mask is forward-ordered and cannot be forwarded across `.rev()`"
+            );
+            self.emit_batch_iter(iter.rev(), sink, streaming, None)
         } else {
-            self.emit_batch_iter(iter, sink, streaming)
+            self.emit_batch_iter(iter, sink, streaming, admitted)
         }
     }
 
@@ -2074,18 +2290,24 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // worker count goes through `verdict_workers` (the necessity gate), never raw
         // `parallelism` — a 96-diagnostic publish at parallelism 8 would otherwise spawn three
         // threads for ~5 µs of predicate work.
-        let verdicts = crate::diagnostics::collector::compute_verdicts_refs(
+        let mut verdicts = std::mem::take(&mut self.batch.verdicts);
+        crate::diagnostics::collector::compute_verdicts_refs_into(
             &diags,
             self.filter(),
             crate::diagnostics::collector::verdict_workers(diags.len()),
-        );
-        #[cfg(debug_assertions)]
-        Self::debug_assert_humanized_where_kept(
-            diags.iter().map(|d| *d).zip(verdicts.iter().copied()),
+            &mut verdicts,
         );
         let mut sink = self.make_sink.make();
-        let iter = diags.iter().copied().zip(verdicts.iter().copied());
-        self.emit_ordered(iter, &mut sink, streaming)
+        // Bind the emit result so the scratch is restored on **every** exit, including an I/O
+        // error: `mem::take` leaves the field empty, and returning through `?`/early with the local
+        // dropped would lose the grown capacity — the per-publish allocation this field exists to
+        // remove.  Mirrors `emit_all`'s take/restore discipline.
+        let result = {
+            let iter = diags.iter().copied().zip(verdicts.iter().copied());
+            self.emit_ordered(iter, &mut sink, streaming, None)
+        };
+        self.batch.verdicts = verdicts;
+        result
     }
 
     /// Streaming batch emit: write diagnostics to the sink in batch order as
@@ -2160,13 +2382,59 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     ///
     /// Soundness: the filter reads pre-humanize fields only (the documented Phase-1 invariant), so a
     /// verdict computed before humanization is the verdict after it.
+    /// Admission mask for the `max_errors` budget, or `None` when the pre-pass does not apply.
+    ///
+    /// `phase1` drops budget-suppressed diagnostics *after* humanization today, so a 500-diagnostic
+    /// publish capped at 10 pays ~490 Fluent renders and label derivations for output that is
+    /// provably never shown (1–5 µs each).  Admission depends only on level-derived facts, so it can
+    /// be taken before humanizing: `mask[i]` is "the filter keeps it **and** the error budget admits
+    /// it", and `phase1` records the rest from level facts (see `phase1_chunk`), so the two agree by
+    /// construction.  `phase1` remains the authority for the counters.
+    ///
+    /// `None` (no budget, or `reverse_errors`, which consumes the budget from the other end and would
+    /// need a second implementation of the ordering rule) keeps the previous
+    /// "humanize everything the filter keeps" behaviour.
+    fn admission_mask(
+        &self,
+        diags: &[Diagnostic<'_>],
+        verdicts: &[crate::diagnostics::FilterVerdict],
+    ) -> Option<Vec<bool>> {
+        let limit = self.opts.max_errors?;
+        if self.opts.reverse_errors {
+            return None;
+        }
+        let mut mask = vec![false; diags.len()];
+        let mut emitted = 0usize;
+        for (i, d) in diags.iter().enumerate() {
+            if !verdicts[i].keeps() {
+                continue;
+            }
+            // Exactly `classify`'s derivation: a promoted warning counts against the budget as an
+            // error (and not as a warning), which is what `phase1` consumes.
+            let counts_against_budget = d.is_error() || (self.opts.warn_is_error && d.is_warning());
+            if counts_against_budget {
+                if emitted >= limit {
+                    continue;
+                }
+                emitted += 1;
+            }
+            mask[i] = true;
+        }
+        Some(mask)
+    }
+
     fn humanize_and_emit_to<S: DiagnosticSink>(
         &mut self,
         diags: &mut [Diagnostic<'_>],
         sink: &mut S,
         streaming: bool,
     ) -> io::Result<()> {
-        let mut verdicts = Vec::new();
+        // Reuse the batch scratch rather than allocating: a fresh `Vec` here was one malloc/free
+        // plus a capacity regrow per LSP publish — precisely the per-publish path
+        // `BatchScratch::verdicts` exists for (it was applied to `emit_all`/`emit_all_refs` but not
+        // to this, their shared `&mut` body).  The result is bound before the restore so the
+        // scratch returns on the error path too, matching `emit_all_refs`.
+        let mut verdicts = std::mem::take(&mut self.batch.verdicts);
         // `verdict_workers`, not raw `parallelism`: the necessity gate belongs to the worker
         // formula, and this `&mut`/LSP entry is exactly the sub-gate batch shape (tens to low
         // hundreds per publish) where raw parallelism would spawn for nothing.
@@ -2176,13 +2444,21 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             crate::diagnostics::collector::verdict_workers(diags.len()),
             &mut verdicts,
         );
+        // Two-stage admission: budget-suppressed survivors are not humanized at all — `phase1`
+        // records them from level facts, so nothing downstream reads their derived fields.
+        let admitted = self.admission_mask(diags, &verdicts);
         crate::diagnostics::humanize_slice_parallel_with(
             diags,
-            |_, i| verdicts[i].keeps(),
+            |_, i| match &admitted {
+                Some(mask) => mask[i],
+                None => verdicts[i].keeps(),
+            },
             self.parallelism,
         );
         let iter = diags.iter().zip(verdicts.iter().copied());
-        self.emit_ordered(iter, sink, streaming)
+        let result = self.emit_ordered(iter, sink, streaming, admitted.as_deref());
+        self.batch.verdicts = verdicts;
+        result
     }
 
     /// # Rejected / measurement-gated batch-path work
@@ -2217,6 +2493,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         iter: I,
         sink: &mut S,
         streaming: bool,
+        admitted: Option<&[bool]>,
     ) -> io::Result<()>
     where
         S: DiagnosticSink,
@@ -2242,6 +2519,28 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // asymptotic cost — `filtered`/`weights` already held one entry per rendered diagnostic.
         let items: SmallVec<[(&'r Diagnostic<'src>, crate::diagnostics::FilterVerdict); 8]> =
             iter.collect();
+        // The tripwire lives here, not at the call sites: this is the one place all four public
+        // batch entries converge (`emit_all`, `emit_all_refs`, `emit_all_prefiltered`,
+        // `emit_all_unfiltered_to`), and only two of them ran the sweep — the two that take a
+        // caller-built verdict slice, which is exactly where an un-humanized-but-kept diagnostic was
+        // invisible.
+        //
+        // The predicate must consult `admitted` when it is present: two-stage admission deliberately
+        // leaves `max_errors` survivors **un-humanized** (`admission_mask` records them from level
+        // facts only), so their verdict still keeps them while their derived fields were never built.
+        // A filter-only predicate rejected that legitimate state — the same distinction the original
+        // single-predicate helper had to make for collector-side suppression.
+        #[cfg(debug_assertions)]
+        for (i, (d, verdict)) in items.iter().copied().enumerate() {
+            let kept = match admitted {
+                Some(mask) => mask.get(i).copied().unwrap_or(false),
+                None => verdict.keeps(),
+            };
+            debug_assert!(
+                d.is_humanized() || !kept,
+                "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
+            );
+        }
         let mut batch = std::mem::take(&mut self.batch);
         batch.weights.clear();
         batch.weights.reserve(items.len());
@@ -2277,6 +2576,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             &items,
             self.opts.warn_is_error,
             track_files,
+            admitted,
             self.opts.max_errors,
             self.parallelism,
             &mut batch.weights,
@@ -2593,13 +2893,21 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         if len < 2 || total_bytes < PREBUILD_MIN_TOTAL_BYTES {
             return None;
         }
+        // One worker means the parallel arm would spawn a single scoped thread (~50 µs) to do what
+        // the serial arm already does identically — the render path gates on `workers > 1` and this
+        // one did not.  Symmetry is the fix.
+        if workers < 2 {
+            return None;
+        }
         let workers = workers.min(len);
         Some(len.div_ceil(workers))
     }
 
     fn prebuild_entries(&self, filtered: &[&Diagnostic<'_>], weights: &[usize]) -> Vec<Prebuilt> {
-        let mut seen: rustc_hash::FxHashSet<(usize, usize)> = rustc_hash::FxHashSet::default();
-        let mut source_weight: rustc_hash::FxHashMap<(usize, usize), usize> =
+        // One map, not a `seen` set plus a weight map: `seen` existed only to answer "first time I
+        // see this key?", which this entry's own flag already knows — two independent hash+probe of
+        // the same 16-byte key per diagnostic on the discovery pass of every serial batch.
+        let mut source_weight: rustc_hash::FxHashMap<(usize, usize), (usize, bool)> =
             rustc_hash::FxHashMap::default();
         // `(key, FileId, source)`, in first-appearance order — the order the cache merge
         // below must keep.
@@ -2609,13 +2917,20 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 continue;
             };
             let key = (src.as_ptr() as usize, src.len());
-            *source_weight.entry(key).or_default() += weights[i];
+            let slot = source_weight.entry(key).or_insert((0, false));
+            slot.0 += weights[i];
             // A source with no span is never line-queried and could not enter the cache
             // (no `FileId`), so the fused build was pure O(source) waste.
             if diag.spans().first().is_none() {
                 continue;
             }
-            if seen.insert(key) {
+            if slot.1 {
+                continue;
+            }
+            debug_assert!(!slot.1, "the flag check above already returned");
+            slot.1 = true;
+            // Scoped: the push is the whole body of the "first sight of this key" arm.
+            {
                 pending.push((key, diag.spans.primary_ref().first().map(|s| s.file), src));
             }
         }
@@ -2696,7 +3011,12 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // `select_nth_unstable_by_key` partitions the k heaviest into the prefix in O(n); only
         // that prefix needs the weight order.
         let weight_key = |entry: &Prebuilt| {
-            std::cmp::Reverse(*source_weight.get(&(entry.ptr, entry.len)).unwrap_or(&0))
+            // Value is `(weight, pushed)`; the flag exists only to keep discovery to one probe.
+            std::cmp::Reverse(
+                source_weight
+                    .get(&(entry.ptr, entry.len))
+                    .map_or(0, |(w, _)| *w),
+            )
         };
         if out.len() > PRELOAD_SLOTS {
             out.select_nth_unstable_by_key(PRELOAD_SLOTS, weight_key);
@@ -2968,17 +3288,29 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             pool_count,
         );
         let wait = pool.submit(token, jobs);
-        // Recycle a buffer the consumer is holding.  Both sink-error `break`s below used to let it
-        // drop with the frame, handing a warm pooled buffer to the allocator at the one moment a
-        // re-publish (an LSP client that reconnects) wants it back — the hazard the post-loop
-        // cleanup comment names, for the one buffer that cleanup cannot reach (it was already
-        // `take`n out of its slot).
-        let recycle = |buf: &mut String, owner: usize| {
-            // `mem::take` hands the allocation back and leaves an empty `String` behind, which is
-            // what every call site wants (it either `continue`s or `break`s right after).
-            let buf = std::mem::take(buf);
-            shared.string_pools[owner].recycle(buf);
-        };
+        // In-flight buffer guard.  The explicit `recycle` calls used to cover the success and
+        // sink-error exits; a third-party `DiagnosticSink` may legally panic (the blanket
+        // `impl<W: Write>` admits any `Write`), and that unwind dropped the taken buffer with the
+        // frame — the one pooled buffer the post-loop cleanup cannot reach (it was already taken out
+        // of its slot), discarded exactly when a re-publish wants it back.  Owning it in the guard
+        // makes the recycle structural on every exit, unwinding included, so the two hand-written
+        // `recycle` calls disappear with it.
+        struct InFlight<'a> {
+            pool: &'a crate::diagnostics::sink::BufferPool,
+            buf: Option<String>,
+        }
+        impl InFlight<'_> {
+            fn as_str(&self) -> &str {
+                self.buf.as_deref().unwrap_or_default()
+            }
+        }
+        impl Drop for InFlight<'_> {
+            fn drop(&mut self) {
+                if let Some(buf) = self.buf.take() {
+                    self.pool.recycle(buf);
+                }
+            }
+        }
         // The consumption loop runs **between** `submit` and `wait`, and it contains a panic point
         // (the `slot filled` expect).  The pool's teardown protocol is sound only if this frame
         // reaches `wait.wait()`: `BatchWait`'s drop alone does not join the workers, and the jobs
@@ -3012,11 +3344,18 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                         }
                         slot.take().expect("slot filled")
                     };
+                    // Owned by the guard from here on: every exit below — the empty fast path, the
+                    // sink-error `break`, and a panic inside a third-party sink — recycles through
+                    // `Drop`, so the in-flight buffer can no longer be handed to the allocator at
+                    // the one moment a re-publish wants it back.
+                    let buf = InFlight {
+                        pool: &shared.string_pools[owner],
+                        buf: Some(buf),
+                    };
                     // Same as the batch stitch: a fast consumer drains slots faster than
                     // workers fill them, so most buffers arriving here are empty — losing
                     // them to the allocator defeats the pool.
-                    if buf.is_empty() {
-                        recycle(&mut buf, owner);
+                    if buf.as_str().is_empty() {
                         continue;
                     }
                     // Separator + body in **one** crossing, like the two stitchers.  `?` here
@@ -3027,9 +3366,9 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                     // slots this thread would never read.  Hence the explicit error path.
                     let written = if first {
                         first = false;
-                        sink.write_str(&buf)
+                        sink.write_str(buf.as_str())
                     } else if separator.is_empty() {
-                        sink.write_str(&buf)
+                        sink.write_str(buf.as_str())
                     } else {
                         sink.write_parts(&[separator, buf.as_str()])
                     };
@@ -3041,11 +3380,9 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                         shared
                             .cancelled
                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                        recycle(&mut buf, owner);
                         result = Err(err);
                         break;
                     }
-                    recycle(&mut buf, owner);
                 }
                 result
             }));
@@ -3173,6 +3510,71 @@ mod tests {
         assert_eq!(prefiltered.into_string(), unfiltered.into_string());
     }
 
+    /// `scoped_parallelism`'s guard must expose the emitter (`Deref`/`DerefMut`), or no `emit*`
+    /// call can type-check inside the scope (`E0499`: the guard's exclusive borrow stays live) and
+    /// the documented "pins `workers` for the guard's lifetime" API is unusable.  Emit **inside**
+    /// the scope through the guard and pin the restored state after drop.
+    #[test]
+    fn scoped_parallelism_guard_emits_inside_the_scope() {
+        let mut diags = [warn_diag(), warn_diag()];
+        let mut emitter = Emitter::new(JsonRenderer::new(false), string(), DiagOpts::default());
+        let before = emitter.parallelism;
+        let mut out = StringSink::new();
+        {
+            let mut guard = emitter.scoped_parallelism(2);
+            assert_eq!(guard.parallelism, 2, "the guard pins the worker count");
+            // Through `DerefMut`: this call is the whole point of the fix.
+            guard.emit_all_to(&mut diags, &mut out).unwrap();
+        }
+        assert_eq!(
+            emitter.parallelism, before,
+            "dropping the guard must restore the emitter's own worker count"
+        );
+        assert!(
+            !out.into_string().is_empty(),
+            "the in-scope emit must render"
+        );
+    }
+
+    /// Baseline for the batch constants (`PARALLEL_THRESHOLD`, `WEIGHT_THRESHOLD`, `MIN_CHUNK`,
+    /// `PARALLEL_PHASE1_MIN`).  Single-sample smoke baseline: prints end-to-end batch wall-clock
+    /// across (distinct sources) × (diagnostics), so a later run can diff and justify a constant
+    /// change.  The `items` sweep includes 8192 so `PARALLEL_PHASE1_MIN` (phase 1 goes parallel only
+    /// when `items.div_ceil(MIN) > 1`, i.e. `items > 4096`) is actually exercised — at 4096 it still
+    /// yields one worker.  CI's `benchmark` job runs every `diagnostics::`-scoped ignored probe.
+    #[test]
+    #[ignore = "measurement only"]
+    fn perf_emit_batch_shapes() {
+        for &files in &[1usize, 2, 4, 8, 16] {
+            // Sources are built per shape and borrowed by the diagnostics for this iteration, so
+            // the probe needs no `Box::leak` (which this repository forbids as a design shortcut).
+            let sources: Vec<String> = (0..files)
+                .map(|f| format!("let a{f} = 1;\nlet b{f} = a{f} + 1;\nlet c{f} = b{f} * 2;\n"))
+                .collect();
+            for &items in &[64usize, 512, 4096, 8192] {
+                let mut diags: Vec<Diagnostic<'_>> = (0..items)
+                    .map(|i| {
+                        let f = i % files;
+                        Diagnostic::error("boom")
+                            // 1-based: `FileId::from_raw(0)` is reserved for `Option<FileId>`.
+                            .with_span(Span::new(FileId::from_raw(f as u32 + 1), 2, 3))
+                            .with_source(sources[f].as_str())
+                    })
+                    .collect();
+                let mut emitter =
+                    Emitter::new(JsonRenderer::new(false), string(), DiagOpts::default());
+                let start = std::time::Instant::now();
+                // `emit_all_mut_humanized` humanizes the batch itself; the `&[Diagnostic]` entries
+                // require pre-humanized input and would trip the debug humanization assert here.
+                emitter.emit_all_mut_humanized(&mut diags).unwrap();
+                eprintln!(
+                    "perf_emit_batch_shapes files={files} items={items}: {:?}/batch",
+                    start.elapsed()
+                );
+            }
+        }
+    }
+
     fn emit(opts: DiagOpts) -> String {
         let mut diags = [warn_diag(), warn_diag()];
         let mut sink = StringSink::new();
@@ -3229,11 +3631,6 @@ mod tests {
         );
     }
 
-    /// A sink that fails on the **separator** write must abort the batch the same way a
-    /// failed buffer write does: workers stop, and the pool survives.
-    ///
-    /// The separator write used to propagate with `?`, which returned before the
-    /// `wait.wait()` at the end of the stitch.  The batch token then never returned, so
     /// A one-diagnostic emission is a **JSON array**, not a bare object.
     ///
     /// `JsonRenderer::render` lays a standalone object out at level 1 (no frame); `emit` streams
@@ -3287,30 +3684,67 @@ mod tests {
         );
     }
 
-    /// The pair-memo short-circuit added to `insert` relies on `anon ∩ claimed = ∅`: a claimed
-    /// name is removed from `anon`, so a matching `(id, name)` pair memo implies no anonymous
-    /// entry remains to be claimed.  Pin that invariant across the interleavings the
-    /// short-circuit can observe, so a future claim-path change cannot silently invalidate it.
+    /// The pair-memo short-circuit in `insert` (the `last_id` arm, before `anonymous_name_seen`)
+    /// relies on `anon ∩ claimed = ∅`.  The invariant holds because `last_pair` is written only by
+    /// `add_id_name`, which records the pair first; `claim_anonymous` may leave the memo stale, which
+    /// is harmless (the stale pair already names a recorded file); and `insert`'s `name_seen` guard
+    /// stops a recorded name from being re-added anonymously.
+    ///
+    /// The short-circuit branch itself is behaviourally indistinguishable from `add_id_name`'s own
+    /// memo check, so these assertions pin the *invariant* (in both the `Small` linear-scan and the
+    /// `Large` set representations), not the branch's execution.
     #[test]
     fn a_claimed_name_is_not_also_anonymous() {
         use crate::ast::FileId;
         let id = FileId::from_raw(1);
         let mut seen = FilesSeen::new();
         seen.insert("a.rs", None);
-        assert!(seen.anonymous_name_seen("a.rs"), "anonymous entry registered");
+        assert!(
+            seen.anonymous_name_seen("a.rs"),
+            "anonymous entry registered"
+        );
         seen.insert("a.rs", Some(id));
         assert!(
             !seen.anonymous_name_seen("a.rs"),
             "claiming must remove the anonymous spelling"
         );
         assert_eq!(seen.len(), 1, "one physical file");
-        // Re-observing the pair after another id takes the memo short-circuit and must not
-        // resurrect the anonymous entry.
+        // Re-observing the same pair exercises the `last_id` + pair-memo path; the count must stay 1.
+        seen.insert("a.rs", Some(id));
+        seen.insert("a.rs", Some(id));
+        assert!(!seen.anonymous_name_seen("a.rs"));
+        assert_eq!(seen.len(), 1);
+        // `b.rs` sets the memo; `a.rs` must miss it and still land without resurrecting the entry.
         seen.insert("b.rs", Some(id));
         assert_eq!(seen.len(), 1);
         seen.insert("a.rs", Some(id));
         assert!(!seen.anonymous_name_seen("a.rs"));
         assert_eq!(seen.len(), 1);
+
+        // The same shape from an anonymous start: a `b.rs` memo must not stop `a.rs`'s claim.
+        let mut claim_after_other = FilesSeen::new();
+        claim_after_other.insert("a.rs", None);
+        claim_after_other.insert("b.rs", Some(id));
+        claim_after_other.insert("a.rs", Some(id));
+        assert!(
+            !claim_after_other.anonymous_name_seen("a.rs"),
+            "a memo for `b.rs` must not leave `a.rs` anonymous"
+        );
+        assert_eq!(claim_after_other.len(), 1);
+
+        // `Large` representation: spill past `INLINE_FILES`, then claim the earlier anonymous name
+        // (the invariant is the same, but the probe is a hash set rather than a linear scan).
+        let mut large = FilesSeen::new();
+        large.insert("a.rs", None);
+        for i in 1..=5u32 {
+            large.insert(&format!("f{i}.rs"), Some(FileId::from_raw(i)));
+        }
+        large.insert("a.rs", Some(FileId::from_raw(9)));
+        assert!(
+            !large.anonymous_name_seen("a.rs"),
+            "Large-mode claim must clear the anonymous entry"
+        );
+        assert_eq!(large.len(), 6, "five ids plus the claimed file");
     }
 
     /// `BatchPermit::drop` retired the pool for the emitter's lifetime — one
@@ -3566,9 +4000,9 @@ mod tests {
         // One chunk is the serial shape (`phase1` runs the very same code with a single chunk);
         // four chunks is the chunked one, above the `PARALLEL_PHASE1_MIN` gate at this `N`.
         let mut serial_weights = Vec::new();
-        let serial = phase1(&items, true, true, Some(4), 1, &mut serial_weights);
+        let serial = phase1(&items, true, true, None, Some(4), 1, &mut serial_weights);
         let mut chunked_weights = Vec::new();
-        let chunked = phase1(&items, true, true, Some(4), 4, &mut chunked_weights);
+        let chunked = phase1(&items, true, true, None, Some(4), 4, &mut chunked_weights);
 
         assert_eq!(
             chunked.errors, serial.errors,
@@ -4003,6 +4437,170 @@ mod tests {
             resident > 0,
             "an every-other-empty batch must leave buffers pooled, not drop them"
         );
+    }
+
+    /// The oversize ceiling must keep the slot **usable** at every worker count.
+    ///
+    /// `recycle` classifies oversize as `capacity > POOL_SMALL_CAP` and then requires
+    /// `capacity <= ceiling`; a ceiling at or below `POOL_SMALL_CAP` therefore retains nothing, which
+    /// is exactly what `2 MiB / workers` degenerated to from 32 workers up — large-buffer churn
+    /// silently returned on every high-core host.  Pin both halves: the floor keeps a buffer just
+    /// above the small threshold retained, and the aggregate stays in the documented shape.
+    #[test]
+    fn oversize_ceiling_retains_a_large_buffer_at_every_worker_count() {
+        use crate::diagnostics::sink::{BufferPool, PoolPolicy};
+        for workers in [1usize, 4, 16, 17, 32, 64, 128, 256] {
+            let ceiling = super::oversize_ceiling(workers);
+            assert!(
+                ceiling > super::POOL_SMALL_CAP,
+                "workers={workers}: ceiling {ceiling} disables oversize retention entirely"
+            );
+            assert!(ceiling <= super::POOL_OVERSIZE_CAP);
+            // A buffer just above the small threshold is classified oversize and must stick.
+            let pool = BufferPool::with_policy(
+                2,
+                PoolPolicy::emitter(
+                    super::POOL_BYTE_BUDGET_MIN * 2,
+                    super::POOL_SMALL_CAP,
+                    ceiling,
+                ),
+            );
+            pool.recycle(String::with_capacity(super::POOL_SMALL_CAP + 1));
+            assert_eq!(
+                pool.len(),
+                1,
+                "workers={workers}: a {}-byte buffer was dropped",
+                super::POOL_SMALL_CAP + 1
+            );
+            // Aggregate residency is bounded by the scaled target or the floor, whichever is larger.
+            let aggregate = workers.saturating_mul(ceiling);
+            assert!(
+                aggregate <= (2 * 1024 * 1024).max(workers * super::POOL_OVERSIZE_CAP_MIN),
+                "workers={workers}: aggregate oversize residency {aggregate} exceeds the documented bound"
+            );
+        }
+        // The degeneration point is named, not incidental: at 32 workers the *old* formula produced
+        // exactly `POOL_SMALL_CAP`, which is why the floor exists.
+        assert_eq!(2 * 1024 * 1024 / 32, super::POOL_SMALL_CAP);
+        // Pin the documented shape of the scaled band, not just its bounds: the full 1 MiB survives
+        // only at `workers <= 2`; 3 and 4 are already scaled down; the floor takes over at 16.
+        assert_eq!(super::oversize_ceiling(1), super::POOL_OVERSIZE_CAP);
+        assert_eq!(super::oversize_ceiling(2), super::POOL_OVERSIZE_CAP);
+        assert_eq!(super::oversize_ceiling(3), 2 * 1024 * 1024 / 3);
+        assert_eq!(super::oversize_ceiling(4), 512 * 1024);
+        assert_eq!(super::oversize_ceiling(16), super::POOL_OVERSIZE_CAP_MIN);
+        assert_eq!(super::oversize_ceiling(128), super::POOL_OVERSIZE_CAP_MIN);
+    }
+
+    /// The `max_errors` pre-pass mask must change **nothing** Phase 1 produces.
+    ///
+    /// The pre-pass is an optimization: `phase1` consumed by the same budget is the authority.  This
+    /// runs the identical batch twice — once masking the budget-suppressed entries (what
+    /// `humanize_and_emit_to` passes after skipping their humanization) and once unmasked (what it
+    /// passed before) — and requires identical counters, filtered set and weights.  Divergence here
+    /// is the exact failure the review demanded a pin for.
+    #[test]
+    fn pre_pass_mask_agrees_with_phase1() {
+        use crate::diagnostics::FilterVerdict;
+        let mut diags: Vec<Diagnostic<'static>> = (0..8)
+            .map(|i| {
+                if i % 4 == 3 {
+                    Diagnostic::warning(format!("w{i}"))
+                } else {
+                    Diagnostic::error(format!("e{i}"))
+                }
+            })
+            .collect();
+        // `phase1` is the batch entry and requires humanized survivors; the pin compares the two
+        // *classification inputs*, so humanize up front (the humanization skip itself is pinned by
+        // `max_errors_suppressed_diagnostics_are_not_humanized`).
+        for d in &mut diags {
+            d.humanize();
+        }
+        let items: Vec<(&Diagnostic<'static>, FilterVerdict)> =
+            diags.iter().map(|d| (d, FilterVerdict::KEPT)).collect();
+
+        let mut unmasked_weights = Vec::new();
+        let unmasked = phase1(&items, false, true, None, Some(2), 1, &mut unmasked_weights);
+
+        // The mask a level-only pre-pass would build: the first two errors, everything else kept.
+        let mut emitted = 0usize;
+        let mask: Vec<bool> = diags
+            .iter()
+            .map(|d| {
+                if d.is_error() {
+                    if emitted >= 2 {
+                        return false;
+                    }
+                    emitted += 1;
+                }
+                true
+            })
+            .collect();
+        let mut masked_weights = Vec::new();
+        let masked = phase1(
+            &items,
+            false,
+            true,
+            Some(&mask),
+            Some(2),
+            1,
+            &mut masked_weights,
+        );
+
+        assert_eq!(masked.errors, unmasked.errors);
+        assert_eq!(masked.warnings, unmasked.warnings);
+        assert_eq!(masked.suppressed, unmasked.suppressed);
+        assert_eq!(masked.emitted_errors, unmasked.emitted_errors);
+        assert_eq!(masked.filtered.len(), unmasked.filtered.len());
+        assert_eq!(
+            masked
+                .filtered
+                .iter()
+                .map(|d| d.stable_id())
+                .collect::<Vec<_>>(),
+            unmasked
+                .filtered
+                .iter()
+                .map(|d| d.stable_id())
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(masked_weights, unmasked_weights);
+        // The distinct-file count is what the "N files" summary prints: the masked path must derive
+        // the same `FilesSeen` key (primary span id, name-only only when no span exists yet) or the
+        // summary silently changes between a masked and an unmasked run.
+        assert_eq!(
+            masked.files.len(),
+            unmasked.files.len(),
+            "the masked path must count the same distinct files"
+        );
+    }
+
+    /// A `max_errors`-suppressed diagnostic must never be humanized.
+    ///
+    /// Before the pre-pass, every filter survivor was humanized and only then dropped by the budget,
+    /// so a 500-diagnostic publish capped at 10 paid ~490 Fluent renders (1–5 µs each) for output
+    /// nobody sees.  This pins the new behaviour: the admitted error is humanized, the suppressed
+    /// ones are not — and Phase 1 still records them from level facts, so the counters and the file
+    /// summary are unchanged.
+    #[test]
+    fn max_errors_suppressed_diagnostics_are_not_humanized() {
+        use crate::diagnostics::DiagOpts;
+        let mut opts = DiagOpts::default();
+        opts.max_errors = Some(1);
+        let mut emitter = Emitter::new(JsonRenderer::new(false), string(), opts);
+        let mut diags: Vec<Diagnostic<'static>> =
+            (0..4).map(|i| Diagnostic::error(format!("e{i}"))).collect();
+        emitter
+            .emit_all_mut_humanized(&mut diags)
+            .expect("emit with a capped budget");
+        assert!(diags[0].is_humanized(), "the admitted error must render");
+        for (i, d) in diags.iter().enumerate().skip(1) {
+            assert!(
+                !d.is_humanized(),
+                "diagnostic {i} was suppressed by max_errors yet still humanized"
+            );
+        }
     }
 
     /// 5.5: the single-emit path (the LSP hot path) contains a render panic to a

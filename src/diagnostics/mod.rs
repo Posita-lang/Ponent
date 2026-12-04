@@ -286,6 +286,36 @@ impl DiagOpts {
         self
     }
 
+    /// Debug-build validation for callers that build a `DiagOpts` **by struct literal** and never
+    /// call [`clamp_layout`](Self::clamp_layout).  [`detect`](Self::detect) clamps and [`Default`] is
+    /// safe, but `DiagOpts { max_width: 1 << 40, ..Default::default() }` reaches consumers
+    /// unclamped — and the renderers do re-clamp what they consume, so the gap is precisely the
+    /// consumers that perform arithmetic *before* clamping (the `LineIndex::display_col` slot key
+    /// and the wrap budget).  Renderer entry points call this under `debug_assertions`, the same
+    /// arrangement as [`DiagFilter::debug_validate`].
+    pub fn debug_validate(&self) {
+        debug_assert!(
+            (1..=Self::MAX_TAB_WIDTH).contains(&self.tab_width),
+            "DiagOpts::tab_width {} is outside [1, {}] — clamp_layout was not applied",
+            self.tab_width,
+            Self::MAX_TAB_WIDTH
+        );
+        debug_assert!(
+            (crate::diagnostics::glyph::GlyphRenderer::MIN_WIDTH..=Self::MAX_LAYOUT_WIDTH)
+                .contains(&self.max_width),
+            "DiagOpts::max_width {} is outside [{}, {}] — clamp_layout was not applied",
+            self.max_width,
+            crate::diagnostics::glyph::GlyphRenderer::MIN_WIDTH,
+            Self::MAX_LAYOUT_WIDTH
+        );
+        debug_assert!(
+            self.context_lines <= Self::MAX_CONTEXT_LINES,
+            "DiagOpts::context_lines {} exceeds {} — clamp_layout was not applied",
+            self.context_lines,
+            Self::MAX_CONTEXT_LINES
+        );
+    }
+
     pub fn detect() -> Self {
         let caps = term::TermCaps::detect();
         let mut opts = DiagOpts {
@@ -417,6 +447,17 @@ impl SlotSet {
 /// epoch machinery guards its own drop-cache, not that API.  A verdict computed under a different
 /// filter could therefore be applied there — the contract is the caller's, and tagging verdicts
 /// with the epoch would change a public type for a misuse shape the collector cannot hit.
+///
+/// **Versioned plan (gated, not taken):** the representation is one byte per diagnostic, so a
+/// 10⁵-diagnostic batch moves 100 KB through the verdict pass and then the humanize predicate.  The
+/// recorded replacement is a `VerdictSet` (`Vec<u64>` words, 64 predicates per word) that makes the
+/// all-kept scan a few word compares and shrinks the collector's `verdict_scratch` 8×; changing it
+/// versions this public type (the slice type is what `emit_all_prefiltered` exposes).  There is **no
+/// profile yet**: `perf_verdict_pass_batch_shapes` (collector tests, run by CI's benchmark job)
+/// times only the current representation, so it produces the baseline a future A/B would compare a
+/// bitset prototype against — it cannot by itself decide the change.  Decision rule: adopt only if
+/// an in-probe bitset prototype shows a real `ns/diag` win at 10⁵ that also moves the humanize
+/// predicate's read side; this codebase does not take a representation change on intuition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilterVerdict(bool);
 
@@ -424,6 +465,13 @@ impl FilterVerdict {
     /// The all-kept verdict: the unfiltered entry points supply this instead of allocating a
     /// one-bit-per-diagnostic slice.
     pub(crate) const KEPT: Self = Self(true);
+
+    /// Build a verdict from a closure's `keep` answer — the index-driven twin of
+    /// [`Self::KEPT`], used by the collector's keep-predicate entry points.
+    #[must_use]
+    pub(crate) const fn from_keep(keeps: bool) -> Self {
+        Self(keeps)
+    }
 
     /// The diagnostic survives this filter.
     #[must_use]
@@ -693,6 +741,18 @@ impl DiagFilter {
         {
             return false;
         }
+        // The category mask moves ahead of the code lookups: the four `only_*` tests are ANDed
+        // rejections with no side effects, so the order is output-identical, and a diagnostic that
+        // the mask rejects now skips `code_matches` on both lists instead of paying it twice.  The
+        // allow (suppress) list stays first — it is the one check whose short-circuit must not be
+        // preempted.  `search the mask` is one AND on registry data; the code paths do a slot test
+        // plus potential hash/uppercase work.
+        if self.only_category_mask != 0 {
+            match code {
+                Some(c) if self.only_category_mask & c.category().mask_bit() != 0 => {}
+                _ => return false,
+            }
+        }
         if !self.only_slots.is_empty() || !self.only_verbatim.is_empty() {
             match code {
                 Some(c)
@@ -702,12 +762,6 @@ impl DiagFilter {
                         self.only_verbatim_max_len,
                         c,
                     ) => {}
-                _ => return false,
-            }
-        }
-        if self.only_category_mask != 0 {
-            match code {
-                Some(c) if self.only_category_mask & c.category().mask_bit() != 0 => {}
                 _ => return false,
             }
         }
@@ -1050,8 +1104,12 @@ impl MultiSpan {
         if self.primary.last() == Some(&span) {
             return;
         }
-        // Drop the sorted view cache on every real push by replacing the lock
-        // (the old `OnceLock::take` requires Rust 1.90; MSRV is 1.88).
+        // Drop the sorted view cache on every real push by replacing the lock.
+        // `OnceLock::take` (stable since 1.70, so it is available at the repo MSRV) would also
+        // work; replacing the lock is preferred because it is allocation-free inline storage and
+        // needs no `Option` intermediate state on the read path.  The repo MSRV is Rust 1.92
+        // (`Cargo.toml`), not 1.88 as this comment said — re-derive it from `rust-version`, never
+        // from a stale note here.
         // Re-population only happens on the next dirty read.
         self.sorted_cache = std::sync::OnceLock::new();
         // No equality arm: the early return above already handled `last == span`
@@ -1358,7 +1416,35 @@ const _: () = {
     assert_send_sync::<MultiSpan>();
 };
 
-#[derive(Debug)]
+/// Bounded `Debug`: shape and tallies, never the payload.
+///
+/// The derived impl printed `message`, every label, every child, and — worst — `source:
+/// Option<&'src str>`, i.e. the full borrowed source text.  A context holding 1 000 diagnostics
+/// each borrowing a 100 KB source then emitted ~100 MB into whatever `{:?}` fired, and a panic
+/// hook is exactly where that happens by accident.  `sink.rs` writes the same kind of
+/// size-reporting impls for that reason; this is the type they all point at.
+impl std::fmt::Debug for Diagnostic<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // First 64 chars of the message, marked when truncated — enough to identify the
+        // diagnostic in a log line, bounded regardless of message size.
+        let mut head: String = self.message.chars().take(64).collect();
+        if self.message.chars().nth(64).is_some() {
+            head.push('…');
+        }
+        f.debug_struct("Diagnostic")
+            .field("level", &self.level)
+            .field("code", &self.code)
+            .field("message", &head)
+            .field("message_len", &self.message.len())
+            .field("labels", &self.labels.len())
+            .field("suggestions", &self.suggestions.len())
+            .field("source_len", &self.source.map(|s| s.len()))
+            .field("kind", &self.kind.is_some())
+            .field("call_chain", &self.call_chain.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// **Considered and rejected (§3.4): an SoA batch-render view.** Parallel arrays of
 /// level/code/span/label fields would improve locality for 200+ diagnostic batches, but they
 /// duplicate the type system's lifetime work, `Arc`-shared `kind`/`call_chain` fields resist SoA,
@@ -1386,6 +1472,16 @@ pub struct Diagnostic<'src> {
     /// driver's source buffer, so attaching it to every diagnostic in a
     /// compilation costs nothing.
     source: Option<&'src str>,
+    /// The file the retained `source` belongs to, when the producer knows it.
+    ///
+    /// `source` and a primary span are independent fields, so a diagnostic could pair a span from
+    /// file A with the text of file B and render coordinates from the wrong buffer — silently, and
+    /// under A's name.  `human.rs`/`json.rs` gate on a remembered anchor file; `short.rs` (which has
+    /// no anchor) had only a comment explaining why it could not check.  With this field the pairing
+    /// is machine-checkable: the renderers `debug_assert!` that a span's file equals it whenever both
+    /// are present.  `None` means "not recorded" (the legacy `with_source` producers), which keeps
+    /// every existing caller compiling and makes migration opportunistic rather than a flag day.
+    source_file: Option<crate::ast::FileId>,
     /// Source file name displayed in the `┌─ <input>:1:1` location header.
     file_name: Cow<'src, str>,
     /// Child diagnostics (notes, help messages attached to this diagnostic).
@@ -1494,9 +1590,12 @@ const _: () = assert!(
 /// the derived block through the public `labels_mut` makes the count lie: the next `humanize`
 /// would treat inserted user labels as derived (dropping them) and re-append a real derived tail
 /// (duplicating it).  `labels_mut` therefore poisons the field, and `humanize` reconciles by
-/// [`Label::dedup_key`] instead of position — a derived label re-derives to the same key and is
-/// dropped and rebuilt (content-identical), while every key the fresh block does not produce is
-/// user data and survives.  Deliberately `u32::MAX`: it also makes `can_swap_views`'s
+/// **language-invariant identity** — `(span, kind)` — instead of position, never by
+/// [`Label::dedup_key`] (which embeds the *localized* message, so a language switch between the
+/// surgery and the re-derive would duplicate every derived label).  A derived label re-derives to
+/// the same `(span, kind)` and is dropped and rebuilt in the current language, while every label
+/// whose `(span, kind)` the fresh block does not produce is user data and survives.  Deliberately
+/// `u32::MAX`: it also makes `can_swap_views`'s
 /// `labels.len() == kind_derived_labels` naturally false until the next derive, so no memo can be
 /// served across the surgery.
 const DERIVED_ALIGNMENT_UNKNOWN: u32 = u32::MAX;
@@ -1536,6 +1635,7 @@ impl<'src> Clone for Diagnostic<'src> {
             labels: self.labels.clone(),
             call_chain: self.call_chain.clone(),
             source: self.source,
+            source_file: self.source_file,
             file_name: self.file_name.clone(),
             children: self.children.clone(),
             related_errors: self.related_errors.clone(),
@@ -1686,8 +1786,9 @@ impl<'src> Diagnostic<'src> {
         // The derived/user boundary is a COUNT, and positional reasoning breaks the moment a
         // caller inserts before or inside the derived block — an inserted user label would be
         // silently dropped as "derived", and the old derived tail re-appended as "user"
-        // (duplicated).  Poison the count so the next `humanize` reconciles by `dedup_key`
-        // instead of position; see `DERIVED_ALIGNMENT_UNKNOWN`.
+        // (duplicated).  Poison the count so the next `humanize` reconciles by `(span, kind)` —
+        // language-invariant identity, not the localized `dedup_key` — instead of position; see
+        // `DERIVED_ALIGNMENT_UNKNOWN`.
         self.kind_derived_labels = DERIVED_ALIGNMENT_UNKNOWN;
         &mut self.labels
     }
@@ -1706,6 +1807,22 @@ impl<'src> Diagnostic<'src> {
     /// `is_none` guard.
     pub fn set_source(&mut self, source: &'src str) {
         self.source = Some(source);
+    }
+
+    /// [`Self::set_source`] for a producer that also knows which file `source` is.
+    ///
+    /// The renderers `debug_assert!` the span/file pairing when this is recorded; the plain
+    /// [`Self::set_source`] leaves it `None` (unknown), which is the migration-safe default.
+    pub fn set_source_for(&mut self, file: crate::ast::FileId, source: &'src str) {
+        self.source = Some(source);
+        self.source_file = Some(file);
+    }
+
+    /// The file `source` belongs to, when the producer recorded it (see
+    /// [`Self::set_source_for`]).
+    #[must_use]
+    pub fn source_file(&self) -> Option<crate::ast::FileId> {
+        self.source_file
     }
     pub fn set_file_name(&mut self, file_name: impl AsRef<str>) {
         // Deliberately `AsRef<str>`, not `Into<Cow<'src, str>>`: the `Cow` form
@@ -1777,9 +1894,11 @@ impl<'src> Diagnostic<'src> {
     /// `set_level` is absent from the invalidation list below).  Consumers that
     /// need to distinguish them must key on `(stable_id, level)`.
     ///
-    /// Computed once with the word-at-a-time mixer (the same core as
-    /// `content_hash_of`; the per-byte FNV-1a walk this doc used to cite is retired) and cached in
-    /// an [`AtomicU64`]; when the
+    /// Computed once with a word-at-a-time mixer (**single accumulator**, unlike
+    /// `content_hash_of`'s four independent lanes — the four fields feed one digest sequentially, so
+    /// there is no lane structure to exploit, and the `AtomicU64` cache below makes this a
+    /// once-per-diagnostic cost; the per-byte FNV-1a walk this doc used to cite is retired) and
+    /// cached in an [`AtomicU64`]; when the
     /// inputs are unchanged, a second call is just a relaxed load. Every
     /// entry point that can mutate the fields above
     /// ([`with_code`](Self::with_code), [`with_code_str`](Self::with_code_str),
@@ -1817,11 +1936,14 @@ impl<'src> Diagnostic<'src> {
 
     #[inline]
     fn compute_stable_id(&self) -> u64 {
-        // Word-at-a-time mixer, the same core as `content_hash_of` (and the same
-        // reason): FNV-1a paid one loop-carried multiply *per byte*, so a
-        // 200-byte message was 200 dependent multiplies before the diagnostic
-        // could be deduped.  This mixes 8 bytes per step with an `h ^= h >> 29`
-        // avalanche, cutting the dependency chain by ~8x on the dedup path.
+        // Word-at-a-time mixer in the same *family* as `content_hash_of`, but single-lane
+        // (one accumulator) rather than that function's four independent lanes: the four fields
+        // feed one digest in sequence, there is no per-lane parallelism to exploit, and the
+        // `AtomicU64` cache makes this a once-per-diagnostic cost.  The reason FNV-1a was retired
+        // applies unchanged: it paid one loop-carried multiply *per byte*, so a 200-byte message was
+        // 200 dependent multiplies before the diagnostic could be deduped.  This mixes 8 bytes per
+        // step with an `h ^= h >> 29` avalanche, cutting the dependency chain by ~8x on the dedup
+        // path.
         //
         // Swapping the core is allowed by this accessor's own contract ("a
         // cross-*run* key, not a persisted one"); what must NOT change is the
@@ -2345,6 +2467,7 @@ impl<'src> Diagnostic<'src> {
             labels: CovariantVec::new(),
             call_chain: None,
             source: None,
+            source_file: None,
             file_name: "<input>".into(),
             children: Vec::new(),
             related_errors: Vec::new(),
@@ -2614,6 +2737,14 @@ impl<'src> Diagnostic<'src> {
         self
     }
 
+    /// [`Self::with_source`] for a producer that also knows which file `source` is — see
+    /// [`Self::set_source_for`] for why the pairing is recorded.
+    pub fn with_source_for(mut self, file: crate::ast::FileId, source: &'src str) -> Self {
+        self.source = Some(source);
+        self.source_file = Some(file);
+        self
+    }
+
     /// Set the source file name for the `┌─ <file>:1:1` location header.
     pub fn with_file_name(mut self, file_name: impl Into<Cow<'src, str>>) -> Self {
         self.file_name = file_name.into();
@@ -2795,6 +2926,16 @@ impl<'src> Diagnostic<'src> {
     /// mid-render) is not deterministic.  The locale-data owner can call this to clear the latch
     /// and try again; a genuinely deterministic panic simply re-poisons.
     pub(crate) fn retry_humanize(&mut self) {
+        // A kind-less "retry" would be permanently meaningless: `humanize`'s no-kind arm re-latches
+        // `humanized = true` without touching `message`, so the `"<internal: diagnostic
+        // humanization panicked>"` placeholder would survive the retry silently and forever.  Today
+        // that is unreachable — `poison_for_render` is only reached from `humanize_contained`
+        // wrapping a panic in `humanize`, and the no-kind path performs no fallible work — but the
+        // invariant lives two functions away, so pin it here.
+        debug_assert!(
+            self.kind.is_some(),
+            "retry_humanize is meaningless without a kind: the placeholder would persist"
+        );
         self.humanized = false;
         self.humanized_lang = 0;
         self.poisoned = false;
@@ -3006,15 +3147,23 @@ impl<'src> Diagnostic<'src> {
         // 384-byte footprint.
         let mut user: CovariantVec<'src, Label<'src>, 4> = CovariantVec::new();
         if self.kind_derived_labels == DERIVED_ALIGNMENT_UNKNOWN {
-            // `labels_mut` surgery invalidated the positional boundary.  Reconcile by key: a
-            // current label whose `dedup_key` matches a freshly derived one is that derived label
-            // (content-identical after the re-derive — drop it and rebuild), and every other
-            // label is user data that must survive.  Counts are tiny (a kind derives a handful,
-            // user labels are few), so the pairwise scan needs no set allocation.  Documented
-            // consequence: a user label deliberately added with a derived label's `dedup_key` is
-            // folded into the derived block — the two are visually identical.
+            // `labels_mut` surgery invalidated the positional boundary.  Reconcile by
+            // **language-invariant** identity — `(span, kind)` — not by `dedup_key`: `dedup_key`
+            // embeds the (localized) message, so a language switch between `labels_mut()` and this
+            // call would make every old-language derived label match no fresh one, keep it as "user
+            // data", and then append the new-language derived block — duplicated labels in two
+            // languages, silently.  A kind-derived label's `(span, kind)` is identical across
+            // languages, so a current label matching a fresh one on that pair is the derived label:
+            // drop it and rebuild.  Every other label is user data that must survive.  Counts are
+            // tiny, so the pairwise scan needs no set allocation.  Documented consequence: a user
+            // label added or edited at a derived label's `(span, kind)` is folded into the derived
+            // block, so its custom message is replaced by the localized derived one — an accepted
+            // user-data loss, not a visual no-op.
             for lbl in self.labels.drain(..) {
-                if !labels.iter().any(|f| f.dedup_key() == lbl.dedup_key()) {
+                if !labels
+                    .iter()
+                    .any(|f| f.span == lbl.span && f.kind == lbl.kind)
+                {
                     user.push(lbl);
                 }
             }
@@ -3161,6 +3310,15 @@ impl<'src> Diagnostic<'src> {
         // growing `to_add` on every iteration and degrade to O(|other|²).
         // Small merges on both sides keep the allocation-free scan (the
         // common case is one or two labels).
+        //
+        // **Identity here is `dedup_key()` (message-sensitive), deliberately unlike
+        // `humanize`'s post-surgery reconciliation, which uses the language-invariant
+        // `(span, kind)`.**  Do not "unify" them: onto `dedup_key` would reintroduce the
+        // language-switch duplication bug documented on `humanize`; onto `(span, kind)` would
+        // silently suppress deliberately-distinct user labels that differ only in message.  The
+        // consequence of the current split — augmenting two diagnostics whose labels share
+        // span/kind but differ in language yields two labels — is accepted, not accidental.
+        //
         // `to_add` collects first: the key set borrows `self.labels`, so it
         // must be dropped before the pushes.
         if !other.labels.is_empty() {
@@ -4166,8 +4324,9 @@ fn suggest_top3_direct(needle: &str) -> ArrayVec<(usize, usize, &'static str), 3
         // Using the *byte* length here made an unshaped multi-byte needle
         // (4 chars, 8 bytes) get twice the radius the scan reference uses, so
         // the differential equivalence held only for ASCII inputs.
-        let max_dist = std::cmp::max(1, needle.chars().count() / 3);
-        return suggest_top3_scan(needle, max_dist, needle.chars().count());
+        let n = needle.chars().count();
+        let max_dist = std::cmp::max(1, n / 3);
+        return suggest_top3_scan(needle, max_dist, n);
     }
     /// Resolve one candidate slot (if a known code) into the top-3.
     fn consider(
@@ -4510,11 +4669,11 @@ pub(crate) fn sanitize_for_terminal_flatten_with_break(s: &str) -> (Cow<'_, str>
     // guards, like the plain variant: the owned branch used to re-run the same
     // O(n) probe on the bidi-present path.
     //
-    // `has_e2` (from the control scan) gates the probe: every bidi override is a
-    // leading-`0xE2` sequence, so a string without that byte cannot contain one
-    // and skips the `memchr` pass entirely — the Cyrillic (`0xD0`/`0xD1`) and CJK
-    // (`0xE4..=0xE9`) cases, i.e. the dominant i18n inputs.
-    let bidi = scan.has_e2 && has_bidi_override_bytes(bytes);
+    // `has_bidi_lead` (from the control scan) gates the probe: every bidi override is an
+    // `0xE2`-lead sequence **except U+061C, which is `D8 9C`** — so the flag covers both leads and
+    // a string without either byte cannot contain one, skipping the `memchr` pass entirely (the
+    // Cyrillic `0xD0`/`0xD1` and CJK `0xE4..=0xE9` cases, i.e. the dominant i18n inputs).
+    let bidi = scan.has_bidi_lead && has_bidi_override_bytes(bytes);
     if has_high && !dirty && !has_c1 && !bidi {
         return (Cow::Borrowed(s), break_at);
     }
@@ -4598,16 +4757,16 @@ pub(crate) fn sanitize_for_terminal(s: &str) -> Cow<'_, str> {
     // Bidi overrides/isolates (U+202A–U+202E, U+2066–U+2069) are invisible
     // and not controls, so they escape the SWAR scan — but they reorder
     // surrounding display text (`evil.cod\u{202E}exe` spoofs its extension),
-    // so they are probed behind `scan.has_e2` and force the owned path.  Owned:
+    // so they are probed behind `scan.has_bidi_lead` and force the owned path.  Owned:
     // they are *removed*, matching [`sanitize_filename`] — direction-only
     // characters have no content, and U+FFFD would just inject noise.
     //
-    // `has_e2`, not `has_high`: every bidi override/isolate is an `E2 80 …` /
-    // `E2 81 …` sequence and `0xE2` is always a UTF-8 lead byte, so the flag has
-    // no false negatives — gating on `has_high` made every CJK/Cyrillic/accented
-    // string (the dominant i18n inputs this comment names) pay a full `memchr`
-    // pass the scan had already proved unnecessary.
-    let bidi = scan.has_e2 && has_bidi_override_bytes(bytes);
+    // `has_bidi_lead`, not `has_high`: every bidi override/isolate is an `E2 80 …` / `E2 81 …`
+    // sequence, except U+061C (`D8 9C`), and both leads are always UTF-8 lead bytes, so the flag has
+    // no false negatives — gating on `has_high` made every CJK/Cyrillic/accented string (the
+    // dominant i18n inputs this comment names) pay a full `memchr` pass the scan had already proved
+    // unnecessary.
+    let bidi = scan.has_bidi_lead && has_bidi_override_bytes(bytes);
     if has_high && !dirty && !has_c1 && !bidi {
         return Cow::Borrowed(s);
     }
@@ -4684,12 +4843,13 @@ pub(crate) struct ControlScan {
     pub dirty: bool,
     /// A C1 sequence (`0xC2 0x80..=0x9F`).
     pub has_c1: bool,
-    /// Any `0xE2` byte.  Every bidi override/isolate is a three-byte sequence
-    /// with `0xE2` as its lead, and in valid UTF-8 `0xE2` is always a lead byte,
-    /// so this has no false negatives and lets the sanitizers gate the
-    /// `has_bidi_override_bytes` probe on a flag the control scan already
-    /// computed instead of re-walking the whole string with `memchr`.
-    pub has_e2: bool,
+    /// Any `0xE2` **or `0xD8`** byte.  Every bidi override/isolate is a three-byte `E2 …` sequence,
+    /// **except U+061C ARABIC LETTER MARK, which is `D8 9C`** — and in valid UTF-8 both bytes are
+    /// always lead bytes, so this flag has no false negatives.  It lets the sanitizers gate the
+    /// exact [`has_bidi_override_bytes`] probe on a flag the control scan already computed instead of
+    /// re-walking the whole string with `memchr`.  Gating on `0xE2` alone shipped U+061C verbatim
+    /// into ANSI output (the mark has no `E2` byte), so both leads must be covered here.
+    pub has_bidi_lead: bool,
     /// Byte offset of the first `\t`/`\n`/`\r` (flatten scanner only).
     pub first_break: Option<usize>,
 }
@@ -4730,7 +4890,8 @@ fn scan_terminal_control_flags(s: &[u8]) -> ControlScan {
         // `0xE2` is only possible in a chunk with a high bit, so the probe is
         // folded into the same gate the C1 probe uses.
         if high {
-            out.has_e2 |= eq_byte_lanes(x, 0xE2, HI, ONES) != 0;
+            out.has_bidi_lead |=
+                eq_byte_lanes(x, 0xE2, HI, ONES) != 0 || eq_byte_lanes(x, 0xD8, HI, ONES) != 0;
             out.has_c1 |= c1_in_chunk(s, i, x);
         }
         // C0: any byte < 0x20 (existentially exact).
@@ -4744,7 +4905,7 @@ fn scan_terminal_control_flags(s: &[u8]) -> ControlScan {
         let b = s[j];
         out.has_high |= b >= 0x80;
         out.dirty |= b < 0x20 || b == 0x7F;
-        out.has_e2 |= b == 0xE2;
+        out.has_bidi_lead |= b == 0xE2 || b == 0xD8;
         out.has_c1 |= b == 0xC2 && s.get(j + 1).is_some_and(|b| (0x80..=0x9F).contains(b));
     }
     out
@@ -4821,7 +4982,8 @@ pub(crate) fn scan_terminal_control_flags_multiline(s: &[u8]) -> ControlScan {
         // ride the same gate: an all-ASCII chunk keeps its exact answer
         // (`false`) and pays nothing.
         if high {
-            out.has_e2 |= eq_byte_lanes(x, 0xE2, HI, ONES) != 0;
+            out.has_bidi_lead |=
+                eq_byte_lanes(x, 0xE2, HI, ONES) != 0 || eq_byte_lanes(x, 0xD8, HI, ONES) != 0;
             out.has_c1 |= c1_in_chunk(s, i, x);
         }
         // DEL: exact — any flag implies a genuine 0x7F lane.
@@ -4860,7 +5022,7 @@ pub(crate) fn scan_terminal_control_flags_multiline(s: &[u8]) -> ControlScan {
         let b = s[j];
         out.has_high |= b >= 0x80;
         out.dirty |= (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7F;
-        out.has_e2 |= b == 0xE2;
+        out.has_bidi_lead |= b == 0xE2 || b == 0xD8;
         out.has_c1 |= b == 0xC2 && s.get(j + 1).is_some_and(|b| (0x80..=0x9F).contains(b));
     }
     out
@@ -4892,7 +5054,8 @@ fn scan_terminal_control_flags_flatten(s: &[u8]) -> ControlScan {
         // Both probes need a high-bit lane: `0xE2` is ≥ 0x80 and a C1 sequence
         // starts with `0xC2`, so an all-ASCII chunk answers `false` for free.
         if high {
-            out.has_e2 |= eq_byte_lanes(x, 0xE2, HI, ONES) != 0;
+            out.has_bidi_lead |=
+                eq_byte_lanes(x, 0xE2, HI, ONES) != 0 || eq_byte_lanes(x, 0xD8, HI, ONES) != 0;
             out.has_c1 |= c1_in_chunk(s, i, x);
         }
         let q = x ^ DEL;
@@ -4924,7 +5087,7 @@ fn scan_terminal_control_flags_flatten(s: &[u8]) -> ControlScan {
             out.first_break = Some(j);
         }
         out.dirty |= (b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r') || b == 0x7F;
-        out.has_e2 |= b == 0xE2;
+        out.has_bidi_lead |= b == 0xE2 || b == 0xD8;
         out.has_c1 |= b == 0xC2 && s.get(j + 1).is_some_and(|b| (0x80..=0x9F).contains(b));
     }
     out
@@ -5017,10 +5180,11 @@ pub(crate) fn sanitize_for_terminal_multiline(s: &str) -> Cow<'_, str> {
     // possible where high bytes exist, so the probe is gated.  As in
     // [`sanitize_for_terminal`], invisible bidi overrides/isolates escape the
     // control scan and force the owned path, where they are removed (same
-    // convention as [`sanitize_filename`]).  Gated on `scan.has_e2`, not
+    // convention as [`sanitize_filename`]).  Gated on `scan.has_bidi_lead`, not
     // `has_high`: see the argument on [`sanitize_for_terminal`] — every bidi
-    // sequence starts with a `0xE2` lead byte, so the flag is exact.
-    let bidi = scan.has_e2 && has_bidi_override_bytes(bytes);
+    // sequence starts with an `0xE2` lead byte, except U+061C (`0xD8 0x9C`), so the
+    // flag covers both leads and is exact.
+    let bidi = scan.has_bidi_lead && has_bidi_override_bytes(bytes);
     if has_high && !dirty && !has_c1 && !bidi {
         return Cow::Borrowed(s);
     }
@@ -5775,6 +5939,16 @@ impl<'a> LineIndex<'a> {
     /// [`from_shared_with_fp`] still run (a `len` mismatch or a bad `starts[0]` still degrades to a
     /// fresh scan), and `lru_tables` keeps the debug-only ABA tripwire that recomputes the
     /// fingerprint.
+    ///
+    /// One entry class is trusted by *liveness* rather than by content verification: `line_index`'s
+    /// plain-serial **rebuild backfill** stores the tables it just built straight into this tier,
+    /// and in a release build with no verifying tier it carries the `0` fingerprint sentinel instead
+    /// of a hash.  That is sound for the same reason the structural checks above are — the entry
+    /// never leaves the batch-scoped `RenderCtx` that built it from this exact source, so there is
+    /// nothing to re-verify.  The producer-facing entry points (`preload_line_index`,
+    /// `from_entries`) *do* refuse the sentinel, loudly: they cross a producer boundary, where
+    /// "the fingerprint was never computed" would let a stale table in.  Both policies are correct;
+    /// do not "unify" them by weakening either check.
     pub(crate) fn from_shared_trusted(source: &'a str, tables: SharedSourceTables) -> Self {
         // Passing the cached value makes `from_shared_with_fp`'s equality check tautological, which
         // is exactly the trust this entry has earned; nothing else in that function depends on it.
@@ -5808,11 +5982,16 @@ impl<'a> LineIndex<'a> {
         // and the table-length match below — are now enforced in every build, and a
         // violation degrades to a fresh scan instead of wrong output.
         //
-        // The `ascii` check is the only O(source) one, so it runs unconditionally for small
-        // sources (cheap, and where the cache is least valuable) and stays a debug assert for large
-        // ones.  Closing that last window properly means making the four fields impossible to
-        // mismatch (an opaque `SharedSourceTables`), which requires the cache entry type in
-        // `emitter` to hold it — a separate, larger change.
+        // **No `ascii` recheck runs here.**  The former shape ran an unconditional `is_ascii()` for
+        // small sources and a debug assert above `ASCII_RECHECK_MAX`; the `len`/`fingerprint` pair
+        // below replaced it — a fingerprint mismatch already proves the entry is different text, and
+        // it is cheaper than the scan it subsumes.  The residual *release* window is therefore
+        // explicit: an adversarial same-length source sharing the sampled fingerprint (8..64
+        // windows, see `source_fingerprint`) reached through a caller that bypasses the hash-keyed
+        // tiers could still serve a stale `ascii == true` and render every char column wrong.
+        // Debug builds close it with the assert below; closing it structurally means making the
+        // four fields impossible to mismatch (an opaque `SharedSourceTables` held by the cache entry
+        // type in `emitter`) — a separate, larger change.
         //
         // **Trust argument, in the right order.**  For safe code a `&str` cannot be mutated in
         // place, so `(ptr, len)` equality plus the cache keying every entry by its
@@ -5841,6 +6020,16 @@ impl<'a> LineIndex<'a> {
         {
             return Self::new(source);
         }
+        // The one field the release checks cannot cover without an O(source) scan: `ascii` selects
+        // the byte==column shortcut, so a wrong value makes *every* char column wrong with no crash.
+        // The fingerprints above make a stale entry unlikely but not impossible (sampled windows,
+        // and hash-keyed tiers are bypassable); this makes the realistic mistake — swapping whole
+        // tables between two sources — loud in debug/fuzz/shuttle at zero release cost.
+        debug_assert_eq!(
+            ascii,
+            source.is_ascii(),
+            "cached ascii flag disagrees with the source: every char column would render wrong"
+        );
         // Structural identity check: the tables are sized by line count (one slot
         // per line) unless the high-byte gate left them empty, so a table vector
         // with a different length was built for a different source.  That catches
@@ -6724,6 +6913,11 @@ mod tests {
     /// instead of only under a release run the suite does not do.
     #[test]
     fn display_falls_back_to_the_kind_message_when_not_humanized() {
+        // `humanize()` renders the kind message through the active language, so this test reads
+        // `Lang` — it must serialize against the tests that *switch* it, exactly like every other
+        // humanizing test.  Without the lock it failed intermittently under parallel runs whenever
+        // a language-switching test won the race, which is a test-isolation bug, not a product one.
+        let _lang = crate::diagnostics::i18n::acquire_test_lang_lock();
         let mut d =
             Diagnostic::error_kind(crate::diagnostics::kind::DiagnosticKind::TypeMismatch {
                 expected: "int".into(),
@@ -7001,6 +7195,13 @@ mod tests {
 
     #[test]
     fn test_explain_unknown_code() {
+        // The assertions below are Fluent *chrome* ("unknown error code", "help"), which resolves
+        // against the process-global `Lang` that language-switching tests mutate.  Without this
+        // lock the test fails intermittently under parallel runs — the same isolation bug already
+        // fixed in `display_falls_back_to_the_kind_message_when_not_humanized`.
+        use crate::diagnostics::i18n::{Lang, LangGuard, acquire_test_lang_lock};
+        let _lock = acquire_test_lang_lock();
+        let _en = LangGuard::new(Lang::En);
         let explain = explain_error_code("E03", true);
         assert!(explain.contains("unknown error code"));
         assert!(explain.contains("E03"));
@@ -7177,6 +7378,11 @@ mod tests {
 
     #[test]
     fn test_suggest_code_osa_distance() {
+        // `suggest_code` returns the suggestion line including its localized chrome, so it resolves
+        // against the ambient `Lang`; take the suite lock like every other chrome-asserting test.
+        use crate::diagnostics::i18n::{Lang, LangGuard, acquire_test_lang_lock};
+        let _lock = acquire_test_lang_lock();
+        let _en = LangGuard::new(Lang::En);
         // Single substituted digit — same-length typo the old heuristic missed.
         let s = suggest_code("E031", true);
         assert!(s.contains("E030"), "expected E030 suggestion, got: {s}");
@@ -9389,11 +9595,33 @@ mod tests {
             sanitize_for_terminal_multiline(clean),
             Cow::Borrowed(_)
         ));
-        // The gate's *open* side: `0xE2` present (em dash, U+2014) but no bidi
-        // override, so the probe runs, finds nothing, and the string still borrows.
-        // This is what distinguishes `has_e2` from the old `has_high`: the CJK
-        // string above would pay the `memchr` under `has_high`, and an over-eager
-        // gate would wrongly own this one.
+        // U+061C ARABIC LETTER MARK is `D8 9C`, not an `E2`-lead sequence: the gate must cover the
+        // `0xD8` lead too, or the mark ships verbatim into ANSI output (it has no `0xE2` byte, so
+        // the old `has_e2` gate never ran the probe).  Position 0, a SWAR chunk boundary (7 ASCII
+        // bytes put `D8` at 7 and `9C` at 8), and a control neighbour all exercise the byte scan.
+        for (label, spoof) in [
+            ("start", "\u{061C}evil.exe"),
+            ("chunk-boundary", "abcdefg\u{061C}gh"),
+            ("near-control", "a\x07\u{061C}b"),
+        ] {
+            for out in [
+                sanitize_for_terminal(spoof).to_string(),
+                sanitize_for_terminal_multiline(spoof).to_string(),
+                sanitize_for_terminal_flatten(spoof).to_string(),
+                sanitize_filename(spoof).to_string(),
+            ] {
+                assert!(
+                    !out.contains('\u{061C}')
+                        && !out.as_bytes().windows(2).any(|w| w == [0xD8, 0x9C]),
+                    "{label}: U+061C survived sanitization: {out:?}"
+                );
+            }
+        }
+        assert_eq!(&*sanitize_for_terminal("a\u{061C}b"), "ab");
+        assert_eq!(&*sanitize_filename("a\u{061C}b"), "ab");
+        // `0xE2` present (em dash, U+2014) but no bidi override: the probe runs, finds nothing, and
+        // the string still borrows.  This distinguishes the widened gate from `has_high`, which
+        // would make the CJK string above pay the `memchr`.
         let em_dash = "a\u{2014}b";
         assert!(matches!(sanitize_for_terminal(em_dash), Cow::Borrowed(_)));
         assert!(matches!(
@@ -9568,7 +9796,7 @@ mod tests {
     /// `labels_mut` is a public mutator, so a label inserted BEFORE the kind-derived block used to
     /// be misclassified on the next re-humanize: the count-based boundary dropped it as "derived"
     /// and re-appended the old derived tail as "user" — silent data loss plus a duplicated label.
-    /// Pins the key-based reconciliation that replaced the count.
+    /// Pins the `(span, kind)` reconciliation that replaced the count.
     #[test]
     fn prepended_user_label_survives_rehumanize() {
         let kind_span = Span::new(FileId::DUMMY, 0, 3);
@@ -9583,7 +9811,10 @@ mod tests {
         });
         diag.humanize();
         let derived_len = diag.labels.len();
-        assert_eq!(derived_len, 1, "TypeMismatch with no found_span derives one label");
+        assert_eq!(
+            derived_len, 1,
+            "TypeMismatch with no found_span derives one label"
+        );
         diag.labels_mut()
             .insert(0, Label::new(user_span, "prepended"));
         diag.humanized = false;
@@ -9627,6 +9858,45 @@ mod tests {
         assert_eq!(diag.labels[0].span, kind_span);
         assert_eq!(diag.labels[derived_len - 1].span, found_span);
         assert_eq!(diag.labels.last().unwrap().span, user_span);
+        assert_eq!(diag.kind_derived_labels as usize, derived_len);
+    }
+
+    /// The post-`labels_mut` reconciliation must be **language-invariant**.
+    ///
+    /// `dedup_key` embeds the *localized* message, so reconciling on it made a language switch
+    /// between `labels_mut()` and the next `humanize` keep the old-language derived labels as "user
+    /// data" and then append the new language's derived block — the same diagnostic carrying two
+    /// languages' labels, silently.  Reconcile on `(span, kind)` instead (identical across
+    /// languages); this pins the count across an En → Ru switch after `labels_mut` surgery.
+    #[test]
+    fn labels_mut_reconciliation_survives_a_language_switch() {
+        // Every test that mutates the process-global language holds this lock: an emitter test
+        // running in parallel could be mid-batch with `EmitInFlight` armed, and `Lang::set` asserts
+        // no emit is in flight.
+        let _lang = crate::diagnostics::i18n::acquire_test_lang_lock();
+        let en = crate::diagnostics::i18n::LangGuard::new(crate::diagnostics::i18n::Lang::En);
+        let kind_span = Span::new(FileId::DUMMY, 0, 3);
+        let mut diag = Diagnostic::error("placeholder").with_kind(DiagnosticKind::TypeMismatch {
+            expected: Cow::Borrowed("Int<32>"),
+            found: Cow::Borrowed("Str"),
+            span: kind_span,
+            found_span: Some(Span::new(FileId::DUMMY, 10, 13)),
+            reason: None,
+            context: None,
+        });
+        diag.humanize();
+        let derived_len = diag.labels.len();
+        // Poison the positional boundary exactly as a caller's `labels_mut()` surgery does.
+        let _ = diag.labels_mut();
+        drop(en);
+        let _ru = crate::diagnostics::i18n::LangGuard::new(crate::diagnostics::i18n::Lang::Ru);
+        diag.humanized = false;
+        diag.humanize();
+        assert_eq!(
+            diag.labels.len(),
+            derived_len,
+            "a language switch after `labels_mut` must re-derive, not append a second-language block"
+        );
         assert_eq!(diag.kind_derived_labels as usize, derived_len);
     }
 

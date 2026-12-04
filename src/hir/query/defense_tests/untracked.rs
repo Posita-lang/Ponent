@@ -190,7 +190,15 @@ fn u8_untracked_clear_races_in_flight_compute_recomputes() {
     // 1) Start a compute that parks inside `compute` (no quiesce pin —
     //    the untracked path takes none).
     let h = std::thread::spawn(move || system.get_shared::<U8Q>(DKey(7), provider));
+    // Bounded, like every other wait in this suite: if the spawned compute dies before storing
+    // `ENTERED` (a panic in vtable resolution or guard acquisition would do it), a bare spin would
+    // wedge the whole `cargo test` process.  A pointed failure is the module's stated contract.
+    let entered_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while !ENTERED.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < entered_deadline,
+            "compute never entered"
+        );
         std::thread::yield_now();
     }
 

@@ -280,10 +280,13 @@ const fn build_code_index(inners: &'static [ErrCodeInner]) -> [u16; CODE_INDEX_S
 /// heap-allocated on first use and never freed.  Only the pages a process
 /// actually renders are ever committed: the four `SlotCache`s are
 /// `OnceLock`-initialised, so their ~192 KB is lazily-committed BSS.  (`CODE_INDEX`
-/// is *not* lazy — it is a const-initialized pointer table and therefore lives in
-/// `.rodata`/`.data.rel.ro`, fully resident; the earlier note claimed its laziness
-/// by association, which is the distinction that matters when auditing resident
-/// size.)  Registry codes never consult the *port-unset*
+/// is *not* lazy — it is a const-initialized **position** table (`[u16; CODE_INDEX_SLOTS]` with
+/// `u16::MAX` as "absent") and therefore lives in pure `.rodata` with **zero** relocations, fully
+/// resident.  The "pointer table / `.data.rel.ro`" wording that used to sit here described the
+/// superseded design `CODE_INDEX`'s own ledger entry rejects; auditing resident size or relocation
+/// count from that note audits the wrong object.  The earlier note also claimed laziness by
+/// association, which is the distinction that matters here.)  Registry codes never consult the
+/// *port-unset*
 /// pair: the generator emits both URL forms into `ErrCodeInner` (`doc_url` /
 /// `doc_url_ansi`), so `url()` for a registry code is a field read.  They do use
 /// the port-*set* pair, which is the whole point of its two quadrants.
@@ -629,14 +632,6 @@ pub enum ErrorCategory {
 }
 
 impl ErrorCategory {
-    /// Stable machine-readable key (JSON `"category"` field).  Never
-    /// localized — consumers depend on a fixed vocabulary.
-    ///
-    /// This is the same vocabulary as the CLI `--only-category` values
-    /// (`parse`, `resolution`, …), not the human display string from
-    /// [`as_str`](Self::as_str).  JSON consumers that used to see
-    /// `"Parse Error"` must read `"parse"`; the display renderers keep
-    /// using `as_str`.
     /// Bit position for the `only_categories` mask.
     ///
     /// Filtering by category used to hash an 8-variant `Copy` enum and probe a set;
@@ -648,6 +643,14 @@ impl ErrorCategory {
         1u16 << self.index()
     }
 
+    /// Stable machine-readable key (JSON `"category"` field).  Never
+    /// localized — consumers depend on a fixed vocabulary.
+    ///
+    /// This is the same vocabulary as the CLI `--only-category` values
+    /// (`parse`, `resolution`, …), not the human display string from
+    /// [`as_str`](Self::as_str).  JSON consumers that used to see
+    /// `"Parse Error"` must read `"parse"`; the display renderers keep
+    /// using `as_str`.
     pub const fn key(&self) -> &'static str {
         match self {
             ErrorCategory::Parse => "parse",
@@ -821,12 +824,15 @@ const _: () = {
 // test never runs in `cargo install`/dist builds — pin it as a build-time fact, exactly as the
 // `CODE_TABLE`/`CODE_INNER` pairing was promoted.
 const _: () = {
+    // The contract is "two **words**", not "16 bytes": on a 32-bit target both payloads are thin
+    // 4-byte pointers, so the type is 8 bytes there and a literal `== 16` would fail the build for
+    // correctly-shaped code.  Express the invariant in `usize` units.
     assert!(
-        std::mem::size_of::<ErrCode>() == 16,
+        std::mem::size_of::<ErrCode>() == 2 * std::mem::size_of::<usize>(),
         "ErrCode must stay two words"
     );
     assert!(
-        std::mem::size_of::<Option<ErrCode>>() == 16,
+        std::mem::size_of::<Option<ErrCode>>() == std::mem::size_of::<ErrCode>(),
         "Option<ErrCode> must keep its two-word niche"
     );
 };
@@ -841,8 +847,10 @@ const _: () = {
 /// `CODE_INDEX` read (no allocation, no atomic), and `title()` / `category()` /
 /// `explain()` need no further lookup.  A code that is not in the table (CLI
 /// input, `Diagnostic::with_code_str`) allocates one `Arc<OtherCode>` on first
-/// use — it is reference-counted and freed with the last handle, *not* interned
-/// or leaked (see `ErrCodeRepr::Other`).  Equality and hashing compare the **canonical**
+/// use — it is reference-counted and freed with the last handle, *not* leaked (see
+/// `ErrCodeRepr::Other`).  The shape-valid subset is the one exception: `OTHER_INTERN` retains one
+/// payload per slot for the process lifetime, by design and by bound, so retention for that class is
+/// process-lifetime rather than last-handle.  Equality and hashing compare the **canonical**
 /// spelling (what
 /// `PartialEq`/`Hash` use, via [`Self::canonical`]), so case spellings of one
 /// registry code are one key: `unknown("e030") == new("E030")` even though
@@ -879,7 +887,9 @@ enum ErrCodeRepr {
     /// Anything not spelled exactly like a registry code.  Reference counted, so
     /// the payload is freed with the last handle: handing out `&'static` here
     /// would require leaking or lifetime erasure, neither of which this
-    /// repository accepts as a design shortcut.
+    /// repository accepts as a design shortcut.  The **shape-valid** subset is the
+    /// documented exception — `OTHER_INTERN` retains one payload per slot for the process
+    /// lifetime (bounded by `code_slot`'s injectivity), so retention there is process-lifetime.
     Other(std::sync::Arc<OtherCode>),
 }
 
@@ -1291,11 +1301,13 @@ fn other_repr(raw: CompactString, canonical: Option<&'static ErrCodeInner>) -> E
         && let Some(known_slot) = slot
     {
         // Intern slots come ONLY from `code_slot(raw)` (bounded by the `code_slot("W999")`
-        // const asserts), never from a payload field (`slot()`).  The release assert that would
-        // catch a future caller feeding `slot()` into this table lives in `cached_slot_string`;
-        // this debug pin states the rule at the site that relies on it, so a refactor that
-        // switches the source fails loudly here too.
-        debug_assert!(
+        // const asserts), never from a payload field (`slot()`).  A real `assert!`, not
+        // `debug_assert!`, matching `cached_slot_string`'s deliberately-release guard for the same
+        // shape of mistake: an out-of-range slot here masks into `0..47` and intern-poisons a
+        // *real* code's slot, so `unknown("W001")` receives another spelling's payload — wrong
+        // `code()` echo, wrong URL, no crash, wrong output.  The interning path is cold, so the
+        // release branch is always-predicted and free.
+        assert!(
             (known_slot as usize) < DIRECT_ADDRESS_SLOTS,
             "intern slots must come from code_slot, not a payload field"
         );
@@ -1452,6 +1464,36 @@ impl ErrCode {
         other_repr(bounded_code(CompactString::from(code)), None)
     }
 
+    /// Compile-time registry resolution for **literal** codes.
+    ///
+    /// `of("E030")` produces exactly what [`Self::new`] returns for a resolved registry spelling,
+    /// but the lookup runs at compile time: an unregistered or misshapen literal (`"E0300"`, a
+    /// lowercase `"e030"`, a code the generator dropped) is a **build error at the call site**
+    /// instead of a runtime "unknown error" degradation that only the scanner catches — and the
+    /// scanner never runs in `cargo install`/dist builds.  This is the promotion [`CODE_INDEX`]'s
+    /// own const pins make for the table, extended to call sites.
+    ///
+    /// The spelling must be the canonical `^[EW]\d{3}$` form (`new` also accepts other cases, but a
+    /// literal has no reason to be non-canonical).
+    ///
+    /// **Use only with a literal in a `const`/`static` initializer.**  Called at *runtime* with a
+    /// non-literal `&'static str` it rebuilds the whole 2048-slot index and scans the registry on
+    /// every invocation (panicking on a miss), which is far worse than [`Self::new`]'s O(1) slot
+    /// lookup.  The compile-time cost of the rebuild is paid per call site, which is negligible for
+    /// the handful of literal sites this is meant for.
+    #[must_use]
+    pub const fn of(code: &'static str) -> Self {
+        let idx = build_code_index(CODE_INNER);
+        let slot = match code_slot(code) {
+            Some(s) => s,
+            None => panic!("ErrCode::of: spelling is not a canonical registry code"),
+        };
+        match idx[slot & (CODE_INDEX_SLOTS - 1)] {
+            CODE_INDEX_ABSENT => panic!("ErrCode::of: code is not registered"),
+            pos => ErrCode(ErrCodeRepr::Known(&CODE_INNER[pos as usize])),
+        }
+    }
+
     /// Validate that `code` exists in the lookup table, returning
     /// [`UnknownCode`] if it does not.  This check runs in **all** build
     /// profiles.
@@ -1469,9 +1511,10 @@ impl ErrCode {
     }
 
     /// Build an `ErrCode` from a raw string **without** validating it against
-    /// [`CODE_TABLE`].  Unlike [`Self::new`], this never panics; `title()`,
-    /// `category()`, and `explain()` fall back to their generic "unknown"
-    /// values.
+    /// [`CODE_TABLE`].  Like [`Self::new`], this never panics — the difference is validation, not
+    /// panic behavior: `new` validates and canonicalizes a registered spelling, while `unknown`
+    /// echoes the input verbatim and falls `title()`, `category()`, and `explain()` back to their
+    /// generic "unknown" values.
     ///
     /// This is the escape hatch for callers that may receive untrusted or
     /// dynamically-constructed code strings (e.g. `Diagnostic::with_code_str`).
@@ -1880,6 +1923,17 @@ impl ErrCode {
             out.write_str(other.sanitized_with(memos))?;
             return out.write_str("\x1b]8;;\x1b\\");
         }
+        // Fast path: a **registry** code's complete OSC-8 wrapper already exists as one borrowed
+        // string — the generated constant (port unset: `inner.doc_url_ansi`, byte-framing pinned by
+        // the const asserts) or the full-wrapper slot cache (port set).  The five `write_str` calls
+        // below re-derived bytes `url_ansi_with_port` already produces, i.e. two producers of one
+        // byte sequence held together only by the differential test — the exact "two call sites of
+        // one operation drift" shape the ledger names.  Now the differential test guards a
+        // delegation.  The non-canonical `Other` class keeps the piecewise path: its wrapper is not
+        // cacheable (it embeds the spelling), and its URL half already borrows `URL_CACHE`.
+        if let ErrCodeRepr::Known(_) = &self.0 {
+            return out.write_str(self.url_ansi_with_port(port).as_ref());
+        }
         let visible = self.visible_text();
         out.write_str("\x1b]8;;")?;
         // Every slot-less code already returned above, so this tail is slot-ful by construction:
@@ -2161,7 +2215,10 @@ const _: () = {
         );
         // A title-less entry renders an empty headline, which is always a registry bug rather than
         // a legitimate rendering decision.
-        assert!(!entry.title.is_empty(), "a registry entry must have a title");
+        assert!(
+            !entry.title.is_empty(),
+            "a registry entry must have a title"
+        );
         let mut k = 0;
         while k < entry.related.len() {
             let s = entry.related[k].as_bytes();
@@ -2221,6 +2278,19 @@ const _: () = assert!(DIRECT_ADDRESS_SLOTS <= SLOT_CACHE_SLOTS);
 const _: () = assert!(code_slot("W999").unwrap() < CODE_INDEX_SLOTS);
 const _: () = assert!(code_slot("W999").unwrap() < SLOT_CACHE_SLOTS);
 
+// ...and pin the **prefix bases**, not just the range: `other_repr`'s interner derives an
+// interned spelling from a slot with its own `E{slot:03}` / `W{slot-1000:03}` arithmetic, which is
+// a second copy of `code_slot_parts`' `p * 1000`.  Only a *runtime* test
+// (`code_slot_is_a_bijection_onto_the_direct_address_range`) guarded that until now, and runtime
+// tests never run in `cargo install`/dist builds.  If the bases ever drift, `unknown("W000")` would
+// echo `E000` — wrong `code()`, wrong URL, no crash.
+const _: () = {
+    assert!(matches!(code_slot("E000"), Some(0)));
+    assert!(matches!(code_slot("E999"), Some(999)));
+    assert!(matches!(code_slot("W000"), Some(1000)));
+    assert!(matches!(code_slot("W999"), Some(1999)));
+};
+
 /// Direct-address slot (`0..DIRECT_ADDRESS_SLOTS`) for a registry code.
 ///
 /// Returns `None` for a string that does not match the `^[EW]\d{3}$` shape;
@@ -2268,7 +2338,13 @@ pub(crate) fn lookup_inner(code: &str) -> Option<&'static ErrCodeInner> {
 fn code_index_get(slot: usize) -> Option<&'static ErrCodeInner> {
     match CODE_INDEX[slot & (CODE_INDEX_SLOTS - 1)] {
         CODE_INDEX_ABSENT => None,
-        pos => CODE_INNER.get(pos as usize),
+        // Direct index, not `.get()`: `pos` is in-bounds by construction (`build_code_index` derives
+        // it from `CODE_INNER` itself) and the load is bounds-checked either way, so the only
+        // difference is the failure mode.  `.get()` turns an impossible-but-corrupted table into
+        // *silent absence* — a registered code resolving as "unknown error" — which is the
+        // silent-degradation class this file promotes to `assert!` everywhere else
+        // (`cached_slot_string`, `SlotSet::insert`).  Loud on corruption; identical hot path.
+        pos => Some(&CODE_INNER[pos as usize]),
     }
 }
 
@@ -2394,6 +2470,28 @@ mod tests {
             ansi_local.contains("127.0.0.1:41234"),
             "hyperlinked URL with the override port expected, got {ansi_local}"
         );
+    }
+
+    /// `of` is the compile-time twin of `new` for canonical registry spellings: same object, but
+    /// an unregistered or misshapen literal is a build error at the call site rather than a runtime
+    /// "unknown error" degradation the scanner-only guard never sees in dist builds.
+    #[test]
+    fn const_of_matches_new_for_registry_codes() {
+        // Const context: this fails to COMPILE if `E030` is ever dropped from the registry.
+        const E030: ErrCode = ErrCode::of("E030");
+        let runtime = ErrCode::new("E030");
+        assert_eq!(E030.code(), runtime.code());
+        assert_eq!(E030.title(), runtime.title());
+        assert_eq!(E030.category(), runtime.category());
+        assert!(
+            matches!(E030.0, ErrCodeRepr::Known(_)),
+            "the const form must resolve to the registry pointer, not an interned payload"
+        );
+        // Same *value*, not necessarily the same address: `CODE_INNER` is a `const &[..]`, so each
+        // use site (the `static CODE_INDEX` initializer vs. `of`'s const-eval) may promote its own
+        // allocation.  `PartialEq`'s `ptr::eq` fast path is an optimization, not an identity
+        // contract, and it falls back to the byte compare — so pin equality, not `ptr::eq`.
+        assert_eq!(E030, runtime);
     }
 
     /// `Eq` implies equal hashes **across representations** — structurally, because
@@ -2625,6 +2723,11 @@ mod tests {
     /// of the canonical spelling" architecture rests on — was prose only.
     #[test]
     fn url_cache_is_shared_across_representations_with_a_port() {
+        // NOTE: this runs inside `with_explain_port`, and the override **bypasses** `URL_CACHE`
+        // (that is its purpose — no cache may answer with a stale host), so this test pins the
+        // property the sharing *rests on* (two representations of one code produce byte-identical
+        // URLs under a live port), not the "same cache entry" mechanism.  The cache-entry side is
+        // pinned by value purity plus `slot_keyed_caches_require_an_injective_code_slot`.
         let _port = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let port = Some(41235u16);
         let known = with_explain_port(port, || {
@@ -3087,6 +3190,28 @@ mod tests {
         assert_eq!(format!("{known:?}"), format!("ErrCode({:?})", known.code()));
     }
 
+    /// The cap runs **before** sanitization, so the rendered length stays within budget only if
+    /// sanitization is 1:1-or-shrinking per char (control → U+FFFD).  The clean over-cap arm pins
+    /// the cap; this pins the control-dense arm, which that invariant did not previously cover —
+    /// and untested arms of exactly this shape have bitten this module before.
+    #[test]
+    fn render_surfaces_cap_over_cap_control_dense_spellings() {
+        let raw = "\u{1b}".repeat(MAX_CODE_CHARS + 8);
+        assert!(raw.chars().count() > MAX_CODE_CHARS);
+        let code = super::ErrCode::unknown(raw.as_str());
+
+        let shown = format!("{code}");
+        assert!(
+            shown.chars().count() <= MAX_CODE_CHARS + 1,
+            "control-dense over-cap spelling expanded past the budget: {} chars",
+            shown.chars().count()
+        );
+        assert!(
+            !shown.contains('\u{1b}'),
+            "Display let an ESC through: {shown:?}"
+        );
+    }
+
     #[test]
     fn render_surfaces_cap_over_cap_clean_spellings() {
         let raw = "junk".repeat(64); // 256 chars, zero control bytes
@@ -3261,8 +3386,14 @@ mod tests {
     /// and an `Eq` pointer fast path for *both* forms.
     #[test]
     fn err_code_stays_two_words() {
-        assert_eq!(std::mem::size_of::<super::ErrCode>(), 16);
-        assert_eq!(std::mem::size_of::<Option<super::ErrCode>>(), 16);
+        // Target-independent, like the const pin: "two words", not "16 bytes" (on a 32-bit target
+        // both payloads are 4-byte pointers, so the type is 8 bytes there).
+        let word = std::mem::size_of::<usize>();
+        assert_eq!(std::mem::size_of::<super::ErrCode>(), 2 * word);
+        assert_eq!(
+            std::mem::size_of::<Option<super::ErrCode>>(),
+            std::mem::size_of::<super::ErrCode>()
+        );
     }
 
     /// The generated payloads and the runtime interner must agree on the hash

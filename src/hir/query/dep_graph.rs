@@ -2708,8 +2708,14 @@ impl<S: Scheduler> DepGraph<S> {
     /// propagation ([`DepGraph::lower_and_propagate`]); a no-op must not
     /// cascade (it would revisit settled readers forever).
     fn lower_durability_to(&self, node: DepNodeIndex, d: Durability) -> bool {
+        // Read the coverage boundary **before** the snapshot.  The boundary must be a value at or
+        // below the snapshot's coverage: `node.0 < snap_next_index` is only sound-diagnostic of
+        // "allocated before the snapshot" if the bound never exceeds what the snapshot saw.  Loading
+        // it after would classify a node whose index was minted in the window (snapshot, load) as a
+        // pre-snapshot bug — a false panic.
+        let snap_next_index = self.next_index.load(Ordering::Relaxed);
         let snap = self.epochs_snapshot();
-        self.lower_durability_to_on(&snap, node, d)
+        self.lower_durability_to_on(&snap, snap_next_index, node, d)
     }
 
     /// `lower_durability_to` against a CALLER-PROVIDED epochs snapshot
@@ -2722,6 +2728,7 @@ impl<S: Scheduler> DepGraph<S> {
     fn lower_durability_to_on(
         &self,
         snap: &EpochSnap<'_>,
+        snap_next_index: u32,
         node: DepNodeIndex,
         d: Durability,
     ) -> bool {
@@ -2729,25 +2736,35 @@ impl<S: Scheduler> DepGraph<S> {
             .get(block_of(node.0))
             .map(|b| &b[epoch_word_of(node.0)]);
         let Some(w) = w else {
-            // A node allocated after the snapshot: its own finish-side
-            // aggregation re-reads the (now lowered) levels of its reads and
-            // settles it, so skipping it here is sound — the same
-            // conservative direction `bump_epoch_on`'s missing-block arm
-            // takes.  Keep the release-mode tripwire for the OTHER reason a
-            // block can be missing (an allocated node the table never
-            // covered), which would silently disable the cascade.
+            // Missing word, two benign explanations and one real bug.  The boundary alone does not
+            // separate them because `allocate_node_index` mints the index (advancing `next_index`)
+            // *before* `grow_dirty` publishes the block:
+            //   * `node.0 >= snap_next_index` — allocated after the boundary; skipping is sound (its
+            //     own finish aggregation re-reads the now-lowered levels of its reads and settles it),
+            //     the same conservative direction `bump_epoch_on`'s missing-block arm takes.
+            //   * `node.0 < snap_next_index` and `covered_live` — the mint predates the boundary but
+            //     the block was published *after* the snapshot; also sound.  (Only the
+            //     published-after-snapshot shape is benign here.  The narrower "minted but `grow_dirty`
+            //     still in flight" window cannot reach this function: any index that arrives here has
+            //     already escaped `allocate_node_index`, which never returns before `grow_dirty` has
+            //     published the block.)
+            // The genuine bug is therefore exactly `node.0 < snap_next_index && !covered_live`: a node
+            // that predates the boundary whose block was never published.  Probing the live table
+            // makes the tripwire conditional on that invariant instead of on the racy boundary.  Note
+            // the polarity: the assert must fail on that pair, i.e. pass when
+            // `node.0 >= snap_next_index || covered_live`.
+            let covered_live = self.tables_cover(node.0);
             debug_assert!(
-                node.0 >= self.next_index.load(Ordering::Relaxed),
-                "lower_durability_to_on: missing epoch word for ALLOCATED node {node:?} \
-                 (next_index = {}) — allocate_node_index must have grown the \
-                 epoch table before the index escaped",
-                self.next_index.load(Ordering::Relaxed),
+                node.0 >= snap_next_index || covered_live,
+                "lower_durability_to_on: node {node:?} predates the snapshot boundary \
+                 (snap_next_index = {snap_next_index}) and the live epoch table does not cover it — \
+                 allocate_node_index must have grown the block before the index escaped",
             );
-            if node.0 < self.next_index.load(Ordering::Relaxed) {
+            if node.0 < snap_next_index && !covered_live {
                 eprintln!(
-                    "BUG: lower_durability_to_on: ALLOCATED node {node:?} has no epoch \
-                     word (next_index = {}); the lowering cascade is blind",
-                    self.next_index.load(Ordering::Relaxed),
+                    "BUG: lower_durability_to_on: node {node:?} predates the snapshot boundary \
+                     (snap_next_index = {snap_next_index}) and the live epoch table does not cover \
+                     it; the lowering cascade is blind",
                 );
             }
             return false;
@@ -2813,6 +2830,10 @@ impl<S: Scheduler> DepGraph<S> {
         // ONE epochs snapshot for the whole cascade: the
         // previous per-reader `lower_durability_to` re-paid the TLS borrow +
         // generation load for every reader of every popped node.
+        // The boundary is read **before** the snapshot (see `lower_durability_to`): the bound must
+        // never exceed what the snapshot covered, or a node minted in the window between the two
+        // reads is misclassified as a pre-snapshot bug.
+        let snap_next_index = self.next_index.load(Ordering::Relaxed);
         let snap = self.epochs_snapshot();
         let mut i = 0;
         while i < work.len() {
@@ -2820,7 +2841,7 @@ impl<S: Scheduler> DepGraph<S> {
             i += 1;
             self.rev_logs[shard_of(node)].with_readers(node, |readers| {
                 for &r in readers.iter() {
-                    if self.lower_durability_to_on(&snap, r, level) {
+                    if self.lower_durability_to_on(&snap, snap_next_index, r, level) {
                         work.push((r, level));
                     }
                 }
@@ -3204,8 +3225,10 @@ impl<S: Scheduler> DepGraph<S> {
     /// mark there is the safe direction (nothing is cached any more).
     #[inline]
     fn mark_dirty(&self, node: DepNodeIndex) {
-        let dirty_snap = self.dirty_snapshot();
-        let epochs_snap = self.epochs_snapshot();
+        // One paired snapshot (`dirty_epochs_snapshot`) instead of two separate probes: this is the
+        // `invalidate` entry point and the finish-side late re-check, so every single-node
+        // invalidation used to pay two `table_gen` loads + two TLS `RefCell` probes.
+        let (dirty_snap, epochs_snap) = self.dirty_epochs_snapshot();
         self.mark_dirty_on(&dirty_snap, &epochs_snap, node);
     }
 
@@ -3308,6 +3331,19 @@ impl<S: Scheduler> DepGraph<S> {
                  that the node was never allocated",
                 self.next_index.load(Ordering::Relaxed),
             );
+            // Release-mode arm, matching `mark_dirty_batch`, `bump_epoch_on` and
+            // `lower_durability_to_on`: `debug_assert` compiles out exactly where this
+            // violation is *invisible* — the red bit is dropped, `is_green` reads green
+            // (a missing block means green), and the node stays permanently stale with no
+            // signal at all.  The singular mutator was the one snapshot consumer without
+            // this arm.  Unreachable by construction, so it costs nothing on the hot path.
+            if node.0 < self.next_index.load(Ordering::Relaxed) {
+                eprintln!(
+                    "BUG: mark_dirty_on: ALLOCATED node {node:?} has no dirty block \
+                     (next_index = {}); its mark is dropped and `is_green` reads green",
+                    self.next_index.load(Ordering::Relaxed),
+                );
+            }
             // No per-level add: LOW nodes are gated by `dirty_generation` alone
             // (see the proof at the live-block rev loop below), so rev[0]
             // is intentionally untouched.  The generation bump is the entire
@@ -3843,73 +3879,74 @@ impl<S: Scheduler> DepGraph<S> {
         // recomputation actually added, one lock per shard.
         sort_reads_by_shard(&mut reads, None);
         sort_reads_by_shard(&mut added, None);
-        self.flush_rev_edges(task_node, &mut added);
-        // Drop the reverse edges of reads we no longer depend on.
-        self.prune_rev_edges(task_node, removed);
+        // One log round: new edges and dropped edges share each shard's batch (see
+        // `flush_and_prune_rev_edges` for why the per-shard order is unchanged).
+        self.flush_and_prune_rev_edges(task_node, &mut added, removed);
     }
 
-    /// Remove `task_node` from the reverse edges of `removed` deps — the
-    /// counterpart of [`Self::flush_rev_edges`] for edges the node's
-    /// CURRENT recomputation no longer has. Runs after the node-shard
-    /// critical section that produced `removed` has been released.
+    /// Publish this task's reverse edges in **one** log round: `Insert`s for genuinely new
+    /// dependencies, `Tombstone`s for dropped ones, grouped by read shard and pushed as a single
+    /// batch per shard.
     ///
-    /// Log rework (#10): each removed edge is one `Tombstone` push onto the
-    /// read node's shard log — a single `Vec::push` under the log's short
-    /// mutex, NO shard write lock. The tombstone over-marks until the next
-    /// quiesced compaction drains it (sound: `mark_dirty` is idempotent,
+    /// Log rework (#10): each edge is one push onto the read node's shard log — a single
+    /// `Vec::push` under the log's short mutex, NO shard write lock.  The tombstone over-marks
+    /// until the next quiesced compaction drains it (sound: `mark_dirty` is idempotent,
     /// `lower_durability_to` is monotone-downward — see `ShardLog`'s doc).
-    fn prune_rev_edges(&self, task_node: DepNodeIndex, mut removed: SmallVec<[DepNodeIndex; 4]>) {
-        if removed.is_empty() {
-            return;
-        }
-        removed.sort_by_key(|&r| shard_of(r));
-        let mut i = 0;
-        while i < removed.len() {
-            let s = shard_of(removed[i]);
-            let start = i;
-            while i < removed.len() && shard_of(removed[i]) == s {
-                i += 1;
-            }
-            let group = &removed[start..i];
-            let log = &self.rev_logs[s];
-            log.push_batch(group.iter().map(|&r| EdgeOp::Tombstone(r, task_node)));
-        }
-    }
-
-    /// Insert the reverse edges `read → task_node` into the READ nodes'
-    /// shard logs — one `Insert` push per read, grouped by shard.  Log
-    /// rework (#10): the critical section is a single `Vec::push` under
-    /// the log's short mutex; NO shard lock is taken anywhere (see
-    /// `rev_logs`' doc for why the log lives outside the shard `RwLock`).
     ///
-    /// Deliberately unordered across shards: every consumer feeds
-    /// idempotent `mark_dirty` marks, so grouping order changes nothing
-    /// semantically.
+    /// **One round, not two.**  `finish_task_and_publish` used to call a flush pass and then a
+    /// prune pass, i.e. `2s` log-mutex acquisitions for a read set spanning `s` shards.  The
+    /// `(node, reader)` pairs in `added` and `removed` are disjoint by construction (a pair cannot
+    /// be simultaneously added and removed by one reconcile), and within a shard the old order was
+    /// always all `Insert`s before all `Tombstone`s — so emitting them chained per shard is
+    /// order-identical to the two-pass shape, with half the critical sections.
     ///
-    /// Takes `reads` by `&mut` (sorted in place) instead of by value: the
-    /// caller re-checks the reads' captured dirty epochs AFTER this flush
-    /// — the re-check must run after the reverse edges are visible so
-    /// any LATER fan-out reaches this task normally.
-    fn flush_rev_edges(&self, task_node: DepNodeIndex, reads: &mut SmallVec<[DepNodeIndex; 8]>) {
-        // Callers MUST pre-sort `reads` by shard (`sort_reads_by_shard`)
-        // so the grouping below touches each shard's log once — and so
-        // any parallel epoch vector stays paired (see
+    /// Takes `added` by `&mut` (sorted in place) instead of by value: the caller re-checks the
+    /// reads' captured dirty epochs AFTER this flush — the re-check must run after the reverse
+    /// edges are visible so any LATER fan-out reaches this task normally.
+    fn flush_and_prune_rev_edges(
+        &self,
+        task_node: DepNodeIndex,
+        added: &mut SmallVec<[DepNodeIndex; 8]>,
+        mut removed: SmallVec<[DepNodeIndex; 4]>,
+    ) {
+        // Callers MUST pre-sort `added` by shard (`sort_reads_by_shard`) so the grouping below
+        // touches each shard's log once — and so any parallel epoch vector stays paired (see
         // `sort_reads_by_shard`).
         #[cfg(debug_assertions)]
         debug_assert!(
-            reads.windows(2).all(|w| shard_of(w[0]) <= shard_of(w[1])),
-            "flush_rev_edges requires shard-sorted reads"
+            added.windows(2).all(|w| shard_of(w[0]) <= shard_of(w[1])),
+            "flush_and_prune_rev_edges requires shard-sorted added reads"
         );
-        let mut i = 0;
-        while i < reads.len() {
-            let s = shard_of(reads[i]);
-            let start = i;
-            while i < reads.len() && shard_of(reads[i]) == s {
-                i += 1;
+        removed.sort_by_key(|&r| shard_of(r));
+        let (mut ai, mut ri) = (0usize, 0usize);
+        while ai < added.len() || ri < removed.len() {
+            // The smaller shard index of the two cursors: emits each shard exactly once even when
+            // only one side has entries there.
+            let s = match (added.get(ai), removed.get(ri)) {
+                (Some(a), Some(r)) => shard_of(*a).min(shard_of(*r)),
+                (Some(a), None) => shard_of(*a),
+                (None, Some(r)) => shard_of(*r),
+                (None, None) => break,
+            };
+            let a_start = ai;
+            while ai < added.len() && shard_of(added[ai]) == s {
+                ai += 1;
             }
-            let group = &reads[start..i];
+            let r_start = ri;
+            while ri < removed.len() && shard_of(removed[ri]) == s {
+                ri += 1;
+            }
             let log = &self.rev_logs[s];
-            log.push_batch(group.iter().map(|&r| EdgeOp::Insert(r, task_node)));
+            log.push_batch(
+                added[a_start..ai]
+                    .iter()
+                    .map(|&a| EdgeOp::Insert(a, task_node))
+                    .chain(
+                        removed[r_start..ri]
+                            .iter()
+                            .map(|&r| EdgeOp::Tombstone(r, task_node)),
+                    ),
+            );
         }
     }
 
@@ -4389,11 +4426,9 @@ impl<S: Scheduler> DepGraph<S> {
             self.sched
                 .suspend(SchedulePoint::FinishWindow { node: tn.0 });
             // `added` is in the same shard-sorted order as `reads`; only genuinely
-            // new dependencies need a reverse-edge insert.
-            self.flush_rev_edges(tn, &mut added);
-            // Drop the reverse edges of reads this recomputation no
-            // longer has (see `reconcile_forward_edges` / g3).
-            self.prune_rev_edges(tn, removed);
+            // new dependencies need a reverse-edge insert, and the dropped ones are
+            // tombstoned in the same per-shard batch (see `flush_and_prune_rev_edges`).
+            self.flush_and_prune_rev_edges(tn, &mut added, removed);
             // ---- late-fan-out detection + late-propagation re-check ----
             // (a) LATE FAN-OUT (d16): the publish-time fan-out above
             //     reaches only readers whose reverse edges ALREADY
@@ -4613,6 +4648,13 @@ impl<S: Scheduler> DepGraph<S> {
             if readers.len() > 1 {
                 readers.sort_by_key(|&r| shard_of(r));
             }
+            // Matching readers are **accumulated** across shard groups and marked in one batch
+            // after the loop: `mark_dirty_batch` took its own dirty+epochs snapshots and its own
+            // generation bump per group, so a popular node with readers in k shards paid 2k TLS
+            // round-trips and k linearizations where `dirty_readers` pays 2 and 1.  The class
+            // filter still runs under each reader's own shard (that is where `classes` is
+            // protected); only the marking — pure idempotent RMWs — is deferred to one batch.
+            let mut matching: SmallVec<[DepNodeIndex; 16]> = SmallVec::new();
             let mut i = 0;
             while i < readers.len() {
                 let s = shard_of(readers[i]);
@@ -4620,26 +4662,18 @@ impl<S: Scheduler> DepGraph<S> {
                 while i < readers.len() && shard_of(readers[i]) == s {
                     i += 1;
                 }
-                // Filter under the READER's own shard, then batch: one
-                // `mark_dirty_batch` per shard mirrors `dirty_readers`'s
-                // single-linearization publish (one generation bump per
-                // batch, one shared snapshot round-trip) instead of N
-                // per-reader `mark_dirty` calls — same invalidation
-                // semantics, N× fewer linearization points.
                 let (_, _t) = self.with_shard_r(s, self.ticket(), |shard| {
-                    let matching = readers[start..i]
-                        .iter()
-                        .copied()
-                        .filter(|&r| {
-                            shard
-                                .classes
-                                .get(slot_of(r))
-                                .is_some_and(|&c| c.intersects(class))
-                        })
-                        .collect::<SmallVec<[DepNodeIndex; 8]>>();
-                    self.mark_dirty_batch(matching);
+                    matching.extend(readers[start..i].iter().copied().filter(|&r| {
+                        shard
+                            .classes
+                            .get(slot_of(r))
+                            .is_some_and(|&c| c.intersects(class))
+                    }));
                 });
             }
+            // One linearization, one snapshot round-trip, one generation bump for the whole
+            // fan-out — the same shape `dirty_readers`'s single batch already has.
+            self.mark_dirty_batch(matching);
         });
     }
 
@@ -5628,19 +5662,18 @@ impl<S: Scheduler> DepGraph<S> {
             //: `dur_of` re-borrowed the `Option`/`Ref` per
             // stamped node.
             let dur_snap = epochs.get_or_insert_with(|| self.epochs_snapshot());
-            let mut lvls: SmallVec<[usize; 16]> = SmallVec::new();
-            lvls.reserve(to_stamp.len());
+            // One pass, not two: the durability load and the stamp push used to be separate loops
+            // over the same buffer, with a `SmallVec` of levels built only to be zipped away.  The
+            // index into `rev_ws` is exactly the durability discriminant, so folding them removes
+            // both the buffer and the second traversal of `to_stamp`.
             for &n in to_stamp.iter() {
                 let d = dur_snap.get(block_of(n.0)).map_or(Durability::LOW, |b| {
                     word_dur(b[epoch_word_of(n.0)].load(Ordering::Acquire))
                 });
-                lvls.push(d as usize);
-            }
-            for (&n, &l) in to_stamp.iter().zip(lvls.iter()) {
                 stamps.push(PendingStamp {
                     node: n,
                     generation: current_gen,
-                    lvl: rev_ws[l],
+                    lvl: rev_ws[d as usize],
                 });
             }
         }

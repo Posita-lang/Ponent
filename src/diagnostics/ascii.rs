@@ -62,12 +62,13 @@ fn x86_level() -> u8 {
             // `set_x86_level_override`.  `min` keeps a 3 request on an AVX2-only
             // box at 2 instead of executing an illegal instruction.
             //
-            // Reads the **cache**, not `x86_level_detected()`: this arm was that
-            // function's only caller, so any process using the override re-probed
-            // CPU features on every predicate call while the production path went
-            // through `x86_level_init`.  Two paths to one probe is the drift shape
-            // this module documents everywhere else; `init` is idempotent, so the
-            // not-yet-populated case simply fills the cache.
+            // Reads the **cache**; the only fallback is the idempotent `x86_level_init()`, which
+            // fills it.  There is deliberately no second detection path: a separate
+            // `x86_level_detected()` (whose only caller this arm was) re-probed CPU features on
+            // every predicate call in any process using the override, while the production path
+            // went through `x86_level_init`.  Two paths to one probe is the drift shape this
+            // module documents everywhere else; `init` is idempotent, so the not-yet-populated
+            // case simply fills the cache and every later call takes the cache arm.
             let cached = LEVEL.load(std::sync::atomic::Ordering::Relaxed);
             let detected = if cached != 0 {
                 cached
@@ -214,15 +215,22 @@ fn x86_level_init() -> u8 {
 ///   path).  Free in principle, but aarch64 code cannot be compiled or run on the x86 dev
 ///   host, so it would ship unverified vector code — the one thing this module's test
 ///   discipline forbids.  Do it inside the `check-aarch64` / `test-aarch64` (qemu) loop.
-/// * **Wide-band gate on level-1 and level-2 hosts** (serve `len >= 128` boolean predicates
-///   from a gate kernel instead of the fused classify path).  Two designs, both runnable today
-///   with `set_x86_level_override` — the "blocked on a level-N host" blocker is gone:
-///   1. level 1: an arm after the AVX-512 gate, `s.len() >= GATE_SSE2_MAX_LEN && x86_level() < 2`
-///      → `gate_sse2`, whose kernel already handles any `len >= 16`;
-///   2. level 2: a `gate_avx2` kernel (two 32-byte loads OR-merged per 64 B, one `movemask`,
-///      masked overlap tail via `overlap_tail(.., 32)`), gated on `len >= 128 && level >= 2`.
-///   Gate on the same-run A/B the doc already requires (`ascii_dispatch`, criterion
-///   `--save-baseline`/`--baseline`); the probes are the existing `gate_band` override tests.
+/// * **Wide-band gate on level-2 hosts** (serve `len >= 128` boolean predicates from a gate
+///   kernel instead of the fused classify path).  The level-1 half **landed**: `gate_band` now
+///   hands `len >= GATE_SSE2_MAX_LEN` with `x86_level() < 2` to `gate_sse2` (whose kernel already
+///   covers any `len >= 16`), so an SSE2-only host no longer pays the fused classifier's three
+///   masks + three `movemask`s for a boolean.  What remains is the level-2 half: a `gate_avx2`
+///   kernel (two 32-byte loads OR-merged per 64 B, one `movemask`, masked overlap tail via
+///   `overlap_tail(.., 32)`), gated on `len >= 128 && level >= 2`.  That one is still gated on the
+///   same-run A/B this module requires for every dispatch change (`ascii_dispatch`, criterion
+///   `--save-baseline`/`--baseline`); the probes are the `gate_band` override tests, which now pin
+///   the level-1 arm (`gate_band_serves_the_wide_band_on_level1_hosts`).
+/// * **wasm boolean predicate has no gate kernel**: `gate_band` returns `None` on wasm, so every
+///   boolean predicate on `len >= 16` runs `wasm::classify_ascii` (three masks + two `bitmask`
+///   extracts per chunk) where a gate kernel (`v128_any_true` of one OR-merged bad mask) needs
+///   one.  Same shape as the level-2 gap, and the same blocker as the NEON reduction item: the
+///   kernel must land inside the qemu/wasmtime loop with a host-tested tail, so it cannot be
+///   verified on this x86 host.  Recorded so it is not re-derived.
 /// * **3 → 2 `movemask`s per classify chunk group** (SSE2/AVX2): `layout = tab | nl` is already
 ///   computed for `off`, so accumulating/reducing `layout` and `nl` instead of `tab` and `nl`
 ///   preserves the three-arm mapping exactly (`layout ∧ ¬nl ⇔ tab`), including the bounded-mode
@@ -283,6 +291,13 @@ const CLASSIFY_SWAR_MIN_LEN: usize = 16;
 // (`load_word8(&s[s.len() - 8..])`); entry below 8 wraps the index.  The
 // dispatcher's `len < CLASSIFY_SWAR_MIN_LEN` early return is the only guard.
 const _: () = assert!(CLASSIFY_SWAR_MIN_LEN >= 8);
+// Ceiling, not just the floor: the entry short path classifies `len < CONST` with the
+// two-overlap word shape (a word at `[0, 8)` plus one at `[len - 8, len)`), whose union covers
+// `[0, len)` **only for `len <= 16`**.  Raising the constant past 17 would let a band
+// `17..CONST` take the short path with bytes `8..len - 8` never scanned — `Printable` for an
+// input with an offender in the middle, silently wrong in release, no crash.  This is the
+// file's named worst class reached through the very knob the threshold table invites re-tuning.
+const _: () = assert!(CLASSIFY_SWAR_MIN_LEN <= 17);
 const CLASSIFY_AVX2_MIN_LEN: usize = 128;
 // Measured, not inherited: at `/127` the SSE2 path costs 19.19 ns against
 // `/128`'s 8.33 ns on the AVX-512 host (`cargo bench --bench ascii_dispatch --
@@ -320,6 +335,11 @@ const _: () = assert!(CLASSIFY_AVX512_MIN_LEN >= 64);
 // (`next_non_ascii_byte` gated on the literal `16`), i.e. the "one home" its doc promised did not
 // exist.
 const _: () = assert!(NNA_SSE2_MIN_LEN >= 16);
+// Ceiling for the same two-window reason as `CLASSIFY_SWAR_MIN_LEN`: the `len < NNA_SSE2_MIN_LEN`
+// entry classifies `[0, 8)` plus `[len - 8, len)`, which covers `[0, len)` only for `len <= 16`.
+// A raised floor would make `next_non_ascii_byte` return `MAX` for an input with a high byte in
+// the unscanned middle — silently wrong in release.
+const _: () = assert!(NNA_SSE2_MIN_LEN <= 17);
 const _: () = assert!(NNA_AVX512_MIN_LEN >= 64);
 // Same hazard one tier down: `classify_ascii_avx2`'s masked overlap tail computes
 // `base = len - 32`, so a threshold below 32 underflows in release; the dispatch
@@ -408,15 +428,14 @@ const fn byte_in_gate<const TAB_OK: bool, const NL_OK: bool>(b: u8) -> bool {
 
 /// Monomorphic band scanner: `Some(answer)` when a dedicated gate kernel served
 /// the input, `None` when the caller must fall back to the fused classify path
-/// (short inputs, the 128+ band on a host without AVX-512, and every non-x86
-/// target).
+/// (short inputs, the `>= 128` band on a level-2 host, and every non-x86 target).
 ///
-/// Bands, stated per level so this doc matches the arm order: `16..64` is served by the SSE2
-/// kernel on every x86_64; `64..128` by `gate_avx512` on a level-3 host and by SSE2 otherwise;
-/// `>= 128` by `gate_avx512` on a level-3 host.  An AVX2-only host (level 2) keeps the fused
-/// path for `>= 128` on purpose — there is no AVX2 gate kernel, and adding one would need its own
-/// measurement before it can claim to beat `classify_ascii_avx2`'s already-merged four-chunk
-/// form.  (`swar_forced()` disables both arms.)
+/// Bands, stated per level so this doc matches the arm order: `16..=63` is served by the SSE2
+/// kernel on every x86_64; `64..=127` by `gate_avx512` on a level-3 host and by SSE2 otherwise;
+/// `>= 128` by `gate_avx512` on level 3 and by `gate_sse2` on a level-<2 host.  A level-2 host
+/// keeps the fused path for `>= 128` on purpose — there is no AVX2 gate kernel, and adding one
+/// would need its own measurement before it can claim to beat `classify_ascii_avx2`'s
+/// already-merged four-chunk form.  (`swar_forced()` disables every arm.)
 ///
 /// This band is the hot one for diagnostic rows (16..127 bytes) and it is where
 /// `classify_ascii_sse2` computes three masks plus flag bookkeeping to answer a
@@ -438,6 +457,16 @@ fn gate_band(s: &[u8]) -> Option<bool> {
         // succeeded inside `x86_level_init`, and `avx512f` is implied on every
         // part implementing both (the init probes it explicitly).
         return Some(unsafe { x86_64::gate_avx512::<tab_ok, nl_ok>(s) });
+    }
+    #[cfg(target_arch = "x86_64")]
+    if s.len() >= GATE_SSE2_MAX_LEN && !swar_forced() && x86_level() < 2 {
+        // Level-1 host, wide band: there is no AVX2/AVX-512 gate kernel, so the fused
+        // `classify_ascii` (SSE2) would answer these boolean predicates with three mask
+        // computations + three `movemask`s per chunk.  The SSE2 gate computes one violation mask
+        // and one `movemask` per chunk over the same byte set — ~3x less vector work on long rows,
+        // which is the band this arm exists for.  `gate_sse2` covers any `len >= 16` end-to-end
+        // (its own masked overlap tail), so the band needs no upper bound.
+        return Some(unsafe { x86_64::gate_sse2::<tab_ok, nl_ok>(s) });
     }
     #[cfg(target_arch = "x86_64")]
     if (CLASSIFY_SSE2_MIN_LEN..GATE_SSE2_MAX_LEN).contains(&s.len()) && !swar_forced() {
@@ -494,9 +523,9 @@ pub(crate) fn is_printable_ascii(s: &[u8]) -> bool {
 ///
 /// The SIMD kernels implement this same byte set.  On targets with a vector backend the `u128`
 /// SWAR body below is reachable only under the forced-SWAR test/bench tier — production inputs are
-/// served end-to-end by the vector kernels and `classify_scalar` at `< 16`, and no kernel hands a
-/// tail back.  (This said "production tails are resolved by narrower kernels and `classify_scalar`,
-/// never by SWAR", which described the pre-tail design.)
+/// served end-to-end by the vector kernels, `classify_word8` at `8..=15`, and `classify_scalar`
+/// below that, and no kernel hands a tail back.  (This said "production tails are resolved by
+/// narrower kernels and `classify_scalar`, never by SWAR", which described the pre-tail design.)
 ///
 /// The lane-level derivation of the `< 0x20` / tab / newline masks lives in one place only,
 /// [`classify_swar_wide`]'s "SWAR lane proof"; it is not repeated here so the two cannot drift.
@@ -649,8 +678,9 @@ fn classify_scalar(s: &[u8]) -> AsciiClass {
     for &b in s {
         // Common case first: a printable byte leaves in one fused range test,
         // where testing tab and newline first charged it two failed compares.
-        // This runs per byte of every row shorter than 16 bytes (gutters,
-        // separators, short diff context), so the order is worth stating.
+        // This runs per byte of every row shorter than 8 bytes (the `8..=15` band is served by
+        // `classify_word8` above), plus one empty-slice call at exactly 8 — gutters, separators,
+        // short diff context), so the order is worth stating.
         // The class is max-semantics, so check order cannot change the answer.
         if is_printable_byte(b) {
             continue;
@@ -848,21 +878,53 @@ pub(crate) fn first_byte_outside_range(s: &[u8], lo: u8, hi: u8) -> usize {
         .map_or(usize::MAX, |off| i + off)
 }
 
+/// Whether the byte at `k` **starts** a sequence the sanitizer must act on.
+///
+/// The candidate scan flags every `0xC2`/`0xD8`/`0xE2` lane, but the machine's actual event set
+/// is tiny: C1 controls (`C2 80..=9F`), U+061C (`D8 9C`), and the bidi separators/isolates
+/// (`E2 80 8E/8F/A8..=AE`, `E2 81 A6..=A9`).  Everything else with those leads is identity, and
+/// calling it special routed whole classes of ordinary message through the char-by-char state
+/// machine: every smart quote, em dash, bullet, currency sign, NBSP — and, because Arabic text
+/// is `D8 …` throughout, essentially all Arabic prose.
+///
+/// This is the *exact* event set of `push_sanitized_flattened_unchecked`; gate and machine must
+/// stay in lockstep (a gate that stops early is the sanitizer-bypass class), which the
+/// exhaustive forward *and* reverse pins in `short.rs` enforce.  Valid UTF-8 guarantees the bytes
+/// after a lead are continuations, so the lookahead cannot split a character.
+///
+/// Module-level (not nested) so the differential tests can share this one definition instead of
+/// restating the event set — a restated oracle is the drift this predicate's precision depends
+/// on not having.
+#[must_use]
+#[inline]
+pub(crate) fn special_at(s: &[u8], k: usize, space: bool) -> bool {
+    match s[k] {
+        0x00..=0x1F | 0x7F => true,
+        0x20 => space,
+        0xC2 => matches!(s.get(k + 1).copied(), Some(0x80..=0x9F)),
+        0xD8 => s.get(k + 1) == Some(&0x9C),
+        0xE2 => match (s.get(k + 1).copied(), s.get(k + 2).copied()) {
+            (Some(0x80), Some(0x8E | 0x8F | 0xA8..=0xAE)) => true,
+            (Some(0x81), Some(0xA6..=0xA9)) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
 /// First byte of `s` that the short renderer's state machine must handle as an **event**, or
 /// `usize::MAX` when every byte is plain.
 ///
-/// The set is exactly the bytes that can begin a break, control or bidi character plus the
-/// non-ASCII leads those characters use (`0xC2` for C1 controls, `0xE2` for U+2028/U+2029 and the
-/// bidi block, `0xD8` for U+061C ARABIC LETTER MARK, which the bidi filter now includes) — i.e.
-/// the same set [`first_byte_outside_range`] serves for ASCII runs, widened to the non-ASCII
-/// leads.
+/// The SWAR body below only finds **candidates** — the bytes that can *begin* a break, control or
+/// bidi character (`0xC2` for C1 controls, `0xE2` for U+2028/U+2029 and the bidi block, `0xD8` for
+/// U+061C ARABIC LETTER MARK) — plus the ASCII offenders.  Each candidate is then resolved through
+/// [`special_at`], which is the single definition of the exact event set; a candidate whose sequence
+/// is identity (an em dash, a currency sign, ordinary Arabic) is skipped and the scan continues.
+/// Keeping the coarse set in the mask and the precise set in one predicate is what makes the scan
+/// both cheap and exact — the earlier coarse-only gate stopped every Arabic message and every
+/// typographic quote.
 ///
-/// **`0xD8` over-matches by design.**  It is the lead of the whole U+0600–U+063F block (ordinary
-/// Arabic letters, number signs), not just U+061C, so a plain-run scan stops early on ordinary
-/// Arabic text.  That is safe — the scanner's only obligation is to never *miss* a special, and
-/// the slow path is the reference — and tightening it to a full two-byte decode would cost a
-/// decode in the hot gate for byte-identical output.  Do not "fix" it without a measurement.  A maximal run containing none of them consists only of "plain" chars: ASCII graphics,
-/// spaces excluded by the `SPACE` const, and multi-byte characters whose lead is none of those.
+/// A maximal run containing none of them consists only of "plain" chars: ASCII graphics, spaces
+/// excluded by the `SPACE` const, and multi-byte characters whose lead is none of those.
 /// Continuation bytes (`0x80..=0xBF`) can never equal a lead/`0x7F`/`<0x20`, so the scan can never
 /// stop mid-character and a run boundary is always a char boundary.
 ///
@@ -909,7 +971,18 @@ fn first_special_impl<const SPACE: bool>(s: &[u8]) -> usize {
             bad |= eq7(x, 0x20) & !high;
         }
         if bad != 0 {
-            return i + (bad.trailing_zeros() / 8) as usize;
+            // Resolve candidates one lane at a time: a lead byte whose sequence is identity (an em
+            // dash, a currency sign, ordinary Arabic) must not stop the scan — that is the whole
+            // point of the precise gate.  Clearing the lane and retrying keeps the SWAR setup at
+            // once per 16 bytes while staying exact.
+            let mut m = bad;
+            while m != 0 {
+                let k = i + (m.trailing_zeros() / 8) as usize;
+                if special_at(s, k, SPACE) {
+                    return k;
+                }
+                m &= m - 1;
+            }
         }
         i += 16;
     }
@@ -936,14 +1009,24 @@ fn first_special_impl<const SPACE: bool>(s: &[u8]) -> usize {
         // `first_lane_masked`'s note on mixing the two.
         let bad = bad & !((1u128 << (8 * skip)) - 1);
         if bad != 0 {
-            return base + (bad.trailing_zeros() / 8) as usize;
+            // Same lane-by-lane validation as the body: with the precise gate a lead byte alone is
+            // not an event, so the overlap cannot return the first flagged lane unconditionally.
+            let mut m = bad;
+            while m != 0 {
+                let k = base + (m.trailing_zeros() / 8) as usize;
+                if special_at(s, k, SPACE) {
+                    return k;
+                }
+                m &= m - 1;
+            }
         }
         return usize::MAX;
     }
     // `len < 16`: no floor to lean on, so the scalar walk is the only correct shape here.
+    // It must use the same precise predicate as the SWAR lanes — a bare lead-byte test here would
+    // make the gate inconsistent with itself across the length boundary.
     while i < s.len() {
-        let b = s[i];
-        if b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xD8 || b == 0xE2 || (SPACE && b == 0x20) {
+        if special_at(s, i, SPACE) {
             return i;
         }
         i += 1;
@@ -996,6 +1079,17 @@ fn classify_ascii_bounded(s: &[u8], stop_at: AsciiClass) -> AsciiClass {
     // one stale survivor of the doc migration every kernel and both module headers completed, and
     // it sat at the dispatcher — the first place an editor touching thresholds reads — actively
     // authorizing the restoration of the deleted re-dispatch.)
+    // `stop_at == Printable` makes `reached` fire on the *first clean chunk*, returning a prefix
+    // class that a caller reading `== Printable` takes as whole-input — the exact misuse the doc
+    // above warns against, reachable through a legal argument value.  `Printable` is reserved; every
+    // production caller passes `PrintableOrTab`, `PrintableOrTabNewline`, or `Other`.
+    // Hoisted above the short-path branch deliberately: the misuse applies to every backend at every
+    // length (all of them consult `reached`), so leaving the assert inside `len < 16` made it
+    // bypassable for every input >= 16 bytes.
+    debug_assert!(
+        stop_at > AsciiClass::Printable,
+        "stop_at == Printable makes the bounded contract incoherent"
+    );
     if s.len() < CLASSIFY_SWAR_MIN_LEN {
         // `8..=15` gets one u64 SWAR step before falling through to scalar.  Measured on the CI
         // mix: `printable/15` cost 13.09 ns against 6.87 ns at 16 bytes — the cliff is this entry
@@ -3640,12 +3734,13 @@ mod tests {
 
     /// The level-2 wide-band **decline** is a contract, not an accident.
     ///
-    /// `gate_band` serves `16..128` from `gate_sse2` at any x86 level and `>= 128` only on level 3
-    /// (`gate_avx512`); on an AVX2-only host the wide band must return `None` so the fused
-    /// `classify_ascii_avx2` path serves it ("there is no AVX2 gate kernel", as the doc says).
-    /// Nothing pinned that boundary: the existing test derives `wide` from the *detected* level, so
-    /// an accidental widening of the SSE2 arm past `CLASSIFY_AVX2_MIN_LEN` would route 128..∞
-    /// through a 16-byte kernel and every assertion would still pass.
+    /// `gate_band` serves `16..=127` from `gate_sse2` at any x86 level, `>= 128` from `gate_avx512`
+    /// on level 3 and from `gate_sse2` on a level-<2 host; on a **level-2** (AVX2-only) host the wide
+    /// band must return `None` so the fused `classify_ascii_avx2` path serves it ("there is no AVX2
+    /// gate kernel", as the doc says).  Nothing pinned that boundary: the existing test derives
+    /// `wide` from the *detected* level, so an accidental widening of the SS2 arm past
+    /// `CLASSIFY_AVX2_MIN_LEN` would route 128..∞ through a 16-byte kernel and every assertion would
+    /// still pass.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn gate_band_declines_the_wide_band_on_avx2_only_hosts() {
@@ -3663,6 +3758,44 @@ mod tests {
         }
     }
 
+    /// The level-1 wide-band arm must actually be **taken** (not dead code) and agree with the
+    /// exact scalar byte-set rule.  `LevelOverrideGuard::new(1)` forces the SSE2-only tier even on
+    /// an AVX-512 CI host, so this covers the arm on every machine.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn gate_band_serves_the_wide_band_on_level1_hosts() {
+        let _level = LevelOverrideGuard::new(1);
+        for len in [128usize, 129, 191, 255, 512, 1024] {
+            let clean = vec![b'a'; len];
+            assert_eq!(super::gate_band_strict(&clean), Some(true), "len {len}");
+            assert_eq!(super::gate_band_tab(&clean), Some(true), "len {len}");
+            assert_eq!(super::gate_band_multiline(&clean), Some(true), "len {len}");
+
+            let mut del = clean.clone();
+            del[len / 2] = 0x7F;
+            assert_eq!(super::gate_band_strict(&del), Some(false), "len {len}");
+
+            let mut tab = clean.clone();
+            tab[len - 1] = b'\t';
+            assert_eq!(super::gate_band_strict(&tab), Some(false), "len {len}");
+            assert_eq!(super::gate_band_tab(&tab), Some(true), "len {len}");
+            assert_eq!(super::gate_band_multiline(&tab), Some(true), "len {len}");
+
+            let mut nl = clean.clone();
+            nl[len - 1] = b'\n';
+            assert_eq!(super::gate_band_tab(&nl), Some(false), "len {len}");
+            assert_eq!(super::gate_band_multiline(&nl), Some(true), "len {len}");
+
+            let mut high = clean.clone();
+            high[0] = 0xC3;
+            assert_eq!(
+                super::gate_band_multiline(&high),
+                Some(false),
+                "len {len}: a high byte is an offender for every gate"
+            );
+        }
+    }
+
     /// The wide (`>= 128`) gate band, whichever tier the host has: `Some(..)` must always agree
     /// with the exact byte-set rule, and on an AVX-512 host it must actually be taken (otherwise the
     /// arm is dead and this test would pass while covering nothing).
@@ -3673,8 +3806,11 @@ mod tests {
             LEVEL_OVERRIDE.with(|c| c.get()) == 0,
             "another test left the level override set"
         );
-        // `x86_level()` is the detected tier here (override is 0, SWAR not forced).
-        let wide = super::x86_level() >= 3;
+        // `x86_level()` is the detected tier here (override is 0, SWAR not forced).  The wide band
+        // is served on level 3 (AVX-512 gate) and, since the level-1 arm landed, on level < 2
+        // (SSE2 gate); a level-2 (AVX2-only) host still has no wide gate kernel.
+        let level = super::x86_level();
+        let wide = level >= 3 || level < 2;
         for len in [128usize, 129, 191, 255, 256, 333, 512, 1024] {
             let expect = |answer: bool| wide.then_some(answer);
             let clean = vec![b'a'; len];
@@ -4191,11 +4327,33 @@ mod tests {
 
     /// Scalar oracle for [`first_special_impl`]'s byte rule (the implementation's tail loop).
     fn ref_first_special(s: &[u8], space: bool) -> usize {
-        s.iter()
-            .position(|&b| {
-                b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xD8 || b == 0xE2 || (space && b == 0x20)
-            })
-            .unwrap_or(usize::MAX)
+        // **Independent** literal oracle for the advertised event set — deliberately NOT delegating
+        // to `special_at`.  The lane sweeps below compare the SWAR walk against *this*, so they
+        // constrain the semantics (band boundaries, lookahead) and not merely the mask algebra; a
+        // delegating oracle would compare the predicate against itself and stay green through an
+        // over-narrowed band.  `short.rs`'s `'\\0'..=char::MAX` forward/reverse pins are the other
+        // independent side.
+        for i in 0..s.len() {
+            let special = match s[i] {
+                0x00..=0x1F | 0x7F => true,
+                0x20 => space,
+                // C1 controls only: `C2 A0` (NBSP) above the band is identity.
+                0xC2 => matches!(s.get(i + 1).copied(), Some(0x80..=0x9F)),
+                // U+0600..U+063F lead: only `D8 9C` (U+061C ALM) is an event.
+                0xD8 => s.get(i + 1) == Some(&0x9C),
+                // `E2 80 8E/8F` LRM/RLM, `E2 80 A8/A9` line/para separators,
+                // `E2 80 AA..=AE` overrides, `E2 81 A6..=A9` isolates.
+                0xE2 => matches!(
+                    (s.get(i + 1).copied(), s.get(i + 2).copied()),
+                    (Some(0x80), Some(0x8E | 0x8F | 0xA8..=0xAE)) | (Some(0x81), Some(0xA6..=0xA9))
+                ),
+                _ => false,
+            };
+            if special {
+                return i;
+            }
+        }
+        usize::MAX
     }
 
     /// The implication lattice the callers rely on: printable implies

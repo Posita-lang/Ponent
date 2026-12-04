@@ -383,7 +383,10 @@ mod tests {
         let cx = RenderCtx::new(&opts, None);
         let mut out = String::new();
         HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
-        assert!(out.contains("see also"), "the related item must render: {out}");
+        assert!(
+            out.contains("see also"),
+            "the related item must render: {out}"
+        );
         assert!(
             out.contains("here at 16..19"),
             "the label still renders as a byte range (no excerpt): {out}"
@@ -413,7 +416,10 @@ mod tests {
         let cx = RenderCtx::new(&opts, None);
         let mut out = String::new();
         HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
-        assert!(out.contains("elsewhere"), "the related item must render: {out}");
+        assert!(
+            out.contains("elsewhere"),
+            "the related item must render: {out}"
+        );
     }
 
     #[test]

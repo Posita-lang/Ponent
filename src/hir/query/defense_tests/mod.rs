@@ -1159,6 +1159,10 @@ fn d5_eval_always_parallel_same_key() {
 fn d6_par_get_depth_limit_per_thread() {
     const ROOTS: usize = 8;
     const DEPTH: usize = 100;
+    // The live guard rejects the frame that would make `stack.len()` *reach* `MAX_QUERY_DEPTH`
+    // (`>= MAX_QUERY_DEPTH`), so `DEPTH` nested gets are safe only while `DEPTH < MAX_QUERY_DEPTH`.
+    // Strict `<`: at equality the pin would pass yet the test would start seeing `depth_limit`.
+    const _: () = assert!(DEPTH < super::MAX_QUERY_DEPTH);
 
     struct D6Q;
     impl<'q, 'src: 'q> Query<'q, 'src> for D6Q {
@@ -3647,7 +3651,11 @@ fn stress_random_concurrent_graph_oracle() {
                         system.get::<SrcQ>(DKey(PANIC_SLOT), provider)
                     }));
                     match r {
-                        Ok(Ok(_)) => outcomes.push("ok"),
+                        Ok(Ok(_)) => panic!(
+                            "poison-phase get served a value after invalidate: a stale serve \
+                             across a red node (g2 class) — every other outcome is classified \
+                             loudly; this one must not be tolerated"
+                        ),
                         Ok(Err(e)) => {
                             assert!(
                                 matches!(e, QueryError::Poisoned { .. }),
@@ -4941,6 +4949,13 @@ fn clear_lifts_sticky_poison() {
 /// it at 9000, so reaching the sentinel would mean the diagnostic failed.
 #[test]
 fn f3_global_depth_backstop_bounds_unbounded_chain() {
+    // The test's meaning depends on this sentinel sitting ABOVE `MAX_GLOBAL_DEPTH`: if the
+    // production backstop is ever raised past it, the sentinel becomes reachable and the assertion
+    // below either fails confusingly or passes for the wrong reason.  Pin the ordering at compile
+    // time so a constant change fails with the reason, exactly like `mod.rs`'s
+    // `MAX_GLOBAL_DEPTH > MAX_QUERY_DEPTH` canary.
+    const F3_SENTINEL_KEY: usize = 9000;
+    const _: () = assert!(F3_SENTINEL_KEY > super::MAX_GLOBAL_DEPTH);
     struct ChainQ;
     impl<'q, 'src: 'q> Query<'q, 'src> for ChainQ {
         type Storage = Owned;
@@ -4951,7 +4966,7 @@ fn f3_global_depth_backstop_bounds_unbounded_chain() {
             QueryDescriptor::new("f3_chain", "cross-type depth backstop probe")
         }
         fn compute<S: Scheduler>(key: &DKey, provider: &dyn QueryProvider<'q, 'src, S>) -> DValue {
-            if key.0 >= 9000 {
+            if key.0 >= F3_SENTINEL_KEY {
                 // Deeper than MAX_GLOBAL_DEPTH — the backstop must fire
                 // before this chain gets anywhere near this branch.
                 return DValue::new(0);
@@ -4987,7 +5002,7 @@ fn f3_global_depth_backstop_bounds_unbounded_chain() {
     assert_eq!(
         v.expect("outermost get must succeed"),
         u64::MAX,
-        "the global depth backstop must cut the chain off before key 9000"
+        "the global depth backstop must cut the chain off before key {F3_SENTINEL_KEY}"
     );
 }
 
@@ -6329,6 +6344,15 @@ mod bench {
     fn bench_publish_thread_scaling() {
         let (system, provider) = setup();
 
+        // Warm **every** key (`KEYS` = 4096) in an untimed pass: node indices are minted only on
+        // the first cache-miss registration, and `invalidate` marks an existing node red without
+        // allocating.  A single warm get would allocate only one node, leaving T=1 to pay the cold
+        // registration of the other 4095 keys (and the epoch/dirty table growth at the 4096th)
+        // that T=4/T=8 never pay — inflating exactly the ratios this bench reports.
+        for k in 0..KEYS {
+            let _ = system.get::<BQuery>(BKey(k), provider).unwrap();
+        }
+
         for threads in [1usize, 4, 8] {
             // Fresh slate per round: dirty every node so each get takes
             // the full compute + finish_task + publish path.
@@ -6375,6 +6399,12 @@ mod bench {
     #[ignore]
     fn bench_publish_thin_scaling() {
         let (system, provider) = setup();
+
+        // Same warm-every-key pass as `bench_publish_thread_scaling`: without it round T=1 pays the
+        // cold registration/growth the later rounds do not.
+        for k in 0..KEYS {
+            let _ = system.get::<ThinQuery>(BKey(k), provider).unwrap();
+        }
 
         for threads in [1usize, 4, 8] {
             for k in 0..KEYS {

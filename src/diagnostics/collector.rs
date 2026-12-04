@@ -43,7 +43,35 @@ const INTERNAL_BUG_PREFIX: &str = "ponent: internal bug: ";
 ///
 /// `'src` is the lifetime of the source buffer the contained diagnostics may
 /// borrow (see [`Diagnostic`]).
-#[derive(Debug, Clone)]
+/// Bounded `Debug`: the tallies, never the diagnostics.
+///
+/// `Diagnostic`'s derived `Debug` includes `source: Option<&'src str>` — the **full borrowed source
+/// text** — and `DiagCtxt` is the aggregation point, so a derived impl here dumped
+/// `O(diagnostics × source_len)` into whatever `{:?}` fired (a panic hook is exactly where that
+/// happens by accident).  `sink.rs` already writes size-reporting `Debug` impls for the same
+/// reason; this is the one aggregation point that was still derived.
+impl std::fmt::Debug for DiagCtxt<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiagCtxt")
+            .field("diagnostics", &self.diags.len())
+            .field("reported", &self.reported_len)
+            .field("humanized", &self.humanized_len)
+            .field("emit_seen", &self.emit_seen_len)
+            .field("errors", &self.errors)
+            .field("warnings", &self.warnings)
+            .field("unreported_errors", &self.unreported_errors)
+            .field("unreported_warnings", &self.unreported_warnings)
+            .field("reported_errors", &self.reported_errors)
+            .field("reported_warnings", &self.reported_warnings)
+            .field("suppressed_warnings", &self.suppressed_warnings)
+            .field("internal_bugs", &self.internal_bugs)
+            .field("can_emit_warnings", &self.can_emit_warnings)
+            .field("verdict_scratch", &self.verdict_scratch.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
 pub struct DiagCtxt<'src> {
     /// `[reported (0..reported_len) | unreported (reported_len..)]`.
     ///
@@ -225,8 +253,20 @@ pub(crate) fn compute_verdicts_refs(
     threads: usize,
 ) -> Vec<crate::diagnostics::FilterVerdict> {
     let mut out = Vec::new();
-    compute_verdicts_by(diags.len(), threads, &mut out, |i| filter.verdict(diags[i]));
+    compute_verdicts_refs_into(diags, filter, threads, &mut out);
     out
+}
+
+/// `&[&Diagnostic]` verdict pass into a caller-owned buffer — the scratch twin of
+/// [`compute_verdicts_refs`], for callers that own a reusable `Vec` (the emitter's batch scratch)
+/// so a per-publish allocation does not reappear on the direct-emitter path.
+pub(crate) fn compute_verdicts_refs_into(
+    diags: &[&Diagnostic<'_>],
+    filter: &crate::diagnostics::DiagFilter,
+    threads: usize,
+    out: &mut Vec<crate::diagnostics::FilterVerdict>,
+) {
+    compute_verdicts_by(diags.len(), threads, out, |i| filter.verdict(diags[i]));
 }
 
 /// Worker count for the verdict pass — the single source of truth for BOTH the gate and the
@@ -727,53 +767,23 @@ impl<'src> DiagCtxt<'src> {
         if self.emit_seen_len == self.diags.len() {
             return;
         }
-        // Materialize the verdicts **once**.  The fast-path check and the slow parallel pass below
-        // ask the same question, and `keep` is opaque (`F`), so the old shape evaluated the filter
-        // twice per diagnostic on exactly the filtered shapes the flags target.
-        let mut flags: crate::smallvec::SmallVec<[bool; 64]> =
-            crate::smallvec::SmallVec::with_capacity(self.diags.len() - self.emit_seen_len);
-        flags.extend(
-            self.diags[self.emit_seen_len..]
-                .iter()
-                .enumerate()
-                .map(|(i, d)| keep(d, i)),
-        );
-        debug_assert_eq!(flags.len(), self.diags.len() - self.emit_seen_len);
-        if flags.iter().all(|&kept| kept) {
-            // Same fix as `humanize_pending_for_verdicts`' fast path: humanize the pending suffix
-            // only.  `humanize_pending()` would start at `humanized_len` and re-render every
-            // previously dropped diagnostic (unbounded deferred work, and a violation of "a
-            // filtered diagnostic is never humanized"); `humanized_len` cannot advance past a drop
-            // anyway.
-            // The return value is provably `false` here (every diagnostic is kept), so the
-            // fast path stays a plain humanize.
-            let _ =
-                super::humanize_slice_parallel(&mut self.diags[self.emit_seen_len..], |_, _| true);
-            if !self.dropped_unhumanized {
-                self.humanized_len = self.diags.len();
-            }
-            self.emit_seen_len = self.diags.len();
-            return;
-        }
-        // Mixed (filtered) batches go through the **same** shared helper the emitter's batch paths
-        // use, instead of a serial `for` loop.  This was the last serial copy of a stage the
-        // emitter quantifies at 1–5 µs per diagnostic — tens of milliseconds at 10⁴ diagnostics,
-        // and on exactly the `--only-files` / `--allow` / category-filter shape.  Below
-        // `PARALLEL_HUMANIZE_MIN` the helper stays serial, so small batches are unchanged.
-        // Record whether the filter left an un-humanized diagnostic below the frontier; the fast
-        // path above may only skip it while this stays clear.  The bit comes **from the pass that
-        // just ran** (it inspects exactly the rejected diagnostics), so the second suffix walk this
-        // used to perform is gone — one predicate evaluation per diagnostic, one traversal.
-        self.dropped_unhumanized |=
-            super::humanize_slice_parallel(&mut self.diags[self.emit_seen_len..], |_, i| flags[i]);
-        self.emit_seen_len = self.diags.len();
-        // `humanized_len` must stay a contiguous humanized prefix, so advance it only over
-        // indices that are humanized *now* — a skipped diagnostic stops it, and
-        // `humanize_pending` (inspection) covers the rest from there.
-        while self.humanized_len < self.diags.len() && self.diags[self.humanized_len].is_humanized()
+        // **One** frontier implementation, and the same parallel verdict pass the emitter uses.
+        // This path used to materialize its own `SmallVec<bool>` — a per-call allocation on the
+        // public keep-predicate entry point — and carry a second copy of the frontier algebra that
+        // could drift from `emit`'s.  The verdicts go into the collector's reusable scratch exactly
+        // like `emit` does, and `keep` is still evaluated exactly once per diagnostic.
+        let base = self.emit_seen_len;
+        let pending = self.diags.len() - base;
+        let threads = verdict_workers(pending);
+        let mut verdicts = std::mem::take(&mut self.verdict_scratch);
         {
-            self.humanized_len += 1;
+            let diags = &self.diags;
+            compute_verdicts_by(pending, threads, &mut verdicts, |i| {
+                crate::diagnostics::FilterVerdict::from_keep(keep(&diags[base + i], i))
+            });
         }
+        self.humanize_pending_for_verdicts(base, &verdicts);
+        self.verdict_scratch = verdicts;
     }
 
     /// Humanize every unreported diagnostic in place.
@@ -1091,40 +1101,49 @@ impl<'src> DiagCtxt<'src> {
             self.humanize_pending_for_verdicts(base, &verdicts);
         }
         let emit_base = self.reported_len;
-        match emit_base
-            .checked_sub(base)
-            .filter(|off| *off <= verdicts.len())
-        {
-            Some(off) => {
-                if filter_empty {
-                    emitter.emit_all_unfiltered(&self.diags[emit_base..])?
-                } else {
-                    emitter.emit_all_prefiltered(&self.diags[emit_base..], &verdicts[off..])?
+        // The result is bound before the scratch is returned: an I/O error must not drop the
+        // verdict buffer, or every retry (`BrokenPipe` from a channel sink is the documented retry
+        // contract) re-allocates it from scratch — the exact per-publish cost the scratch exists to
+        // remove.  The closure ends the `&self.diags` borrows before the restore, which is why it
+        // wraps the whole match instead of using `?` in the function body.
+        let emit_result: io::Result<()> = (|| {
+            match emit_base
+                .checked_sub(base)
+                .filter(|off| *off <= verdicts.len())
+            {
+                Some(off) => {
+                    if filter_empty {
+                        emitter.emit_all_unfiltered(&self.diags[emit_base..])
+                    } else {
+                        emitter.emit_all_prefiltered(&self.diags[emit_base..], &verdicts[off..])
+                    }
+                }
+                // A frontier behind the vector means the collector is mid-repair (a truncation or a
+                // stale checkpoint); the ordinary entry re-filters rather than slicing a stale
+                // offset.
+                None if filter_empty => emitter.emit_all_unfiltered(&self.diags[emit_base..]),
+                // Unreachable in release: `off = reported_len − base` and
+                // `verdicts.len() = diags.len() − base`, and nothing mutates between the computation
+                // and this match, so `off <= verdicts.len()` always holds on the non-empty-filter
+                // path (`filter_empty` is handled by the arm above).  Kept as a re-filtering fallback
+                // rather than an `unreachable!()` because a release panic on an indexing invariant
+                // would trade "re-filter once" for "abort the batch"; the debug assert below pins the
+                // reachability claim so a future mutation between the two points fails loudly.
+                None => {
+                    debug_assert!(
+                        false,
+                        "verdict slice must cover [reported..len] — see the off <= verdicts.len() derivation"
+                    );
+                    emitter.emit_all(&self.diags[emit_base..])
                 }
             }
-            // A frontier behind the vector means the collector is mid-repair (a truncation or a
-            // stale checkpoint); the ordinary entry re-filters rather than slicing a stale offset.
-            None if filter_empty => emitter.emit_all_unfiltered(&self.diags[emit_base..])?,
-            // Unreachable in release: `off = reported_len − base` and
-            // `verdicts.len() = diags.len() − base`, and nothing mutates between the computation
-            // and this match, so `off <= verdicts.len()` always holds on the non-empty-filter path
-            // (`filter_empty` is handled by the arm above).  Kept as a re-filtering fallback rather
-            // than an `unreachable!()` because a release panic on an indexing invariant would
-            // trade "re-filter once" for "abort the batch"; the debug assert below pins the
-            // reachability claim so a future mutation between the two points fails loudly.
-            None => {
-                debug_assert!(
-                    false,
-                    "verdict slice must cover [reported..len] — see the off <= verdicts.len() derivation"
-                );
-                emitter.emit_all(&self.diags[emit_base..])?
-            }
-        }
-        // Return the scratch for the next emit.  The filter-empty path never took it, and an I/O
-        // error returned through `?` above, dropping the capacity — that path ends the emit.
+        })();
+        // Return the scratch for the next emit — on the success *and* the error path.  The
+        // filter-empty path never took it.
         if !filter_empty {
             self.verdict_scratch = verdicts;
         }
+        emit_result?;
         // Repair path (not a detector): an external checkpoint consumer may
         // have called `recount_derived_state` between emits, and this keeps the
         // tallies consistent with the vectors it owns.  Sampled rather than
@@ -1927,6 +1946,53 @@ impl<'src> IntoIterator for DiagCtxt<'src> {
 mod tests {
     use super::*;
 
+    /// Baseline for the recorded `FilterVerdict` → bitset (`VerdictSet`) API versioning.
+    ///
+    /// The current representation is one byte per diagnostic, so a 10⁵-diagnostic batch moves
+    /// 100 KB through the verdict pass and then the humanize predicate.  The bitset is a
+    /// memory-traffic change, so its decision must be a number, not an intuition: measure the pass
+    /// at the batch sizes it must pay off on.  CI's `benchmark` job runs every `diagnostics::`-
+    /// scoped ignored probe, so this prints the baseline the versioning decision compares against.
+    /// Data, not a gate.
+    #[cfg(not(feature = "shuttle"))]
+    #[test]
+    #[ignore = "measurement only"]
+    fn perf_verdict_pass_batch_shapes() {
+        use crate::diagnostics::{DiagFilter, DiagOpts};
+        // A filter with real per-diagnostic work (the `only_files` memmem walk) so the pass does
+        // not degenerate into a constant-time no-op.
+        let opts = DiagOpts {
+            only_files: vec![compact_str::CompactString::from(".rs")],
+            ..DiagOpts::default()
+        };
+        let filter = DiagFilter::from_opts(&opts);
+        for len in [1_000usize, 10_000, 100_000] {
+            let diags: Vec<Diagnostic<'static>> = (0..len)
+                .map(|i| {
+                    Diagnostic::error("boom")
+                        // 1-based: `FileId::from_raw(0)` is reserved for `Option<FileId>`.
+                        .with_span(crate::ast::Span::new(
+                            crate::ast::FileId::from_raw(i as u32 + 1),
+                            0,
+                            1,
+                        ))
+                        .with_source("x")
+                        .with_file_name("src/x.rs")
+                })
+                .collect();
+            let threads = verdict_workers(len);
+            let start = std::time::Instant::now();
+            let verdicts = super::compute_verdicts(&diags, &filter, threads);
+            let elapsed = start.elapsed();
+            eprintln!(
+                "perf_verdict_pass len={len} threads={threads} verdicts={} : {:?} ({:.2} ns/diag)",
+                verdicts.len(),
+                elapsed,
+                elapsed.as_secs_f64() * 1e9 / len as f64,
+            );
+        }
+    }
+
     /// An honest exact-hint iterator must not abort in `reserve` before yielding its first
     /// item: `(0..usize::MAX).map(make_diag)` reports the same `(usize::MAX, Some(usize::MAX))`
     /// with pure std types, and `Vec::reserve` aborts on capacity overflow.  Both the
@@ -1992,6 +2058,66 @@ mod tests {
                 "parallel verdict pass disagrees at {threads} threads"
             );
         }
+    }
+
+    /// An I/O error must not drop the verdict scratch: `BrokenPipe` from a channel sink is the
+    /// documented retry contract, and the scratch restore used to sit *after* the `?`, so every
+    /// retry re-allocated the buffer from scratch — the exact per-publish cost the scratch exists
+    /// to remove.
+    #[test]
+    fn emit_io_error_keeps_the_verdict_scratch_for_the_retry() {
+        use crate::diagnostics::DiagOpts;
+        use crate::diagnostics::emitter::Emitter;
+        use crate::diagnostics::renderers::JsonRenderer;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct FlakySink {
+            fail: Rc<RefCell<bool>>,
+            out: Rc<RefCell<String>>,
+        }
+        impl io::Write for FlakySink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if std::mem::replace(&mut *self.fail.borrow_mut(), false) {
+                    return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+                }
+                self.out
+                    .borrow_mut()
+                    .push_str(simdutf8::basic::from_utf8(buf).expect("diagnostic output is UTF-8"));
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut opts = DiagOpts::default();
+        // A non-empty filter is what takes the scratch; an unfiltered emit never does.
+        opts.only_codes = vec!["E030".into()];
+        let fail = Rc::new(RefCell::new(true));
+        let out = Rc::new(RefCell::new(String::new()));
+        let (fail_c, out_c) = (Rc::clone(&fail), Rc::clone(&out));
+        let mut emitter = Emitter::new(
+            JsonRenderer::new(false),
+            move || FlakySink {
+                fail: Rc::clone(&fail_c),
+                out: Rc::clone(&out_c),
+            },
+            opts,
+        );
+        let mut c = DiagCtxt::new();
+        c.push(Diagnostic::error("boom").with_code_str("E030"));
+        assert_eq!(c.verdict_scratch.capacity(), 0);
+        assert!(c.emit(&mut emitter).is_err(), "the first write must fail");
+        assert!(
+            c.verdict_scratch.capacity() >= 1,
+            "verdict scratch lost on the I/O-error path"
+        );
+        // The retry renders the batch and advances the frontier.
+        c.emit(&mut emitter).expect("retry succeeds");
+        assert!(out.borrow().contains("boom"));
+        assert!(!c.has_unreported());
     }
 
     /// The same batch must credit the same number of suppressed warnings through

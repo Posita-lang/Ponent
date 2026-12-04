@@ -465,6 +465,17 @@ impl Renderer for ShortRenderer {
         let src = diag.source();
         let linecol: Option<(usize, usize)> = match (span, src) {
             (Some(span), Some(source)) => {
+                // The one renderer with no anchor file gate: a primary span mapped through another
+                // file's buffer prints plausible-looking coordinates under this file's name.  The
+                // producer records the pairing with `with_source_for`/`set_source_for`; when it did,
+                // the mismatch is a bug in the producer and must be loud here.
+                debug_assert!(
+                    diag.source_file().is_none_or(|file| file == span.file),
+                    "short renderer: primary span names {:?} but the attached source belongs to {:?} — \
+                     coordinates would be mapped through the wrong buffer",
+                    span.file,
+                    diag.source_file(),
+                );
                 let (line, col) = cx
                     .line_index(source)
                     .linecol_display(span.start_as_usize().min(source.len()));
@@ -787,15 +798,55 @@ mod tests {
         }
     }
 
+    /// The reverse direction, exhaustively: a char that is **not** control/bidi/break must not trip
+    /// the gate.
+    ///
+    /// This is only a performance property while the gate is coarse — but with the sequence-precise
+    /// predicate it becomes the soundness condition that makes the borrowed fast path legal: if the
+    /// gate stayed quiet for something the state machine would change, the sanitizer would be
+    /// bypassed.  It is also what catches over-narrowing (`C2 A0`/`D8 9C` confusion, a dropped
+    /// `E2 81` isolate range) the moment the predicate is edited.
+    #[test]
+    fn non_special_chars_do_not_trip_the_gate() {
+        for c in '\0'..=char::MAX {
+            let special = c.is_control()
+                || crate::diagnostics::is_bidi_override(c)
+                || matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}');
+            if special {
+                continue;
+            }
+            let mut buf = [0u8; 4];
+            let rendered: &str = c.encode_utf8(&mut buf);
+            assert!(
+                !needs_flatten_or_sanitize(rendered.as_bytes()),
+                "gate over-tripped on non-special U+{:04X}",
+                c as u32
+            );
+            // And the machine really is identity on it (the property the gate relies on).
+            let mut out = String::new();
+            push_sanitized_flattened(&mut out, rendered);
+            assert_eq!(
+                out, rendered,
+                "machine changed non-special U+{:04X}",
+                c as u32
+            );
+        }
+    }
+
     /// The plain-run scanner is the byte-level definition of "event or space": pin it against the
     /// scalar predicate for every byte value and over lengths that exercise the SWAR prefix and
     /// its scalar tail.
     #[test]
     fn plain_run_scan_matches_the_scalar_predicate() {
-        let scalar =
-            |b: u8| b < 0x20 || b == 0x20 || b == 0x7F || b == 0xC2 || b == 0xD8 || b == 0xE2;
+        // One event-set definition, shared with the scanner via `ascii::special_at`: a restated
+        // oracle is exactly the drift this predicate's precision depends on not having.
+        let first = |bytes: &[u8], space: bool| {
+            (0..bytes.len())
+                .find(|&i| crate::diagnostics::ascii::special_at(bytes, i, space))
+                .unwrap_or(usize::MAX)
+        };
         for b in 0..=255u8 {
-            let want = if scalar(b) { 0 } else { usize::MAX };
+            let want = first(&[b], true);
             assert_eq!(
                 crate::diagnostics::ascii::first_special_or_space(&[b]),
                 want,
@@ -812,16 +863,13 @@ mod tests {
         for _ in 0..20_000 {
             let len = (next() % 64) as usize;
             let bytes: Vec<u8> = (0..len).map(|_| (next() % 256) as u8).collect();
-            let want = bytes.iter().position(|&b| scalar(b)).unwrap_or(usize::MAX);
+            let want = first(&bytes, true);
             assert_eq!(
                 crate::diagnostics::ascii::first_special_or_space(&bytes),
                 want,
                 "space scan mismatch on {bytes:?}"
             );
-            let want_gate = bytes
-                .iter()
-                .position(|&b| b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xD8 || b == 0xE2)
-                .unwrap_or(usize::MAX);
+            let want_gate = first(&bytes, false);
             assert_eq!(
                 crate::diagnostics::ascii::first_special(&bytes),
                 want_gate,
@@ -927,6 +975,32 @@ mod tests {
             .with_file_name("");
         let out = ShortRenderer::new().render(&diag, &ctx(&DiagOpts::default()));
         assert_eq!(out, "error[E030]: boom\n");
+    }
+
+    /// The pairing field makes the renderer's silent-cross-file hazard checkable.
+    #[test]
+    fn source_file_pairing_renders_a_matching_diagnostic() {
+        let src = "let x = 1;\n";
+        let ok = Diagnostic::error("boom")
+            .with_code_str(ErrCode::E030)
+            .with_span(Span::new(FileId::from_raw(3), 0, 3))
+            .with_source_for(FileId::from_raw(3), src)
+            .with_file_name("src/main.pn");
+        let out = ShortRenderer::new().render(&ok, &ctx(&DiagOpts::default()));
+        assert!(out.contains("src/main.pn:1:1"), "{out:?}");
+    }
+
+    /// A span from another file mapped through this buffer used to print plausible coordinates
+    /// under the attached file's name — the one renderer with no anchor gate.  With the pairing
+    /// recorded it is a producer bug and must be loud in debug builds.
+    #[test]
+    #[should_panic(expected = "the attached source belongs to")]
+    fn source_file_mismatch_is_loud() {
+        let mismatch = Diagnostic::error("boom")
+            .with_code_str(ErrCode::E030)
+            .with_span(Span::new(FileId::from_raw(3), 0, 3))
+            .with_source_for(FileId::from_raw(4), "let x = 1;\n");
+        let _ = ShortRenderer::new().render(&mismatch, &ctx(&DiagOpts::default()));
     }
 
     #[test]
@@ -1154,8 +1228,9 @@ mod tests {
     #[test]
     fn swar_gate_matches_the_scalar_predicate() {
         fn scalar(s: &[u8]) -> bool {
-            s.iter()
-                .any(|&b| b < 0x20 || b == 0x7F || b == 0xC2 || b == 0xD8 || b == 0xE2)
+            // Shared definition, precise at the sequence level: a bare `0xC2`/`0xD8`/`0xE2` byte is
+            // not an event by itself (see `ascii::special_at`).
+            (0..s.len()).any(|i| crate::diagnostics::ascii::special_at(s, i, false))
         }
         for b in 0u8..=255 {
             for len in [1usize, 8, 9, 16] {
@@ -1226,14 +1301,15 @@ mod tests {
                 "predicate missed a dirty string: {dirty:?}"
             );
         }
-        // Predicate *false positives* still produce identity output: U+2014 (en dash)
-        // and U+00A0 (NBSP) trip the `0xE2`/`0xC2` gates, so they take the state
-        // machine — which changes nothing, because neither is a break, a control or a
-        // bidi character.  That is what "conservative" buys: a wider scan, never a
-        // wrong byte.
+        // The gate is now precise at the sequence level, so typographic punctuation and non-C1
+        // `C2` sequences no longer take the state machine at all: an em dash (`E2 80 94`), NBSP
+        // (`C2 A0`) and an accented Latin char are identity for the machine, and they reach the
+        // one-`memcpy` fast path.  The gate/machine equivalence is what makes that safe: anything
+        // the machine WOULD change is in the event set and still trips (see
+        // `every_special_char_trips_the_gate` and `non_special_chars_do_not_trip_the_gate`).
         for (flagged, text) in [
-            (true, "en dash \u{2014} here"),
-            (true, "nbsp\u{a0}here"),
+            (false, "en dash \u{2014} here"),
+            (false, "nbsp\u{a0}here"),
             (false, "plain café"),
         ] {
             assert_eq!(
