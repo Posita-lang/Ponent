@@ -538,11 +538,18 @@ impl JsonRenderer {
             .suggestions()
             .iter()
             .map(|s| {
-                s.replacement
-                    .as_deref()
-                    .map_or(96, |r| 96usize.saturating_add(esc(r)))
-                    .saturating_add(esc(&s.message))
-                    .saturating_add(s.span.map_or(0, |sp| span_object(sp.file)))
+                // Shape-independent: a single-part suggestion emits `span` + `replacement`, a grouped
+                // one emits one object per part — either way the bytes are the fixed per-suggestion
+                // overhead, the message, and one `span`+`replacement` pair per part.  Summing over
+                // `parts()` keeps the `capacity == estimate` oracle from silently degrading to an
+                // under-reservation for grouped suggestions.
+                let mut bytes = 96usize.saturating_add(esc(&s.message));
+                for part in s.parts() {
+                    bytes = bytes
+                        .saturating_add(span_object(part.span.file))
+                        .saturating_add(esc(&part.replacement));
+                }
+                bytes
             })
             .fold(0usize, |a, b| a.saturating_add(b));
         cap = cap.saturating_add(suggestion_bytes);
@@ -1169,34 +1176,79 @@ impl JsonRenderer {
                 // edit itself, which the model already carries.  Emit the span
                 // (using the same file/fileId convention as labels) and the
                 // replacement text; both are optional by design.
-                if let Some(sp) = sug.span {
-                    flat_key(o, "span");
-                    o.push('{');
-                    flat_key0(o, "start");
-                    super::fmt::push_u32(o, sp.start);
-                    flat_key(o, "end");
-                    super::fmt::push_u32(o, sp.end);
-                    if let Some((line, col)) = anchor_linecol(idx.as_ref(), src, anchor_file, sp) {
-                        flat_key(o, "line");
-                        super::fmt::push_uint(o, line);
-                        flat_key(o, "column");
-                        super::fmt::push_uint(o, col);
-                    }
-                    match name_for(sp.file) {
-                        Some(name) => {
-                            flat_key(o, "file");
-                            Self::push_json_str(o, name);
+                // A **grouped** suggestion (several parts, applied atomically) emits one object per
+                // part under `parts`; that is rustc's JSON shape and what a `rustfix`-style consumer
+                // reconstructs atomic groups from.  A single-part suggestion keeps emitting exactly
+                // the bytes it always did (`span` … `replacement`), so no existing consumer changes.
+                // (`research/suggestion-parts/DESIGN.md` §6.)
+                let parts = sug.parts();
+                if parts.len() > 1 {
+                    flat_key(o, "parts");
+                    o.push('[');
+                    for (k, part) in parts.iter().enumerate() {
+                        if k > 0 {
+                            o.push(',');
                         }
-                        None => {
-                            flat_key(o, "fileId");
-                            super::fmt::push_u32(o, sp.file.as_u32());
+                        o.push('{');
+                        flat_key0(o, "start");
+                        super::fmt::push_u32(o, part.span.start);
+                        flat_key(o, "end");
+                        super::fmt::push_u32(o, part.span.end);
+                        if let Some((line, col)) =
+                            anchor_linecol(idx.as_ref(), src, anchor_file, part.span)
+                        {
+                            flat_key(o, "line");
+                            super::fmt::push_uint(o, line);
+                            flat_key(o, "column");
+                            super::fmt::push_uint(o, col);
                         }
+                        match name_for(part.span.file) {
+                            Some(name) => {
+                                flat_key(o, "file");
+                                Self::push_json_str(o, name);
+                            }
+                            None => {
+                                flat_key(o, "fileId");
+                                super::fmt::push_u32(o, part.span.file.as_u32());
+                            }
+                        }
+                        flat_key(o, "replacement");
+                        Self::push_json_str(o, &part.replacement);
+                        o.push('}');
                     }
-                    o.push('}');
-                }
-                if let Some(replacement) = &sug.replacement {
-                    flat_key(o, "replacement");
-                    Self::push_json_str(o, replacement);
+                    o.push(']');
+                } else {
+                    if let Some(sp) = sug.span() {
+                        flat_key(o, "span");
+                        o.push('{');
+                        flat_key0(o, "start");
+                        super::fmt::push_u32(o, sp.start);
+                        flat_key(o, "end");
+                        super::fmt::push_u32(o, sp.end);
+                        if let Some((line, col)) =
+                            anchor_linecol(idx.as_ref(), src, anchor_file, sp)
+                        {
+                            flat_key(o, "line");
+                            super::fmt::push_uint(o, line);
+                            flat_key(o, "column");
+                            super::fmt::push_uint(o, col);
+                        }
+                        match name_for(sp.file) {
+                            Some(name) => {
+                                flat_key(o, "file");
+                                Self::push_json_str(o, name);
+                            }
+                            None => {
+                                flat_key(o, "fileId");
+                                super::fmt::push_u32(o, sp.file.as_u32());
+                            }
+                        }
+                        o.push('}');
+                    }
+                    if let Some(replacement) = sug.replacement() {
+                        flat_key(o, "replacement");
+                        Self::push_json_str(o, replacement);
+                    }
                 }
                 o.push('}');
             }
@@ -2294,6 +2346,59 @@ mod tests {
         );
     }
 
+    /// A grouped suggestion emits **one object per part** under `parts`; a single-part suggestion
+    /// keeps the legacy `span`/`replacement` shape, so no existing consumer sees a different document.
+    #[test]
+    fn a_grouped_suggestion_emits_one_object_per_part() {
+        let f = FileId::DUMMY;
+        let grouped =
+            Diagnostic::error("m").with_suggestions(vec![crate::diagnostics::Suggestion::grouped(
+                "rename both",
+                crate::diagnostics::Applicability::MachineApplicable,
+                crate::diagnostics::SuggestionStyle::ShowAlways,
+                [
+                    crate::diagnostics::SuggestionPart {
+                        span: Span::new(f, 0, 3),
+                        replacement: "a".into(),
+                    },
+                    crate::diagnostics::SuggestionPart {
+                        span: Span::new(f, 4, 7),
+                        replacement: "b".into(),
+                    },
+                ],
+            )]);
+        let out = json_of(&grouped, false);
+        assert!(out.contains("\"parts\":"), "{out}");
+        assert!(out.contains("["), "{out}");
+        assert_eq!(
+            out.matches("\"replacement\"").count(),
+            2,
+            "one replacement per part: {out}"
+        );
+        assert!(
+            !out.contains("\"span\":"),
+            "a grouped suggestion must not emit a single span: {out}"
+        );
+
+        let single =
+            Diagnostic::error("m").with_suggestions(vec![crate::diagnostics::Suggestion {
+                message: "one".into(),
+                applicability: crate::diagnostics::Applicability::MachineApplicable,
+                style: crate::diagnostics::SuggestionStyle::ShowAlways,
+                parts: vec![crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 0, 3),
+                    replacement: "a".into(),
+                }]
+                .into_boxed_slice(),
+            }]);
+        let out = json_of(&single, false);
+        assert!(out.contains("\"span\":"), "{out}");
+        assert!(
+            !out.contains("\"parts\""),
+            "the single-part shape is unchanged: {out}"
+        );
+    }
+
     fn json_of(diag: &Diagnostic<'_>, pretty: bool) -> String {
         let opts = crate::diagnostics::DiagOpts::default();
         let cx = crate::diagnostics::render::RenderCtx::new(&opts, None);
@@ -2333,8 +2438,11 @@ mod tests {
                 message: long.into(),
                 applicability: crate::diagnostics::Applicability::MachineApplicable,
                 style: crate::diagnostics::SuggestionStyle::ShowCode,
-                span: Some(span),
-                replacement: Some(long.into()),
+                parts: vec![crate::diagnostics::SuggestionPart {
+                    span,
+                    replacement: long.into(),
+                }]
+                .into_boxed_slice(),
             }])
             .with_related(crate::diagnostics::RelatedError {
                 code: Some(ErrCode::new("E030")),
@@ -2562,8 +2670,11 @@ mod tests {
                     message: dirty(&mut state, 16).into(),
                     applicability: crate::diagnostics::Applicability::MachineApplicable,
                     style: crate::diagnostics::SuggestionStyle::ShowCode,
-                    span: Some(span),
-                    replacement: Some(dirty(&mut state, 24).into()),
+                    parts: vec![crate::diagnostics::SuggestionPart {
+                        span,
+                        replacement: dirty(&mut state, 24).into(),
+                    }]
+                    .into_boxed_slice(),
                 }])
                 .with_related(crate::diagnostics::RelatedError {
                     code: Some(ErrCode::new("E030")),

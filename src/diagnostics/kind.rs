@@ -590,6 +590,43 @@ pub trait Humanizer<'src> {
 /// `humanize_into` path so the two cannot drift, and routed through Fluent so
 /// the most user-visible error family follows the active language instead of
 /// emitting English unconditionally.
+/// Slug table for a comptime failure — the identity feed's copy of `comptime_message`'s match.
+///
+/// Every variant is spelled out (no wildcard) so adding one is a compile error here too, and
+/// `comptime_base_identity_matches_the_message_walk` pins the two against each other byte for byte.
+fn comptime_slug(kind: &ComptimeErrorKind) -> &'static str {
+    match kind {
+        ComptimeErrorKind::StepLimitExceeded => "comptime-step-limit",
+        ComptimeErrorKind::DivisionByZero => "comptime-division-by-zero",
+        ComptimeErrorKind::Overflow => "comptime-overflow",
+        ComptimeErrorKind::TypeError(_) => "comptime-type-error",
+        ComptimeErrorKind::AssertionFailed(_) => "comptime-assertion-failed",
+        ComptimeErrorKind::UnknownIdentifier(_) => "comptime-unknown-identifier",
+        ComptimeErrorKind::NotComptimeAllowed(_) => "comptime-not-allowed",
+        ComptimeErrorKind::Deferred => "comptime-deferred",
+        ComptimeErrorKind::SandboxViolation(_) => "comptime-sandbox-violation",
+        ComptimeErrorKind::MemoryLimitExceeded(_) => "comptime-memory-limit",
+        ComptimeErrorKind::Internal(_) => "comptime-internal",
+    }
+}
+
+/// The `e` payload of the variants that carry one, borrowed from the kind's `Arc<str>`.
+fn comptime_payload(kind: &ComptimeErrorKind) -> Option<&str> {
+    match kind {
+        ComptimeErrorKind::TypeError(e)
+        | ComptimeErrorKind::AssertionFailed(e)
+        | ComptimeErrorKind::UnknownIdentifier(e)
+        | ComptimeErrorKind::NotComptimeAllowed(e)
+        | ComptimeErrorKind::SandboxViolation(e)
+        | ComptimeErrorKind::MemoryLimitExceeded(e)
+        | ComptimeErrorKind::Internal(e) => Some(e.as_ref()),
+        ComptimeErrorKind::StepLimitExceeded
+        | ComptimeErrorKind::DivisionByZero
+        | ComptimeErrorKind::Overflow
+        | ComptimeErrorKind::Deferred => None,
+    }
+}
+
 fn comptime_message<'a>(kind: &ComptimeErrorKind) -> DiagMessage<'a> {
     match kind {
         ComptimeErrorKind::StepLimitExceeded => DiagMessage::Slug {
@@ -682,17 +719,13 @@ fn name_not_found_help_owned<'src>(
 fn name_not_found_help<'src>(suggestions: &[Cow<'src, str>]) -> Option<Cow<'src, str>> {
     let shown = &suggestions[..suggestions.len().min(MAX_SUGGESTIONS_SHOWN)];
     let (first, rest) = shown.split_first()?;
-    // By value: `first` is a temporary, and `&capped_payload(first.clone())` copied an
-    // over-cap owned payload twice — the capped `String` and then again into
-    // `join_with_or` — while the original was never used again.  The owned twin already
-    // does this.
-    let first = capped_payload(first.clone());
+    // `capped_payload_ref`, not `capped_payload(s.clone())`: the clone copied the whole payload and
+    // the cap then built a second `String`, so an over-cap owned suggestion was copied twice.  This
+    // copies only the prefix the cap keeps (the `_owned` twin already avoided the double copy).
+    let first = capped_payload_ref(first);
     // The conjunction is language-specific: the old `join("` or `")` baked
     // English "or" into every locale's output.
-    let joined = crate::diagnostics::i18n::join_with_or(
-        first,
-        rest.iter().map(|s| capped_payload(s.clone())),
-    );
+    let joined = crate::diagnostics::i18n::join_with_or(first, rest.iter().map(capped_payload_ref));
     Some(crate::diagnostics::i18n::fluent::did_you_mean(joined).lift())
 }
 
@@ -705,24 +738,31 @@ fn name_not_found_help<'src>(suggestions: &[Cow<'src, str>]) -> Option<Cow<'src,
 /// work; the marker matches the traceback's `…` convention.
 const MAX_PAYLOAD_CHARS: usize = 512;
 
+/// Where [`MAX_PAYLOAD_CHARS`] cuts `text`, or `None` when it already fits.
+///
+/// One rule for [`capped_payload`] and [`capped_payload_ref`], so the two cannot disagree about the
+/// boundary.  `char_count <= byte_count`, so a payload of at most `MAX_PAYLOAD_CHARS` **bytes**
+/// cannot exceed the cap: an exact O(1) short-circuit that skips the char walk for every ASCII
+/// payload, i.e. the common case.
+fn payload_cut(text: &str) -> Option<usize> {
+    if text.len() <= MAX_PAYLOAD_CHARS {
+        return None;
+    }
+    // One walk, not two: `char_indices().nth` yields the byte offset of the first char past the cap
+    // (a char boundary by construction), so the prefix is a plain slice.
+    text.char_indices()
+        .nth(MAX_PAYLOAD_CHARS)
+        .map(|(cut, _)| cut)
+}
+
 /// Apply [`MAX_PAYLOAD_CHARS`], borrowing when the payload already fits.
 fn capped_payload<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
-    // `char_count <= byte_count`, so a payload of at most `MAX_PAYLOAD_CHARS` **bytes**
-    // cannot exceed the cap: an exact O(1) short-circuit that skips the char walk for
-    // every ASCII payload, i.e. the common case.  The walk below stays for multi-byte
-    // payloads, where bytes overcount chars.
-    if text.len() <= MAX_PAYLOAD_CHARS {
-        return text;
-    }
-    // One walk, not two: `char_indices().nth` yields the byte offset of the first char
-    // past the cap (a char boundary by construction), so the prefix is a plain slice.
-    // The old shape walked once to test and again to collect, and re-collected even for
-    // an `Owned` payload that could be truncated in place.
-    let Some((cut, _)) = text.char_indices().nth(MAX_PAYLOAD_CHARS) else {
+    let Some(cut) = payload_cut(text.as_ref()) else {
         return text;
     };
     match text {
         Cow::Owned(mut owned) => {
+            // In place: the old shape re-collected even for an owned payload it could truncate.
             owned.truncate(cut);
             owned.push('…');
             Cow::Owned(owned)
@@ -734,6 +774,24 @@ fn capped_payload<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
             Cow::Owned(out)
         }
     }
+}
+
+/// [`capped_payload`] for a payload the caller only **borrows**.
+///
+/// `capped_payload(s.clone())` copied the whole payload and then truncated into a second `String`,
+/// so an over-cap owned payload was copied twice.  This copies only the surviving prefix, computed
+/// by the same [`payload_cut`] rule.
+fn capped_payload_ref<'src>(text: &Cow<'src, str>) -> Cow<'src, str> {
+    let Some(cut) = payload_cut(text.as_ref()) else {
+        return match text {
+            Cow::Borrowed(borrowed) => Cow::Borrowed(borrowed),
+            Cow::Owned(owned) => Cow::Owned(owned.clone()),
+        };
+    };
+    let mut out = String::with_capacity(cut + '…'.len_utf8());
+    out.push_str(&text[..cut]);
+    out.push('…');
+    Cow::Owned(out)
 }
 
 /// Cap a message pair's value at [`MAX_PAYLOAD_CHARS`].
@@ -753,6 +811,25 @@ fn pair<'src>(key: &'static str, value: Cow<'src, str>) -> (&'static str, Cow<'s
 /// unless a `found_span` label also needs it, which is the only case where the
 /// old `&found` form's clone was actually required.  The borrowing
 /// `Humanizer::message` path clones once, as it must.
+/// Whether a `TypeMismatch`'s context contributes a `ctx` pair.
+///
+/// **One predicate for the message builder *and* the identity feed.**  `None` and
+/// `Some(Unspecified)` both mean "no context", and deciding on `TypeCtx::label().is_empty()` was a
+/// second expression of the same rule that also read Fluent text.
+fn type_mismatch_has_ctx(context: Option<TypeCtx>) -> bool {
+    matches!(context, Some(c) if !matches!(c, TypeCtx::Unspecified))
+}
+
+/// Slug selection from the two predicates — shared so the message and its identity cannot drift.
+fn type_mismatch_slug(has_ctx: bool, has_reason: bool) -> &'static str {
+    match (has_ctx, has_reason) {
+        (false, false) => "type-mismatch",
+        (false, true) => "type-mismatch-reason",
+        (true, false) => "type-mismatch-ctx",
+        (true, true) => "type-mismatch-ctx-reason",
+    }
+}
+
 fn type_mismatch_message<'src>(
     expected: &Cow<'src, str>,
     found: Cow<'src, str>,
@@ -777,17 +854,16 @@ fn type_mismatch_message<'src>(
     // `type-mismatch-ctx` to `type-mismatch` and dropped the pair.  The
     // non-emptiness of every real variant is pinned per locale by
     // `type_ctx_labels_are_localized_everywhere`.
-    let ctx_label = match context {
-        None | Some(TypeCtx::Unspecified) => None,
-        Some(c) => Some(c.label()),
+    // One predicate and one slug table, shared with `feed_identity`'s structural arm: deciding on
+    // `ctx_label.is_empty()` was a second expression of the same rule that also read Fluent text.
+    let has_ctx = type_mismatch_has_ctx(context);
+    let ctx_label = if has_ctx {
+        context.map(|c| c.label())
+    } else {
+        None
     };
     let reason = reason.filter(|r| !r.is_empty());
-    let slug = match (ctx_label.is_some(), reason.is_some()) {
-        (false, false) => "type-mismatch",
-        (false, true) => "type-mismatch-reason",
-        (true, false) => "type-mismatch-ctx",
-        (true, true) => "type-mismatch-ctx-reason",
-    };
+    let slug = type_mismatch_slug(has_ctx, reason.is_some());
     // Budgeted: the only unbounded payloads that reach a rendered message.
     let mut pairs = smallvec![
         ("expected", capped_payload(expected.clone())),
@@ -1098,6 +1174,42 @@ impl<'src> DiagnosticKind<'src> {
         // `type_mismatch_message`.  Re-deriving that here would be a second source of truth for the
         // very thing the ids must track, which is worse than the four clones it saves.
         match self {
+            DiagnosticKind::TypeMismatch {
+                expected,
+                found,
+                reason,
+                context,
+                ..
+            } => {
+                // Structural, not the generic walk: the generic walk hashes the `ctx` pair's
+                // *value*, and that value is `TypeCtx::label()` — Fluent-resolved text.  Hashing it
+                // made `stable_id` depend on the ambient language for one finding, which this module
+                // forbids (`ComptimeReason::identity_index`: "hashing that would make `stable_id`
+                // change with `Lang::set` for the same finding").  The context contributes its
+                // `slot()` instead: language-invariant and constant per variant.  The slug and the
+                // pair order come from the same predicates the message builder uses, so there is
+                // still exactly one source of truth.  Ids for ctx-carrying mismatches change once
+                // (this accessor's contract: a cross-*run* key).
+                let has_ctx = type_mismatch_has_ctx(*context);
+                let reason = reason.as_ref().filter(|r| !r.is_empty());
+                feed(&[1u8]);
+                field(feed, type_mismatch_slug(has_ctx, reason.is_some()));
+                field(feed, "expected");
+                field_capped(feed, expected);
+                field(feed, "found");
+                field_capped(feed, found);
+                if let Some(ctx) = context.filter(|c| !matches!(c, TypeCtx::Unspecified)) {
+                    field(feed, "ctx");
+                    // Length-prefixed like every other field, so the walk stays unambiguous — but the
+                    // payload is the 1-byte slot, not a localized string.
+                    feed(&1u64.to_le_bytes());
+                    feed(&[ctx.slot() as u8]);
+                }
+                if let Some(r) = reason {
+                    field(feed, "reason");
+                    field_capped(feed, r);
+                }
+            }
             DiagnosticKind::Comptime {
                 kind, traceback, ..
             } => feed_comptime_identity(kind, traceback, feed),
@@ -1182,8 +1294,31 @@ fn feed_comptime_identity(
     traceback: &Traceback,
     feed: &mut impl FnMut(&[u8]),
 ) {
+    // The same framing `feed_message_identity` uses (they are local to `feed_identity`, so this
+    // function needs its own copies; `comptime_base_identity_matches_the_message_walk` keeps the
+    // three in agreement byte for byte).
+    fn field(feed: &mut impl FnMut(&[u8]), s: &str) {
+        feed(&(s.len() as u64).to_le_bytes());
+        feed(s.as_bytes());
+    }
+    fn field_capped(feed: &mut impl FnMut(&[u8]), s: &str) {
+        let capped = capped_payload(Cow::Borrowed(s));
+        feed(&(capped.len() as u64).to_le_bytes());
+        feed(capped.as_ref().as_bytes());
+    }
     feed(&[2u8]); // same Joined tag the generic walk uses
-    feed_message_identity(&comptime_message(kind), feed);
+    // Base message fed **structurally**: `[1]`, slug, then the capped `e` pair — exactly what
+    // `feed_message_identity(&comptime_message(kind))` emits, without constructing the `Slug` (which
+    // allocated a `String` for the payload and a `DiagMessage` per stable-id computation).  The two
+    // tables below are checked against `comptime_message`'s output for **every** variant by
+    // `comptime_base_identity_matches_the_message_walk`, including an over-cap payload, so this is
+    // one mapping guarded mechanically rather than a second source of truth by convention.
+    feed(&[1u8]);
+    field(feed, comptime_slug(kind));
+    if let Some(payload) = comptime_payload(kind) {
+        field(feed, "e");
+        field_capped(feed, payload);
+    }
     if traceback.is_empty() {
         return;
     }
@@ -1724,12 +1859,121 @@ mod humanizer_differential_tests {
                 assert!(!structural.is_empty(), "empty identity for {kind:?}");
                 continue;
             }
+            if let DiagnosticKind::TypeMismatch { context, .. } = kind
+                && super::type_mismatch_has_ctx(*context)
+            {
+                // Also deliberately not the generic walk: the generic walk hashes the `ctx` pair's
+                // localized label, this arm hashes its `slot()`.  That divergence is the fix, and
+                // `type_mismatch_identity_is_locale_independent` is its pin.  Byte equality still
+                // has to hold for the *context-free* shapes, which the case above does not cover.
+                assert!(!structural.is_empty(), "empty identity for {kind:?}");
+                continue;
+            }
             assert_eq!(
                 structural,
                 generic_bytes(kind),
                 "structural identity feeding drifted for {kind:?}"
             );
         }
+    }
+
+    /// The structural comptime base feed must equal `feed_message_identity(&comptime_message(kind))`
+    /// for **every** variant, including an over-cap payload (where `field_capped` must reproduce
+    /// `capped_payload`'s truncation exactly).  An empty traceback makes `feed_comptime_identity`
+    /// return right after the base message, so this compares exactly the substituted part.
+    #[test]
+    fn comptime_base_identity_matches_the_message_walk() {
+        fn structural(kind: &ComptimeErrorKind) -> Vec<u8> {
+            let mut out = Vec::new();
+            super::feed_comptime_identity(kind, &Traceback::default(), &mut |c| {
+                out.extend_from_slice(c)
+            });
+            out
+        }
+        fn generic(kind: &ComptimeErrorKind) -> Vec<u8> {
+            let mut out = Vec::new();
+            // The same `Joined` tag `feed_comptime_identity` writes for the base message.
+            out.extend_from_slice(&[2u8]);
+            super::feed_message_identity(&super::comptime_message(kind), &mut |c| {
+                out.extend_from_slice(c)
+            });
+            out
+        }
+        let over_cap: std::sync::Arc<str> = std::sync::Arc::from("y".repeat(MAX_PAYLOAD_CHARS * 3));
+        let cases = [
+            ComptimeErrorKind::StepLimitExceeded,
+            ComptimeErrorKind::DivisionByZero,
+            ComptimeErrorKind::Overflow,
+            ComptimeErrorKind::Deferred,
+            ComptimeErrorKind::TypeError(std::sync::Arc::from("Int<32>")),
+            ComptimeErrorKind::AssertionFailed(std::sync::Arc::from("assert x > 0")),
+            ComptimeErrorKind::UnknownIdentifier(std::sync::Arc::from("foo")),
+            ComptimeErrorKind::NotComptimeAllowed(std::sync::Arc::from("syscall")),
+            ComptimeErrorKind::SandboxViolation(std::sync::Arc::from("write")),
+            ComptimeErrorKind::MemoryLimitExceeded(std::sync::Arc::from("64 MiB")),
+            ComptimeErrorKind::Internal(std::sync::Arc::from("boom")),
+            // Over-cap: exercises the truncation path, where the two implementations could differ.
+            ComptimeErrorKind::TypeError(std::sync::Arc::clone(&over_cap)),
+            ComptimeErrorKind::Internal(over_cap),
+        ];
+        for kind in &cases {
+            assert_eq!(
+                structural(kind),
+                generic(kind),
+                "comptime base identity drifted for {kind:?}"
+            );
+        }
+    }
+
+    /// `stable_id` must not depend on the ambient language — including through a `TypeMismatch`'s
+    /// `ctx` pair.
+    ///
+    /// That pair's *value* used to be `TypeCtx::label()`, i.e. Fluent-resolved text, so the same
+    /// finding hashed differently under `LANG=ru` and dedup across sessions depended on the user's
+    /// locale.  The feed now carries the context's `slot()`.  This is the oracle the invariant never
+    /// had: `structural_identity_feeding_matches_the_generic_walk` renders both sides under the same
+    /// ambient language, so it cannot see a locale dependency at all.
+    #[test]
+    fn type_mismatch_identity_is_locale_independent() {
+        let _lang_guard = crate::diagnostics::i18n::acquire_test_lang_lock();
+        let mk = |ctx: Option<TypeCtx>| {
+            crate::diagnostics::Diagnostic::error_kind(DiagnosticKind::TypeMismatch {
+                expected: Cow::Borrowed("Int<32>"),
+                found: Cow::Borrowed("Str"),
+                span: span(0, 1),
+                found_span: None,
+                reason: None,
+                context: ctx,
+            })
+        };
+        for ctx in [
+            Some(TypeCtx::Annotation),
+            Some(TypeCtx::ReturnType),
+            Some(TypeCtx::Unspecified),
+            None,
+        ] {
+            crate::diagnostics::i18n::Lang::set(crate::diagnostics::i18n::Lang::En);
+            let en = mk(ctx).stable_id();
+            crate::diagnostics::i18n::Lang::set(crate::diagnostics::i18n::Lang::Ru);
+            let ru = mk(ctx).stable_id();
+            crate::diagnostics::i18n::Lang::set(crate::diagnostics::i18n::Lang::En);
+            assert_eq!(
+                en, ru,
+                "stable_id changed with the language for ctx {ctx:?}"
+            );
+        }
+        // …and the slot must still *participate*: making the feed locale-invariant must not collapse
+        // two different contexts onto one id (the message differ, so the ids must too).
+        assert_ne!(
+            mk(Some(TypeCtx::Annotation)).stable_id(),
+            mk(Some(TypeCtx::ReturnType)).stable_id(),
+            "the context slot must participate in the identity"
+        );
+        assert_ne!(
+            mk(Some(TypeCtx::Annotation)).stable_id(),
+            mk(Some(TypeCtx::Unspecified)).stable_id(),
+            "a specified context must not hash like no context"
+        );
     }
 
     /// `primary_spans` must equal the `Humanizer::labels` primary set for every variant: the

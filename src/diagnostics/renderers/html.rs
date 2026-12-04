@@ -355,10 +355,7 @@ impl HtmlRenderer {
                     .call_chain
                     .as_ref()
                     .is_some_and(|c| c.entries().iter().any(|e| e.span.is_some()))
-                || diag
-                    .suggestions()
-                    .iter()
-                    .any(|s| s.span.is_some() && s.replacement.is_some());
+                || diag.suggestions().iter().any(|s| !s.parts().is_empty());
             if needs_index {
                 idx_opt = Some(match cx {
                     Some(cx) => cx.line_index(source),
@@ -683,10 +680,15 @@ impl HtmlRenderer {
             html.push_str(&self.escape(&suggestion.to_string()));
             html.push_str("</div>\n");
 
+            debug_assert!(
+                suggestion.parts().len() <= 1,
+                "grouped suggestions are not rendered yet: emit one diff block per part first \
+                 (research/suggestion-parts/DESIGN.md §6)"
+            );
             let (Some(idx), Some(span), Some(replacement)) = (
                 idx_opt.as_ref(),
-                suggestion.span,
-                suggestion.replacement.as_deref(),
+                suggestion.span(),
+                suggestion.replacement().map(|r| r.as_ref()),
             ) else {
                 continue;
             };

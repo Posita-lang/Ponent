@@ -855,7 +855,7 @@ impl GlyphRenderer {
             // loop is a cheap range test instead of an `O(log n)` `span_lines`
             // per section per suggestion — removing the `K·S·log n` term.
             anchor_suggestion_lines.clear();
-            anchor_suggestion_lines.extend(diag.suggestions.iter().map(|s| match s.span {
+            anchor_suggestion_lines.extend(diag.suggestions.iter().map(|s| match s.span() {
                 Some(span) if anchor_file.is_none_or(|a| span.file == a) => {
                     Some(idx.span_lines(span))
                 }
@@ -1067,7 +1067,12 @@ impl GlyphRenderer {
                     SmallVec<[(usize, Span); 4]>,
                 > = litemap::LiteMap::new();
                 for (i, sug) in diag.suggestions.iter().enumerate() {
-                    if let Some(span) = sug.span {
+                    debug_assert!(
+                        sug.parts().len() <= 1,
+                        "grouped suggestions are not rendered yet: annotate one part at a time first \
+                         (research/suggestion-parts/DESIGN.md §6)"
+                    );
+                    if let Some(span) = sug.span() {
                         if Some(span.file) != anchor_file {
                             foreign_suggestions_by_file
                                 .entry(span.file)
@@ -2541,7 +2546,8 @@ impl GlyphRenderer {
             if self.quiet {
                 continue;
             }
-            let (Some(span), Some(replacement)) = (suggestion.span, &suggestion.replacement) else {
+            let (Some(span), Some(replacement)) = (suggestion.span(), suggestion.replacement())
+            else {
                 continue;
             };
             if matches!(
@@ -7439,12 +7445,15 @@ mod tests {
             message: "replace".into(),
             applicability: Applicability::MachineApplicable,
             style: crate::diagnostics::SuggestionStyle::ShowAlways,
-            span: Some(Span {
-                file: FileId::DUMMY,
-                start: 5,
-                end: 2,
-            }), // end < start
-            replacement: Some("def".into()),
+            parts: vec![crate::diagnostics::SuggestionPart {
+                span: Span {
+                    file: FileId::DUMMY,
+                    start: 5,
+                    end: 2,
+                }, // end < start
+                replacement: "def".into(),
+            }]
+            .into_boxed_slice(),
         };
         let diag = Diagnostic::error("unexpected identifier `dem`")
             .with_code_str(ErrCode::E003)

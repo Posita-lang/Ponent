@@ -7633,8 +7633,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             message: m.into(),
             applicability: Applicability::MaybeIncorrect,
             style: SuggestionStyle::ShowAlways,
-            span: None,
-            replacement: None,
+            parts: Box::default(),
         })
     }
 

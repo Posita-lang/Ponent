@@ -161,7 +161,17 @@ pub struct FixEdit<'src> {
     pub span: Span,
     pub replacement: Cow<'src, str>,
     pub applicability: Applicability,
+    /// Which **atomic group** this edit belongs to; [`UNGROUPED`] for a standalone suggestion.
+    ///
+    /// A grouped suggestion (one `Suggestion` with several parts) contributes one `FixEdit` per part
+    /// sharing an id, and the resolver accepts the group only if *every* part is disjoint from
+    /// everything already accepted.  A partial application would look plausible in the output and
+    /// silently break the program, so the group is the unit of resolution, not the part.
+    pub group: u32,
 }
+
+/// Marker for an edit that is not part of an atomic group.
+pub const UNGROUPED: u32 = u32::MAX;
 
 /// Non-overlapping edits for **one or more** source buffers.
 ///
@@ -187,6 +197,15 @@ pub struct FixEdit<'src> {
 #[derive(Debug, Default, Clone)]
 pub struct FixSet<'src> {
     edits: Vec<FixEdit<'src>>,
+    /// Candidates discarded after collection: duplicate insertions collapsed at one point, plus the
+    /// edits the weighted resolver rejected in favour of a heavier set.
+    ///
+    /// Nothing reported this before, so a `--fix` run silently applied *fewer* fixes than the batch
+    /// suggested and the user had no way to learn that a conflict existed, let alone which side won.
+    /// Rustc prints an undifferentiated "fix conflicts" warning; the count here is exact and
+    /// `edits_for_file` gives the caller the surviving side, so a driver can report either a total or
+    /// a per-file, per-diagnostic explanation.
+    dropped: u32,
 }
 
 /// Pinned like `ErrCode`'s `assert_send_sync`: a future field that breaks the
@@ -260,21 +279,23 @@ fn suggestion_is_eligible(sug: &Suggestion, hints: FixHints) -> bool {
     if !hints.accepts(sug.applicability) {
         return false;
     }
-    // A text-only suggestion has no span to rewrite, and a reversed span is malformed; rejecting
-    // both here is what makes the reservation exact (it used to count them).
-    let Some(span) = sug.span.as_ref() else {
-        return false;
-    };
-    if span.start_as_usize() > span.end_as_usize() {
+    // A text-only suggestion has no span to rewrite, and a malformed part disqualifies the **whole**
+    // group: applying the well-formed parts of a group is the partial application this model exists
+    // to make impossible.  Rejecting here (rather than at apply time) is also what keeps the exact
+    // reservation honest — it used to count span-less and reversed suggestions.
+    if sug.parts().is_empty() {
         return false;
     }
-    let Some(replacement) = sug.replacement.as_deref() else {
-        return false;
-    };
-    // An empty insertion changes nothing.  Collecting it consumed a DP node *and* counted as an
-    // applied fix, so the driver's "N fixes" overstated the rewrite; a no-op is not a fix.
-    if span.start_as_usize() == span.end_as_usize() && replacement.is_empty() {
-        return false;
+    for part in sug.parts() {
+        let span = part.span;
+        if span.start_as_usize() > span.end_as_usize() {
+            return false;
+        }
+        // An empty insertion changes nothing.  Collecting it consumed a DP node *and* counted as an
+        // applied fix, so the driver's "N fixes" overstated the rewrite; a no-op is not a fix.
+        if span.start_as_usize() == span.end_as_usize() && part.replacement.is_empty() {
+            return false;
+        }
     }
     true
 }
@@ -335,11 +356,12 @@ impl<'src> FixSet<'src> {
         // Exact, not approximate: one predicate (`suggestion_is_eligible`) is the reservation's
         // definition *and* the fill loop's, so the two cannot disagree about a span-less, reversed,
         // hidden, applicability-rejected or no-op suggestion.
-        let eligible = diags
+        let eligible: usize = diags
             .iter()
             .flat_map(|d| d.suggestions())
             .filter(|sug| suggestion_is_eligible(sug, hints))
-            .count();
+            .map(|sug| sug.parts().len())
+            .sum();
         // Provably empty: the fill loop's predicate is a subset of this one, so no second walk over
         // every suggestion is needed (`Auto` hints over all-`Unspecified` suggestions is the
         // realistic all-rejected shape).
@@ -347,6 +369,8 @@ impl<'src> FixSet<'src> {
             return FixSet::default();
         }
         let mut candidates: Vec<FixEdit<'src>> = Vec::with_capacity(eligible);
+        // Group ids are per-`collect` and dense; `UNGROUPED` stays reserved for standalone edits.
+        let mut next_group: u32 = 0;
         for diag in diags {
             for sug in diag.suggestions() {
                 // One gate for style visibility, applicability, span/replacement presence, span
@@ -355,16 +379,22 @@ impl<'src> FixSet<'src> {
                 if !suggestion_is_eligible(sug, hints) {
                     continue;
                 }
-                let (Some(span), Some(replacement)) = (&sug.span, &sug.replacement) else {
-                    continue;
+                let parts = sug.parts();
+                let group = if parts.len() > 1 {
+                    let id = next_group;
+                    next_group += 1;
+                    id
+                } else {
+                    UNGROUPED
                 };
-                candidates.push(FixEdit {
-                    span: *span,
+                candidates.extend(parts.iter().map(|part| FixEdit {
+                    span: part.span,
                     // A pointer copy for a borrowed replacement; the common
                     // compiler-authored fix never touches the heap.
-                    replacement: replacement.clone(),
+                    replacement: part.replacement.clone(),
                     applicability: sug.applicability,
-                });
+                    group,
+                }));
             }
         }
         // Stable sort is load-bearing: zero-length dedup and the DP
@@ -389,11 +419,89 @@ impl<'src> FixSet<'src> {
         // A single valid edit cannot overlap anything; skip the dedup/group/DP
         // machinery entirely (the common one-fix batch).
         if candidates.len() <= 1 {
-            return FixSet { edits: candidates };
+            return FixSet {
+                edits: candidates,
+                dropped: 0,
+            };
         }
-        // Drop overlapping candidates by maximum total applicability weight.
+        // Drop overlapping candidates by maximum total applicability weight.  The count of discarded
+        // candidates is exact and free here: the resolver only ever removes (dedup + DP rejects), so
+        // the difference is what a driver can report instead of silently applying fewer fixes.
+        let total = candidates.len();
+        // ── Atomic groups first ──
+        // A grouped suggestion is one edit with several parts: it is accepted only if **every** part is
+        // disjoint from everything already accepted, and rejected as a whole otherwise.  This runs
+        // before the weighted resolver because that resolver is an interval objective
+        // (maximum-weight independent set) and cannot express "all or nothing" — bundling intervals
+        // is the unsplittable-flow shape, i.e. NP-hard in general, so claiming optimality over groups
+        // would be false.  The greedy is deterministic (group ids ascend in diagnostic/part order) and
+        // matches `cargo fix`, which matters more than an unverifiable optimum; the DP then optimises
+        // among the singles that survive.  See `research/suggestion-parts/DESIGN.md` §4.
+        let mut occupied: Vec<(FileId, usize, usize)> = Vec::new();
+        let mut kept: Vec<FixEdit<'src>> = Vec::new();
+        if candidates.iter().any(|e| e.group != UNGROUPED) {
+            let mut ids: Vec<u32> = candidates
+                .iter()
+                .filter(|e| e.group != UNGROUPED)
+                .map(|e| e.group)
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            for id in ids {
+                let parts: Vec<&FixEdit<'src>> =
+                    candidates.iter().filter(|e| e.group == id).collect();
+                // Closed-point conflict rule, same as the interval resolver: a zero-length part
+                // conflicts only with an interval that strictly contains it, so an insertion at a
+                // boundary composes with the neighbouring edit.
+                let fits = parts.iter().all(|p| {
+                    let (s, e) = (p.span.start_as_usize(), p.span.end_as_usize());
+                    !occupied
+                        .iter()
+                        .any(|&(f, os, oe)| f == p.span.file && s < oe && os < e)
+                });
+                if fits {
+                    for p in parts {
+                        occupied.push((
+                            p.span.file,
+                            p.span.start_as_usize(),
+                            p.span.end_as_usize(),
+                        ));
+                        kept.push(p.clone());
+                    }
+                }
+            }
+        }
+        // A single that conflicts with an accepted group part is dropped before the DP: the group won
+        // on determinism, not on weight, and that is the disclosed suboptimality.
+        let singles: Vec<FixEdit<'src>> = candidates
+            .into_iter()
+            .filter(|e| e.group == UNGROUPED)
+            .filter(|e| {
+                let (s, en) = (e.span.start_as_usize(), e.span.end_as_usize());
+                !occupied
+                    .iter()
+                    .any(|&(f, os, oe)| f == e.span.file && s < oe && os < en)
+            })
+            .collect();
+        kept.extend(Self::resolve_overlaps(singles));
+        // Group parts and DP survivors occupy disjoint positions, so restore the type's documented
+        // `(file, start, end)` order once, here.
+        kept.sort_by_key(|e| (e.span.file, e.span.start_as_usize(), e.span.end_as_usize()));
+        // The resolver only ever *removes*, so the difference is the discarded count; the assert turns
+        // a future resolver that started *adding* candidates into a loud debug failure instead of a
+        // surprising count or an underflow.
+        debug_assert!(
+            kept.len() <= total,
+            "resolution must only remove candidates: kept {} of {total}",
+            kept.len()
+        );
+        debug_assert!(
+            total <= u32::MAX as usize,
+            "edit batch exceeds the u32 counter"
+        );
         FixSet {
-            edits: Self::resolve_overlaps(candidates),
+            dropped: total.saturating_sub(kept.len()) as u32,
+            edits: kept,
         }
     }
 
@@ -867,6 +975,29 @@ impl<'src> FixSet<'src> {
         &self.edits
     }
 
+    /// How many candidates the resolver discarded (duplicate insertions at one point, plus the edits
+    /// a heavier overlapping set displaced).
+    ///
+    /// A `--fix` run that applied fewer edits than the batch suggested used to look identical to a
+    /// batch with no conflicts at all.  With this count and [`Self::edits_for_file`] a driver can say
+    /// *which* file lost fixes and how many, instead of rustc's undifferentiated "fix conflicts".
+    #[must_use]
+    pub fn dropped(&self) -> usize {
+        self.dropped as usize
+    }
+
+    /// The retained edits targeting `file`, in source order.
+    ///
+    /// The inspection half of [`Self::apply_for_file_counted`]: a `--fix --dry-run` or a
+    /// machine-readable report needs `(span, replacement, applicability)` per file without splicing
+    /// anything.  File groups are contiguous (see the type's ordering note), so this is two
+    /// `partition_point`s and a slice — no allocation, no clone of any `Cow::Owned` replacement.
+    #[must_use]
+    pub fn edits_for_file(&self, file: FileId) -> &[FixEdit<'src>] {
+        let (lo, hi) = self.file_range(file);
+        &self.edits[lo..hi]
+    }
+
     /// Apply the edits to `source`, returning the rewritten text.
     ///
     /// The source must be the one the spans reference (the emitter contract:
@@ -899,6 +1030,328 @@ impl<'src> FixSet<'src> {
     #[must_use = "apply returns the rewritten source; write it out or the fix is lost"]
     pub fn apply<'s>(&self, source: &'s str) -> Cow<'s, str> {
         self.apply_single_file(source).0
+    }
+
+    /// Apply `file`'s edits only if `source` still hashes to `expected_hash`.
+    ///
+    /// **`source` must be a fresh read of the file taken after collection** — not the buffer the spans
+    /// were collected from.  This is a byte-level primitive: it can only compare the text it is
+    /// handed with the hash the caller captured, so passing the collection buffer makes the check a
+    /// tautology (pinned by `reusing_the_collection_buffer_makes_the_guard_a_no_op`).  The intended
+    /// driver sequence is: read → hash → diagnose/collect → **re-read** → call this → write back only
+    /// on `Some`.
+    ///
+    /// Returns `None` when the text changed (a second writer, a formatter, a running editor).  Splicing
+    /// byte offsets into *different* text is the one silent-corruption shape a `--fix` write-back can
+    /// produce — the spans still parse, the output still looks plausible, and only the content is
+    /// wrong.  `content_hash_of` is the 64-bit non-cryptographic cache hash, so this is a consistency
+    /// check between two reads, not a defence against a deliberate hash collision.
+    ///
+    /// `None` means "re-read, re-diagnose, retry", which is what rustc's `--fix` does implicitly by
+    /// re-parsing.
+    #[must_use = "apply_for_file_if_unchanged returns the rewritten source; write it out or the fix is lost"]
+    pub fn apply_for_file_if_unchanged<'s>(
+        &self,
+        source: &'s str,
+        file: FileId,
+        expected_hash: u64,
+    ) -> Option<(Cow<'s, str>, usize)> {
+        if crate::diagnostics::content_hash_of(source.as_bytes()) != expected_hash {
+            return None;
+        }
+        Some(self.apply_for_file_counted(source, file))
+    }
+}
+
+/// One **atomic unit** of a fix set: a grouped suggestion's parts, or a single standalone edit.
+///
+/// The unit is the granularity at which a fix can be accepted or rolled back: applying half a group
+/// would be the partial application the model forbids.
+#[derive(Debug, Clone)]
+pub struct FixUnit<'src> {
+    pub edits: Vec<FixEdit<'src>>,
+}
+
+impl<'src> FixUnit<'src> {
+    /// The unit's byte envelope in its file: from the first edit's start to the last edit's end.
+    #[must_use]
+    pub fn envelope(&self) -> Span {
+        let first = self.edits.first().expect("a unit has at least one edit");
+        let last = self.edits.last().expect("a unit has at least one edit");
+        Span::new(first.span.file, first.span.start, last.span.end)
+    }
+}
+
+/// A fix that was applied and then **rolled back** because verification rejected the result.
+#[derive(Debug, Clone)]
+pub struct FixRejection<'src> {
+    pub file: FileId,
+    /// Envelope of the reverted unit (or the whole file when the culprit could not be isolated).
+    pub span: Span,
+    /// How many edits the reverted unit carried.
+    pub edits: usize,
+    /// The verifier's own words ("expected `;`, found `}`"), or the combination note.
+    pub evidence: String,
+    /// `None` when the original file itself failed verification, so no fix could be blamed.
+    pub unattributable: bool,
+    _src: std::marker::PhantomData<&'src ()>,
+}
+
+impl std::fmt::Display for FixRejection<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "fix reverted ({} edit{} at bytes {}..{}): {}",
+            self.edits,
+            if self.edits == 1 { "" } else { "s" },
+            self.span.start,
+            self.span.end,
+            self.evidence
+        )?;
+        write!(f, "\n  likely cause: {}", self.likely_cause())?;
+        write!(f, "\n  what to do: {}", self.advice())
+    }
+}
+
+impl FixRejection<'_> {
+    /// The most probable reason, derived from the verifier's message.
+    ///
+    /// **A heuristic, labelled as one:** the verifier is a black box that returns a message, and this
+    /// only maps the message's vocabulary onto the failure classes that actually differ in what the
+    /// user should do.  It never claims more than the evidence it was given.
+    #[must_use]
+    pub fn likely_cause(&self) -> &'static str {
+        let e = self.evidence.to_ascii_lowercase();
+        if self.unattributable {
+            "the file did not verify even before the fix, so this rejection says nothing about the fix itself"
+        } else if e.contains("unexpected token")
+            || e.contains("expected")
+            || e.contains("unclosed")
+            || e.contains("parse")
+        {
+            "the replacement text does not parse where it was spliced: the suggestion was probably \
+                 authored for a different construct (or its span drifted from the text it was built for)"
+        } else if e.contains("unresolved")
+            || e.contains("unknown")
+            || e.contains("not found")
+            || e.contains("undefined")
+        {
+            "the fix removed or renamed something that is still referenced elsewhere, so the edit is \
+                 incomplete relative to the rest of the file"
+        } else if e.contains("mismatch")
+            || e.contains("expected type")
+            || e.contains("cannot infer")
+        {
+            "the replacement does not type-check in this position: the suggestion's applicability is \
+                 stronger than its correctness (a `MaybeIncorrect` fix applied as if machine-applicable)"
+        } else if e.contains("conflict") || e.contains("overlap") {
+            "the fix conflicts with another applied fix; the resolver's priority order put them in an \
+                 order this file cannot satisfy"
+        } else {
+            "the fix changed the program's meaning in a way the verifier rejects; the suggestion's \
+                 context assumptions did not hold for this file"
+        }
+    }
+
+    /// What the user should do next, given the cause.
+    #[must_use]
+    pub fn advice(&self) -> &'static str {
+        if self.unattributable {
+            "fix the pre-existing error first (or run with verification disabled) — no auto-fix can be \
+                 validated against a file that does not verify"
+        } else {
+            "inspect this edit by hand (`--fix-hints=review` also collects review-needed suggestions); \
+                 if the diagnostic itself is wrong, that is a compiler bug worth reporting with the file and \
+                 the diagnostic's code"
+        }
+    }
+}
+
+/// Result of [`FixSet::apply_verified_with`]: the accepted text plus every rolled-back unit.
+#[derive(Debug)]
+pub struct VerifiedFix<'s, 'src> {
+    /// The rewritten text — the original source (borrowed) when nothing survived verification.
+    pub text: Cow<'s, str>,
+    /// Edits that actually spliced.
+    pub applied: usize,
+    /// Units applied and then reverted, each carrying why.
+    pub rejected: Vec<FixRejection<'src>>,
+}
+
+impl VerifiedFix<'_, '_> {
+    /// Whether every candidate fix survived verification.
+    #[must_use]
+    pub fn is_clean(&self) -> bool {
+        self.rejected.is_empty()
+    }
+}
+
+/// Apply the edits of `file` to `source`, **verifying the result and rolling back what fails**.
+///
+/// `verify` is the driver's checker (re-parse the text, re-diagnose it, compare against the baseline):
+/// `Ok(())` means "this text is at least as good as the original".  The compiler cannot ship a
+/// trusted-by-construction fixer — a suggestion is a *claim* about text the caller may have edited
+/// since — so this is the difference between "we applied 12 fixes" and "we applied 12 fixes and proved
+/// each one did not make the file worse".  rustc's `--fix` trusts the suggestion and lets the next
+/// compile discover the damage; this returns the damage to the fixer, with the culprit named.
+///
+/// Algorithm (all passes are whole-file, because validity is a property of the text, not of an edit):
+/// 1. the untouched source must verify — otherwise nothing is attributable and everything is reported
+///    as unattributable;
+/// 2. apply **all** units and verify once (the common, one-pass case);
+/// 3. on failure, remove units one at a time: a unit whose individual removal makes the file valid is
+///    rolled back and reported; a unit whose removal does not help is kept (it is not the culprit);
+/// 4. if the file still fails, revert everything and report the combination as unattributable.
+///
+/// Step 3 yields a **1-minimal** accepted set (removing any single survivor breaks validity) but not
+/// necessarily the largest one: validity is not monotone in the edit set (one fix can repair an error
+/// another introduces), so no algorithm can promise a maximum.  The fallback in step 4 is what keeps
+/// the promise that matters — a fix that cannot be validated is never written back.
+#[must_use = "apply_verified_with returns the rewritten source; write it out or the fix is lost"]
+pub fn apply_verified_with<'s, 'src>(
+    set: &FixSet<'src>,
+    source: &'s str,
+    file: FileId,
+    mut verify: impl FnMut(&str) -> Result<(), String>,
+) -> VerifiedFix<'s, 'src> {
+    let units = set.units_for(file);
+    let revert_all = |set: &FixSet<'src>, evidence: String| VerifiedFix {
+        text: Cow::Borrowed(source),
+        applied: 0,
+        rejected: vec![FixRejection {
+            file,
+            span: Span::new(file, 0, source.len() as u32),
+            edits: set.len(),
+            evidence,
+            unattributable: true,
+            _src: std::marker::PhantomData,
+        }],
+    };
+    if units.is_empty() {
+        return VerifiedFix {
+            text: Cow::Borrowed(source),
+            applied: 0,
+            rejected: Vec::new(),
+        };
+    }
+    // Step 1: the baseline must verify.  A file with pre-existing errors would blame the first fix for
+    // damage that was already there.
+    let baseline_evidence = match verify(source) {
+        Ok(()) => None,
+        Err(e) => Some(e),
+    };
+    if let Some(e) = baseline_evidence {
+        return revert_all(set, e);
+    }
+    // A whole-file splice of the selected units.
+    let build = |keep: &[bool], out: &mut String| -> usize {
+        let mut edits: Vec<FixEdit<'src>> = Vec::with_capacity(set.len());
+        for (unit, &k) in units.iter().zip(keep) {
+            if k {
+                edits.extend(unit.edits.iter().cloned());
+            }
+        }
+        edits.sort_by_key(|e| (e.span.start_as_usize(), e.span.end_as_usize()));
+        set.apply_slice_count_into(source, &edits, out).1
+    };
+    let mut keep = vec![true; units.len()];
+    let mut buf = String::new();
+    // Step 2: the common case — everything applies and verifies.
+    let applied = build(&keep, &mut buf);
+    let mut last_err = match verify(&buf) {
+        Ok(()) => {
+            return VerifiedFix {
+                text: Cow::Owned(buf),
+                applied,
+                rejected: Vec::new(),
+            };
+        }
+        Err(e) => e,
+    };
+    // Step 3: 1-minimal rollback.  `last_err` holds the verifier's own words for the current
+    // failure, so a rejection reports the *actual* symptom (which is what `likely_cause` classifies)
+    // instead of a generic sentence that says nothing the user can act on.
+    let mut rejected: Vec<FixRejection<'src>> = Vec::new();
+    for i in 0..units.len() {
+        keep[i] = false;
+        let _ = build(&keep, &mut buf);
+        match verify(&buf) {
+            Ok(()) => {
+                rejected.push(FixRejection {
+                    file,
+                    span: units[i].envelope(),
+                    edits: units[i].edits.len(),
+                    evidence: last_err.clone(),
+                    unattributable: false,
+                    _src: std::marker::PhantomData,
+                });
+            }
+            Err(e) => {
+                // Removing this unit alone does not help: it is not the culprit.
+                keep[i] = true;
+                last_err = e;
+            }
+        }
+    }
+    let applied = build(&keep, &mut buf);
+    // Step 4: still failing ⇒ a combination we cannot attribute; write nothing.
+    if let Err(e) = verify(&buf) {
+        return revert_all(set, e);
+    }
+    if applied == 0 {
+        // Nothing survived: hand the source back **borrowed**, exactly like `apply_for_file` does
+        // for a file whose edits all filtered out, so a driver can distinguish "wrote nothing" by
+        // pattern rather than by comparing lengths.
+        return VerifiedFix {
+            text: Cow::Borrowed(source),
+            applied: 0,
+            rejected,
+        };
+    }
+    VerifiedFix {
+        text: Cow::Owned(buf),
+        applied,
+        rejected,
+    }
+}
+
+impl<'src> FixSet<'src> {
+    /// The atomic units of `file`'s edits, in source order.
+    ///
+    /// A unit is one grouped suggestion's parts (they share `group`) or a standalone edit.  The
+    /// verifier accepts or reverts whole units — never individual parts, since half a group is exactly
+    /// the partial application the model forbids.
+    ///
+    /// Group parts are bucketed by id rather than assumed adjacent: after the position sort, a
+    /// disjoint standalone edit can sit *between* two parts of the same group, so adjacency would
+    /// silently split the group.  Bucketing is O(edits × groups), and grouped suggestions are rare.
+    #[must_use]
+    pub fn units_for(&self, file: FileId) -> Vec<FixUnit<'src>> {
+        let (lo, hi) = self.file_range(file);
+        let mut units: Vec<FixUnit<'src>> = Vec::new();
+        let mut buckets: Vec<(u32, FixUnit<'src>)> = Vec::new();
+        for edit in &self.edits[lo..hi] {
+            if edit.group == UNGROUPED {
+                units.push(FixUnit {
+                    edits: vec![edit.clone()],
+                });
+            } else if let Some((_, unit)) = buckets.iter_mut().find(|(id, _)| *id == edit.group) {
+                unit.edits.push(edit.clone());
+            } else {
+                buckets.push((
+                    edit.group,
+                    FixUnit {
+                        edits: vec![edit.clone()],
+                    },
+                ));
+            }
+        }
+        units.extend(buckets.into_iter().map(|(_, unit)| unit));
+        units.sort_by_key(|u| {
+            let env = u.envelope();
+            (env.start_as_usize(), env.end_as_usize())
+        });
+        units
     }
 
     /// Apply only the edits that target `file` to `source`, returning the
@@ -1027,6 +1480,65 @@ impl<'src> FixSet<'src> {
         if edits.is_empty() {
             return (false, 0);
         }
+        // **EOL preservation.** Compiler-authored replacements are written with `\n`; splicing them
+        // verbatim into a CRLF file produces a mixed-ending file, which `git diff` shows as every
+        // line changed and which a line-based style gate may reject.  The rule is conservative and
+        // only consulted when a replacement actually contains a newline: treat the source as CRLF
+        // **only if every `\n` in it is the second half of a `\r\n`**.  Equal `\r`/`\n` counts are
+        // *not* sufficient — a stray `\r` elsewhere cancels a lone `\n` — and the false positive is
+        // the dangerous direction: it would rewrite the replacement's newlines inside an LF file.
+        // (`memmem::find_iter` counts non-overlapping pairs, which is the semantics needed here.)
+        fn eol_len(s: &str, crlf_file: bool, prev_cr: bool) -> usize {
+            if !crlf_file {
+                return s.len();
+            }
+            let mut extra = 0usize;
+            let mut prev = if prev_cr { b'\r' } else { 0u8 };
+            for &b in s.as_bytes() {
+                if b == b'\n' && prev != b'\r' {
+                    extra += 1;
+                }
+                prev = b;
+            }
+            s.len() + extra
+        }
+        /// Write `s` with bare `\n` converted to the file's CRLF, from the next byte after `start`.
+        ///
+        /// `prev_cr` is the source byte immediately before the edit: a replacement starting with
+        /// `\n` right after a `\r` already has its CR, and adding a second one would shear the pair
+        /// into `\r\r\n`.  A replacement that *ends* with a lone `\r` is written as authored — it is
+        /// the replacement's own content, not a line ending this pass invented.
+        fn push_eol(out: &mut String, s: &str, crlf_file: bool, prev_cr: bool) {
+            if !crlf_file || !s.contains('\n') {
+                out.push_str(s);
+                return;
+            }
+            let mut last = 0usize;
+            for (i, c) in s.char_indices() {
+                if c != '\n' {
+                    continue;
+                }
+                let preceded = if i == 0 {
+                    prev_cr
+                } else {
+                    s.as_bytes()[i - 1] == b'\r'
+                };
+                if !preceded {
+                    out.push_str(&s[last..i]);
+                    out.push_str("\r\n");
+                    last = i + 1;
+                }
+            }
+            out.push_str(&s[last..]);
+        }
+        let crlf_file = edits.iter().any(|e| e.replacement.contains('\n')) && {
+            let bytes = source.as_bytes();
+            let lf = memchr::memchr_iter(b'\n', bytes).count();
+            lf > 0 && lf == memchr::memmem::find_iter(bytes, b"\r\n").count()
+        };
+        /// Whether the source byte immediately before `start` is a CR.
+        let prev_is_cr =
+            |start: usize| start > 0 && source.as_bytes().get(start - 1) == Some(&b'\r');
         // Two passes: an O(n) excess pre-pass sizes the single allocation, and
         // the write pass is the authoritative "did anything apply" test (so the
         // borrowed source is returned when nothing applies).  The old shape
@@ -1068,7 +1580,8 @@ impl<'src> FixSet<'src> {
             })
             .map(|e| {
                 let (start, end) = (e.span.start_as_usize(), e.span.end_as_usize());
-                e.replacement.len() as i64 - end.saturating_sub(start) as i64
+                eol_len(&e.replacement, crlf_file, prev_is_cr(start)) as i64
+                    - end.saturating_sub(start) as i64
             })
             .sum();
         let excess: usize = delta.max(0) as usize;
@@ -1122,7 +1635,7 @@ impl<'src> FixSet<'src> {
                 spliced = true;
             }
             out.push_str(&source[last..start]);
-            out.push_str(&edit.replacement);
+            push_eol(out, &edit.replacement, crlf_file, prev_is_cr(start));
             last = end;
             applied += 1;
         }
@@ -1737,12 +2250,15 @@ mod tests {
             message: "bad".into(),
             applicability: Applicability::MachineApplicable,
             style: crate::diagnostics::SuggestionStyle::ShowAlways,
-            span: Some(Span {
-                file: FileId::DUMMY,
-                start: 4,
-                end: 2,
-            }),
-            replacement: Some("YYY".into()),
+            parts: vec![crate::diagnostics::SuggestionPart {
+                span: Span {
+                    file: FileId::DUMMY,
+                    start: 4,
+                    end: 2,
+                },
+                replacement: "YYY".into(),
+            }]
+            .into_boxed_slice(),
         };
         let diag = Diagnostic::error("boom")
             .with_code_str(ErrCode::E030)
@@ -2272,8 +2788,11 @@ mod tests {
             message: "replace".into(),
             applicability: Applicability::MachineApplicable,
             style: SuggestionStyle::HideCodeInline,
-            span: Some(span),
-            replacement: Some("Z".into()),
+            parts: vec![crate::diagnostics::SuggestionPart {
+                span,
+                replacement: "Z".into(),
+            }]
+            .into_boxed_slice(),
         }]);
         let set = FixSet::collect(&[diag], FixHints::Auto);
         assert_eq!(set.len(), 1);
@@ -2501,12 +3020,15 @@ mod tests {
             message: "bad".into(),
             applicability: Applicability::MachineApplicable,
             style: crate::diagnostics::SuggestionStyle::ShowAlways,
-            span: Some(Span {
-                file: FileId::DUMMY,
-                start: 5,
-                end: 2,
-            }),
-            replacement: Some("x".into()),
+            parts: vec![crate::diagnostics::SuggestionPart {
+                span: Span {
+                    file: FileId::DUMMY,
+                    start: 5,
+                    end: 2,
+                },
+                replacement: "x".into(),
+            }]
+            .into_boxed_slice(),
         };
         let diag = Diagnostic::error("boom")
             .with_code_str(ErrCode::E030)
@@ -2526,13 +3048,16 @@ mod tests {
             message: "bad".into(),
             applicability: Applicability::MachineApplicable,
             style: crate::diagnostics::SuggestionStyle::ShowAlways,
-            span: Some(Span {
-                // end=1 sits inside `é`
-                file: FileId::DUMMY,
-                start: 0,
-                end: 1,
-            }),
-            replacement: Some("x".into()),
+            parts: vec![crate::diagnostics::SuggestionPart {
+                span: Span {
+                    // end=1 sits inside `é`
+                    file: FileId::DUMMY,
+                    start: 0,
+                    end: 1,
+                },
+                replacement: "x".into(),
+            }]
+            .into_boxed_slice(),
         };
         let diag = Diagnostic::error("boom")
             .with_code_str(ErrCode::E030)
@@ -2567,8 +3092,11 @@ mod tests {
             message: "fix".into(),
             applicability: Applicability::MachineApplicable,
             style,
-            span: Some(Span::new(FileId::DUMMY, 0, 3)),
-            replacement: Some("XXX".into()),
+            parts: vec![crate::diagnostics::SuggestionPart {
+                span: Span::new(FileId::DUMMY, 0, 3),
+                replacement: "XXX".into(),
+            }]
+            .into_boxed_slice(),
         };
         let hidden = Diagnostic::error("boom").with_suggestions(vec![
             mk(SuggestionStyle::HideCodeAlways),
@@ -2586,6 +3114,503 @@ mod tests {
         assert_eq!(set.apply("dem x"), "XXX x");
     }
 
+    /// A conflicting batch reports how many candidates it discarded; a clean one reports zero.
+    ///
+    /// Nothing exposed this before, so `--fix` applying one of two overlapping machine fixes looked
+    /// exactly like a batch that only ever had one.
+    #[test]
+    fn dropped_counts_the_conflicts_it_resolved() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let a = diag_with_fix(Span::new(f, 0, 4), "AAAA", Applicability::MachineApplicable);
+        let b = diag_with_fix(Span::new(f, 2, 6), "BBBB", Applicability::MachineApplicable);
+        let set = FixSet::collect(&[a, b], FixHints::Auto);
+        assert_eq!(set.len(), 1, "one of the two overlapping edits survives");
+        assert_eq!(set.dropped(), 1, "the discarded candidate must be reported");
+
+        let c = diag_with_fix(Span::new(f, 0, 2), "XX", Applicability::MachineApplicable);
+        let d = diag_with_fix(Span::new(f, 4, 6), "YY", Applicability::MachineApplicable);
+        let clean = FixSet::collect(&[c, d], FixHints::Auto);
+        assert_eq!(clean.len(), 2);
+        assert_eq!(clean.dropped(), 0, "a disjoint batch discards nothing");
+    }
+
+    /// `edits_for_file` is the inspection half of the per-file apply: same slice, no splice, and a
+    /// file with no edits yields an empty slice rather than borrowing or copying anything.
+    #[test]
+    fn edits_for_file_exposes_only_that_files_edits() {
+        let f1 = FileId::from_raw(FileId::FIRST_REAL);
+        let f2 = FileId::from_raw(FileId::FIRST_REAL + 1);
+        let set = FixSet::collect(
+            &[
+                diag_with_fix(Span::new(f1, 0, 3), "XXX", Applicability::MachineApplicable),
+                diag_with_fix(Span::new(f2, 1, 4), "YYY", Applicability::MachineApplicable),
+            ],
+            FixHints::Auto,
+        );
+        let one = set.edits_for_file(f1);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].span.start_as_usize(), 0);
+        assert_eq!(one[0].replacement.as_ref(), "XXX");
+        let two = set.edits_for_file(f2);
+        assert_eq!(two.len(), 1);
+        assert_eq!(two[0].replacement.as_ref(), "YYY");
+        assert!(set.edits_for_file(FileId::DUMMY).is_empty());
+        // Inspection and application must agree about what is retained.
+        assert_eq!(set.apply_for_file("abcdef", f1), "XXXdef");
+    }
+
+    /// A CRLF file keeps CRLF when a compiler-authored replacement (written with `\n`) adds lines.
+    ///
+    /// Splitting the difference — splicing bare `\n` into a CRLF file — rewrites every line of the
+    /// file in `git diff` and can trip line-based style gates, which is a worse outcome than the fix
+    /// itself.
+    #[test]
+    fn crlf_source_keeps_crlf_when_a_replacement_adds_lines() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "a\r\nb\r\n";
+        // `b` is at bytes 3..4 in `a\r\nb\r\n`.
+        let set = FixSet::collect(
+            &[diag_with_fix(
+                Span::new(f, 3, 4),
+                "x\ny",
+                Applicability::MachineApplicable,
+            )],
+            FixHints::Auto,
+        );
+        assert_eq!(set.apply_for_file(src, f), "a\r\nx\r\ny\r\n");
+    }
+
+    /// The same replacement stays LF in an LF file: the rule is conditional, not a normalizer.
+    #[test]
+    fn lf_source_is_not_rewritten_by_the_eol_rule() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "a\nb\n";
+        let set = FixSet::collect(
+            &[diag_with_fix(
+                Span::new(f, 2, 3),
+                "x\ny",
+                Applicability::MachineApplicable,
+            )],
+            FixHints::Auto,
+        );
+        assert_eq!(set.apply_for_file(src, f), "a\nx\ny\n");
+    }
+
+    /// The transactional guard: unchanged text applies, changed text refuses.
+    #[test]
+    fn apply_for_file_if_unchanged_rejects_a_modified_source() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "abcdef";
+        let set = FixSet::collect(
+            &[diag_with_fix(
+                Span::new(f, 0, 3),
+                "XXX",
+                Applicability::MachineApplicable,
+            )],
+            FixHints::Auto,
+        );
+        let hash = crate::diagnostics::content_hash_of(src.as_bytes());
+        let (out, n) = set
+            .apply_for_file_if_unchanged(src, f, hash)
+            .expect("unchanged source must apply");
+        assert_eq!(out, "XXXdef");
+        assert_eq!(n, 1);
+        // Same offsets, different text: byte-offset splicing would silently corrupt it.
+        assert!(
+            set.apply_for_file_if_unchanged("fedcba", f, hash).is_none(),
+            "a source that changed after collection must be refused"
+        );
+    }
+
+    /// A BOM is preserved: spans are byte offsets into the same buffer, so a fix after it keeps the
+    /// prefix intact and never re-emits it.
+    ///
+    /// The BOM occupies the first three bytes, so the first token starts *after* it — a producer that
+    /// ignored that would insert before it and silently strip the file's BOM on the next write.
+    #[test]
+    fn a_bom_prefixed_source_keeps_its_bom() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "\u{feff}a\n";
+        assert_eq!(&src.as_bytes()[..3], &[0xEF, 0xBB, 0xBF]);
+        let set = FixSet::collect(
+            &[diag_with_fix(
+                Span::new(f, 3, 4),
+                "b",
+                Applicability::MachineApplicable,
+            )],
+            FixHints::Auto,
+        );
+        let out = set.apply_for_file(src, f);
+        assert_eq!(out, "\u{feff}b\n");
+        assert_eq!(&out.as_bytes()[..3], &[0xEF, 0xBB, 0xBF], "the BOM moved");
+    }
+
+    /// `--fix` must be deterministic: the same batch collected twice yields the same set, so two runs
+    /// of the same command cannot disagree about which side of a conflict won.
+    #[test]
+    fn collecting_the_same_batch_twice_is_deterministic() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let mk = || {
+            vec![
+                diag_with_fix(Span::new(f, 0, 4), "AAAA", Applicability::MachineApplicable),
+                diag_with_fix(Span::new(f, 2, 6), "BBBB", Applicability::MachineApplicable),
+                diag_with_fix(Span::new(f, 8, 10), "CC", Applicability::MachineApplicable),
+                diag_with_fix(Span::new(f, 6, 9), "D", Applicability::MaybeIncorrect),
+            ]
+        };
+        let first = FixSet::collect(&mk(), FixHints::All);
+        let second = FixSet::collect(&mk(), FixHints::All);
+        let key = |s: &FixSet<'_>| {
+            s.iter()
+                .map(|e| {
+                    (
+                        e.span.start_as_usize(),
+                        e.span.end_as_usize(),
+                        e.replacement.to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(key(&first), key(&second), "collection is not deterministic");
+        assert_eq!(first.dropped(), second.dropped());
+    }
+
+    /// `dropped` is batch-wide even though resolution is per file group: one conflict in each of two
+    /// files must report two discards and keep two edits.
+    #[test]
+    fn dropped_spans_every_file_group() {
+        let f1 = FileId::from_raw(FileId::FIRST_REAL);
+        let f2 = FileId::from_raw(FileId::FIRST_REAL + 1);
+        let set = FixSet::collect(
+            &[
+                diag_with_fix(
+                    Span::new(f1, 0, 4),
+                    "AAAA",
+                    Applicability::MachineApplicable,
+                ),
+                diag_with_fix(
+                    Span::new(f1, 2, 6),
+                    "BBBB",
+                    Applicability::MachineApplicable,
+                ),
+                diag_with_fix(
+                    Span::new(f2, 0, 4),
+                    "CCCC",
+                    Applicability::MachineApplicable,
+                ),
+                diag_with_fix(
+                    Span::new(f2, 2, 6),
+                    "DDDD",
+                    Applicability::MachineApplicable,
+                ),
+            ],
+            FixHints::Auto,
+        );
+        assert_eq!(set.len(), 2, "one survivor per file");
+        assert_eq!(set.dropped(), 2, "both groups must contribute");
+    }
+
+    /// The staleness guard can only compare the text it is *handed* with the hash the caller
+    /// captured; passing the collection buffer is a tautology.  This pins that limitation so the doc
+    /// ("`source` must be a fresh read") cannot be silently overclaimed again.
+    #[test]
+    fn reusing_the_collection_buffer_makes_the_guard_a_no_op() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "abcdef";
+        let set = FixSet::collect(
+            &[diag_with_fix(
+                Span::new(f, 0, 3),
+                "XXX",
+                Applicability::MachineApplicable,
+            )],
+            FixHints::Auto,
+        );
+        let hash = crate::diagnostics::content_hash_of(src.as_bytes());
+        assert!(
+            set.apply_for_file_if_unchanged(src, f, hash).is_some(),
+            "the collection buffer always matches its own hash: the guard is a no-op by design"
+        );
+    }
+
+    /// Equal `\r`/`\n` counts do **not** mean CRLF: a stray CR cancels a lone LF.  Misclassifying here
+    /// would rewrite the replacement's newlines inside an LF file, which is the harmful direction.
+    #[test]
+    fn an_lf_file_with_a_stray_cr_is_not_treated_as_crlf() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        // `\r\n` at 1..3, a lone `\r` at 4, a lone `\n` at 6: the counts **tie** (2 and 2) while only
+        // one LF is the second half of a CRLF — exactly the shape the old count-only rule
+        // misclassified.
+        let src = "a\r\nb\rc\n";
+        let lf = src.bytes().filter(|b| *b == b'\n').count();
+        let cr = src.bytes().filter(|b| *b == b'\r').count();
+        assert_eq!(lf, cr, "the fixture must defeat the old count-only rule");
+        let set = FixSet::collect(
+            &[diag_with_fix(
+                Span::new(f, 0, 1),
+                "x\ny",
+                Applicability::MachineApplicable,
+            )],
+            FixHints::Auto,
+        );
+        assert_eq!(
+            set.apply_for_file(src, f),
+            "x\ny\r\nb\rc\n",
+            "a bare-newline replacement must stay as authored: this is not a CRLF file"
+        );
+    }
+
+    /// A genuine CRLF file is still classified correctly by the pair-counting rule.
+    #[test]
+    fn a_real_crlf_file_is_still_detected() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "a\r\nb\r\n";
+        let set = FixSet::collect(
+            &[diag_with_fix(
+                Span::new(f, 3, 4),
+                "x\ny",
+                Applicability::MachineApplicable,
+            )],
+            FixHints::Auto,
+        );
+        assert_eq!(set.apply_for_file(src, f), "a\r\nx\r\ny\r\n");
+    }
+
+    /// An atomic group applies **every** part or none.
+    ///
+    /// This is the capability the single-span model could not express: `foo.bar` → `a.b` is one fix
+    /// with two coordinates, and applying only one of them is the partial-application failure mode
+    /// that still looks plausible in the output.
+    #[test]
+    fn a_grouped_suggestion_applies_all_parts() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "foo.bar";
+        let sug = Suggestion::grouped(
+            "rename both",
+            Applicability::MachineApplicable,
+            SuggestionStyle::ShowAlways,
+            [
+                crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 0, 3),
+                    replacement: "a".into(),
+                },
+                crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 4, 7),
+                    replacement: "b".into(),
+                },
+            ],
+        );
+        let diag = Diagnostic::error("m").with_suggestions(vec![sug]);
+        let set = FixSet::collect(&[diag], FixHints::Auto);
+        assert_eq!(set.len(), 2, "both parts are collected");
+        assert_eq!(set.dropped(), 0);
+        assert_eq!(set.apply_for_file(src, f), "a.b");
+    }
+
+    /// A group blocked by an already-accepted group contributes **no** edits at all.
+    ///
+    /// One accepted part plus one discarded part would be exactly the unsound outcome; the count
+    /// assertion is what distinguishes "the group was skipped" from "its first part slipped through".
+    #[test]
+    fn a_blocked_group_contributes_no_edits() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "abcdef";
+        let first = Suggestion::grouped(
+            "g1",
+            Applicability::MachineApplicable,
+            SuggestionStyle::ShowAlways,
+            [
+                crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 0, 2),
+                    replacement: "XX".into(),
+                },
+                crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 4, 6),
+                    replacement: "YY".into(),
+                },
+            ],
+        );
+        // Overlaps g1's first part, so g1 has already claimed 0..2.
+        let second = Suggestion::grouped(
+            "g2",
+            Applicability::MachineApplicable,
+            SuggestionStyle::ShowAlways,
+            [
+                crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 1, 3),
+                    replacement: "ZZ".into(),
+                },
+                crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 4, 5),
+                    replacement: "W".into(),
+                },
+            ],
+        );
+        let set = FixSet::collect(
+            &[
+                Diagnostic::error("a").with_suggestions(vec![first]),
+                Diagnostic::error("b").with_suggestions(vec![second]),
+            ],
+            FixHints::Auto,
+        );
+        assert_eq!(set.len(), 2, "only the first group survives");
+        assert_eq!(
+            set.dropped(),
+            2,
+            "both parts of the blocked group are discarded"
+        );
+        assert_eq!(set.apply_for_file(src, f), "XXcdYY");
+    }
+
+    /// A single conflicting with an accepted group is dropped before the DP (the disclosed
+    /// suboptimality: groups win on determinism, not on weight).
+    #[test]
+    fn an_accepted_group_beats_a_single_it_overlaps() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "abcdef";
+        let group = Suggestion::grouped(
+            "g",
+            Applicability::MachineApplicable,
+            SuggestionStyle::ShowAlways,
+            [
+                crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 0, 2),
+                    replacement: "XX".into(),
+                },
+                crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 4, 6),
+                    replacement: "YY".into(),
+                },
+            ],
+        );
+        let single = diag_with_fix(Span::new(f, 1, 3), "ZZ", Applicability::MachineApplicable);
+        let set = FixSet::collect(
+            &[Diagnostic::error("a").with_suggestions(vec![group]), single],
+            FixHints::Auto,
+        );
+        assert_eq!(set.len(), 2, "the group's two parts");
+        assert_eq!(set.dropped(), 1, "the overlapping single is dropped");
+        assert_eq!(set.apply_for_file(src, f), "XXcdYY");
+    }
+
+    /// A fix that verifies is applied and reported clean.
+    #[test]
+    fn verified_fix_accepts_a_clean_rewrite() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "abcdef";
+        let set = FixSet::collect(
+            &[diag_with_fix(
+                Span::new(f, 0, 3),
+                "XXX",
+                Applicability::MachineApplicable,
+            )],
+            FixHints::Auto,
+        );
+        let out = apply_verified_with(&set, src, f, |_text| Ok(()));
+        assert_eq!(out.text, "XXXdef");
+        assert_eq!(out.applied, 1);
+        assert!(out.is_clean());
+    }
+
+    /// A fix whose result fails verification is **rolled back**, and the report says what happened,
+    /// the likely cause and what to do next.
+    #[test]
+    fn verified_fix_rolls_back_a_bad_fix_and_explains() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "abcdef";
+        let set = FixSet::collect(
+            &[diag_with_fix(
+                Span::new(f, 0, 3),
+                "BAD",
+                Applicability::MachineApplicable,
+            )],
+            FixHints::Auto,
+        );
+        let out = apply_verified_with(&set, src, f, |text| {
+            if text.contains("BAD") {
+                Err("unexpected token `BAD`, expected an expression".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(out.text, src, "a rejected fix must not be written back");
+        assert!(
+            matches!(out.text, Cow::Borrowed(_)),
+            "the source is borrowed"
+        );
+        assert_eq!(out.applied, 0);
+        assert!(!out.is_clean());
+        let rej = &out.rejected[0];
+        assert!(!rej.unattributable, "the culprit was isolated");
+        assert_eq!(rej.span.start_as_usize(), 0);
+        assert_eq!(rej.span.end_as_usize(), 3);
+        // The report is usable as-is: it names a cause and an action.
+        assert!(
+            rej.likely_cause().contains("does not parse"),
+            "cause was {:?}",
+            rej.likely_cause()
+        );
+        assert!(rej.advice().contains("inspect"));
+        let rendered = rej.to_string();
+        assert!(rendered.contains("likely cause:") && rendered.contains("what to do:"));
+    }
+
+    /// Only the guilty unit is reverted; the good ones survive in one pass.
+    #[test]
+    fn verified_fix_reverts_only_the_guilty_unit() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "aa bb";
+        let good = diag_with_fix(Span::new(f, 0, 2), "XX", Applicability::MachineApplicable);
+        let bad = diag_with_fix(Span::new(f, 3, 5), "BAD", Applicability::MachineApplicable);
+        let set = FixSet::collect(&[good, bad], FixHints::Auto);
+        assert_eq!(set.len(), 2);
+        let out = apply_verified_with(&set, src, f, |text| {
+            if text.contains("BAD") {
+                Err("unknown identifier `BAD`".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(
+            out.text, "XX bb",
+            "the good fix stays, the bad one is undone"
+        );
+        assert_eq!(out.applied, 1);
+        assert_eq!(out.rejected.len(), 1);
+        assert!(!out.rejected[0].unattributable);
+        assert!(
+            out.rejected[0]
+                .likely_cause()
+                .contains("referenced elsewhere"),
+            "cause was {:?}",
+            out.rejected[0].likely_cause()
+        );
+    }
+
+    /// A baseline that already fails verification blames no fix: nothing is applied and the rejection
+    /// says the rejection is about the file, not the fix.
+    #[test]
+    fn verified_fix_refuses_when_the_baseline_fails() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let src = "abcdef";
+        let set = FixSet::collect(
+            &[diag_with_fix(
+                Span::new(f, 0, 3),
+                "XXX",
+                Applicability::MachineApplicable,
+            )],
+            FixHints::Auto,
+        );
+        let out = apply_verified_with(&set, src, f, |_| Err("expected `;`, found `}`".to_string()));
+        assert_eq!(out.text, src);
+        assert_eq!(out.applied, 0);
+        assert!(out.rejected.iter().all(|r| r.unattributable));
+        assert!(
+            out.rejected[0].likely_cause().contains("before the fix"),
+            "cause was {:?}",
+            out.rejected[0].likely_cause()
+        );
+    }
+
     /// `apply_for_file` filters per file; a file with no edits borrows the
     /// source, and per-file buffers never see foreign-file offsets.
     #[test]
@@ -2596,8 +3621,11 @@ mod tests {
             message: "fix".into(),
             applicability: Applicability::MachineApplicable,
             style: SuggestionStyle::ShowAlways,
-            span: Some(Span::new(file, start, end)),
-            replacement: Some(rep.into()),
+            parts: vec![crate::diagnostics::SuggestionPart {
+                span: Span::new(file, start, end),
+                replacement: rep.into(),
+            }]
+            .into_boxed_slice(),
         };
         let d1 = Diagnostic::error("a").with_suggestions(vec![mk(f1, 0, 3, "XXX")]);
         let d2 = Diagnostic::error("b").with_suggestions(vec![mk(f2, 0, 3, "YYY")]);

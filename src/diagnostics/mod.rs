@@ -1302,18 +1302,93 @@ pub fn chain_entry_kind_name(k: chain::ChainEntryKind) -> &'static str {
     }
 }
 
+/// One part of a suggestion: replace `span` with `replacement`.
+///
+/// A suggestion with more than one part is an **atomic grouped edit** — the shape rustc models as
+/// `Substitution { parts }` and `cargo fix` consumes.  Partial application is the one failure mode
+/// that still looks plausible in the output, so the model (and later the fix resolver) treats the
+/// parts as one unit.
+#[derive(Debug, Clone)]
+pub struct SuggestionPart<'src> {
+    pub span: Span,
+    pub replacement: Cow<'src, str>,
+}
+
 /// A structured suggestion with confidence and style metadata.
 #[derive(Debug, Clone)]
 pub struct Suggestion<'src> {
     pub message: Cow<'src, str>,
     pub applicability: Applicability,
     pub style: SuggestionStyle,
-    /// Source span the suggestion replaces.  When present together with
-    /// `replacement`, renderers emit a two-line `-`/`+` diff instead of a
-    /// one-line help/note.
-    pub span: Option<Span>,
-    /// Replacement text for `span`.
-    pub replacement: Option<Cow<'src, str>>,
+    /// Ordered, non-overlapping parts of one **atomic** edit.
+    ///
+    /// Empty ⇒ message-only suggestion (a plain help line, the old `span: None, replacement: None`);
+    /// one part ⇒ the classic `-`/`+` diff suggestion; several parts ⇒ a grouped fix that renderers
+    /// show as one suggestion and `--fix` must apply all-or-nothing.
+    ///
+    /// `applicability` and `style` are per **suggestion**, not per part: "part 2 of 3 is
+    /// maybe-incorrect" is not a representable state, because it would make the all-or-nothing
+    /// guarantee unsound.
+    ///
+    /// **`Box<[..]>`, not an inline `SmallVec`:** `Diagnostic` has a hard 416-byte cap (it is
+    /// memcpy'd per batch and must stay within a small number of cache lines), and the inline form of
+    /// a `Span` + `Cow` part pushed it over.  The boxed slice is 16 bytes, so the cap gains headroom
+    /// instead of losing it; the cost is one allocation per suggestion *that has parts*, on a path
+    /// that already allocates its message and the suggestion vector.
+    pub parts: Box<[SuggestionPart<'src>]>,
+}
+
+impl<'src> Suggestion<'src> {
+    /// The parts of this suggestion (empty for a message-only suggestion).
+    #[must_use]
+    pub fn parts(&self) -> &[SuggestionPart<'src>] {
+        &self.parts
+    }
+
+    /// The primary annotation span: the first part's, when there is one.
+    #[must_use]
+    pub fn span(&self) -> Option<Span> {
+        self.parts.first().map(|p| p.span)
+    }
+
+    /// The primary replacement: the first part's, when there is one.
+    #[must_use]
+    pub fn replacement(&self) -> Option<&Cow<'src, str>> {
+        self.parts.first().map(|p| &p.replacement)
+    }
+
+    /// Build a grouped (atomic) suggestion.
+    ///
+    /// # Panics
+    /// In debug builds, if the parts are not sorted by `span.start` and pairwise disjoint, or if
+    /// `parts` is empty (that is [`Diagnostic::with_suggestion`]).  The invariant is asserted at the
+    /// single construction point because [`Self`] is `pub` and its fields are public.
+    #[must_use]
+    pub fn grouped(
+        message: impl Into<Cow<'src, str>>,
+        applicability: Applicability,
+        style: SuggestionStyle,
+        parts: impl IntoIterator<Item = SuggestionPart<'src>>,
+    ) -> Self {
+        let parts: Box<[SuggestionPart<'src>]> = parts.into_iter().collect();
+        debug_assert!(
+            !parts.is_empty(),
+            "a grouped suggestion needs at least one part"
+        );
+        debug_assert!(
+            parts
+                .windows(2)
+                .all(|w| w[0].span.end_as_usize() <= w[1].span.start_as_usize()
+                    && w[0].span.file == w[1].span.file),
+            "suggestion parts must be same-file, ordered and non-overlapping: {parts:?}"
+        );
+        Self {
+            message: message.into(),
+            applicability,
+            style,
+            parts,
+        }
+    }
 }
 
 impl<'src> std::fmt::Display for Suggestion<'src> {
@@ -1811,11 +1886,22 @@ impl<'src> Diagnostic<'src> {
     /// undetectable at emission time (a wrong snippet looks exactly like a
     /// right one).  Keeping the "source was cleared" state unrepresentable is
     /// the only reliable defence, so there is deliberately no path that sets it
-    /// back to `None` — first attach wins, later ones are ignored by
+    /// back to `None`.
+    ///
+    /// This setter **overwrites** (builders legitimately set a fixture source and then override it)
+    /// and drops the `(source, source_file)` pairing, which described the old buffer.  First-attach
+    /// wins is enforced where a second producer could otherwise race the first: the single
+    /// producer-side attach point,
     /// [`DiagCtxt::attach_source`](crate::diagnostics::collector::DiagCtxt::attach_source)'s
     /// `is_none` guard.
     pub fn set_source(&mut self, source: &'src str) {
+        // Overwrite, and drop the pairing: the `(source, source_file)` pair described the *old*
+        // buffer, so keeping it would let the renderers' span/file assert validate a mismatch it
+        // cannot see.  First-attach-wins is a property of the single producer-side attach point
+        // (`DiagCtxt::attach_source`), not of this setter: builder chains legitimately set a fixture
+        // default and then override it, and a guard here silently ignored the override.
         self.source = Some(source);
+        self.source_file = None;
     }
 
     /// [`Self::set_source`] for a producer that also knows which file `source` is.
@@ -2648,8 +2734,7 @@ impl<'src> Diagnostic<'src> {
             message: suggestion.into(),
             applicability: Applicability::default(),
             style: SuggestionStyle::ShowAlways,
-            span: None,
-            replacement: None,
+            parts: Box::default(),
         });
         self.suggestions_user_set = true;
         self
@@ -2666,8 +2751,7 @@ impl<'src> Diagnostic<'src> {
             message: suggestion.into(),
             applicability,
             style,
-            span: None,
-            replacement: None,
+            parts: Box::default(),
         });
         self.suggestions_user_set = true;
         self
@@ -2690,8 +2774,12 @@ impl<'src> Diagnostic<'src> {
             message: message.into(),
             applicability,
             style: SuggestionStyle::ShowAlways,
-            span: Some(span),
-            replacement: Some(replacement.into()),
+            parts: [SuggestionPart {
+                span,
+                replacement: replacement.into(),
+            }]
+            .into_iter()
+            .collect(),
         });
         self.suggestions_user_set = true;
         self
@@ -2744,7 +2832,12 @@ impl<'src> Diagnostic<'src> {
     /// The source is borrowed from the caller (e.g. the driver's source
     /// buffer), so no copy is made.
     pub fn with_source(mut self, source: &'src str) -> Self {
+        // Overwrite (builder semantics: the last attach in the chain wins) and drop the pairing,
+        // which described the previous buffer.  A guard here broke the fixture idiom
+        // `warn_diag().with_source(real_src)` — the helper's own source silently survived, so the
+        // batch built a table for one buffer while the single path looked up another.
         self.source = Some(source);
+        self.source_file = None;
         self
     }
 
@@ -3225,8 +3318,7 @@ impl<'src> Diagnostic<'src> {
                     // not treat them as machine-applicable without review.
                     applicability: Applicability::Unspecified,
                     style: SuggestionStyle::ShowAlways,
-                    span: None,
-                    replacement: None,
+                    parts: Box::default(),
                 }));
         }
         self.humanized = true;
@@ -5785,15 +5877,23 @@ fn scan_line_starts_and_ascii_capped(
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") && !force_swar_scan() {
         while i + 32 <= bytes.len() {
-            for k in 0..4 {
-                let at = i + k * 8;
-                let x = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
-                content_hash_word(&mut hash_lanes, at / 8, x);
-                ascii &= (x & HI) == 0;
-            }
+            // Kernel first: its high-byte mask is the *exact* per-chunk ASCII answer (the sign bits of
+            // the same bytes), so the four `(x & HI) == 0` tests below were four redundant
+            // comparisons for one fact.
             // SAFETY: `i + 32 <= bytes.len()` bounds the 32-byte read, and the `avx2`
             // feature was detected immediately above.
             let (nl_mask, hi_mask) = unsafe { scan_chunk_avx2(bytes.as_ptr().add(i)) };
+            for k in 0..4 {
+                let at = i + k * 8;
+                // SAFETY: the loop condition proves `i + 32 <= bytes.len()`, so `at + 8 <= i + 32`
+                // for every `k` in 0..4; the bounds check (and the `try_into().unwrap()`) was a pure
+                // artefact of slice indexing on a window the guard already covers.
+                let x = u64::from_le_bytes(unsafe {
+                    std::ptr::read_unaligned(bytes.as_ptr().add(at).cast::<[u8; 8]>())
+                });
+                content_hash_word(&mut hash_lanes, at / 8, x);
+            }
+            ascii &= hi_mask == 0;
             let mut marks = (nl_mask | hi_mask) as u64;
             while marks != 0 {
                 let lane = marks.trailing_zeros() as usize;
@@ -6904,6 +7004,21 @@ mod tests {
             "\n".repeat(64),
         ];
         cases.push(format!("{}\t{}", "z".repeat(64), "w".repeat(64)));
+        // Kernel joints: 32 bytes is exactly one AVX2 chunk with an empty SWAR/tail remainder, 33 is
+        // AVX2 + a 1-byte tail, 40 is AVX2 + one SWAR word + an empty tail, 31 stays on the SWAR path.
+        // The hash is fed four 8-byte words per AVX2 chunk (now read without slice bounds checks), so
+        // the word indexing at those joints is what these lengths pin.
+        for len in [31usize, 32, 33, 40, 64, 65] {
+            let mut s = "q".repeat(len);
+            // A newline and a high byte near each joint so the fanned-out masks and the hash agree.
+            if len >= 2 {
+                s.replace_range(len - 2..len - 1, "\n");
+            }
+            if len >= 5 {
+                s.replace_range(len - 5..len - 4, "誤");
+            }
+            cases.push(s);
+        }
         for s in &cases {
             let (starts, ascii, hash, _tables) = super::scan_line_starts_and_ascii(s);
             assert_eq!(hash, super::content_hash_of(s.as_bytes()), "{s:?}");
@@ -7077,9 +7192,50 @@ mod tests {
     }
 
     #[test]
+    /// Attaching a new source **overwrites** and clears the stale pairing.
+    ///
+    /// The field doc argues that a wrong source is structurally undetectable (a wrong snippet looks
+    /// exactly like a right one) and that first-attach-wins is enforced at the single producer-side
+    /// attach point (`DiagCtxt::attach_source`).  That is where it belongs: a guard on these setters
+    /// silently ignored a builder override (`warn_diag().with_source(..)` sets a fixture source and
+    /// the caller overrides it), and the real hazard was not the overwrite but the *pairing* left
+    /// behind — `source_file` still named the old buffer, so the renderers' span/file assert
+    /// validated a mismatch it could not see.
+    fn replacing_a_source_overwrites_and_clears_the_pairing() {
+        let first = "line one\n";
+        let second = "other text\n";
+        let file = crate::ast::FileId::DUMMY;
+        let mut d = Diagnostic::error("e").with_source_for(file, first);
+        assert_eq!(d.source(), Some(first));
+        assert_eq!(d.source_file(), Some(file));
+        // Plain setter: new text, pairing dropped (it described the old buffer).
+        d.set_source(second);
+        assert_eq!(d.source(), Some(second), "the setter must overwrite");
+        assert_eq!(
+            d.source_file(),
+            None,
+            "the pairing described the old buffer and must be dropped"
+        );
+        // Paired setter: both fields, so the assert can validate the new pair.
+        d.set_source_for(file, first);
+        assert_eq!(d.source(), Some(first));
+        assert_eq!(d.source_file(), Some(file));
+        // The builder form has the same semantics.
+        let b = Diagnostic::error("e")
+            .with_source(first)
+            .with_source(second);
+        assert_eq!(b.source(), Some(second), "the last builder attach wins");
+        assert_eq!(b.source_file(), None);
+    }
+
+    #[test]
     fn stable_id_is_language_independent_for_kind_built_diagnostics() {
-        use crate::diagnostics::i18n::{Lang, acquire_test_lang_lock};
+        use crate::diagnostics::i18n::{Lang, LangGuard, acquire_test_lang_lock};
         let _guard = acquire_test_lang_lock();
+        // Restore the ambient language on the way out — including an assertion failure, which would
+        // otherwise leave a later test running under `Ru` (the bare `Lang::set(En)` at the end of
+        // this body only covered the success path).
+        let _lang = LangGuard::new(Lang::En);
 
         let make = || {
             let mut d =
@@ -8036,7 +8192,7 @@ mod tests {
         );
         assert_eq!(diag.suggestions().len(), 1, "user suggestion must survive");
         assert_eq!(
-            diag.suggestions()[0].replacement.as_deref(),
+            diag.suggestions()[0].replacement().map(|r| r.as_ref()),
             Some("user replacement")
         );
     }

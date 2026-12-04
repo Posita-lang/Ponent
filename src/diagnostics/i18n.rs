@@ -726,9 +726,30 @@ pub enum Lang {
 static EMIT_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(debug_assertions)]
+thread_local! {
+    /// Emit depth on **this** thread.
+    ///
+    /// The process-global counter is the right shape for the product: the coordinator arms it and a
+    /// second driver (an LSP, a second `Emitter`) switching the language mid-batch would mix
+    /// languages in one document.  It is the *wrong* shape for a test process, which runs many
+    /// independent drivers concurrently by design — there, another test's in-flight emit is not a
+    /// hazard to this test's `Lang::set`.  Splitting the assertion keeps both: the same-thread form
+    /// always fires, and the cross-driver form is asserted outside `cfg(test)` where one process
+    /// really does have one driver.
+    static EMIT_DEPTH_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(debug_assertions)]
+#[cfg_attr(test, allow(dead_code))]
 #[inline]
 fn emit_depth() -> usize {
     EMIT_DEPTH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+fn emit_depth_here() -> usize {
+    EMIT_DEPTH_HERE.with(std::cell::Cell::get)
 }
 
 /// Arms the "no `Lang::set` during an emit" tripwire, and disarms on drop.
@@ -737,14 +758,20 @@ fn emit_depth() -> usize {
 /// that swallowed the unwind would otherwise leave the tripwire armed for the process lifetime,
 /// making the *next* legitimate `Lang::set` fail.
 #[cfg(debug_assertions)]
-pub(crate) struct EmitInFlight(());
+pub(crate) struct EmitInFlight(std::marker::PhantomData<std::rc::Rc<()>>);
 
 #[cfg(debug_assertions)]
 impl EmitInFlight {
     #[inline]
     pub(crate) fn new() -> Self {
+        // Thread-local **first**: it is the fallible one (TLS access panics once the thread's
+        // destructors are running), and a panic between the two bumps would otherwise leave the
+        // process-global counter incremented forever — every later `Lang::set` would assert that a
+        // batch was mid-flight on another thread.  The atomic cannot panic, so this order has no
+        // matching hazard.
+        EMIT_DEPTH_HERE.with(|d| d.set(d.get() + 1));
         EMIT_DEPTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self(())
+        Self(std::marker::PhantomData)
     }
 }
 
@@ -752,6 +779,7 @@ impl EmitInFlight {
 impl Drop for EmitInFlight {
     fn drop(&mut self) {
         EMIT_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        EMIT_DEPTH_HERE.with(|d| d.set(d.get().saturating_sub(1)));
     }
 }
 
@@ -792,10 +820,23 @@ impl Lang {
         // language was current when it started.  The hazard used to be prose in `collector.rs`; this
         // makes it a loud debug failure instead of silent mixed output.  Debug-only: a release build
         // must never abort over a rendering nicety.
+        //
+        // Two forms, because the hazard has two scopes.  **This thread** emitting is always wrong,
+        // whatever else the process is doing.  A batch in flight on *another* thread is wrong for the
+        // same reason, but only a one-driver process can distinguish it from routine concurrency, so
+        // the cross-driver form is asserted outside `cfg(test)` — where the test harness runs many
+        // independent drivers at once and the global depth would report a false positive (a
+        // language-switching test collided with an unrelated concurrent emit's batch).
         #[cfg(debug_assertions)]
         debug_assert!(
+            emit_depth_here() == 0,
+            "Lang::set ran during an in-flight diagnostic emit on this thread: one batch would \
+             render in two languages (set the language before emitting, not between diagnostics)"
+        );
+        #[cfg(all(debug_assertions, not(test)))]
+        debug_assert!(
             emit_depth() == 0,
-            "Lang::set ran during an in-flight diagnostic emit: one batch would render in two \
+            "Lang::set ran while another thread was mid-emit: that batch would render in two \
              languages (set the language before emitting, not between diagnostics)"
         );
         LANG.store(lang as u8, Ordering::Relaxed);

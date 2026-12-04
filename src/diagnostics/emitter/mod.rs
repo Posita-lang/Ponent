@@ -834,6 +834,22 @@ fn shared_insert(
     {
         return;
     }
+    // Volume bound, then insert: the clear-on-full pass exists so one pathological file set cannot
+    // grow a shard without limit, and the entry that triggered it is published **right after** the
+    // clear (the doc on `shared_index_shards` promises exactly that — a burst of distinct files must
+    // not lose the table it just published).  Factored out so
+    // `the_shared_shard_flushes_at_its_cap_and_keeps_the_triggering_entry` can pin it on a private
+    // map instead of clearing a process-wide shard other tests are using.
+    shard_publish(&mut shard, key, hash, prebuilt);
+}
+
+/// Publish one entry into `shard`, flushing it first when it is at `SHARED_INDEX_SHARD_MAX`.
+fn shard_publish(
+    shard: &mut rustc_hash::FxHashMap<SharedIndexKey, (u64, Prebuilt)>,
+    key: SharedIndexKey,
+    hash: u64,
+    prebuilt: &Prebuilt,
+) {
     if shard.len() >= SHARED_INDEX_SHARD_MAX {
         shard.clear();
     }
@@ -3885,6 +3901,59 @@ mod tests {
         );
     }
 
+    /// A panic from the consumer side (a third-party sink) must drain the workers and re-raise, not
+    /// wedge the streaming path or swallow the payload.
+    ///
+    /// The *error* path is pinned by `separator_write_failure_cancels_workers_and_keeps_the_pool`; the
+    /// panic path (`catch_unwind` → drain → `resume_unwind`) had no test at all, even though it is the
+    /// one that decides whether late worker fills are recycled and whether the diagnosis survives.
+    #[test]
+    fn a_consumer_panic_drains_the_workers_and_keeps_the_pool() {
+        struct PanicOnWrite;
+        impl std::io::Write for PanicOnWrite {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                panic!("test sink panicked");
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut diags: Vec<Diagnostic<'_>> = (0..512).map(|_| warn_diag()).collect();
+        let mut emitter = Emitter::new(
+            crate::diagnostics::HumanRenderer::plain(),
+            string(),
+            DiagOpts::default(),
+        )
+        .with_parallelism(4);
+        let before = PARALLEL_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            emitter.emit_all_streaming_to(&mut diags, &mut PanicOnWrite)
+        }));
+        assert!(
+            panicked.is_err(),
+            "the sink panic must be re-raised, not folded into an error"
+        );
+        assert!(
+            PARALLEL_CALLS.load(std::sync::atomic::Ordering::Relaxed) > before,
+            "the streaming path must actually have run"
+        );
+        assert!(
+            !emitter
+                .pool_retired
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "a consumer panic must not retire the pool for the emitter's lifetime"
+        );
+
+        // A later batch still renders completely: the drained workers are reusable and no slot is
+        // wedged (the observable consequence of the drain).
+        let mut out = crate::diagnostics::sink::StringSink::new();
+        emitter
+            .emit_all_streaming_to(&mut diags, &mut out)
+            .expect("the second batch must succeed");
+        assert!(!out.as_str().is_empty(), "the second batch emitted nothing");
+    }
+
     /// `reverse_errors` + `max_errors` must admit the *last* diagnostics
     /// in render order, and the slot stitch must not disturb that order.
     #[test]
@@ -4128,6 +4197,77 @@ mod tests {
         assert_eq!(
             first.generation, second.generation,
             "the second emitter rebuilt a table the first had already published"
+        );
+    }
+
+    /// Merging an empty set is identity — and it returns **before** the representation promotion.
+    ///
+    /// The old comment claimed the merge in the single-chunk path was "a no-op".  It was not: it
+    /// promoted the receiver to `Large` (an `IndexSet` plus three hash containers, cloning every
+    /// name) and rebuilt the key set, on every sub-`PARALLEL_PHASE1_MIN` batch — the LSP re-publish
+    /// shape.  This pins the early return by representation *and* by length, which is what the claim
+    /// never had.
+    #[test]
+    fn merging_an_empty_file_set_is_identity() {
+        let mut seen = FilesSeen::new();
+        seen.insert("a.pn", Some(crate::ast::FileId::from_raw(31)));
+        seen.insert("b.pn", Some(crate::ast::FileId::from_raw(32)));
+        let before = seen.len();
+        assert!(
+            matches!(seen.seen, FilesSeenInner::Small { .. }),
+            "the fixture must stay inline"
+        );
+        seen.merge(&FilesSeen::new());
+        assert_eq!(seen.len(), before, "an empty merge changed the count");
+        assert!(
+            matches!(seen.seen, FilesSeenInner::Small { .. }),
+            "an empty merge promoted the receiver to Large"
+        );
+        // The alias bookkeeping survived the skipped merge: re-seeing an aliased id adds nothing.
+        seen.insert("a.pn", Some(crate::ast::FileId::from_raw(31)));
+        assert_eq!(
+            seen.len(),
+            before,
+            "the aliased id must not count as a second file"
+        );
+    }
+
+    /// The process-wide shard flushes at `SHARED_INDEX_SHARD_MAX`, and the entry that triggered the
+    /// flush is inserted **right after** the clear.
+    ///
+    /// The doc promises exactly that ("the file that triggered the flush is inserted right after"),
+    /// and nothing pinned it: a reordering would make a burst of distinct files lose the table it had
+    /// just published, silently, with the next batch rebuilding it.
+    #[test]
+    fn the_shared_shard_flushes_at_its_cap_and_keeps_the_triggering_entry() {
+        let id = crate::ast::FileId::from_raw(9200);
+        let emitter = Emitter::new(JsonRenderer::new(false), string(), DiagOpts::default());
+        let prebuilt = emitter
+            .prebuilt_for_single("fn a() {}\n", Some(id))
+            .into_iter()
+            .next()
+            .expect("one prebuilt entry");
+        // A **private** map, not the process-wide shard: the flush clears a shard, so pinning it
+        // against the real one evicted other tests' cached tables and broke them.
+        let mut shard: rustc_hash::FxHashMap<SharedIndexKey, (u64, Prebuilt)> =
+            rustc_hash::FxHashMap::default();
+        let last = SHARED_INDEX_SHARD_MAX;
+        for k in 0..=last {
+            shard_publish(
+                &mut shard,
+                (id.as_u32(), k, k as u128 + 1),
+                k as u64,
+                &prebuilt,
+            );
+        }
+        assert!(
+            shard.contains_key(&(id.as_u32(), last, last as u128 + 1)),
+            "the entry that triggered the flush must be present afterwards"
+        );
+        assert_eq!(
+            shard.len(),
+            1,
+            "the flush empties the shard, then the triggering entry is inserted alone"
         );
     }
 
