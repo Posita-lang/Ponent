@@ -102,7 +102,8 @@ fn accept_nonblocking(listener: &TcpListener) -> std::io::Result<TcpStream> {
 /// Restores a listener's original non-blocking mode on scope exit.
 ///
 /// std exposes only `set_nonblocking(bool)`, no getter; `socket2::SockRef`
-/// fills that gap on every platform.  A guard makes the restore unconditional:
+/// fills that gap where the platform exposes the bit (unix; WASI p2+).
+/// A guard makes the restore unconditional:
 /// normal return, `?`, and panic unwinding all restore the caller's mode.
 struct RestoreNonblocking<'a> {
     listener: &'a TcpListener,
@@ -122,8 +123,15 @@ impl<'a> RestoreNonblocking<'a> {
         // Query first: if the query fails the listener is untouched.  `socket2`
         // is the dependency this file already carries for exactly this gap;
         // `.ok()` keeps today's documented `None` degradation on a platform that
-        // cannot answer, so the cfg (and the mode leak it encoded on Windows) is
-        // gone rather than duplicated.
+        // cannot answer.  The query is cfg'd to the platforms where `socket2`
+        // actually exposes it: its `nonblocking()` getter is gated to
+        // `any(unix, wasi p2+)` (with `features = ["all"]`, which we carry),
+        // because Winsock has no way to read back the FIONBIO state and WASI p1
+        // does not support the query either.  Elsewhere `None` is the documented
+        // "unknown": `Drop` leaves the socket alone rather than guessing.
+        #[cfg(any(windows, all(target_os = "wasi", target_env = "p1")))]
+        let was_nonblocking = None;
+        #[cfg(not(any(windows, all(target_os = "wasi", target_env = "p1"))))]
         let was_nonblocking = socket2::SockRef::from(listener).nonblocking().ok();
         listener.set_nonblocking(nonblocking)?;
         Ok(Self {

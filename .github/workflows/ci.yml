@@ -154,8 +154,13 @@ jobs:
   # wasm backend had never compiled and nothing said so.  `cargo check` does not link,
   # so each of these costs seconds.
   #
-  # aarch64 is blocking: the target's libs come from rustup and no C/C++ toolchain is
-  # needed for `check`.
+  # aarch64 is blocking: the target's libs come from rustup.  Contrary to the
+  # earlier "no C/C++ toolchain needed for `check`" note, `z3` is an
+  # *unconditional* `vendored` dependency — build scripts run even under
+  # `cargo check`, so `z3-sys` cross-compiles Z3's C++ sources and probes for
+  # `aarch64-linux-gnu-gcc` (missing: `ToolNotFound`, a CMake abort).  The
+  # install step and the `CC_*`/`CXX_*`/`AR_*` env mirror `cross-aarch64`,
+  # the job that proves that configuration builds z3-sys for this target.
   check-aarch64:
     name: Check (aarch64)
     runs-on: ubuntu-latest
@@ -167,7 +172,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: aarch64-check
+      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
       - run: cargo check --bin ponent --locked --target aarch64-unknown-linux-gnu
+        env:
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
 
   # wasm32 is **advisory** until the `z3 = { features = ["vendored"] }` C++ blocker
   # below is resolved: the dependency graph cannot be built for the target at all, so
