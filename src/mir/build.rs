@@ -891,11 +891,20 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             span,
         } => lower_expr_match(b, scrutinee, arms, *ty, *span),
 
+        // A range is a value with two observable bounds (`start`, `end`), so it lowers to a two-field
+        // aggregate — that is the state an iterator's `next` reads.
+        HirExpr::Range {
+            start,
+            end,
+            inclusive,
+            ty,
+            span,
+        } => lower_range(b, start, end, *inclusive, *ty, *span, expr),
+
         // Constructs the first-pass lowering does not model: evaluate
         // sub-expressions (so effects/reads still appear in the MIR), mark
         // the value unsupported, and hand back an opaque temp.
-        HirExpr::Range { .. }
-        | HirExpr::Closure { .. }
+        HirExpr::Closure { .. }
         | HirExpr::Try { .. }
         | HirExpr::UnsafeBlock { .. }
         | HirExpr::Catch { .. }
@@ -912,6 +921,41 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
         | HirExpr::CompileError(..)
         | HirExpr::Error(_) => lower_expr_opaque(b, expr),
     }
+}
+
+/// `a..b` lowers to a two-field aggregate (`start`, `end`).
+///
+/// Only the doubly-bounded, exclusive form is modelled. `..b` and `a..` have no upper/lower bound to store,
+/// and `a..=b` changes what `end` *means*; silently reusing the same two fields for those forms would let
+/// `next` read the wrong state, so they stay on the opaque path (their sub-expressions are still lowered, so
+/// effects and reads keep appearing in the MIR).
+fn lower_range(
+    b: &mut MirBuilder,
+    start: &Option<Box<HirExpr<'_>>>,
+    end: &Option<Box<HirExpr<'_>>>,
+    inclusive: bool,
+    ty: TypeId,
+    span: Span,
+    whole: &HirExpr<'_>,
+) -> Operand {
+    let (Some(start), Some(end)) = (start.as_deref(), end.as_deref()) else {
+        return lower_expr_opaque(b, whole);
+    };
+    if inclusive {
+        return lower_expr_opaque(b, whole);
+    }
+    let start_operand = lower_expr(b, start);
+    let end_operand = lower_expr(b, end);
+    let tmp = b.new_temp(ty, span);
+    b.emit(Statement::Assign(
+        Place::Local(tmp),
+        Rvalue::Aggregate(
+            AggregateKind::Struct(vec![Symbol::intern("start"), Symbol::intern("end")]),
+            vec![start_operand, end_operand],
+        ),
+        span,
+    ));
+    Operand::Copy(Place::Local(tmp))
 }
 
 /// Lower an if-expression whose value is consumed: each arm assigns its
@@ -1143,5 +1187,39 @@ fn lower_literal(lit: &Literal) -> MirConst {
         Literal::Byte(v) => MirConst::Int(*v as i128),
         Literal::String(s) => MirConst::Str(Symbol::from(*s)),
         Literal::ByteString(_) => MirConst::Opaque,
+    }
+}
+
+#[cfg(test)]
+mod range_representation {
+    use super::*;
+
+    /// A range value has two observable bounds, so it must reach MIR as a two-field aggregate rather than
+    /// an opaque temp: that aggregate is the state an iterator's `next` reads.
+    #[test]
+    fn a_doubly_bounded_range_is_a_two_field_aggregate() {
+        let (program, errors) = crate::hir::checker::tests::check_source_keep_hir(
+            "def main() -> UInt<32> { let r = 0..10; return 0; }",
+        );
+        assert!(errors.is_empty(), "the program must check: {errors:?}");
+        let body = program
+            .items
+            .iter()
+            .find_map(|item| match item {
+                HirStmt::FunctionDef { name, .. } if name.eq_str("main") => {
+                    Some(lower_function(item))
+                }
+                _ => None,
+            })
+            .expect("`main` is lowered");
+        let lowered = format!("{body:?}");
+        assert!(
+            lowered.contains("start") && lowered.contains("end"),
+            "the range value must carry both bounds: {lowered}"
+        );
+        assert!(
+            lowered.contains("Aggregate"),
+            "the range value must be a constructed aggregate: {lowered}"
+        );
     }
 }

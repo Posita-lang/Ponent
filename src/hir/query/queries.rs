@@ -878,6 +878,7 @@ fn hash_trait_method(h: &mut FxHasher, m: &crate::ast::TraitMethod<'_>) {
         name,
         params,
         return_type,
+        body,
         contracts,
         span: _,
     } = m;
@@ -886,6 +887,9 @@ fn hash_trait_method(h: &mut FxHasher, m: &crate::ast::TraitMethod<'_>) {
     hash_ast_type(h, return_type);
     // A trait's declared contract is an obligation on every implementation and every caller.
     hash_seq(h, contracts, hash_contract);
+    // A default body is inherited by any implementation that omits the method, so editing it is a semantic
+    // change for every such impl.
+    hash_opt(h, body, |h, body| hash_ast_stmts(h, body));
 }
 
 fn hash_associated_type(h: &mut FxHasher, a: &crate::ast::AssociatedType<'_>) {
@@ -3723,5 +3727,47 @@ mod stable_hash_tests {
             crate::hir::traits::solver::obligation::Predicate::Sized { ty: TypeId::NONE },
         ));
         assert_ne!(base, v.stable_hash(), "new obligation invisible");
+    }
+}
+
+#[cfg(test)]
+mod trait_method_fingerprint {
+    use super::{FxHasher, hash_trait_method};
+    use crate::ast::{FileId, Span, TraitMethod, Type};
+    use std::hash::Hasher;
+
+    fn fingerprint(method: &TraitMethod<'_>) -> u64 {
+        let mut hasher = FxHasher::default();
+        hash_trait_method(&mut hasher, method);
+        hasher.finish()
+    }
+
+    /// A trait method's default body is inherited by every implementation that omits the method, so editing
+    /// it is a semantic change: the fingerprint must cover it. (`hash_opt` hashes the absence too, so the two
+    /// shapes never collide.)
+    #[test]
+    fn a_trait_default_body_changes_the_fingerprint() {
+        let span = Span::new(FileId::DUMMY, 0, 0);
+        let without_body = TraitMethod {
+            name: crate::symbol::Symbol::intern("greet"),
+            params: &[],
+            return_type: Type::Never(span),
+            body: None,
+            contracts: vec![],
+            span,
+        };
+        let with_body = TraitMethod {
+            name: crate::symbol::Symbol::intern("greet"),
+            params: &[],
+            return_type: Type::Never(span),
+            body: Some(&[]),
+            contracts: vec![],
+            span,
+        };
+        assert_ne!(
+            fingerprint(&without_body),
+            fingerprint(&with_body),
+            "a default body must participate in the fingerprint"
+        );
     }
 }

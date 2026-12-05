@@ -617,6 +617,7 @@ mod tests {
                 crate::hir::symbol::TraitBinding {
                     def_id: trait_id,
                     methods: vec![],
+                    default_methods: vec![],
                     associated_types: vec![],
                     super_traits: vec![],
                     span: crate::ast::DUMMY_SPAN,

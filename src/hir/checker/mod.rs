@@ -3477,6 +3477,17 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         _ => None,
                     },
                 };
+                // A protocol value is *desugared* rather than lowered structurally: the loop becomes
+                // `loop { match it.next() { Some(p) => body, None => leave } }`. The element type and the
+                // desugaring must agree on which path was taken, so it is decided once, here.
+                let protocol_elem = if range_elem_ty.is_none()
+                    && self.ctx.elem_of_slice(iter_ty).is_none()
+                    && self.ctx.elem_of_array(iter_ty).is_none()
+                {
+                    self.protocol_element_type(iter_shape)
+                } else {
+                    None
+                };
                 let elem_ty = match range_elem_ty {
                     // Both forms of a range — a literal (`0..n`) and a value of the type (`r`) — already
                     // carry the induction variable's type; only an array or slice needs the element walk.
@@ -3496,7 +3507,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                                 elem
                             }
                         })
-                        .or_else(|| self.protocol_element_type(iter_shape))
+                        .or(protocol_elem)
                         .unwrap_or_else(|| {
                             self.diagnostics.push(
                                 Diagnostic::error(
@@ -3551,6 +3562,100 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     self.refine_facts_from(invariant, true);
                 }
                 // scope drops here — removes pattern + block bindings
+                if protocol_elem.is_some() {
+                    // `for p in it` over the protocol lowers to
+                    //
+                    //     { set mut $it = it; loop { match $it.next() { Some(p) => { body }, None => leave } } }
+                    //
+                    // `next` takes `&mut self`, so the temporary is mutable and each iteration borrows it
+                    // instead of moving the value — which is exactly why this cannot be expressed as a
+                    // structural `For`. The `for`'s label moves onto the generated `loop`, so `leave 'l`
+                    // and `continue 'l` keep their meaning.
+                    let temp = Symbol::intern("$iterator");
+                    let unit = self.ctx.unit();
+                    let option_ty = self.ctx.alloc(TypeData::Adt {
+                        kind: crate::hir::types::AdtKind::Enum,
+                        def_id: self
+                            .symbols
+                            .lookup_type_by_path(&[Symbol::intern("Option")])
+                            .unwrap_or(crate::hir::types::DefId(0)),
+                        args: smallvec::smallvec![elem_ty],
+                    });
+                    let receiver = self.ctx.reference(iter_ty, true);
+                    let next_ty = self.ctx.alloc(TypeData::Fn {
+                        params: smallvec::smallvec![receiver],
+                        ret: option_ty,
+                    });
+                    let scrutinee = HirExpr::Call {
+                        callee: Box::new(HirExpr::FieldAccess {
+                            base: Box::new(HirExpr::Ident(temp, iter_ty, *span)),
+                            field: Symbol::intern("next"),
+                            ty: next_ty,
+                            span: *span,
+                        }),
+                        args: Vec::new(),
+                        ty: option_ty,
+                        comptime: false,
+                        span: *span,
+                    };
+                    let arms = vec![
+                        HirMatchArm {
+                            pattern: HirPattern::Enum {
+                                path: vec![Symbol::intern("Option")],
+                                variant: Symbol::intern("Some"),
+                                inner: Some(Box::new(pattern_hir)),
+                                span: *span,
+                            },
+                            guard: None,
+                            body: Box::new(HirExpr::Block(body_hir, unit, *span)),
+                            span: *span,
+                        },
+                        HirMatchArm {
+                            pattern: HirPattern::Enum {
+                                path: vec![Symbol::intern("Option")],
+                                variant: Symbol::intern("None"),
+                                inner: None,
+                                span: *span,
+                            },
+                            guard: None,
+                            body: Box::new(HirExpr::Block(
+                                vec![HirStmt::Leave {
+                                    label: None,
+                                    span: *span,
+                                }],
+                                unit,
+                                *span,
+                            )),
+                            span: *span,
+                        },
+                    ];
+                    let driver = HirStmt::Loop {
+                        label: *label,
+                        body: vec![HirStmt::Expression(Box::new(HirExpr::Match {
+                            scrutinee: Box::new(scrutinee),
+                            arms,
+                            ty: unit,
+                            span: *span,
+                        }))],
+                        span: *span,
+                    };
+                    let binding = HirStmt::VariableDef {
+                        kind: crate::ast::VariableKind::Set,
+                        mutable: true,
+                        name: Some(temp),
+                        pattern: None,
+                        ty: iter_ty,
+                        value: Some(Box::new(iter_hir)),
+                        else_branch: None,
+                        span: *span,
+                        type_captures: Vec::new(),
+                    };
+                    return Ok(HirStmt::Expression(Box::new(HirExpr::Block(
+                        vec![binding, driver],
+                        unit,
+                        *span,
+                    ))));
+                }
                 Ok(HirStmt::For {
                     label: *label,
                     pattern: pattern_hir,
@@ -4329,8 +4434,60 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 // The checker simply passes it through.
                 Ok(HirStmt::Edition(version.clone(), *span))
             }
-            Item::TraitDef { span, .. } => {
-                // Trait definitions are handled by the resolver; skip silently.
+            Item::TraitDef { span, methods, .. } => {
+                // The *declaration* is registered by the resolver, but a default body is real code: an error
+                // inside it must be reported at its own span instead of surfacing only when some
+                // implementation inherits the behaviour.
+                let self_ty = self.ctx.generic_param(0, Symbol::intern("Self"));
+                // `Self` must resolve *inside* the declaration too — in a written parameter or return type,
+                // nested or not — so it is bound for the duration of the bodies.
+                let self_name = Symbol::intern("Self");
+                let prev_self = self.local_type_param_cache.insert(self_name, self_ty);
+                for method in methods.iter() {
+                    let Some(body) = method.body else {
+                        continue;
+                    };
+                    let ret_ty = match self.resolve_type(&method.return_type) {
+                        Ok(ty) => ty,
+                        Err(err) => {
+                            self.diagnostics.push(err);
+                            self.ctx.error()
+                        }
+                    };
+                    self.push_ctx(CtxKind::Function, method.span, None);
+                    let prev_return_ty = self.current_return_type;
+                    self.current_return_type = Some(ret_ty);
+                    let _scope = self.enter_var_scope();
+                    for param in method.params.iter() {
+                        let ty = match &param.ty {
+                            Some(written) => match self.resolve_type(written) {
+                                Ok(ty) => ty,
+                                Err(err) => {
+                                    self.diagnostics.push(err);
+                                    self.ctx.error()
+                                }
+                            },
+                            // `self` has no written type; inside a trait declaration it *is* `Self`.
+                            None => self_ty,
+                        };
+                        self.local_variable_types
+                            .insert_with_mut(param.name, ty, true);
+                        self.span_insert(param.name, param.span);
+                    }
+                    if let Err(err) = self.check_block(body) {
+                        self.diagnostics.push(err);
+                    }
+                    self.current_return_type = prev_return_ty;
+                    self.pop_ctx();
+                }
+                match prev_self {
+                    Some(previous) => {
+                        self.local_type_param_cache.insert(self_name, previous);
+                    }
+                    None => {
+                        self.local_type_param_cache.remove(&self_name);
+                    }
+                }
                 Ok(HirStmt::Stripped { span: *span })
             }
             Item::Import {
@@ -5073,6 +5230,11 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             let self_ty = &for_type;
 
             for (tm_name, _tm_sig) in &trait_binding.methods {
+                // A method the trait declares with a default body need not be repeated here: the
+                // declaration supplies the behaviour, so demanding a `def` would be wrong.
+                if trait_binding.default_methods.contains(tm_name) {
+                    continue;
+                }
                 if !impl_method_names.contains(tm_name) {
                     self.diagnostics.push(
                         Diagnostic::error_kind(DiagnosticKind::ImplMissingMethod {
@@ -5151,6 +5313,42 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     span: m.span,
                     attributes: m.attributes.clone(),
                     contracts: m.contracts.clone(),
+                    has_auto_deref: auto_deref,
+                });
+            }
+
+            // A method the trait declares with a *default body* need not be repeated by the impl, but it is
+            // still callable: the declaration supplies the behaviour, so the candidate has to expose it.
+            // Without this entry the method is invisible to `lookup_method` and `g.greet()` fails to resolve
+            // even though the trait declared it and the impl was accepted as complete.
+            for (trait_method_name, trait_sig) in &trait_binding.methods {
+                if impl_method_names.contains(trait_method_name)
+                    || !trait_binding.default_methods.contains(trait_method_name)
+                {
+                    continue;
+                }
+                // The receiver is the base expression, not a call argument, so the declared `self` slot is
+                // dropped here: the entry then matches what an impl-declared method entry carries.
+                let callable = match trait_sig.params.first() {
+                    Some(first) if first.name.eq_str("self") => &trait_sig.params[1..],
+                    _ => &trait_sig.params[..],
+                };
+                method_infos.push(crate::hir::traits::MethodInfo {
+                    def_id: self
+                        .ctx
+                        .get_def_id_for_type(for_ty)
+                        .and_then(|receiver_def| {
+                            self.symbols
+                                .lookup_method_def_id(receiver_def, *trait_method_name)
+                        })
+                        .unwrap_or_else(crate::hir::types::alloc_def_id),
+                    name: *trait_method_name,
+                    param_names: callable.iter().map(|param| param.name).collect(),
+                    param_tys: callable.iter().map(|param| param.ty).collect(),
+                    ret_ty: trait_sig.return_type.get(),
+                    span: trait_binding.span,
+                    attributes: Vec::new(),
+                    contracts: trait_sig.contracts.clone(),
                     has_auto_deref: auto_deref,
                 });
             }
@@ -10420,8 +10618,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     def_id: option_def_id,
                     args: smallvec![elem],
                 });
+                // `fn next(&mut self) -> Option<T>`: the protocol consumes the iterator by *mutable
+                // reference*, which is what lets a loop call `next` once per iteration without moving the
+                // value on the first call.
+                let receiver = self.ctx.reference(ty, true);
                 return Some((
-                    smallvec![ty],
+                    smallvec![receiver],
                     option_of,
                     crate::hir::types::DefId::SENTINEL_RANGE,
                 ));

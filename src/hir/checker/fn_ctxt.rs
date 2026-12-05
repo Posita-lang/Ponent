@@ -1184,6 +1184,176 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             if let Some((param_tys, ret_ty, _method_def_id)) =
                 self.checker.lookup_method(base_ty, *field)
             {
+                // The range iterator's `next` is a *sentinel* method: it has no source body, so its body is
+                // expanded here, at the call site —
+                //
+                //     if self.start < self.end { let v = self.start; self.start = self.start + 1; Some(v) }
+                //     else { None }
+                //
+                // The write lands on the receiver *place*, which is what makes a desugared `for` loop
+                // advance instead of returning the same element forever.
+                if _method_def_id == crate::hir::types::DefId::SENTINEL_RANGE
+                    && field.eq_str("next")
+                    && args.is_empty()
+                {
+                    let option_args = match self
+                        .checker
+                        .ctx
+                        .get(self.checker.ctx.resolve_binding(ret_ty))
+                    {
+                        TypeData::Adt { args, .. } => args.clone(),
+                        _ => smallvec::smallvec![],
+                    };
+                    let elem_ty = option_args
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| self.checker.ctx.error());
+                    let bool_ty = self.checker.ctx.alloc(TypeData::Bool);
+                    let result = Symbol::intern("$next_result");
+                    let value = Symbol::intern("$next_value");
+                    // The advance is only observable when the receiver is a *place*. Anything else is a
+                    // temporary whose state dies with the statement, so the write would be lost — which is
+                    // still legal (rustc-parallel), but worth saying out loud.
+                    let receiver_is_place = matches!(
+                        &base_hir,
+                        HirExpr::Ident(..)
+                            | HirExpr::FieldAccess { .. }
+                            | HirExpr::Index { .. }
+                            | HirExpr::UnaryOp {
+                                op: crate::ast::UnaryOp::Deref,
+                                ..
+                            }
+                    );
+                    if let HirExpr::Ident(name, _, _) = &base_hir
+                        && self.checker.local_variable_types.is_mutable(*name) == Some(false)
+                    {
+                        self.checker.diagnostics.push(
+                            Diagnostic::error(
+                                "cannot advance an immutable binding: `next` borrows the range as mutable",
+                            )
+                            .with_span(*span)
+                            .with_help("declare the binding with `set mut`, e.g. `set mut it = 0..10;`"),
+                        );
+                        return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
+                    }
+                    // A non-place receiver is evaluated **once** into a mutable temporary: duplicating it
+                    // across the four accesses below would multiply its effects (a call would run 5 times).
+                    let (receiver, hoisted) = if receiver_is_place {
+                        (base_hir.clone(), None)
+                    } else {
+                        self.checker.diagnostics.push(
+                            Diagnostic::warning(
+                                "the advance is discarded: `next` on a temporary range advances a value that \
+                                 is destroyed at the end of the statement",
+                            )
+                            .with_span(*span)
+                            .with_help("bind the range to a mutable variable first, e.g. `set mut it = 0..10;`"),
+                        );
+                        let this = Symbol::intern("$next_receiver");
+                        let temp = HirStmt::VariableDef {
+                            kind: crate::ast::VariableKind::Set,
+                            mutable: true,
+                            name: Some(this),
+                            pattern: None,
+                            ty: base_ty,
+                            value: Some(Box::new(base_hir.clone())),
+                            else_branch: None,
+                            span: *span,
+                            type_captures: Vec::new(),
+                        };
+                        (HirExpr::Ident(this, base_ty, *span), Some(temp))
+                    };
+                    let start_of = |span: crate::ast::Span| HirExpr::FieldAccess {
+                        base: Box::new(receiver.clone()),
+                        field: Symbol::intern("start"),
+                        ty: elem_ty,
+                        span,
+                    };
+                    let end_of = |span: crate::ast::Span| HirExpr::FieldAccess {
+                        base: Box::new(receiver.clone()),
+                        field: Symbol::intern("end"),
+                        ty: elem_ty,
+                        span,
+                    };
+                    let mut stmts = vec![
+                        HirStmt::VariableDef {
+                            kind: crate::ast::VariableKind::Set,
+                            mutable: true,
+                            name: Some(result),
+                            pattern: None,
+                            ty: ret_ty,
+                            value: Some(Box::new(HirExpr::EnumLit {
+                                path: vec![Symbol::intern("Option")],
+                                variant: Symbol::intern("None"),
+                                payload: None,
+                                ty: ret_ty,
+                                span: *span,
+                            })),
+                            else_branch: None,
+                            span: *span,
+                            type_captures: Vec::new(),
+                        },
+                        HirStmt::If {
+                            cond: Box::new(HirExpr::BinaryOp {
+                                left: Box::new(start_of(*span)),
+                                op: crate::ast::BinOp::Lt,
+                                right: Box::new(end_of(*span)),
+                                ty: bool_ty,
+                                span: *span,
+                            }),
+                            then_branch: vec![
+                                HirStmt::VariableDef {
+                                    kind: crate::ast::VariableKind::Set,
+                                    mutable: false,
+                                    name: Some(value),
+                                    pattern: None,
+                                    ty: elem_ty,
+                                    value: Some(Box::new(start_of(*span))),
+                                    else_branch: None,
+                                    span: *span,
+                                    type_captures: Vec::new(),
+                                },
+                                HirStmt::Assign {
+                                    target: Box::new(start_of(*span)),
+                                    op: None,
+                                    value: Box::new(HirExpr::BinaryOp {
+                                        left: Box::new(start_of(*span)),
+                                        op: crate::ast::BinOp::Add,
+                                        right: Box::new(HirExpr::Literal(
+                                            crate::ast::Literal::Int(crate::ast::IntLit::Small(1)),
+                                            elem_ty,
+                                            *span,
+                                        )),
+                                        ty: elem_ty,
+                                        span: *span,
+                                    }),
+                                    span: *span,
+                                },
+                                HirStmt::Assign {
+                                    target: Box::new(HirExpr::Ident(result, ret_ty, *span)),
+                                    op: None,
+                                    value: Box::new(HirExpr::EnumLit {
+                                        path: vec![Symbol::intern("Option")],
+                                        variant: Symbol::intern("Some"),
+                                        payload: Some(Box::new(HirExpr::Ident(
+                                            value, elem_ty, *span,
+                                        ))),
+                                        ty: ret_ty,
+                                        span: *span,
+                                    }),
+                                    span: *span,
+                                },
+                            ],
+                            else_branch: None,
+                            span: *span,
+                        },
+                        HirStmt::Expression(Box::new(HirExpr::Ident(result, ret_ty, *span))),
+                    ];
+                    if let Some(temp) = hoisted {
+                        stmts.insert(0, temp);
+                    }
+                    return Ok((HirExpr::Block(stmts, ret_ty, *span), ret_ty));
+                }
                 // Adjust: method calls pass `self` as the first arg implicitly,
                 // so the param list from the declaration includes self.
                 // We treat `base` as the receiver and check remaining args.

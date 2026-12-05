@@ -12461,6 +12461,72 @@ fn a_chained_call_checks_the_callee_precondition() {
     );
 }
 
+/// A trait method may carry a default body instead of just a signature: the declaration still binds callers,
+/// and the body is what an implementation that omits the method inherits. The grammar used to reject it.
+#[test]
+fn a_trait_method_may_carry_a_default_body() {
+    let with_default = check_source(
+        "trait Greet { def greet(self) -> Int<32> { return 0; } }\n\
+         type Greeter = Int<32> with default = 0;\n\
+         impl Greet for Greeter { }\n\
+         def main(g: Greeter) -> Int<32> { return 0; }",
+    );
+    if let Err(errs) = &with_default {
+        panic!("a trait method with a default body must parse and check: {errs:?}");
+    }
+    // An impl that omits the method still *resolves* it: the declaration supplies the behaviour, so the
+    // call has to type-check against the declared signature.
+    let dispatched = check_source(
+        "trait Greet { def greet(self) -> Int<32> { return 0; } }\n\
+         type Greeter = Int<32> with default = 0;\n\
+         impl Greet for Greeter { }\n\
+         def main(g: Greeter) -> Int<32> { return g.greet(); }",
+    );
+    if let Err(errs) = &dispatched {
+        panic!("a defaulted method must resolve through the impl that omits it: {errs:?}");
+    }
+    // The exemption is *only* for methods the declaration supplies: an omitted method with no default body
+    // is still an incomplete implementation.
+    let incomplete = check_source(
+        "trait Greet { def greet(self) -> Int<32>; }\n\
+         type Greeter = Int<32> with default = 0;\n\
+         impl Greet for Greeter { }\n\
+         def main(g: Greeter) -> Int<32> { return 0; }",
+    )
+    .expect_err("a method without a default body must still be implemented");
+    assert!(
+        incomplete
+            .iter()
+            .any(|e| e.contains("Greet") || e.contains("greet")),
+        "the missing method must be named: {incomplete:?}"
+    );
+    // A default body is real code, so a type error inside it is reported at its own span instead of being
+    // discovered only by whichever implementation inherits it.
+    let broken = check_source(
+        "trait Greet { def greet(self) -> Int<32> { return true; } }\n\
+         type Greeter = Int<32> with default = 0;\n\
+         impl Greet for Greeter { }\n\
+         def main(g: Greeter) -> Int<32> { return 0; }",
+    )
+    .expect_err("a type error inside a default body must be reported");
+    assert!(
+        broken
+            .iter()
+            .any(|e| e.contains("expected") || e.contains("mismatch") || e.contains("type")),
+        "the default body's type error must surface: {broken:?}"
+    );
+    // The signature-only form keeps working, so the two shapes coexist.
+    let signature_only = check_source(
+        "trait Greet { def greet(self) -> Int<32>; }\n\
+         type Greeter = Int<32> with default = 0;\n\
+         impl Greet for Greeter { def greet(self) -> Int<32> { return 0; } }\n\
+         def main(g: Greeter) -> Int<32> { return g.greet(); }",
+    );
+    if let Err(errs) = &signature_only {
+        panic!("a signature-only trait method must still work: {errs:?}");
+    }
+}
+
 /// A contract declared on a supertrait binds the caller through a subtrait's implementation: the
 /// declaration is the obligation, and the closure over `super_traits` is what makes it visible.
 #[test]
@@ -12492,6 +12558,101 @@ fn a_supertrait_contract_binds_the_subtrait_implementation() {
     }
 }
 
+/// A labelled protocol loop keeps its label: the desugaring moves it onto the generated `loop`, so
+/// `leave 'outer;` inside the body still exits the loop the source names.
+#[test]
+fn a_labelled_protocol_loop_keeps_its_label() {
+    let program = check_source(
+        "trait Step { def next(self) -> Option<usize>; }\n\
+         type Counter = Int<32> with default = 0;\n\
+         impl Step for Counter { def next(self) -> Option<usize> { return Option::None; } }\n\
+         def main(c: Counter) -> Int<32> { 'outer: for v in c { leave 'outer; } return 0; }",
+    )
+    .expect("a labelled protocol loop must check");
+    let hir = format!("{:?}", program);
+    assert!(
+        hir.contains("label: Some(outer)"),
+        "the label must move onto the generated loop"
+    );
+}
+
+/// Advancing a range is a *mutable* operation on a *place*: an immutable binding is refused, a place receiver
+/// is written through, and a temporary receiver is hoisted so its effects run exactly once (its advance is
+/// still discarded — the warning says so).
+#[test]
+fn advancing_a_range_requires_a_mutable_place() {
+    let immutable = check_source("def main() -> UInt<32> { let r = 0..10; r.next(); return 0; }")
+        .expect_err("an immutable binding must not be advanced");
+    assert!(
+        immutable.iter().any(|e| e.contains("immutable")),
+        "the refusal must name the mutability requirement: {immutable:?}"
+    );
+
+    // A mutable binding is written through: no temporary is introduced.
+    let (program, errors) =
+        check_source_keep_hir("def main() -> UInt<32> { set mut r = 0..10; r.next(); return 0; }");
+    assert!(
+        errors.is_empty(),
+        "a mutable place must be accepted: {errors:?}"
+    );
+    let hir = format!("{program:?}");
+    assert!(
+        !hir.contains("$next_receiver"),
+        "a place receiver must be advanced in place: {hir}"
+    );
+
+    // A temporary receiver is evaluated once into a hoisted temporary.
+    let (program, errors) = check_source_keep_hir(
+        "def make() -> Range<UInt<32>> { return 0..3; }\n\
+         def main() -> UInt<32> { make().next(); return 0; }",
+    );
+    // The call is legal, but the advance is unobservable — which is exactly what the warning reports.
+    assert!(
+        errors.iter().any(|d| d.contains("discarded")),
+        "a temporary receiver must warn that the advance is discarded: {errors:?}"
+    );
+    let hir = format!("{program:?}");
+    assert!(
+        hir.contains("$next_receiver"),
+        "a temporary receiver must be hoisted, not duplicated: {hir}"
+    );
+}
+
+/// The sentinel `next` is not a black box: the call expands into the range's own state transition
+/// (`start < end` → yield `start`, advance it → `Some`/`None`), so the receiver *place* advances.
+#[test]
+fn the_range_iterator_next_expands_to_its_state_transition() {
+    let (program, errors) = check_source_keep_hir(
+        "def main(r: Range<UInt<32>>) -> UInt<32> { set mut it = r; it.next(); it.next(); return 0; }",
+    );
+    assert!(errors.is_empty(), "the program must check: {errors:?}");
+    let hir = format!("{program:?}");
+    assert!(
+        hir.contains("start") && hir.contains("end"),
+        "the transition must read both bounds: {hir}"
+    );
+    assert!(
+        hir.contains("Some") && hir.contains("None"),
+        "both outcomes must be constructed: {hir}"
+    );
+    assert!(
+        !hir.contains("field: next"),
+        "the sentinel call itself must be gone: {hir}"
+    );
+}
+
+/// The protocol receiver is `&mut self`, so an iterator can be advanced more than once — the property the
+/// desugared loop depends on (a by-value receiver would move the value on the first call).
+#[test]
+fn an_iterator_can_be_advanced_more_than_once() {
+    let advanced = check_source(
+        "def twice(r: Range<UInt<32>>) -> UInt<32> { set mut it = r; it.next(); it.next(); return 0; }",
+    );
+    if let Err(errs) = &advanced {
+        panic!("`next` takes `&mut self`, so a mutable iterator may be advanced twice: {errs:?}");
+    }
+}
+
 /// `for item in iterable` is defined against the protocol: anything exposing `next() -> Option<T>` iterates,
 /// and the loop binds the payload type `T` — not only arrays, slices and ranges.
 #[test]
@@ -12505,6 +12666,28 @@ fn a_for_loop_consumes_the_iteration_protocol() {
     if let Err(errs) = &iterates {
         panic!("a value with `next() -> Option<T>` must iterate, binding `T`: {errs:?}");
     }
+    // The loop is *desugared*, not lowered structurally: a mutable `$iterator` temporary feeds a `Loop`
+    // whose body is a `match it.next()` over `Some`/`None`, so no `For` node survives for a protocol value.
+    let program = check_source(
+        "trait Step { def next(self) -> Option<usize>; }\n\
+         type Counter = Int<32> with default = 0;\n\
+         impl Step for Counter { def next(self) -> Option<usize> { return Option::None; } }\n\
+         def main(c: Counter) -> Int<32> { for v in c { let held = v; } return 0; }",
+    )
+    .expect("the protocol loop must check");
+    let hir = format!("{:?}", program);
+    assert!(
+        hir.contains("$iterator"),
+        "the desugaring introduces a mutable iterator temporary"
+    );
+    assert!(
+        hir.contains("Loop {"),
+        "the desugaring introduces the driver loop"
+    );
+    assert!(
+        !hir.contains("For {"),
+        "no structural `For` remains on the protocol path"
+    );
     // A type without the method is still refused — the protocol is the rule, not a free pass.
     let refused = check_source(
         "type Plain = Int<32> with default = 0;\n\

@@ -151,6 +151,9 @@ pub struct TypeBinding<'input> {
 pub struct TraitBinding<'input> {
     pub def_id: DefId,
     pub methods: Vec<(Symbol, FunctionSignature<'input>)>,
+    /// Methods that declare a default body. An implementation may omit these — the declaration supplies
+    /// the behaviour — so the impl-completeness check must not demand a `def` for them.
+    pub default_methods: Vec<Symbol>,
     pub associated_types: Vec<(Symbol, Option<Type<'input>>)>,
     /// Direct supertraits this trait extends, e.g. `trait Copy: Clone { }`
     /// stores `Clone`'s DefId here.

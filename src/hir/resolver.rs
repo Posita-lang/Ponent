@@ -1038,9 +1038,15 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     .iter()
                     .filter_map(|super_trait| self.resolve_trait_path_from_bound(super_trait))
                     .collect();
+                let default_methods: Vec<Symbol> = methods
+                    .iter()
+                    .filter(|method| method.body.is_some())
+                    .map(|method| method.name)
+                    .collect();
                 let binding = TraitBinding {
                     def_id,
                     methods: method_bindings,
+                    default_methods,
                     associated_types: associated_types
                         .iter()
                         .map(|at| (at.name, at.default.clone()))

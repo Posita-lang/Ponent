@@ -513,11 +513,20 @@ impl<'src, 'input> Parser<'src, 'input> {
                         ) {
                             contracts.push(self.parse_contract(bump)?);
                         }
-                        self.expect(Token::Semicolon)?;
+                        let body = if matches!(self.peek(), Some(Token::LBrace)) {
+                            self.advance();
+                            let block = self.parse_block(bump)?;
+                            self.expect(Token::RBrace)?;
+                            Some(block)
+                        } else {
+                            self.expect(Token::Semicolon)?;
+                            None
+                        };
                         methods.push(TraitMethod {
                             name: method_name,
                             params: params.into_bump_slice(),
                             return_type,
+                            body,
                             contracts,
                             span: Span::new(self.file_id, start, self.span().end),
                         });

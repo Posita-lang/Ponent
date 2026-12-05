@@ -1086,6 +1086,11 @@ pub struct TraitMethod<'input> {
     pub name: Symbol,
     pub params: &'input [Param<'input>],
     pub return_type: Type<'input>,
+    /// A default implementation (`def f(self) -> T { … }` inside the trait body).
+    ///
+    /// The declaration alone binds callers; the body is what an implementation that omits the method
+    /// inherits, so the parser must keep it rather than reject it.
+    pub body: Option<&'input [Stmt<'input>]>,
     /// The contract the trait *declares*: every implementation inherits the obligation, and every caller
     /// owes it. Parsed by the same parser the function and impl-method forms use.
     pub contracts: Vec<Contract<'input>>,

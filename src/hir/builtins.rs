@@ -12,6 +12,7 @@ fn insert_trait<'input>(symbols: &mut SymbolTable<'input>, name: &str, def_id: &
     let binding = TraitBinding {
         def_id: *def_id,
         methods: vec![],
+        default_methods: vec![],
         associated_types: vec![],
         super_traits: vec![],
         span: Span::new(FileId::DUMMY, 0, 0),
@@ -39,6 +40,7 @@ fn insert_trait_with_assoc_types<'input>(
     let binding = TraitBinding {
         def_id: *def_id,
         methods: vec![],
+        default_methods: vec![],
         associated_types,
         super_traits: vec![],
         span,
