@@ -190,14 +190,14 @@ const CODE_INDEX_ABSENT: u16 = u16::MAX;
 ///
 /// `ErrCode::slot()` is unaffected — it reads `ErrCodeInner::slot`, which the generator emits.
 static CODE_INDEX: [u16; CODE_INDEX_SLOTS] = build_code_index(CODE_INNER);
-/// The registry must stay indexable by a `u16` *position*: [`CODE_INDEX`] stores positions as
-/// `u16` with `u16::MAX` meaning "no code at this slot", so a real position at or past the
-/// sentinel would read back as absent.  `CODE_TABLE` and `CODE_INNER` are parallel (pinned
-/// below), so this guards both.  Fail the build, not a lookup.
-const _: () = assert!(CODE_TABLE.len() < u16::MAX as usize);
+// The registry must stay indexable by a `u16` *position*: [`CODE_INDEX`] stores positions as
+// `u16` with `u16::MAX` meaning "no code at this slot", so a real position at or past the
+// sentinel would read back as absent.  `CODE_TABLE` and `CODE_INNER` are parallel (pinned
+// below), so this guards both.  Fail the build, not a lookup.
+static_assertions::const_assert!(CODE_TABLE.len() < u16::MAX as usize);
 // The index stores **positions** as `u16` with `u16::MAX` as the absent sentinel, so the payload table
 // must stay strictly below the sentinel — otherwise a real position would read as "absent".
-const _: () = assert!(CODE_INNER.len() < u16::MAX as usize);
+static_assertions::const_assert!(CODE_INNER.len() < u16::MAX as usize);
 
 /// Slot for a code matching the registry's `^[EW]\d{3}$` shape, or `None`.
 #[inline]
@@ -480,24 +480,12 @@ fn explain_server_url_into<W: std::fmt::Write>(
     out: &mut W,
 ) -> std::fmt::Result {
     use std::fmt::Write as _;
-    // Direct pushes instead of `write!(...)`: the formatter machinery (a `fmt::Arguments` setup
-    // plus `Display for u16`) costs more than the five digit pushes it produces, and this is the
-    // single format site for every localhost URL build.  The generic sink keeps its fallibility.
+    // `itoa` renders `port` into a stack buffer (no allocation, `#[inline]`) — the
+    // dedicated fast form of the digit pushes this used to do by hand.  The generic
+    // sink keeps its fallibility.
     out.write_str("http://127.0.0.1:")?;
-    // At most five digits (`u16`); emit into a fixed buffer and hand the used tail to the sink.
-    let mut digits = [0u8; MAX_PORT_DIGITS];
-    let mut at = MAX_PORT_DIGITS;
-    let mut n = port;
-    loop {
-        at -= 1;
-        digits[at] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    // ASCII digits are always valid UTF-8.
-    out.write_str(std::str::from_utf8(&digits[at..]).unwrap_or_default())?;
+    let mut digits = itoa::Buffer::new();
+    out.write_str(digits.format(port))?;
     out.write_char('/')?;
     out.write_str(encoded)
 }
@@ -758,10 +746,7 @@ impl ErrorCategory {
 // belongs beside the enum that defines the count, so the build fails at the definition instead of
 // the filter silently being unable to express a new category.  Module-scope (not an associated
 // `const _`) because Rust rejects unnamed associated consts.
-const _: () = assert!(
-    ErrorCategory::COUNT <= u16::BITS as usize,
-    "only_category_mask is a u16: one bit per ErrorCategory"
-);
+static_assertions::const_assert!(ErrorCategory::COUNT <= u16::BITS as usize);
 
 impl std::str::FromStr for ErrorCategory {
     type Err = String;
@@ -812,10 +797,7 @@ impl std::str::FromStr for ErrorCategory {
 // `&'static ErrCodeInner`, `OnceLock<Box<str>>` are all `Send + Sync`).  Pin it
 // here so a future payload field that is not `Sync` fails at this definition
 // instead of at a distant use site.
-const _: () = {
-    const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<ErrCode>();
-};
+static_assertions::assert_impl_all!(ErrCode: Send, Sync);
 
 // `ErrCode` is **two words** and `Option<ErrCode>` is the same two words (the `&'static` niche of
 // the `Known` payload).  That is a *compiler layout* fact, not a language guarantee: a third
@@ -823,19 +805,12 @@ const _: () = {
 // `Option<ErrCode>` to 32 bytes.  `err_code_stays_two_words` is the runtime guard, but a runtime
 // test never runs in `cargo install`/dist builds — pin it as a build-time fact, exactly as the
 // `CODE_TABLE`/`CODE_INNER` pairing was promoted.
-const _: () = {
-    // The contract is "two **words**", not "16 bytes": on a 32-bit target both payloads are thin
-    // 4-byte pointers, so the type is 8 bytes there and a literal `== 16` would fail the build for
-    // correctly-shaped code.  Express the invariant in `usize` units.
-    assert!(
-        std::mem::size_of::<ErrCode>() == 2 * std::mem::size_of::<usize>(),
-        "ErrCode must stay two words"
-    );
-    assert!(
-        std::mem::size_of::<Option<ErrCode>>() == std::mem::size_of::<ErrCode>(),
-        "Option<ErrCode> must keep its two-word niche"
-    );
-};
+static_assertions::assert_eq_size!(ErrCode, (usize, usize));
+// "two **words**" (a `usize` pair), not a fixed byte count: on a 32-bit target the payloads are
+// thin 4-byte pointers, so `ErrCode` is 8 bytes there and a literal `== 16` would be wrong.  The
+// `(usize, usize)` target above is what makes this target-agnostic.  `Option<ErrCode>` keeps its
+// same-size niche (the `&'static` payload).
+static_assertions::assert_eq_size!(Option<ErrCode>, ErrCode);
 
 /// A compiler error or warning code (e.g. "E030", "W113").
 ///
@@ -1043,16 +1018,13 @@ const MAX_CODE_CHARS: usize = 128;
 /// echo fidelity is unchanged in practice; the absurd class gets a `…` marker instead of a megabyte.
 const MAX_STORED_CODE_BYTES: usize = 512;
 
-/// The storage budget must never be the tighter of the two: a spelling that renders **whole**
-/// occupies at most `MAX_CODE_CHARS × 4` bytes (a `char` is at most four), so if storage were
-/// smaller, `bounded_code` would cap a spelling `cut_at_render_budget` considers whole and the
-/// render surface would silently show `…` at a size the render budget says should be complete —
-/// the "two budgets disagree through an untested arm" class this module was already bitten by
-/// once.  Pinned at build time so a future constant edit fails here instead of at a boundary test.
-const _: () = assert!(
-    MAX_STORED_CODE_BYTES >= 4 * MAX_CODE_CHARS,
-    "a render-whole spelling must never be storage-capped (echo fidelity)"
-);
+// The storage budget must never be the tighter of the two: a spelling that renders **whole**
+// occupies at most `MAX_CODE_CHARS × 4` bytes (a `char` is at most four), so if storage were
+// smaller, `bounded_code` would cap a spelling `cut_at_render_budget` considers whole and the
+// render surface would silently show `…` at a size the render budget says should be complete —
+// the "two budgets disagree through an untested arm" class this module was already bitten by
+// once.  Pinned at build time so a future constant edit fails here instead of at a boundary test.
+static_assertions::const_assert!(MAX_STORED_CODE_BYTES >= 4 * MAX_CODE_CHARS);
 
 /// The capped, sanitized form of an untrusted spelling, for **every** render surface.
 ///
@@ -2128,22 +2100,6 @@ const _: () = {
     }
 };
 
-/// Compile-time string equality (`str::eq` is not usable in a `const` block).
-const fn str_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 // **The two generated tables must stay parallel**, and until now that was pinned
 // only by `code_inner_agrees_with_the_runtime_payload` — a *runtime* test that
 // release builds never run (`cargo install`, dist builds).  `CODE_INDEX` is built
@@ -2160,11 +2116,11 @@ const _: () = {
     while i < CODE_TABLE.len() {
         let entry = &CODE_TABLE[i];
         assert!(
-            str_eq(CODE_INNER[i].canonical, entry.code),
+            const_str::equal!(CODE_INNER[i].canonical, entry.code),
             "CODE_INNER/CODE_TABLE disagree on the canonical spelling"
         );
         assert!(
-            str_eq(CODE_INNER[i].display, entry.code),
+            const_str::equal!(CODE_INNER[i].display, entry.code),
             "CODE_INNER/CODE_TABLE disagree on the display spelling"
         );
         assert!(CODE_INNER[i].known, "a registry entry must be marked known");
@@ -2176,7 +2132,7 @@ const _: () = {
         match CODE_INNER[i].entry {
             Some(payload) => {
                 assert!(
-                    str_eq(payload.code, entry.code),
+                    const_str::equal!(payload.code, entry.code),
                     "CODE_INNER's payload names a different code than CODE_TABLE[i]"
                 );
                 assert!(
@@ -2267,16 +2223,16 @@ pub(crate) const DIRECT_ADDRESS_SLOTS: usize = 2 * 1000;
 
 // The mask-based indexing above is sound only if every table is large enough
 // and a power of two, and if `code_slot` cannot exceed the real slot space.
-const _: () = assert!(CODE_INDEX_SLOTS.is_power_of_two());
-const _: () = assert!(SLOT_CACHE_SLOTS.is_power_of_two());
-const _: () = assert!(DIRECT_ADDRESS_SLOTS <= CODE_INDEX_SLOTS);
-const _: () = assert!(DIRECT_ADDRESS_SLOTS <= SLOT_CACHE_SLOTS);
+static_assertions::const_assert!(CODE_INDEX_SLOTS.is_power_of_two());
+static_assertions::const_assert!(SLOT_CACHE_SLOTS.is_power_of_two());
+static_assertions::const_assert!(DIRECT_ADDRESS_SLOTS <= CODE_INDEX_SLOTS);
+static_assertions::const_assert!(DIRECT_ADDRESS_SLOTS <= SLOT_CACHE_SLOTS);
 // Stronger form of the same invariant: pin the *arithmetic* that produces
 // slots, not only the hand-maintained count.  `code_slot` is `const`, so the
 // largest code it can encode (`W999`) must stay inside both tables; this is
 // what the `& (… - 1)` masking relies on.
-const _: () = assert!(code_slot("W999").unwrap() < CODE_INDEX_SLOTS);
-const _: () = assert!(code_slot("W999").unwrap() < SLOT_CACHE_SLOTS);
+static_assertions::const_assert!(code_slot("W999").unwrap() < CODE_INDEX_SLOTS);
+static_assertions::const_assert!(code_slot("W999").unwrap() < SLOT_CACHE_SLOTS);
 
 // ...and pin the **prefix bases**, not just the range: `other_repr`'s interner derives an
 // interned spelling from a slot with its own `E{slot:03}` / `W{slot-1000:03}` arithmetic, which is
@@ -2284,12 +2240,10 @@ const _: () = assert!(code_slot("W999").unwrap() < SLOT_CACHE_SLOTS);
 // (`code_slot_is_a_bijection_onto_the_direct_address_range`) guarded that until now, and runtime
 // tests never run in `cargo install`/dist builds.  If the bases ever drift, `unknown("W000")` would
 // echo `E000` — wrong `code()`, wrong URL, no crash.
-const _: () = {
-    assert!(matches!(code_slot("E000"), Some(0)));
-    assert!(matches!(code_slot("E999"), Some(999)));
-    assert!(matches!(code_slot("W000"), Some(1000)));
-    assert!(matches!(code_slot("W999"), Some(1999)));
-};
+static_assertions::const_assert!(matches!(code_slot("E000"), Some(0)));
+static_assertions::const_assert!(matches!(code_slot("E999"), Some(999)));
+static_assertions::const_assert!(matches!(code_slot("W000"), Some(1000)));
+static_assertions::const_assert!(matches!(code_slot("W999"), Some(1999)));
 
 /// Direct-address slot (`0..DIRECT_ADDRESS_SLOTS`) for a registry code.
 ///

@@ -37,26 +37,22 @@ impl Ord for DiagnosticLevel {
 // the ladder is a build-time fact (the same discipline as `error_code.rs`'s
 // shape/slot asserts).  Pinning the exact values also makes a severity
 // re-weighting a conscious edit to this block instead of silent drift.
-const _: () = {
-    assert!(DiagnosticLevel::Info.severity() == 0);
-    assert!(DiagnosticLevel::Note.severity() == 1);
-    assert!(DiagnosticLevel::Help.severity() == 2);
-    assert!(DiagnosticLevel::Warning.severity() == 3);
-    assert!(DiagnosticLevel::Error.severity() == 4);
-    assert!(DiagnosticLevel::Fatal.severity() == 5);
-};
+static_assertions::const_assert!(DiagnosticLevel::Info.severity() == 0);
+static_assertions::const_assert!(DiagnosticLevel::Note.severity() == 1);
+static_assertions::const_assert!(DiagnosticLevel::Help.severity() == 2);
+static_assertions::const_assert!(DiagnosticLevel::Warning.severity() == 3);
+static_assertions::const_assert!(DiagnosticLevel::Error.severity() == 4);
+static_assertions::const_assert!(DiagnosticLevel::Fatal.severity() == 5);
 
 // `cache_slot` is the index every label table is addressed by, so it carries the same
 // "a re-weighting is a conscious edit" discipline as `severity()`: a copy-pasted arm would serve
 // one level's label for another, and the only other guard is a runtime golden over the corpus.
-const _: () = {
-    assert!(DiagnosticLevel::Info.cache_slot() == 0);
-    assert!(DiagnosticLevel::Note.cache_slot() == 1);
-    assert!(DiagnosticLevel::Help.cache_slot() == 2);
-    assert!(DiagnosticLevel::Warning.cache_slot() == 3);
-    assert!(DiagnosticLevel::Error.cache_slot() == 4);
-    assert!(DiagnosticLevel::Fatal.cache_slot() == 5);
-};
+static_assertions::const_assert!(DiagnosticLevel::Info.cache_slot() == 0);
+static_assertions::const_assert!(DiagnosticLevel::Note.cache_slot() == 1);
+static_assertions::const_assert!(DiagnosticLevel::Help.cache_slot() == 2);
+static_assertions::const_assert!(DiagnosticLevel::Warning.cache_slot() == 3);
+static_assertions::const_assert!(DiagnosticLevel::Error.cache_slot() == 4);
+static_assertions::const_assert!(DiagnosticLevel::Fatal.cache_slot() == 5);
 
 impl PartialOrd for DiagnosticLevel {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {

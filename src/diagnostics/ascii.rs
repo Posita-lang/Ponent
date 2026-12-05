@@ -290,14 +290,14 @@ const CLASSIFY_SWAR_MIN_LEN: usize = 16;
 // `classify_swar_wide`'s 1..=7-byte remainder loads the final 8 bytes
 // (`load_word8(&s[s.len() - 8..])`); entry below 8 wraps the index.  The
 // dispatcher's `len < CLASSIFY_SWAR_MIN_LEN` early return is the only guard.
-const _: () = assert!(CLASSIFY_SWAR_MIN_LEN >= 8);
+static_assertions::const_assert!(CLASSIFY_SWAR_MIN_LEN >= 8);
 // Ceiling, not just the floor: the entry short path classifies `len < CONST` with the
 // two-overlap word shape (a word at `[0, 8)` plus one at `[len - 8, len)`), whose union covers
 // `[0, len)` **only for `len <= 16`**.  Raising the constant past 17 would let a band
 // `17..CONST` take the short path with bytes `8..len - 8` never scanned — `Printable` for an
 // input with an offender in the middle, silently wrong in release, no crash.  This is the
 // file's named worst class reached through the very knob the threshold table invites re-tuning.
-const _: () = assert!(CLASSIFY_SWAR_MIN_LEN <= 17);
+static_assertions::const_assert!(CLASSIFY_SWAR_MIN_LEN <= 17);
 const CLASSIFY_AVX2_MIN_LEN: usize = 128;
 // Measured, not inherited: at `/127` the SSE2 path costs 19.19 ns against
 // `/128`'s 8.33 ns on the AVX-512 host (`cargo bench --bench ascii_dispatch --
@@ -318,7 +318,7 @@ const GATE_SSE2_MAX_LEN: usize = 128;
 // the classify floor (which the threshold table says is due) must decide the gate handoff
 // separately, or the boolean band 64..127 silently loses `gate_sse2`.  This canary forces that
 // edit to be explicit.
-const _: () = assert!(GATE_SSE2_MAX_LEN == CLASSIFY_AVX2_MIN_LEN);
+static_assertions::const_assert_eq!(GATE_SSE2_MAX_LEN, CLASSIFY_AVX2_MIN_LEN);
 
 /// Length floor of the 16-byte NNA kernels (SSE2/NEON/wasm), named for symmetry with
 /// [`CLASSIFY_SSE2_MIN_LEN`] so the floor has one home and one canary.
@@ -328,35 +328,35 @@ const NNA_SSE2_MIN_LEN: usize = 16;
 // `overlap_tail(s.len(), i, 64)` computes `base = len - 64` and underflows into
 // a wild `ptr::add` — release UB.  The dispatch floor is the only guard;
 // `overlap_tail`'s debug assert is the in-kernel tripwire.
-const _: () = assert!(CLASSIFY_AVX512_MIN_LEN >= 64);
+static_assertions::const_assert!(CLASSIFY_AVX512_MIN_LEN >= 64);
 // The NNA floor is the `tail_overlap_16` protocol's precondition (that helper subtracts 16), so a
 // value below 16 would make every SSE2/NEON/wasm tail underflow.  Same stance as the canary above:
 // a build error, not a debug-only assert.  This constant had no canary and no dispatch user at all
 // (`next_non_ascii_byte` gated on the literal `16`), i.e. the "one home" its doc promised did not
 // exist.
-const _: () = assert!(NNA_SSE2_MIN_LEN >= 16);
+static_assertions::const_assert!(NNA_SSE2_MIN_LEN >= 16);
 // Ceiling for the same two-window reason as `CLASSIFY_SWAR_MIN_LEN`: the `len < NNA_SSE2_MIN_LEN`
 // entry classifies `[0, 8)` plus `[len - 8, len)`, which covers `[0, len)` only for `len <= 16`.
 // A raised floor would make `next_non_ascii_byte` return `MAX` for an input with a high byte in
 // the unscanned middle — silently wrong in release.
-const _: () = assert!(NNA_SSE2_MIN_LEN <= 17);
-const _: () = assert!(NNA_AVX512_MIN_LEN >= 64);
+static_assertions::const_assert!(NNA_SSE2_MIN_LEN <= 17);
+static_assertions::const_assert!(NNA_AVX512_MIN_LEN >= 64);
 // Same hazard one tier down: `classify_ascii_avx2`'s masked overlap tail computes
 // `base = len - 32`, so a threshold below 32 underflows in release; the dispatch
 // floor is the only guard.  `NNA_AVX2_MIN_LEN` is pinned for the same reason: its
 // sub-32 termination depends on the 32-byte overlap tail.
-const _: () = assert!(CLASSIFY_AVX2_MIN_LEN >= 32);
-const _: () = assert!(NNA_AVX2_MIN_LEN >= 32);
+static_assertions::const_assert!(CLASSIFY_AVX2_MIN_LEN >= 32);
+static_assertions::const_assert!(NNA_AVX2_MIN_LEN >= 32);
 /// The classify dispatcher nests its AVX2 arm inside an AVX-512-length gate; that is only sound
 /// while the AVX2 floor is the *larger* one (no AVX2 band hides behind the outer gate).  NNA has
 /// the relation reversed, so its outer gate is the AVX2 floor — see `next_non_ascii_byte`.
-const _: () = assert!(CLASSIFY_AVX2_MIN_LEN >= CLASSIFY_AVX512_MIN_LEN);
+static_assertions::const_assert!(CLASSIFY_AVX2_MIN_LEN >= CLASSIFY_AVX512_MIN_LEN);
 // NNA's nesting is the reverse of classify's: its outer gate is the AVX2 floor,
 // so this relation is what keeps the AVX-512 NNA kernel reachable.  Reversing it
 // on a re-measure is sound but silently strands the AVX-512 kernel (the 32..63
 // band would run SSE2 at every level), contradicting the recorded measurement.
-const _: () = assert!(NNA_AVX2_MIN_LEN <= NNA_AVX512_MIN_LEN);
-const _: () = assert!(CLASSIFY_SSE2_MIN_LEN >= 16);
+static_assertions::const_assert!(NNA_AVX2_MIN_LEN <= NNA_AVX512_MIN_LEN);
+static_assertions::const_assert!(CLASSIFY_SSE2_MIN_LEN >= 16);
 
 #[cfg(any(test, feature = "bench-hooks"))]
 thread_local! {
@@ -663,11 +663,15 @@ pub(crate) enum AsciiClass {
 // Compile-time canary for the severity order `compose_classify_tail` relies on
 // (`kernel.max(tail)`).  `Ord` compares discriminants, so this is exactly the
 // order the derive produces; permuting the variants now fails the build.
-const _: () = {
-    assert!((AsciiClass::Printable as u8) < (AsciiClass::PrintableOrTab as u8));
-    assert!((AsciiClass::PrintableOrTab as u8) < (AsciiClass::PrintableOrTabNewline as u8));
-    assert!((AsciiClass::PrintableOrTabNewline as u8) < (AsciiClass::Other as u8));
-};
+static_assertions::const_assert!(
+    (AsciiClass::Printable as u8) < (AsciiClass::PrintableOrTab as u8)
+);
+static_assertions::const_assert!(
+    (AsciiClass::PrintableOrTab as u8) < (AsciiClass::PrintableOrTabNewline as u8)
+);
+static_assertions::const_assert!(
+    (AsciiClass::PrintableOrTabNewline as u8) < (AsciiClass::Other as u8)
+);
 
 /// Scalar classification over the same byte set the vector and SWAR bodies
 /// implement — printable plus tab plus newline: the widest accepted class.

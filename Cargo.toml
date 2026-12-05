@@ -111,6 +111,12 @@ static_assertions = "1.1.0"
 # "implements-all-of" checks cannot.  Used for the arena's `Bump` pin.
 # Macro-only, no transitive dependencies.
 impls = "1.0.3"
+# Compile-time `&str` operations.  `const_str::equal!(a, b)` is the const-eval
+# replacement for the hand-rolled `const fn str_eq` that
+# `diagnostics/error_code.rs` used inside its `const _` table cross-check loops
+# (std has no const `&str` equality).  Self-contained macro crate, no
+# transitive dependencies.
+const-str = "1"
 terminal_size = "0.4.4"
 covariant-vec = "0.1.0"
 small-map = "0.1.5"
@@ -132,6 +138,12 @@ simdutf8 = "0.1.5"
 swrite = "0.1.0"
 # Fast integer-to-string rendering for the range formatter.
 itoa = "1"
+# Ergonomic `tap_mut` extension trait: collapses the renderer's owned-value
+# "allocate → fill → return" convenience wrappers (`render` and
+# `render_suppressed_note` in `render.rs`) to one expression —
+# `String::new().tap_mut(|out| render_into(out))`.  Readability only, no
+# performance or correctness change; team-approved ergonomic addition.
+tap = "1"
 iota = "0.2.3"
 duplicate = "2.0.1"
 exitcode = "1.1.2"

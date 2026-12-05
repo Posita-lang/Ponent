@@ -647,18 +647,16 @@ const LANG_EN: u8 = 1;
 const LANG_RU: u8 = 2;
 const LANG_ZH: u8 = 3;
 
-const _: () = {
-    assert!(Lang::En as u8 != LANG_UNSET);
-    assert!(Lang::Ru as u8 != LANG_UNSET);
-    assert!(Lang::Zh as u8 != LANG_UNSET);
-    assert!(matches!(Lang::from_u8(LANG_EN), Some(Lang::En)));
-    assert!(matches!(Lang::from_u8(LANG_RU), Some(Lang::Ru)));
-    assert!(matches!(Lang::from_u8(LANG_ZH), Some(Lang::Zh)));
-    // `Diagnostic::humanized_lang` stores this discriminant in a `u8`.  A `Lang`
-    // domain wider than 255 would alias there and make the re-humanization latch
-    // serve stale text silently; pin the width while it is still cheap.
-    assert!(N_LANGS < u8::MAX as usize);
-};
+static_assertions::const_assert!(Lang::En as u8 != LANG_UNSET);
+static_assertions::const_assert!(Lang::Ru as u8 != LANG_UNSET);
+static_assertions::const_assert!(Lang::Zh as u8 != LANG_UNSET);
+static_assertions::const_assert!(matches!(Lang::from_u8(LANG_EN), Some(Lang::En)));
+static_assertions::const_assert!(matches!(Lang::from_u8(LANG_RU), Some(Lang::Ru)));
+static_assertions::const_assert!(matches!(Lang::from_u8(LANG_ZH), Some(Lang::Zh)));
+// `Diagnostic::humanized_lang` stores this discriminant in a `u8`.  A `Lang`
+// domain wider than 255 would alias there and make the re-humanization latch
+// serve stale text silently; pin the width while it is still cheap.
+static_assertions::const_assert!(N_LANGS < u8::MAX as usize);
 
 /// Number of supported languages. Single source of truth for the bundle
 /// table, the language-id cache and the `cached_label!` arrays — adding

@@ -763,10 +763,7 @@ const SHARED_INDEX_SHARDS: usize = 16;
 // `shared_index_shard` masks with `SHARDS - 1`, which partitions only while the count is a power of
 // two: editing this to 12 or 24 would silently fold shards together (correct but unevenly loaded)
 // with nothing pointing at the coupling.  Same discipline as the pool's byte-budget assert.
-const _: () = assert!(
-    SHARED_INDEX_SHARDS & (SHARED_INDEX_SHARDS - 1) == 0,
-    "the shard mask requires a power-of-two shard count"
-);
+static_assertions::const_assert!(SHARED_INDEX_SHARDS & (SHARED_INDEX_SHARDS - 1) == 0);
 
 /// Entries per shard before the shard is emptied.  A cache that never evicts is a leak; an LRU per
 /// shard costs bookkeeping for a best-effort save, so a full shard is simply flushed (the file that
@@ -1067,8 +1064,8 @@ const POOL_OVERSIZE_CAP: usize = 1024 * 1024;
 /// every oversize buffer failed both tests in the same direction and the slot the policy exists for
 /// (one huge diagnostic per worker, instead of evicting its size class) silently stopped retaining.
 const POOL_OVERSIZE_CAP_MIN: usize = 2 * POOL_SMALL_CAP;
-const _: () = assert!(POOL_OVERSIZE_CAP_MIN > POOL_SMALL_CAP);
-const _: () = assert!(POOL_OVERSIZE_CAP >= POOL_OVERSIZE_CAP_MIN);
+static_assertions::const_assert!(POOL_OVERSIZE_CAP_MIN > POOL_SMALL_CAP);
+static_assertions::const_assert!(POOL_OVERSIZE_CAP >= POOL_OVERSIZE_CAP_MIN);
 
 /// Byte budget for the *small* buffers one pool retains.
 ///
@@ -1100,8 +1097,8 @@ const POOL_BYTE_BUDGET: usize = 512 * 1024;
 /// for survives; only the idle ceiling changes.  `const _` below pins the crossover so
 /// a future bump cannot silently reintroduce the 8x.
 const POOL_BYTE_BUDGET_MIN: usize = 8 * 1024;
-const _: () = assert!(POOL_BYTE_BUDGET % POOL_BYTE_BUDGET_MIN == 0);
-const _: () = assert!(POOL_BYTE_BUDGET / POOL_BYTE_BUDGET_MIN == 64);
+static_assertions::const_assert!(POOL_BYTE_BUDGET % POOL_BYTE_BUDGET_MIN == 0);
+static_assertions::const_assert_eq!(POOL_BYTE_BUDGET / POOL_BYTE_BUDGET_MIN, 64);
 
 /// Below this much total source, prebuilding serially beats fanning out.
 ///

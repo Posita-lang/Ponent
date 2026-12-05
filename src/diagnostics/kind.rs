@@ -86,17 +86,15 @@ impl TypeCtx {
     }
 }
 
-const _: () = {
-    assert!(TypeCtx::Unspecified.slot() == 0);
-    assert!(TypeCtx::Annotation.slot() == 1);
-    assert!(TypeCtx::ReturnType.slot() == 2);
-    assert!(TypeCtx::BinOp.slot() == 3);
-    assert!(TypeCtx::FunctionArg.slot() == 4);
-    assert!(TypeCtx::Field.slot() == 5);
-    assert!(TypeCtx::TypeAlias.slot() == 6);
-    assert!(TypeCtx::Contract.slot() == 7);
-    assert!(TypeCtx::Inference.slot() == 8);
-};
+static_assertions::const_assert!(TypeCtx::Unspecified.slot() == 0);
+static_assertions::const_assert!(TypeCtx::Annotation.slot() == 1);
+static_assertions::const_assert!(TypeCtx::ReturnType.slot() == 2);
+static_assertions::const_assert!(TypeCtx::BinOp.slot() == 3);
+static_assertions::const_assert!(TypeCtx::FunctionArg.slot() == 4);
+static_assertions::const_assert!(TypeCtx::Field.slot() == 5);
+static_assertions::const_assert!(TypeCtx::TypeAlias.slot() == 6);
+static_assertions::const_assert!(TypeCtx::Contract.slot() == 7);
+static_assertions::const_assert!(TypeCtx::Inference.slot() == 8);
 
 impl std::fmt::Display for TypeCtx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -210,6 +208,14 @@ pub enum DiagnosticKind<'src> {
     },
 }
 
+// `DiagnosticKind`'s own size is a build-time guard, not just a test-time one: it is the
+// largest component of a `Diagnostic`, and this file leans on inline capacities (`SmallVec`
+// tracebacks, `CovariantVec<_, 1>` labels), so a future variant with a fat inline field would
+// silently multiply through every `Diagnostic` in flight.  The measured dominator is the
+// `Comptime` arm (`Vec` + span + the `Arc` payload tag); the 120-byte bound is that value
+// minus headroom, so a new inline payload now fails `cargo check` instead of a filtered test.
+static_assertions::const_assert!(std::mem::size_of::<DiagnosticKind<'static>>() <= 120);
+
 /// A comptime call stack stored as a bounded window: fixed head, fixed tail, exact counts.
 ///
 /// Comptime recursion depth is recursion- or attacker-controlled, so the *stored* traceback was the
@@ -231,7 +237,7 @@ pub struct Traceback {
     /// any comptime block).
     ///
     /// The window is **boxed** rather than stored inline: `DiagnosticKind` is size-pinned at 120
-    /// bytes (`diagnostic_kind_size_is_pinned`), and two eight-slot inline frame arrays took it to
+    /// bytes (a compile-time `const_assert!` at the enum's definition site), and two eight-slot inline frame arrays took it to
     /// 352 — the guard caught exactly that.  One pointer keeps the enum small while retention is
     /// still O(1) in the recursion depth.
     inner: Option<Box<TracebackInner>>,
@@ -465,15 +471,13 @@ impl ComptimeReason {
 // `slot()` is both the label-table index and the `stable_id` discriminant, so its exact values are
 // pinned at construction time — a copy-paste would swap one frame's label for another and shift
 // every id that mentions a comptime reason.
-const _: () = {
-    assert!(ComptimeReason::ComptimeBlock.slot() == 0);
-    assert!(ComptimeReason::ComptimeFnDef.slot() == 1);
-    assert!(ComptimeReason::ComptimeFnCall.slot() == 2);
-    assert!(ComptimeReason::ComptimeTest.slot() == 3);
-    assert!(ComptimeReason::Assertion.slot() == 4);
-    assert!(ComptimeReason::TypeInfo.slot() == 5);
-    assert!(ComptimeReason::LayoutOf.slot() == 6);
-};
+static_assertions::const_assert!(ComptimeReason::ComptimeBlock.slot() == 0);
+static_assertions::const_assert!(ComptimeReason::ComptimeFnDef.slot() == 1);
+static_assertions::const_assert!(ComptimeReason::ComptimeFnCall.slot() == 2);
+static_assertions::const_assert!(ComptimeReason::ComptimeTest.slot() == 3);
+static_assertions::const_assert!(ComptimeReason::Assertion.slot() == 4);
+static_assertions::const_assert!(ComptimeReason::TypeInfo.slot() == 5);
+static_assertions::const_assert!(ComptimeReason::LayoutOf.slot() == 6);
 
 /// Payload text for comptime diagnostics.
 ///
@@ -2633,29 +2637,6 @@ mod humanizer_differential_tests {
             maybe_span(crate::ast::Span::new(crate::ast::FileId::from_raw(7), 0, 0)),
             None,
             "documented loss: a real (0,0) frame is swallowed"
-        );
-    }
-
-    /// Every `TypeCtx` variant has a label; only `Unspecified` is empty.  The
-    /// macro-generated table is indexed by a hand-written variant number, so a
-    /// table/variant mismatch should be a test failure rather than a wrong suffix.
-
-    /// Pin the enum's own size: this file leans on inline capacities
-    /// (`SmallVec` tracebacks, `CovariantVec<_, 1>` labels) and the crate has a
-    /// 384-byte `Diagnostic` guard, but nothing pinned the kind itself — the
-    /// largest component.  A future variant with a fat inline field should fail
-    /// here rather than silently doubling every `Diagnostic`.
-    #[test]
-    fn diagnostic_kind_size_is_pinned() {
-        // Measured: the `Comptime` arm dominates (a `Vec` + span + the Arc
-        // payload tag).  The bound pins today's value minus headroom for a smaller
-        // variant — growth means a new inline payload, which multiplies through
-        // every `Diagnostic` in flight.
-        let actual = std::mem::size_of::<DiagnosticKind<'static>>();
-        assert!(
-            actual <= 120,
-            "DiagnosticKind grew to {actual} bytes (bound 120) — check whether a new \
-             variant introduced an inline payload"
         );
     }
 

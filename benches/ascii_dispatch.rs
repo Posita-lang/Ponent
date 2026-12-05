@@ -157,6 +157,53 @@ fn next_non_ascii(c: &mut Criterion) {
     g.finish();
 }
 
+/// The two per-message SWAR scans have **no** vector backend while `classify`/NNA have five, and
+/// they run once per rendered message.  The ledger's "SIMD kernels for the two per-message scans"
+/// item is blocked on this harness ("ROI asserted, not measured, until then"), so measure the SWAR
+/// bodies here: no-hit (worst case, whole input scanned) and hit (rare-path resolve) shapes at every
+/// dispatch-boundary length.  Both are reachable from this `#[path]`-included module.
+fn scans(c: &mut Criterion) {
+    let mut g = c.benchmark_group("ascii_dispatch/scans");
+    for (len, base) in buffers() {
+        // `base` is the printable family, so both scans walk the whole input on this shape.
+        let clean = base;
+        g.bench_with_input(
+            BenchmarkId::new("first_special/none", len),
+            &clean,
+            |b, data| b.iter(|| std::hint::black_box(ascii::first_special(data))),
+        );
+        g.bench_with_input(
+            BenchmarkId::new("first_special_or_space/none", len),
+            &clean,
+            |b, data| b.iter(|| std::hint::black_box(ascii::first_special_or_space(data))),
+        );
+        g.bench_with_input(
+            BenchmarkId::new("range/printable", len),
+            &clean,
+            |b, data| {
+                b.iter(|| std::hint::black_box(ascii::first_byte_outside_range(data, 0x20, 0x7E)))
+            },
+        );
+
+        // A tab at the end: the scan walks the whole input, then the rare path resolves.
+        let mut late = clean.clone();
+        late[len - 1] = b'\t';
+        g.bench_with_input(
+            BenchmarkId::new("first_special/late", len),
+            &late,
+            |b, data| b.iter(|| std::hint::black_box(ascii::first_special(data))),
+        );
+
+        // Out-of-range byte mid-buffer: the range scan resolves at `len / 2`.
+        let mut hit = clean;
+        hit[len / 2] = 0x01;
+        g.bench_with_input(BenchmarkId::new("range/hit", len), &hit, |b, data| {
+            b.iter(|| std::hint::black_box(ascii::first_byte_outside_range(data, 0x20, 0x7E)))
+        });
+    }
+    g.finish();
+}
+
 #[cfg(feature = "bench-hooks")]
 fn set_swar(on: bool) {
     ascii::set_swar_forced(on);
@@ -219,6 +266,7 @@ criterion_group!(
     or_tab_and_multiline,
     classify,
     next_non_ascii,
+    scans,
     swar_forced
 );
 criterion_main!(benches);

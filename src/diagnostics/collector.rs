@@ -205,10 +205,10 @@ pub struct DiagCtxt<'src> {
     may_have_unsourced_suffix: bool,
 }
 
-/// The inline `SmallVec<[Diagnostic; 2]>` is what keeps a zero/one-diagnostic
-/// context on the stack; fail the build if `DiagCtxt` (or `Diagnostic`) grows
-/// enough to make that a silent per-context stack cost.
-const _: () = assert!(std::mem::size_of::<DiagCtxt<'_>>() <= 1024);
+// The inline `SmallVec<[Diagnostic; 2]>` is what keeps a zero/one-diagnostic
+// context on the stack; fail the build if `DiagCtxt` (or `Diagnostic`) grows
+// enough to make that a silent per-context stack cost.
+static_assertions::const_assert!(std::mem::size_of::<DiagCtxt<'_>>() <= 1024);
 
 /// One verdict per diagnostic, chunked across `threads` workers when the caller asks for it.
 ///

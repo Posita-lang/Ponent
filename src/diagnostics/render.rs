@@ -17,6 +17,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::io;
 use std::sync::Arc;
+use tap::Tap;
 
 /// Slot index for the per-line [`glyph::LineColumns`] cache.
 ///
@@ -51,7 +52,7 @@ fn line_columns_slot(line_ptr: usize, line_no: usize) -> usize {
 const LINE_COLUMNS_SLOTS: usize = 4;
 // The mask math (`& (SLOTS - 1)`) is only a valid slot index for a power of two; a non-power
 // silently aliases slots and halves the hit rate instead of failing.
-const _: () = assert!(LINE_COLUMNS_SLOTS.is_power_of_two());
+static_assertions::const_assert!(LINE_COLUMNS_SLOTS.is_power_of_two());
 
 /// Maximum number of distinct source files whose line tables are cached
 /// across one batch (the per-thread LRU capacity).  Split from the parallel
@@ -71,7 +72,7 @@ const STABLE_CACHE_MAX_SOURCE: usize = 512 * 1024;
 /// each other); the const assertion pins the coupling that used to be a single
 /// constant.  Sources beyond this reach workers via [`SharedSources`].
 pub(crate) const PRELOAD_SLOTS: usize = 4;
-const _: () = assert!(PRELOAD_SLOTS <= CACHE_SLOTS);
+static_assertions::const_assert!(PRELOAD_SLOTS <= CACHE_SLOTS);
 
 /// Decision record for the remaining open questions in this module.
 ///
@@ -1299,6 +1300,21 @@ pub struct SharedRenderState {
     pub(crate) render_buf: RefCell<String>,
 }
 
+// ── Auto-trait contract pin ────────────────────────────────────────────
+// `SharedRenderState` is hoisted, *per-emitter* render state: the file:// URL
+// map plus the grow-once section scratch, the cross-emit line cache, and the
+// reused render buffer.  The last three are `RefCell` — lock-free interior
+// mutability that is only sound single-threaded, and the reentrancy guard in
+// `SharedRenderState::with_render_buf` (a `try_borrow_mut` that falls back to
+// a fresh `String` on a re-entrant emit through the *same* emitter) depends on
+// that.  Cross-worker sharing is done through the emitter's own locks and the
+// pool's shared `Mutex` slots, NOT by sharing this struct.  Pin it `!Sync` so
+// a refactor that swaps these `RefCell`s for locks — silently making the state
+// shareable across threads — fails the build here, at the contract site, and
+// forces a review of the reentrancy model (mirrors the guard `!Send` pins in
+// `hir/query/ticket.rs`).
+static_assertions::assert_not_impl_all!(SharedRenderState: Sync);
+
 impl SharedRenderState {
     /// Run `f` with the hoisted render buffer, falling back to a fresh `String` if it is already
     /// borrowed.
@@ -1750,9 +1766,7 @@ pub trait Renderer: Send + Sync {
     /// is laid out at nesting level 1, while a batch element sits at level 2, so
     /// it is a different layout and not a copy of the batch path.)
     fn render(&self, diag: &Diagnostic<'_>, cx: &RenderCtx<'_>) -> String {
-        let mut out = String::new();
-        self.render_into(diag, cx, &mut out);
-        out
+        String::new().tap_mut(|out| self.render_into(diag, cx, out))
     }
 
     /// Text written between two adjacent rendered diagnostics in a batch.
@@ -1832,9 +1846,7 @@ pub trait Renderer: Send + Sync {
     /// Routed through the i18n machinery so the count gets the locale's CLDR
     /// plural categories (Russian has one/few/many, not a binary —s).
     fn render_suppressed_note(&self, count: usize) -> String {
-        let mut s = String::new();
-        self.render_suppressed_note_into(count, &mut s);
-        s
+        String::new().tap_mut(|s| self.render_suppressed_note_into(count, s))
     }
 
     /// [`render_suppressed_note`](Self::render_suppressed_note) into an existing

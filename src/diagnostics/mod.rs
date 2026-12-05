@@ -1641,6 +1641,15 @@ pub struct Diagnostic<'src> {
     stable_id_cache: AtomicU64,
 }
 
+// `Diagnostic` must stay `Send + Sync`: the emitter's batch path ships `&mut [Diagnostic]`
+// chunks to workers, and `compute_verdicts_by`'s parallel branch shares `&Diagnostic` across
+// `thread::scope` workers through a `F: Sync` verdict closure.  That only compiles today
+// because the borrow checker happens to accept it — nobody pins the surface.  A future `Rc`
+// or `RefCell` field would break the claim silently and surface at some distant `spawn` site,
+// not at the type.  Pinning it here turns "Diagnostic is parallel-shareable" from a doc
+// claim into a build-failure point that points at the definition.
+static_assertions::assert_impl_all!(Diagnostic<'static>: Send, Sync);
+
 /// Stored language views = every language except the live one.
 ///
 /// The completeness argument for this cache is `live + stored == N_LANGS`: hold all of them and
@@ -5486,6 +5495,20 @@ pub(crate) struct LineIndex<'a> {
     /// (`SharedSources`), which use it to tell a reused index from a fresh one.
     generation: u64,
 }
+
+// ── Auto-trait contract pin ────────────────────────────────────────────
+// The parallel scope-threaded render path hands ONE `LineIndex` to many
+// workers: `starts`/`char_prefixes` are `Arc`-shared and the per-line memos
+// are `std::sync::{Mutex, OnceLock}` — deliberately NOT thread-confined
+// `Rc`/`RefCell`.  Sharing a single index across threads is sound only
+// while `LineIndex` stays `Send + Sync`; the moment a memo regresses to a
+// `RefCell` or a table regresses to an `Rc`, the type silently loses `Sync`
+// and the cross-worker `Arc<LineIndex>` hand-off turns from a shared data
+// structure into a data race with no compile-time signal.  Pin it here, at
+// the contract site, so that regression fails the build (mirrors the guard
+// `!Send` pins in `hir/query/ticket.rs` and the lock-surface pins in
+// `sync.rs`).
+static_assertions::assert_impl_all!(LineIndex<'static>: Send, Sync);
 
 /// Source of [`LineIndex`]'s generation ids.  One relaxed `fetch_add` per
 /// index construction — `LineIndex::new` runs once per source per batch, so

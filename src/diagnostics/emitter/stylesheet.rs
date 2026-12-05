@@ -146,6 +146,13 @@ theme_css!(
     "--toggle-bg" => toggle_bg => "#45475a" => "#e0e0e0",
 );
 
+// The palette defines exactly 19 CSS variables; `DARK_HTML_CSS`, `LIGHT_HTML_CSS`, `THEME_VARS`,
+// and both `Stylesheet` constructors are all generated from it (see `theme_css!` above).  This
+// pin is compile-time rather than a `#[cfg(test)]` assert, so a palette edit that changes the
+// variable count fails right here on every `cargo check` — the "palette size changed — update the
+// pin" contract, enforced in place instead of only when the suite runs unfiltered.
+static_assertions::const_assert_eq!(THEME_VARS.len(), 19);
+
 /// The dark-theme stylesheet, as a compile-time constant.
 pub fn dark_css() -> &'static str {
     DARK_HTML_CSS
@@ -220,11 +227,6 @@ mod tests {
     #[test]
     fn every_theme_var_reaches_both_stylesheets_exactly_once_per_scope() {
         assert!(!THEME_VARS.is_empty());
-        assert_eq!(
-            THEME_VARS.len(),
-            19,
-            "palette size changed — update the pin"
-        );
         // The count pins are substring counts, so a future variable whose name
         // contains another variable's name plus `:` (`--x--bg:` matching `--bg:`)
         // would silently corrupt them.  Cheap pairwise guard — the needles are built
