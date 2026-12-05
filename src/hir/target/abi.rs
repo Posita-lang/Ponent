@@ -26,9 +26,10 @@ pub fn abi_size<'input>(
         TypeData::Pointer { .. } => Some(target.ptr_size()),
         TypeData::Ref { .. } => Some(target.ptr_size()),
         TypeData::Fn { .. } => Some(target.ptr_size()),
-        TypeData::Array { elem, size } => {
-            abi_size(ctx, target, elem, symbols, diag).map(|s| s * size)
-        }
+        // A symbolic length has no size until it is instantiated, so the layout is unknown here rather
+        // than reported as some other array's size.
+        TypeData::Array { elem, size } => abi_size(ctx, target, elem, symbols, diag)
+            .and_then(|s| size.known().map(|n| s.saturating_mul(n))),
         TypeData::Slice { .. } => Some(target.ptr_size() * 2),
         TypeData::Tuple { elems } => {
             let mut total: u64 = 0;

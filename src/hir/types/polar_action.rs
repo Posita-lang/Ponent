@@ -398,7 +398,7 @@ fn functor_action_go<'input>(
         TypeData::Array { elem, size } => {
             let new_elem =
                 functor_action_go(ctx, *elem, x, image_pos, image_neg, pol, fuel, depth + 1)?;
-            Some(ctx.array(new_elem, *size))
+            Some(ctx.array_sized(new_elem, *size))
         }
         TypeData::Slice { elem } => {
             let new_elem =

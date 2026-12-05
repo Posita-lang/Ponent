@@ -96,7 +96,7 @@ fn freshen_generics_bound<'input>(
         }
         TypeData::Array { elem, size } => {
             let new_elem = freshen_generics_bound(elem, ctx, map, bound);
-            ctx.array(new_elem, size)
+            ctx.array_sized(new_elem, size)
         }
         TypeData::Slice { elem } => {
             let new_elem = freshen_generics_bound(elem, ctx, map, bound);

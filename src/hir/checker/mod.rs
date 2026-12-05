@@ -302,6 +302,24 @@ impl ScopedVarMap {
 
 /// RAII guard that pops a variable scope frame on drop.
 ///
+/// One graded parameter of a method whose owner type is parameterized by a `const` parameter.
+///
+/// The body's use count is a fact about the definition; the declared grade's value is a fact about an
+/// *instantiation* of the owner. Recording the pair is what lets the two meet at `Bucket<2>`.
+#[derive(Debug, Clone)]
+struct GradeObligation {
+    /// The owner's const parameter the grade is written in terms of (`N`).
+    const_param: Symbol,
+    /// The parameter the grade constrains.
+    param: Symbol,
+    /// The declaration as written (`<= N`).
+    declared: crate::grade::DeclaredGrade,
+    /// How many times the body actually uses `param`.
+    actual: crate::grade::Grade,
+    /// Where the annotation was written, for the diagnostic.
+    span: Span,
+}
+
 /// Returned by `TypeChecker::enter_var_scope()`. Ensures the frame is
 /// popped even when the enclosing function returns early via `?`.
 ///
@@ -515,6 +533,18 @@ pub struct TypeChecker<'a, 'src, 'input> {
     /// loop candidates during body checking (a user hint is an
     /// assertion, not decoration).
     pending_function_hints: Vec<crate::ast::Expr<'input>>,
+    /// The `const` parameters of the item currently being checked.  An array length may name one
+    /// (`[T; N]`), which becomes a symbolic length rather than a request for a value that only an
+    /// instantiation can supply.
+    const_param_names: Vec<Symbol>,
+    /// Grade obligations recorded for methods of a `const`-parameterized owner type, keyed by the
+    /// owner's name: they are discharged where that owner is instantiated with a literal const
+    /// argument (`Bucket<2>`), which is the only place the const value exists.
+    grade_obligations: std::collections::HashMap<Symbol, Vec<GradeObligation>>,
+    /// The owner whose const parameters are in scope for the method body currently being checked.
+    /// While set, a deferred symbolic grade is recorded instead of reported: the value belongs to an
+    /// instantiation of this owner, not to the definition.
+    grade_owner_scope: Option<Symbol>,
     resolving_aliases: HashSet<DefId>,
     infer: InferenceContext,
     /// Stack of (inference_context, region_tree_snapshot) for scope management.
@@ -955,6 +985,9 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             current_function: None,
             current_return_type: None,
             pending_function_hints: Vec::new(),
+            const_param_names: Vec::new(),
+            grade_obligations: std::collections::HashMap::new(),
+            grade_owner_scope: None,
             resolving_aliases: HashSet::new(),
             infer: InferenceContext::new(),
             infer_stack: Vec::new(),
@@ -4559,6 +4592,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             .filter(|tp| matches!(tp.kind, crate::ast::TypeParamKind::Const { .. }))
             .map(|tp| tp.name)
             .collect();
+        // Publish them for `resolve_type`: `[T; N]` needs to know that `N` is a `const` parameter.
+        self.const_param_names = const_param_names.clone();
         let mut const_param_value_types: FxSmallMap<16, Symbol, TypeId> = FxSmallMap::new();
         for tp in type_params.iter() {
             if let crate::ast::TypeParamKind::Const { ty, .. } = &tp.kind {
@@ -4566,6 +4601,16 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     const_param_value_types.insert(tp.name, value_ty);
                 }
             }
+        }
+        // Register the impl's type parameters **before** either branch resolves `for_type`.
+        //
+        // Only the trait branch used to register them, which left every *inherent* generic impl
+        // (`impl<T> Box<T> { … }`) unable to resolve `T` in its own self type — the checker reported
+        // `type 'T' not found` for a construct SYNTAX.md describes. Both branches remove these names
+        // on the way out, so one registration here preserves the push/pop symmetry.
+        for (i, tp) in type_params.iter().enumerate() {
+            let generic_id = self.ctx.generic_param(i, tp.name);
+            self.local_type_param_cache.insert(tp.name, generic_id);
         }
         if let Some(tp) = &trait_path {
             // ── Trait impl block ─────────────────────────────────
@@ -5163,6 +5208,94 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         else {
             unreachable!("check_stmt dispatch guarantees the statement variant");
         };
+        // `const` parameters are lengths before they are values: `[T; N]` is a symbolic array, so the
+        // names must be published before any type — including a parameter's own type — is resolved.
+        self.const_param_names = type_params
+            .iter()
+            .filter(|tp| matches!(tp.kind, crate::ast::TypeParamKind::Const { .. }))
+            .map(|tp| tp.name)
+            .collect();
+        // ── Graded parameters (`@consume(<grade>)`, SYNTAX.md §Graded Function Types) ──
+        //
+        // The declared grade is a claim about the **body**, so it is checked here against the number
+        // of uses the body actually contains. Only the subject grade has surface syntax; the type
+        // grade is derived from the signature and drives substitution elision elsewhere. The
+        // semiring algebra and the occurrence counter live in `crate::grade` so the rule has one
+        // definition.
+        if let Some(body) = body {
+            for (param, declared, operand) in crate::grade::declared_grades(attributes) {
+                let actual = crate::grade::count_uses(body, param);
+                // A `comptime` result is a constant once evaluated, so it is decided here rather than
+                // being deferred as if it were symbolic.
+                let declared = self.evaluate_grade_operand(declared, operand);
+                // A `requires` clause that bounds the *constant* turns the obligation back into a
+                // decidable comparison: the clause is a precondition on every legal caller, so a proven
+                // lower bound on `N` discharges an upper bound on the body's use count. The name to
+                // look up is the one in the grade (`N`), not the constrained parameter (`x`).
+                let bounds = match declared.const_symbol() {
+                    Some(name) => crate::grade::const_bounds(contracts, Symbol::intern(name)),
+                    None => crate::grade::ConstRange::UNBOUNDED,
+                };
+                match declared.decide_in(actual, bounds) {
+                    crate::grade::Decision::Provable => {}
+                    crate::grade::Decision::Refuted => {
+                        // Quote the *effective* requirement: a pinned clause (`requires N == 3`)
+                        // makes `exactly N` mean `exactly 3`, and a diagnostic that echoed the symbol
+                        // would hide the value the author actually wrote down.
+                        let described = declared
+                            .pinned(bounds)
+                            .unwrap_or_else(|| declared.clone())
+                            .describe();
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "parameter `{}` is used {actual} times, but its declared grade requires {}",
+                                param.as_str(),
+                                described
+                            ))
+                            .with_code_str(ErrCode::E118)
+                            .with_span(*span)
+                            .with_help(
+                                "a usage grade is a claim about the function body: `@consume(n)` requires \
+                                 exactly `n` uses, and `@consume(<= n)` requires at most `n`",
+                            ),
+                        );
+                    }
+                    crate::grade::Decision::Deferred => {
+                        // Inside a method of a `const`-parameterized owner the value belongs to an
+                        // instantiation of that owner: the obligation is recorded against the owner
+                        // (see `check_method_body`) and discharged where it is instantiated.
+                        if self.grade_owner_scope.is_some() {
+                            continue;
+                        }
+                        // The declaration depends on a constant expression whose value is unknown where
+                        // the body is checked, so neither answer is sound here: accepting would let a
+                        // body exceed its declared bound for some instantiation, and rejecting would be
+                        // a false error for the instantiations that satisfy it. Say exactly that
+                        // instead of pretending the annotation was checked.
+                        self.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "parameter `{}` is used {actual} times, but its declared grade (`{}`) \
+                                 depends on a constant expression whose value is only known at \
+                                 instantiation",
+                                param.as_str(),
+                                declared.describe()
+                            ))
+                            .with_code_str(ErrCode::E118)
+                            .with_span(*span)
+                            .with_help(
+                                "grade obligations over `const` parameters or `comptime` results are \
+                                 discharged per instantiation; that check is not wired up yet, so the \
+                                 obligation cannot be honoured here",
+                            )
+                            .with_suggestion(
+                                "declare a literal grade (`@consume(<= 2)`), or keep the parameter unused \
+                                 so the bound holds for every value (`@consume(<= N)`)",
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         // ── Save per-function state for nested `def` support ──
         let prev_seal = self.ctx.seal_violations;
         let prev_return_ty = self.current_return_type;
@@ -6383,6 +6516,31 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             );
         }
 
+        // ── A `const` parameter is a value, and a contract is where that value is used ──
+        //
+        // SYNTAX.md §Const Generics makes `const N: usize` a value of its declared value type, and
+        // §Graded Function Types lets a grade be that same constant (`@consume(<= N)`). A `requires`
+        // clause is the one position that *uses* the value, and `crate::grade::const_bounds` reads
+        // exactly those clauses to discharge a graded parameter at definition time instead of
+        // deferring it to instantiation.
+        //
+        // Contracts are not lowered to MIR (there is no runtime contract check), so binding the
+        // parameter as an opaque value creates no runtime-representation obligation. The scope is
+        // deliberately limited to the contract loop: inside the body a const parameter would need a
+        // real run-time value, which this compiler does not materialise.
+        let const_param_scope = self.enter_var_scope();
+        for tp in type_params.iter() {
+            if let crate::ast::TypeParamKind::Const { ty, .. } = &tp.kind
+                && let Ok(value_ty) = self.resolve_type(ty)
+            {
+                self.local_variable_types.insert_with_rigidity(
+                    tp.name,
+                    value_ty,
+                    crate::hir::types::Rigidity::Rigid,
+                );
+            }
+        }
+
         // Contract<'input> verification skeleton: check that requires/ensures are bool,
         // and decreases/terminates are integer types.
         for contract in contracts.iter() {
@@ -6446,6 +6604,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 }
             }
         }
+
+        drop(const_param_scope);
 
         // ── Retry deferred trait obligations ──
         // After the old solver has resolved all inference variables,
@@ -7078,6 +7238,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         const_param_names: &[Symbol],
         const_param_value_types: &FxSmallMap<16, Symbol, TypeId>,
     ) -> Result<(), Diagnostic<'src>> {
+        // The owner's `const` parameters are in scope for the method's signature: `[T; N]` names one.
+        if !const_param_names.is_empty() {
+            self.const_param_names = const_param_names.to_vec();
+        }
         let Some(body) = &m.body else {
             return Ok(());
         };
@@ -7140,7 +7304,37 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         self.current_return_type = Some(ret_ty);
         let prev_function = self.current_function;
         self.current_function = Some(DefId(0));
+        // ── Grade obligations for a `const`-parameterized owner ──
+        //
+        // A grade written in terms of one of the owner's const parameters cannot be decided where the
+        // body is checked: the value belongs to an *instantiation*. Record the pair (declaration, body
+        // use count) against the owner and let `discharge_grade_obligations` settle it at `Bucket<2>`.
+        let owner = Self::owner_base_symbol(self_ty);
+        if let Some(owner) = owner {
+            for (param, declared, _operand) in crate::grade::declared_grades(&m.attributes) {
+                let Some(const_name) = declared.const_symbol() else {
+                    continue;
+                };
+                if !const_param_names.iter().any(|c| c.as_str() == const_name) {
+                    continue;
+                }
+                let actual = crate::grade::count_uses(body, param);
+                self.grade_obligations
+                    .entry(owner)
+                    .or_default()
+                    .push(GradeObligation {
+                        const_param: Symbol::intern(const_name),
+                        param,
+                        declared,
+                        actual,
+                        span: m.span,
+                    });
+            }
+        }
+        let prev_grade_owner = self.grade_owner_scope;
+        self.grade_owner_scope = owner.or(prev_grade_owner);
         let result = self.check_block(body);
+        self.grade_owner_scope = prev_grade_owner;
         // Two-phase refactor: method bodies are borrow-checked in
         // Phase B (check_program) together with free-function bodies,
         // against the COMPLETE signature registry (previously they were
@@ -7226,6 +7420,143 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             self.diagnostics.push(diag.with_span(m.span));
         }
         result.map(|_| ())
+    }
+
+    /// Evaluate a `comptime` grade operand (`@consume(capacity())`) through the comptime evaluator.
+    ///
+    /// The operand is carried as an expression, so the machinery that already evaluates array sizes can
+    /// evaluate a grade: the comptime function registry holds the bodies. A failure — an unknown callee,
+    /// a non-integer result, an error during inference — leaves the declaration symbolic, so the
+    /// obligation stays deferred instead of turning into a false error.
+    fn evaluate_grade_operand(
+        &mut self,
+        declared: crate::grade::DeclaredGrade,
+        operand: &crate::ast::Expr<'input>,
+    ) -> crate::grade::DeclaredGrade {
+        if !declared.is_symbolic() || !matches!(operand, crate::ast::Expr::Call { .. }) {
+            return declared;
+        }
+        let Ok((hir, _ty)) = self.infer_expr(operand, None) else {
+            return declared;
+        };
+        // The evaluator folds only calls whose HIR node is marked `comptime` — that flag is what the
+        // source spelling `comptime f()` sets. A grade operand is a compile-time expression by
+        // definition, so the flag is set here instead of demanding `@consume(comptime f())`.
+        let hir = match hir {
+            HirExpr::Call {
+                callee,
+                args,
+                ty,
+                span,
+                ..
+            } => HirExpr::Call {
+                callee,
+                args,
+                comptime: true,
+                ty,
+                span,
+            },
+            other => other,
+        };
+        let mut eval = crate::hir::comptime::ComptimeEvalContext::new(
+            self.ctx,
+            self.symbols,
+            &mut self.diagnostics,
+        )
+        .with_experimental(self.enable_experimental);
+        for (name, (params, body)) in self.shared.comptime_fn_registry.read().clone() {
+            eval.register_fn(name, params.clone(), body.clone());
+        }
+        match eval.eval_expr(&hir) {
+            Ok(ComptimeValue::Int(n)) if n >= 0 => crate::grade::DeclaredGrade {
+                bound: declared.bound,
+                operand: crate::grade::GradeOperand::Literal(if n > u32::MAX as i128 {
+                    crate::grade::Grade::Omega
+                } else {
+                    crate::grade::Grade::Nat(n as u32)
+                }),
+            },
+            _ => declared,
+        }
+    }
+
+    /// The base type name an impl's self type is built from — the key grade obligations are stored
+    /// under (`impl<const N: usize> Bucket<N>` stores them under `Bucket`).
+    fn owner_base_symbol(ty: &crate::ast::Type<'input>) -> Option<Symbol> {
+        match ty {
+            crate::ast::Type::Path(path, _) => path.first().copied(),
+            crate::ast::Type::Generic(base, _, _) => Self::owner_base_symbol(base),
+            crate::ast::Type::Reference { inner, .. } => Self::owner_base_symbol(inner),
+            _ => None,
+        }
+    }
+
+    /// Discharge the grade obligations recorded for `owner` at an instantiation site.
+    ///
+    /// `Bucket<2>` supplies the value of `Bucket`'s const parameter, which is the only thing the
+    /// recorded obligation was waiting for. An argument that is not a pure constant (a nested generic)
+    /// cannot be evaluated here, so that obligation stays pending — never a false error.
+    fn discharge_grade_obligations(
+        &mut self,
+        owner: Symbol,
+        args: &[crate::ast::GenericArg<'input>],
+        span: Span,
+    ) {
+        let Some(obligations) = self.grade_obligations.get(&owner).cloned() else {
+            return;
+        };
+        let Some(param_names) = self
+            .symbols
+            .lookup_type(owner)
+            .map(|b| b.params.iter().map(|p| p.name).collect::<Vec<_>>())
+        else {
+            return;
+        };
+        for obligation in obligations {
+            let Some(index) = param_names
+                .iter()
+                .position(|name| *name == obligation.const_param)
+            else {
+                continue;
+            };
+            // A const argument reaches the AST in one of two shapes: `Bucket<{ 2 + 3 }>` is a
+            // `GenericArg::Const`, while a bare literal (`Bucket<2>`) is the *type*-argument shape the
+            // parser uses for every unbracketed literal — the same shape `Int<32>` needs for its bit
+            // width, which is why the parser cannot tell them apart syntactically. Both denote a
+            // constant here, so both are read as one.
+            let instantiation = match args.get(index) {
+                Some(crate::ast::GenericArg::Const(arg)) => crate::grade::grade_of_const_arg(arg),
+                Some(crate::ast::GenericArg::Positional(crate::ast::Type::Literal(expr, _))) => {
+                    crate::grade::eval_const_expr(expr)
+                }
+                _ => None,
+            };
+            let Some(instantiation) = instantiation else {
+                continue;
+            };
+            let pinned = crate::grade::DeclaredGrade {
+                bound: obligation.declared.bound,
+                operand: crate::grade::GradeOperand::Literal(instantiation),
+            };
+            if pinned.decide(obligation.actual).is_refuted() {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "this instantiation fixes `{}` at {}, so `{}`'s grade for `{}` ({}) is violated: the body uses it {} times",
+                        obligation.const_param.as_str(),
+                        instantiation,
+                        owner.as_str(),
+                        obligation.param.as_str(),
+                        pinned.describe(),
+                        obligation.actual,
+                    ))
+                    .with_code_str(ErrCode::E118)
+                    .with_span(span)
+                    .with_help(
+                        "a grade written in terms of a `const` parameter is checked at each                          instantiation of the owning type",
+                    ),
+                );
+            }
+        }
     }
 
     fn check_block(
@@ -10677,7 +11008,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 };
                 Some(self.ctx.alloc(TypeData::Array {
                     elem: elem_ty,
-                    size: size_val,
+                    size: crate::hir::types::ArraySize::Known(size_val),
                 }))
             }
             Type::Function { params, ret, .. } => {

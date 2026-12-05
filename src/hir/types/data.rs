@@ -193,6 +193,47 @@ impl TypeId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CrateId(pub DefId);
 
+/// The length of an array type.
+///
+/// rustc models this as `Const<'tcx>`: a constant that may still be *unevaluated*, because its value can
+/// belong to an instantiation (`[T; N]` for a `const N`).  The same split is made here, with the
+/// evaluation boundary explicit: [`ArraySize::Known`] is a length the compiler can act on, while
+/// [`ArraySize::Symbolic`] names a `const` parameter that can only be compared for equality until the
+/// owner is instantiated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArraySize {
+    /// A length that is known at compile time.
+    Known(u64),
+    /// A length named by a `const` parameter.
+    Symbolic(crate::symbol::Symbol),
+}
+
+impl ArraySize {
+    /// The length, when it is known.
+    #[must_use]
+    pub fn known(self) -> Option<u64> {
+        match self {
+            Self::Known(n) => Some(n),
+            Self::Symbolic(_) => None,
+        }
+    }
+
+    /// Whether the length still names a `const` parameter.
+    #[must_use]
+    pub fn is_symbolic(self) -> bool {
+        matches!(self, Self::Symbolic(_))
+    }
+}
+
+impl core::fmt::Display for ArraySize {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Known(n) => write!(f, "{n}"),
+            Self::Symbolic(name) => write!(f, "{name}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TypeData {
     Int {
@@ -231,7 +272,7 @@ pub enum TypeData {
     },
     Array {
         elem: TypeId,
-        size: u64,
+        size: ArraySize,
     },
     Slice {
         elem: TypeId,
@@ -890,7 +931,26 @@ impl<'input> TypeFactory<'input> {
     }
 
     pub fn array(&self, elem: TypeId, size: u64) -> TypeId {
+        self.alloc(TypeData::Array {
+            elem,
+            size: ArraySize::Known(size),
+        })
+        .0
+    }
+
+    /// An array with an already-classified length: a substitution that rebuilds an array must preserve a
+    /// symbolic length rather than demanding a value the instantiation has not supplied yet.
+    pub fn array_sized(&self, elem: TypeId, size: ArraySize) -> TypeId {
         self.alloc(TypeData::Array { elem, size }).0
+    }
+
+    /// An array whose length is a `const` parameter, so it is only known once the owner is instantiated.
+    pub fn array_symbolic(&self, elem: TypeId, size: crate::symbol::Symbol) -> TypeId {
+        self.alloc(TypeData::Array {
+            elem,
+            size: ArraySize::Symbolic(size),
+        })
+        .0
     }
 
     pub fn slice(&self, elem: TypeId) -> TypeId {

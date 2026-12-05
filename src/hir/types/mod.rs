@@ -2106,7 +2106,25 @@ impl<'input> TypeContext<'input> {
     }
 
     pub fn array(&mut self, elem: TypeId, size: u64) -> TypeId {
+        self.alloc(TypeData::Array {
+            elem,
+            size: ArraySize::Known(size),
+        })
+    }
+
+    /// An array with an already-classified length: substitution rebuilds an array without demanding a
+    /// value the instantiation has not supplied yet.
+    pub fn array_sized(&mut self, elem: TypeId, size: ArraySize) -> TypeId {
         self.alloc(TypeData::Array { elem, size })
+    }
+
+    /// An array whose length is a `const` parameter (`[T; N]`), following rustc's unevaluated-`Const`
+    /// shape: the length becomes comparable only once the owner is instantiated.
+    pub fn array_symbolic(&mut self, elem: TypeId, size: crate::symbol::Symbol) -> TypeId {
+        self.alloc(TypeData::Array {
+            elem,
+            size: ArraySize::Symbolic(size),
+        })
     }
 
     pub fn slice(&mut self, elem: TypeId) -> TypeId {
@@ -2562,7 +2580,7 @@ impl<'input> TypeContext<'input> {
             }
             TypeData::Array { elem, size } => {
                 let new_elem = self.replace_generic(*elem, param_index, replacement);
-                self.array(new_elem, *size)
+                self.array_sized(new_elem, *size)
             }
             TypeData::Slice { elem } => {
                 let new_elem = self.replace_generic(*elem, param_index, replacement);
@@ -2958,7 +2976,7 @@ impl<'input> TypeContext<'input> {
             }
             TypeData::Array { elem, size } => {
                 let new_elem = self.subst(*elem, subst);
-                self.array(new_elem, *size)
+                self.array_sized(new_elem, *size)
             }
             TypeData::Slice { elem } => {
                 let new_elem = self.subst(*elem, subst);
@@ -3337,7 +3355,7 @@ impl<'input> TypeContext<'input> {
             }
             TypeData::Array { elem, size } => {
                 let e = self.replace_type_ids(*elem, replacements);
-                self.array(e, *size)
+                self.array_sized(e, *size)
             }
             TypeData::Slice { elem } => {
                 let e = self.replace_type_ids(*elem, replacements);
@@ -3500,7 +3518,10 @@ impl<'input> TypeContext<'input> {
     }
 
     fn array_ty_no_alloc(&self, elem: TypeId, size: u64) -> Option<TypeId> {
-        self.find_type(&TypeData::Array { elem, size })
+        self.find_type(&TypeData::Array {
+            elem,
+            size: ArraySize::Known(size),
+        })
     }
 
     fn slice_ty_no_alloc(&self, elem: TypeId) -> Option<TypeId> {
@@ -3893,7 +3914,9 @@ impl<'input> TypeContext<'input> {
     }
 
     pub fn size_of_array(&self, ty: TypeId) -> Option<u64> {
-        as_variant!(self.get(ty), TypeData::Array { size, .. } => *size)
+        // A symbolic length is not a value until the owner is instantiated, so it is `None` here — the
+        // honest answer for every consumer that needs an actual count.
+        as_variant!(self.get(ty), TypeData::Array { size, .. } => size.known()).flatten()
     }
 
     pub fn elem_of_array(&self, ty: TypeId) -> Option<TypeId> {

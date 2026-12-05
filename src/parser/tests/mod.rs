@@ -1052,6 +1052,142 @@ fn test_while_with_invariant() {
     assert_eq!(program.items.len(), 1);
 }
 
+/// A graded parameter parses, and the grade is carried on the item as a synthetic `@consume`
+/// annotation (the parameter list has no grade slot, so the item is where it lives).
+#[test]
+fn test_graded_parameter_is_carried_on_the_item() {
+    let src = "def compare(@consume(1) a: &Data, @consume(<= 2) b: &Data) -> Bool { return true; }";
+    let program = check_parse(src);
+    match &program.items[0] {
+        Item::FunctionDef {
+            params, attributes, ..
+        } => {
+            assert_eq!(params.len(), 2);
+            let declared: Vec<_> = crate::grade::declared_grades(attributes)
+                .into_iter()
+                .map(|(param, grade, _expr)| (param, grade))
+                .collect();
+            assert_eq!(
+                declared,
+                vec![
+                    (
+                        params[0].name,
+                        crate::grade::UsageGrade::exact(crate::grade::Grade::Nat(1)).into()
+                    ),
+                    (
+                        params[1].name,
+                        crate::grade::UsageGrade::at_most(crate::grade::Grade::Nat(2)).into()
+                    ),
+                ]
+            );
+        }
+        other => panic!("expected a function definition, got {other:?}"),
+    }
+}
+
+/// The spec allows a `const` parameter or a `comptime` result as the grade; both are constant
+/// expressions, so they are captured as text and carried, not rejected as "not a literal".
+#[test]
+fn test_symbolic_grades_are_accepted_and_carried() {
+    let src =
+        "def f(@consume(<= N) a: &Data, @consume(capacity()) b: &Data) -> Bool { return true; }";
+    let program = check_parse(src);
+    match &program.items[0] {
+        Item::FunctionDef {
+            params, attributes, ..
+        } => {
+            let grades = crate::grade::declared_grades(attributes);
+            assert_eq!(grades.len(), 2);
+            assert_eq!(grades[0].0, params[0].name);
+            assert_eq!(grades[0].1.spec(), "<= N");
+            assert_eq!(grades[0].1.bound, crate::grade::GradeBound::AtMost);
+            assert_eq!(grades[1].0, params[1].name);
+            assert_eq!(grades[1].1.spec(), "capacity()");
+            assert!(grades[0].1.is_symbolic(), "`N` is symbolic");
+            assert!(grades[1].1.is_symbolic(), "a comptime call is symbolic");
+        }
+        other => panic!("expected a function definition, got {other:?}"),
+    }
+}
+
+/// A grade that is neither a literal nor a plausible constant expression is reported. A plain
+/// identifier or a call *is* a grade — the spec allows a `const` parameter or a `comptime` result —
+/// so only malformed operands belong here.
+#[test]
+fn test_a_malformed_grade_is_rejected() {
+    for src in [
+        "def f(@consume(<= ) x: Int<32>) -> Int<32> { return x; }",
+        "def f(@consume(1 / 0) x: Int<32>) -> Int<32> { return x; }",
+    ] {
+        let diags = check_parse_err(src);
+        assert!(
+            diags.iter().any(|d| d.message().contains("usage grade")
+                || d.message().contains("RParen")
+                || d.message().contains("expected expression")
+                || d.message().contains("unterminated")),
+            "expected a grade diagnostic, got {diags:?}"
+        );
+    }
+}
+
+/// A pure constant operand is folded at parse time, so `@consume(2 + 3)` carries `exactly 5` and the
+/// checker compares it as a literal instead of deferring an expression it could have decided.
+#[test]
+fn test_a_constant_grade_operand_is_folded() {
+    let src = "def f(@consume(2 + 3) x: Int<32>) -> Int<32> { return 1; }";
+    let program = check_parse(src);
+    match &program.items[0] {
+        Item::FunctionDef {
+            params, attributes, ..
+        } => {
+            let grades = crate::grade::declared_grades(attributes);
+            assert_eq!(grades.len(), 1);
+            assert_eq!(grades[0].0, params[0].name);
+            assert_eq!(grades[0].1.spec(), "5");
+        }
+        other => panic!("expected a function definition, got {other:?}"),
+    }
+}
+
+/// The const generic argument an instantiation writes down is an `AnonConst`; the evaluator reads its
+/// value, which is the piece a per-instantiation grade check needs.
+#[test]
+fn test_a_const_generic_argument_yields_a_grade() {
+    let src = "def f(b: Bucket<{ 2 + 3 }>) -> Bool { return true; }";
+    let program = check_parse(src);
+    let Item::FunctionDef { params, .. } = &program.items[0] else {
+        panic!("expected a function definition");
+    };
+    let Some(crate::ast::Type::Generic(_, args, _)) = params[0].ty.as_ref() else {
+        panic!("expected a generic type, got {:?}", params[0].ty);
+    };
+    let graded: Vec<_> = args
+        .iter()
+        .filter_map(|arg| match arg {
+            crate::ast::GenericArg::Const(ac) => Some(ac),
+            _ => None,
+        })
+        .collect();
+    let [arg] = graded.as_slice() else {
+        panic!("expected exactly one const argument, got {args:?}");
+    };
+    assert_eq!(
+        crate::grade::grade_of_const_arg(arg),
+        Some(crate::grade::Grade::Nat(5)),
+        "`2 + 3` is a pure constant, so the argument denotes grade 5"
+    );
+}
+
+/// A parameter annotation other than `@consume` is reported rather than ignored.
+#[test]
+fn test_an_unknown_parameter_annotation_is_rejected() {
+    let diags = check_parse_err("def f(@linear x: Int<32>) -> Int<32> { return x; }");
+    assert!(
+        diags.iter().any(|d| d.message().contains("@linear")),
+        "expected an unsupported-annotation diagnostic, got {diags:?}"
+    );
+}
+
 #[test]
 fn test_as_bitcast() {
     let src = "def f() { set x = 42 as! Float<64>; }";

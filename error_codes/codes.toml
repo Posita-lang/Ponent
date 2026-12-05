@@ -359,6 +359,11 @@ title = "region subset not declared in signature"
 category = "type"
 explain = "E115.md"
 
+[codes.E118]
+title = "parameter usage grade violated"
+category = "type"
+explain = "E118.md"
+
 [codes.E116]
 title = "cannot drop a value while its borrow is still live"
 category = "type"

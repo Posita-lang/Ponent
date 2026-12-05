@@ -4835,7 +4835,10 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         Ok(self.checker.ctx.char())
                     } else if path[0].eq_str("Byte") {
                         Ok(self.checker.ctx.byte())
-                    } else if path[0].eq_str("USize") {
+                    } else if path[0].eq_str("USize") || path[0].eq_str("usize") {
+                        // SYNTAX.md §Platform Word Type spells it `usize`; `USize` is the older
+                        // canonical spelling. Both name the platform word type, mirroring
+                        // `resolver::resolve_type_expr`.
                         Ok(self.checker.ctx.usize())
                     } else if path[0].eq_str("Unit") {
                         return Err(Diagnostic::error("use `()` instead of `Unit`")
@@ -4860,6 +4863,14 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 }
             }
             Type::Generic(base, args, span) => {
+                // An instantiation of a `const`-parameterized owner is the one place its const value is
+                // written down, so it is also where that owner's recorded grade obligations are
+                // discharged (`Bucket<2>` settles `@consume(<= N)` written on `Bucket<N>`'s methods).
+                if let Type::Path(path, _) = base
+                    && let Some(&owner) = path.first()
+                {
+                    self.checker.discharge_grade_obligations(owner, args, *span);
+                }
                 if let Type::Path(path, _) = base {
                     if path.len() == 1 {
                         if path[0].eq_str("Int") {
@@ -4976,6 +4987,14 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             }
             Type::Array(ty, size, span) => {
                 let inner = self.resolve_type(ty)?;
+                // `[T; N]` where `N` is a `const` parameter: the length is symbolic (rustc's
+                // unevaluated `Const`).  It is comparable by name and only becomes a count once the
+                // owner is instantiated, so it must not be resolved as a runtime expression.
+                if let Expr::Ident(name, _) = size
+                    && self.checker.const_param_names.contains(name)
+                {
+                    return Ok(self.checker.ctx.array_symbolic(inner, *name));
+                }
                 if let Expr::Literal(Literal::Int(size_val), _) = size {
                     match size_val.to_u64() {
                         Some(sz) => Ok(self.checker.ctx.array(inner, sz)),

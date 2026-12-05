@@ -109,7 +109,7 @@ enum CanonTy {
     },
     Array {
         elem: Box<CanonTy>,
-        size: u64,
+        size: crate::hir::types::ArraySize,
     },
     Slice(Box<CanonTy>),
     // Binders: the bound variable is preserved as GenericParam, not resolved.

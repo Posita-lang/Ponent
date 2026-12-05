@@ -261,7 +261,7 @@ impl<'src, 'input> Parser<'src, 'input> {
 
     pub(super) fn parse_function_def(
         &mut self,
-        attributes: Vec<Attribute<'input>>,
+        mut attributes: Vec<Attribute<'input>>,
         doc: Option<String>,
         is_comptime: bool,
         is_async: bool,
@@ -274,7 +274,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     return Err(Diagnostic::error("`layout_of` is a reserved identifier and cannot be used as a function name")
                         .with_code_str(ErrCode::E004)
                         .with_span(self.span())
-                        .with_help("`layout_of` is a built-in comptime intrinsic (see SYNTAX.md §Comptime Intrinsics)")
+                        .with_help("`layout_of` is a built-in comptime intrinsic that reports a type's layout")
                         .with_suggestion("rename the function to something else, or use `layout_of!(Type)` syntax to invoke the builtin"));
                 }
                 name
@@ -301,6 +301,8 @@ impl<'src, 'input> Parser<'src, 'input> {
         };
         self.expect(Token::LParen)?;
         let mut params = bumpalo::collections::Vec::with_capacity_in(4, bump);
+        let mut param_grades: Vec<(Symbol, crate::grade::GradeBound, &'input Expr<'input>)> =
+            Vec::new();
         loop {
             match self.peek() {
                 Some(Token::RParen) => {
@@ -308,7 +310,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     break;
                 }
                 _ => {
-                    let param = self.parse_param(bump)?;
+                    let param = self.parse_param(bump, Some(&mut param_grades))?;
                     params.push(param);
                     if matches!(self.peek(), Some(Token::Comma)) {
                         self.advance();
@@ -319,6 +321,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                 }
             }
         }
+        self.push_consume_attribute(
+            &mut attributes,
+            &param_grades,
+            Span::new(self.file_id, start, start),
+        );
         let return_type = if matches!(self.peek(), Some(Token::Arrow)) {
             self.advance();
             Some(self.parse_type(bump)?)
@@ -464,7 +471,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                     params.push(param);
                                 }
                                 _ => {
-                                    let param = self.parse_param(bump)?;
+                                    let param = self.parse_param(bump, None)?;
                                     params.push(param);
                                 }
                             }
@@ -624,6 +631,11 @@ impl<'src, 'input> Parser<'src, 'input> {
             };
         self.expect(Token::LParen)?;
         let mut params = bumpalo::collections::Vec::with_capacity_in(4, bump);
+        // Method parameters carry grades exactly like free-function parameters; the checker uses them
+        // to discharge a symbolic grade where the owner type is instantiated (`SYNTAX.md` §Graded
+        // Function Types, and `research/graded-types/DESIGN.md` §6 Option A).
+        let mut param_grades: Vec<(Symbol, crate::grade::GradeBound, &'input Expr<'input>)> =
+            Vec::new();
         loop {
             match self.peek() {
                 Some(Token::RParen) => {
@@ -639,7 +651,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     params.push(param);
                 }
                 _ => {
-                    let param = self.parse_param(bump)?;
+                    let param = self.parse_param(bump, Some(&mut param_grades))?;
                     params.push(param);
                 }
             }
@@ -650,6 +662,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                 break;
             }
         }
+        self.push_consume_attribute(
+            &mut attributes,
+            &param_grades,
+            Span::new(self.file_id, start, start),
+        );
         let return_type = if matches!(self.peek(), Some(Token::Arrow)) {
             self.advance();
             self.parse_type(bump)?
@@ -764,11 +781,131 @@ impl<'src, 'input> Parser<'src, 'input> {
     // Function / closure parameter
     // -------------------------------------------------------------------------
 
+    /// Parse an optional graded-parameter annotation: `@consume(<grade>)` or `@consume(<= <grade>)`.
+    ///
+    /// Grammar only — [`crate::grade`] owns the algebra and the checker owns enforcement. The body of
+    /// the annotation must be a usage literal (`0`, `1`, …, `ω`, `inf`). SYNTAX.md also allows a
+    /// `const` generic parameter or a `comptime` result there; those forms are future syntax and are
+    /// **reported** rather than read as `ω`, because a mis-read grade would silently change what the
+    /// checker enforces.
+    fn parse_param_grade(
+        &mut self,
+        bump: &'input bumpalo::Bump,
+    ) -> Result<Option<(crate::grade::GradeBound, &'input Expr<'input>)>, Diagnostic<'src>> {
+        if !matches!(self.peek(), Some(Token::At)) {
+            return Ok(None);
+        }
+        let span = self.span();
+        self.advance(); // `@`
+        let name = match self.advance() {
+            Some(Token::Ident(name)) => name,
+            // `consume` (and `linear`) are reserved words, so the lexer hands them over as keywords —
+            // the same normalization `parse_attribute` applies to annotation names.
+            Some(tok) => match self.keyword_to_ident(&tok) {
+                Some(name) => name,
+                None => {
+                    return Err(Diagnostic::error("expected an annotation name after '@'")
+                        .with_code_str(ErrCode::E004)
+                        .with_help("parameter annotations take the form `@consume(<grade>)`")
+                        .with_suggestion("write `@consume(1)`, or remove the `@`")
+                        .with_span(span));
+                }
+            },
+            None => {
+                return Err(Diagnostic::error("expected an annotation name after '@'")
+                    .with_code_str(ErrCode::E004)
+                    .with_help("parameter annotations take the form `@consume(<grade>)`")
+                    .with_suggestion("write `@consume(1)`, or remove the `@`")
+                    .with_span(span));
+            }
+        };
+        if !name.eq_str("consume") {
+            return Err(
+                Diagnostic::error(format!("unsupported parameter annotation '@{}'", name))
+                    .with_code_str(ErrCode::E004)
+                    .with_help("only `@consume(<grade>)` is accepted on a parameter")
+                    .with_suggestion("use `@consume(1)` or `@consume(<= 2)`")
+                    .with_span(span),
+            );
+        }
+        self.expect(Token::LParen)?;
+        // Carry the operand as a real expression node: `SYNTAX.md` allows a literal, a `const`
+        // parameter, or a `comptime` result, and only the AST shape lets the checker fold a constant,
+        // match a parameter name, or evaluate a call. Flattening to text here would throw that away.
+        let bound = if matches!(self.peek(), Some(Token::Le)) {
+            self.advance();
+            crate::grade::GradeBound::AtMost
+        } else {
+            crate::grade::GradeBound::Exact
+        };
+        let expr = Self::alloc_shared(bump, self.parse_expr(bump)?);
+        self.expect(Token::RParen)?;
+        if crate::grade::DeclaredGrade::from_expr(bound, expr).is_none() {
+            return Err(Diagnostic::error("expected a usage grade")
+                .with_code_str(ErrCode::E004)
+                .with_help(
+                    "a grade is a use count: `0`, `1`, `2`, `ω`, a `const` parameter (`N`), or a \
+                     `comptime` call (`capacity()`)",
+                )
+                .with_suggestion("write `@consume(1)`, `@consume(<= 2)`, or `@consume(<= N)`")
+                .with_span(self.span()));
+        }
+        Ok(Some((bound, expr)))
+    }
+
+    /// Attach graded binders to an item as a synthetic `@consume` annotation.
+    ///
+    /// Both parameter lists that can carry grades (free functions and impl methods) use this, so the
+    /// encoding — one named argument per binder, the spec text as the value — has one definition.
+    /// The parameter list itself has no grade slot; the grade is annotation data the item carries.
+    fn push_consume_attribute(
+        &self,
+        attributes: &mut Vec<Attribute<'input>>,
+        grades: &[(Symbol, crate::grade::GradeBound, &'input Expr<'input>)],
+        span: Span,
+    ) {
+        // One annotation per declaration form: the form rides in the synthesized name (`consume` for
+        // exact, `consume_le` for the bound), and the operand is the expression node itself.
+        for (bound, name) in [
+            (crate::grade::GradeBound::Exact, "consume"),
+            (crate::grade::GradeBound::AtMost, "consume_le"),
+        ] {
+            let named_args: Vec<(Symbol, Expr<'input>)> = grades
+                .iter()
+                .filter(|(_, form, _)| *form == bound)
+                .map(|(param, _, expr)| (*param, (*expr).clone()))
+                .collect();
+            if named_args.is_empty() {
+                continue;
+            }
+            attributes.push(Attribute {
+                name: Symbol::intern(name),
+                args: Vec::new(),
+                named_args,
+                span,
+            });
+        }
+    }
+
     pub(super) fn parse_param(
         &mut self,
         bump: &'input bumpalo::Bump,
+        mut grades: Option<&mut Vec<(Symbol, crate::grade::GradeBound, &'input Expr<'input>)>>,
     ) -> Result<Param<'input>, Diagnostic<'src>> {
         let start = self.span().start;
+        let grade = self.parse_param_grade(bump)?;
+        if grade.is_some() && grades.is_none() {
+            return Err(Diagnostic::error(
+                "a graded parameter is only supported on a function definition",
+            )
+            .with_code_str(ErrCode::E004)
+            .with_help(
+                "`@consume(<grade>)` describes how many times a body uses a parameter, so it needs a \
+                 body to check against",
+            )
+            .with_suggestion("move the parameter to a `def`, or drop the `@consume` annotation")
+            .with_span(self.span()));
+        }
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
             Some(tok) => {
@@ -794,6 +931,13 @@ impl<'src, 'input> Parser<'src, 'input> {
                 );
             }
         };
+        if let Some((bound, expr)) = grade {
+            // Recorded against the binder here; the item-level annotation is synthesized by the
+            // caller once the whole parameter list is known.
+            if let Some(grades) = grades.as_mut() {
+                grades.push((name, bound, expr));
+            }
+        }
         let ty = if matches!(self.peek(), Some(Token::Colon)) {
             self.advance();
             Some(self.parse_type(bump)?)
@@ -1088,7 +1232,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     break;
                 }
                 _ => {
-                    let param = self.parse_param(bump)?;
+                    let param = self.parse_param(bump, None)?;
                     params.push(param);
                     if matches!(self.peek(), Some(Token::Comma)) {
                         self.advance();

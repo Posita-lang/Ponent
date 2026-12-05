@@ -2147,7 +2147,10 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                         self.ctx.char()
                     } else if name.eq_str("Byte") {
                         self.ctx.byte()
-                    } else if name.eq_str("USize") {
+                    } else if name.eq_str("USize") || name.eq_str("usize") {
+                        // SYNTAX.md §Platform Word Type spells the builtin `usize`; `USize` is the
+                        // canonicalised spelling the resolver used to accept on its own, and both must
+                        // name the platform word type so `const N: usize` has a value type.
                         self.ctx.usize()
                     } else if name.eq_str("Unit") {
                         self.diagnostics.push(
@@ -2283,6 +2286,12 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 let inner = self.resolve_type_expr(ty);
                 if let Expr::Literal(Literal::Int(size_val), _) = size {
                     self.ctx.array(inner, size_val.to_u64().unwrap_or(0))
+                } else if let Expr::Ident(name, _) = size {
+                    // A named length: rustc's unevaluated `Const`. It is usually a `const` parameter, and
+                    // the unit-level resolver cannot know whether the name is one — the type checker does,
+                    // and it rejects a name that is not a `const` parameter at its own resolution site.
+                    // Recording the name keeps `[T; N]` a usable type in signatures instead of an error.
+                    self.ctx.array_symbolic(inner, *name)
                 } else {
                     self.diagnostics.push(
                         Diagnostic::error("array size must be a compile-time constant integer")

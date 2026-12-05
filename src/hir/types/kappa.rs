@@ -726,14 +726,18 @@ impl<'input> TypeContext<'input> {
                 }
             }
             TypeData::Array { elem, size } => {
+                // A symbolic length has no count to exponentiate: exhaustion is not decidable here.
+                let Some(size) = size.known() else {
+                    return Characteristic::Undecidable;
+                };
                 // Empty array: exactly one inhabitant, regardless of element type
-                if *size == 0 {
+                if size == 0 {
                     return Characteristic::FiniteExhaustible(1);
                 }
 
                 match ck(self, *elem, kappa_map) {
                     Characteristic::FiniteExhaustible(n) => {
-                        Characteristic::FiniteExhaustible(pow_saturating(n, *size as usize))
+                        Characteristic::FiniteExhaustible(pow_saturating(n, size as usize))
                     }
                     Characteristic::InfiniteEnumerable => Characteristic::InfiniteEnumerable,
                     Characteristic::Undecidable => Characteristic::Undecidable,

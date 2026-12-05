@@ -68,7 +68,7 @@ pub use chain::CallChain;
 pub use collector::DiagCtxt;
 pub use emitter::Emitter;
 pub use error_code::{ErrCode, ErrorCategory};
-pub use fix::{FixEdit, FixHints, FixSet, apply_fixes, apply_fixes_for_file};
+pub use fix::{FixEdit, FixHints, FixSet, apply_fixes, apply_fixes_for_file, apply_verified_with};
 pub use glyph::GlyphRenderer;
 pub use i18n::DisplayArg;
 pub use kind::{ComptimeReason, DiagnosticKind, Humanizer, TypeCtx};

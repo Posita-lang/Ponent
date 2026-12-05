@@ -1067,12 +1067,11 @@ impl GlyphRenderer {
                     SmallVec<[(usize, Span); 4]>,
                 > = litemap::LiteMap::new();
                 for (i, sug) in diag.suggestions.iter().enumerate() {
-                    debug_assert!(
-                        sug.parts().len() <= 1,
-                        "grouped suggestions are not rendered yet: annotate one part at a time first \
-                         (research/suggestion-parts/DESIGN.md §6)"
-                    );
-                    if let Some(span) = sug.span() {
+                    // One entry per **part**: a grouped suggestion edits several spans, and each part
+                    // needs its own line attribution in a foreign file.  The suggestion index is the
+                    // key, so a group's parts share the suggestion's rendered line set.
+                    for part in sug.parts() {
+                        let span = part.span;
                         if Some(span.file) != anchor_file {
                             foreign_suggestions_by_file
                                 .entry(span.file)
@@ -2544,6 +2543,14 @@ impl GlyphRenderer {
         debug_assert_eq!(suggestions.len(), suggestion_lines.len());
         for (i, suggestion) in suggestions.iter().enumerate() {
             if self.quiet {
+                continue;
+            }
+            // A **grouped** suggestion (several parts, applied atomically) has no single inline diff:
+            // the `- `/`+ ` block describes exactly one replacement, so rendering one of its parts
+            // would describe a different fix than the one that gets applied.  It falls through to the
+            // text-only rendering below (which shows the message), while the HTML and JSON renderers
+            // emit one block/object per part.
+            if suggestion.parts().len() > 1 {
                 continue;
             }
             let (Some(span), Some(replacement)) = (suggestion.span(), suggestion.replacement())

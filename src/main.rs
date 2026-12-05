@@ -18,6 +18,7 @@ mod arena;
 mod ast;
 mod cli;
 mod diagnostics;
+mod grade;
 mod pool;
 mod hir {
     pub mod bii;
@@ -301,7 +302,14 @@ fn main() {
         )),
     };
 
-    // Each handler returns the diagnostics to render instead of exiting:
+    let fix_verify = match cli.fix_verify.as_str() {
+        "parse" => FixVerify::Parse,
+        "none" => FixVerify::None,
+        other => usage_error(format!(
+            "unknown --fix-verify value `{other}` (valid: parse, none)"
+        )),
+    };
+
     // `process::exit` from a rayon worker would tear down the whole batch.
     // The single process exit lives at the end of `main`.
     let code = match cli.command {
@@ -351,7 +359,39 @@ fn main() {
                     .find_map(|d| d.source())
                     .map(str::to_owned)
                     .unwrap_or_else(|| fs::read_to_string(&file).unwrap_or_default());
-                let (fixed, n) = diagnostics::apply_fixes(&fixable, &src_owned, fix_hints);
+                // **Verified application.** A suggestion is a claim about text the caller may have
+                // edited since. Under `--fix-verify=parse` every atomic unit is re-parsed before
+                // anything is written: a unit whose application breaks the parse is rolled back and
+                // reported (what it was, the likely cause, what to do next) instead of leaving a
+                // broken file behind. `--fix-verify=none` restores the raw behaviour.
+                let (fixed, n) = match fix_verify {
+                    FixVerify::Parse => {
+                        let set = diagnostics::FixSet::collect(&fixable, fix_hints);
+                        let file_id = fixable.iter().find_map(|d| d.source_file()).or_else(|| {
+                            fixable
+                                .iter()
+                                .find_map(|d| d.spans().first().map(|s| s.file))
+                        });
+                        match file_id {
+                            Some(id) => {
+                                let verified = diagnostics::apply_verified_with(
+                                    &set,
+                                    src_owned.as_str(),
+                                    id,
+                                    |text| verify_parses(text, &session_sync_arena),
+                                );
+                                for rejection in &verified.rejected {
+                                    eprintln!("warning: {rejection}");
+                                }
+                                (verified.text, verified.applied)
+                            }
+                            // No `FileId` to attribute the edits to: fall back to the single-file
+                            // convenience, which asserts rather than splicing into the wrong buffer.
+                            None => diagnostics::apply_fixes(&fixable, &src_owned, fix_hints),
+                        }
+                    }
+                    FixVerify::None => diagnostics::apply_fixes(&fixable, &src_owned, fix_hints),
+                };
                 if n > 0 {
                     match fs::write(&file, fixed.as_bytes()) {
                         Ok(()) => {
@@ -649,6 +689,35 @@ fn run_parse<'a>(
 }
 
 /// Parse, resolve, and type-check a file.  Never calls `process::exit`.
+/// How `--fix` checks its own output before writing it back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixVerify {
+    /// Write the fixed text without checking it (the pre-verification behaviour).
+    None,
+    /// The rewritten file must re-parse cleanly; a unit that does not is rolled back and reported.
+    Parse,
+}
+
+/// `--fix-verify=parse`: the candidate text must parse with no diagnostics.
+///
+/// Parsing is the cheapest sound check that a splice landed in a syntactically valid position, and it
+/// is what catches the whole class "the suggestion was authored for a different construct". A
+/// semantic re-check is the natural next level; it costs a full frontend run per candidate unit, which
+/// is why it is not the default.
+fn verify_parses<'a>(text: &str, sync_arena: &'a arena::SyncArena<'a>) -> Result<(), String> {
+    let mut parser = parser::Parser::new(text, crate::ast::FileId::DUMMY, sync_arena);
+    match parser.parse_program() {
+        Ok(_) => match parser.diagnostics.first() {
+            None => Ok(()),
+            Some(diag) => Err(diag.message().to_string()),
+        },
+        Err(diags) => Err(diags
+            .first()
+            .map(|d| d.message().to_string())
+            .unwrap_or_else(|| "the rewritten text does not parse".to_string())),
+    }
+}
+
 fn run_check<'a>(
     file: &str,
     opts: &CompilerOptions,
@@ -795,4 +864,32 @@ fn open_browser(url: &str) -> std::io::Result<()> {
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn open_browser(_url: &str) -> std::io::Result<()> {
     Ok(()) // silently no-op on unsupported platforms
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod verify_tests {
+    use super::*;
+
+    /// A leaked arena for the verifier, mirroring the parser tests: the verifier's parser borrows the
+    /// arena for the lifetime of the check, and a test process reuses one arena.
+    fn leaked_arena() -> &'static arena::SyncArena<'static> {
+        let bump: &'static mut bumpalo::Bump = Box::leak(Box::new(bumpalo::Bump::new()));
+        Box::leak(Box::new(arena::SyncArena::new(bump)))
+    }
+
+    /// `--fix-verify=parse` accepts text that parses and rejects text that does not, reporting why —
+    /// the rejection reason is what the warning quotes back to the user.
+    #[test]
+    fn the_parse_verifier_splits_valid_from_broken_text() {
+        let arena = leaked_arena();
+        assert!(
+            verify_parses("def f() -> Int<32> { return 1; }", arena).is_ok(),
+            "valid text must verify"
+        );
+        let reason = verify_parses("def f( {", arena).expect_err("broken text must be rejected");
+        assert!(
+            !reason.is_empty(),
+            "a rejection must carry the reason, not just a flag"
+        );
+    }
 }

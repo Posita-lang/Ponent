@@ -12050,6 +12050,230 @@ fn test_digest_gate_recomputes_only_changed_function() {
 /// shape (`HirStmt::Error`, no diagnostics) — the same doctrine
 /// CheckFnSignature's shape match follows.
 #[test]
+/// A declared parameter grade is a claim about the body, and the checker holds it to that claim.
+#[test]
+fn graded_parameter_overuse_is_reported() {
+    let errs = check_source("def f(@consume(1) x: Int<32>) -> Int<32> { return x + x; }")
+        .expect_err("`x` is used twice but declared exactly once");
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("declared grade requires exactly 1")),
+        "diagnostics: {errs:?}"
+    );
+}
+
+/// The bound form accepts under-use and still rejects over-use, which is the whole point of having
+/// two declaration forms.
+#[test]
+fn graded_parameter_bound_form_accepts_under_use() {
+    assert!(
+        check_source("def f(@consume(<= 2) x: Int<32>) -> Int<32> { return x; }").is_ok(),
+        "under-use is allowed by `@consume(<= 2)`"
+    );
+    let errs = check_source("def f(@consume(<= 1) x: Int<32>) -> Int<32> { return x + x; }")
+        .expect_err("two uses exceed a bound of one");
+    assert!(
+        errs.iter().any(|e| e.contains("at most 1")),
+        "diagnostics: {errs:?}"
+    );
+}
+
+/// A bound over a `const` parameter is provable exactly when the body never uses the parameter: every
+/// grade value is at least zero, so `0 ≤ N` holds for every instantiation without knowing `N`.
+#[test]
+fn a_symbolic_bound_holding_for_every_instantiation_is_accepted() {
+    assert!(
+        check_source("def f<const N: usize>(@consume(<= N) x: Int<32>) -> Int<32> { return 1; }")
+            .is_ok(),
+        "a parameter the body never uses satisfies `<= N` for every N"
+    );
+}
+
+/// An obligation that genuinely depends on the instantiation is reported as exactly that — not
+/// silently accepted (unsound: the bound may be exceeded) and not misreported as a literal mismatch
+/// (false error: the instantiation may satisfy it).
+#[test]
+fn a_symbolic_obligation_that_needs_an_instantiation_is_reported() {
+    let errs =
+        check_source("def f<const N: usize>(@consume(<= N) x: Int<32>) -> Int<32> { return x; }")
+            .expect_err("the value of N is unknown where the body is checked");
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("only known at instantiation")),
+        "diagnostics: {errs:?}"
+    );
+}
+
+/// The grade violation carries its own error code (`E118`), so a tool can tell it apart from a moved
+/// value (`E114`) or a value dropped under a live borrow (`E116`) — which is why the dedicated code
+/// exists at all.
+#[test]
+fn a_grade_violation_carries_its_own_code() {
+    let arena: &'static mut bumpalo::Bump = Box::leak(Box::new(bumpalo::Bump::new()));
+    let sync_arena: &'static crate::arena::SyncArena<'static> =
+        Box::leak(Box::new(crate::arena::SyncArena::new(arena)));
+    let source = "def f(@consume(1) x: Int<32>) -> Int<32> { return x + x; }";
+    let mut parser = Parser::new(source, FileId::DUMMY, sync_arena);
+    let program = parser.parse_program().unwrap();
+    let mut ctx = TypeContext::new();
+    ctx.arena = Some(sync_arena);
+    let local_crate_id = CrateId(DefId(0));
+    let mut resolver = NameResolver::new(&mut ctx, local_crate_id, None, false);
+    let (mut symbols, mut trait_env, res_diags, resolution_map) =
+        resolver.resolve_program(&program);
+    assert!(
+        !res_diags.has_errors(),
+        "unexpected resolution errors: {:?}",
+        res_diags.into_inner()
+    );
+    let mut checker = TypeChecker::new(
+        &mut ctx,
+        &symbols,
+        &mut trait_env,
+        resolution_map,
+        false,
+        false,
+        vec![],
+        false,
+    );
+    let codes: Vec<String> = match checker.check_program(&program) {
+        Ok(_) => Vec::new(),
+        Err(bundle) => bundle
+            .into_inner()
+            .into_iter()
+            .filter_map(|d| d.code().map(|c| c.code().to_string()))
+            .collect(),
+    };
+    assert!(
+        codes.contains(&"E118".to_string()),
+        "a grade violation must carry E118, got: {codes:?}"
+    );
+}
+
+/// `[T; N]` with a `const` parameter is a *symbolic* length (rustc's unevaluated `Const`): the
+/// signature type-checks, and the length is reported by name rather than as a count.
+#[test]
+fn a_const_parameter_lengths_an_array() {
+    let result =
+        check_source("def takes<const N: usize>(xs: [Int<32>; N]) -> Int<32> { return 0; }");
+    if let Err(errs) = &result {
+        panic!("a `const`-parameter length must type-check: {errs:?}");
+    }
+    // A literal length is not silently unified with a symbolic one: without instantiation the `const`
+    // parameter's value is unknown, so the mismatch names both sides instead of guessing.
+    let errs = check_source(
+        "def takes<const N: usize>(xs: [Int<32>; N]) -> Int<32> { return 0; }\n\
+         def main() -> Int<32> { return takes([1, 2, 3]); }",
+    )
+    .expect_err(
+        "a symbolic length cannot be matched against a literal length without instantiation",
+    );
+    assert!(
+        errs.iter().any(|e| e.contains("N")),
+        "the diagnostic must name the symbolic length: {errs:?}"
+    );
+    // Indexing does not need the count — the element type is length-independent — so it must keep
+    // working for a symbolic length instead of demanding an instantiation it does not need.
+    let indexed =
+        check_source("def at<const N: usize>(xs: [Int<32>; N]) -> Int<32> { return xs[0]; }");
+    if let Err(errs) = &indexed {
+        panic!("indexing a symbolic-length array must type-check: {errs:?}");
+    }
+    // Only a `const` parameter may name a length. An unrelated identifier is still an error — the
+    // unit-level resolver records the name, so the checker owes the rejection and must not stay silent.
+    let unknown = check_source("def bad(x: [Int<32>; X]) -> Int<32> { return 0; }");
+    assert!(
+        unknown.is_err(),
+        "a length named by something that is not a `const` parameter must stay an error: {unknown:?}"
+    );
+}
+
+/// A `comptime` call as the grade is carried as an expression and routed through the comptime
+/// evaluator. When the evaluator yields a value the declaration is decided as a literal; when it
+/// defers, the obligation stays deferred — the diagnostic then quotes the operand, never a guess.
+#[test]
+fn a_comptime_grade_operand_is_evaluated_or_deferred() {
+    let accepted = check_source(
+        "comptime def capacity() -> Int<32> { return 2; }\n\
+         def f(@consume(capacity()) x: Int<32>) -> Int<32> { return x + x; }",
+    );
+    if let Err(errs) = &accepted {
+        panic!("`capacity()` is 2 and the body uses x twice; diagnostics: {errs:?}");
+    }
+    // A comptime grade of 3 against two uses is a literal mismatch: the value was evaluated, so the
+    // diagnostic quotes it instead of deferring.
+    let errs = check_source(
+        "comptime def capacity() -> Int<32> { return 3; }\n\
+         def f(@consume(capacity()) x: Int<32>) -> Int<32> { return x + x; }",
+    )
+    .expect_err("`capacity()` is 3 and the body uses x twice");
+    assert!(
+        errs.iter().any(|e| e.contains("exactly 3")),
+        "the evaluated value must appear in the diagnostic: {errs:?}"
+    );
+}
+
+/// A `requires` clause that bounds the `const` parameter is a precondition on every legal caller, so
+/// it turns an instantiation-dependent obligation into one the definition discharges itself:
+/// `crate::grade::const_bounds` proves `N >= 2`, and two uses fit a bound of `N`.
+#[test]
+fn a_contract_bound_discharges_the_symbolic_grade() {
+    let accepted = check_source(
+        "def f<const N: usize>(@consume(<= N) x: Int<32>) -> Int<32> requires N >= 2 { return x + x; }",
+    );
+    if let Err(errs) = &accepted {
+        panic!("`requires N >= 2` should prove two uses fit `<= N`; diagnostics: {errs:?}");
+    }
+    // The same body under a weaker precondition still depends on the instantiation.
+    let errs = check_source(
+        "def f<const N: usize>(@consume(<= N) x: Int<32>) -> Int<32> requires N >= 1 { return x + x; }",
+    )
+    .expect_err("one use of headroom does not cover two uses");
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("only known at instantiation")),
+        "diagnostics: {errs:?}"
+    );
+}
+
+/// A clause that pins the value makes even the exact form decidable.
+#[test]
+fn a_pinned_const_discharges_an_exact_grade() {
+    let accepted = check_source(
+        "def f<const N: usize>(@consume(N) x: Int<32>) -> Int<32> requires N == 2 { return x + x; }",
+    );
+    if let Err(errs) = &accepted {
+        panic!("`requires N == 2` should pin the grade; diagnostics: {errs:?}");
+    }
+    let errs = check_source(
+        "def f<const N: usize>(@consume(N) x: Int<32>) -> Int<32> requires N == 3 { return x + x; }",
+    )
+    .expect_err("two uses contradict a pinned grade of three");
+    assert!(
+        errs.iter().any(|e| e.contains("exactly 3")),
+        "diagnostics: {errs:?}"
+    );
+}
+
+/// Without a bounding clause the obligation still depends on the instantiation — and the contract
+/// itself now type-checks, because a `const` parameter is a value in contract position.
+#[test]
+fn an_unconstrained_symbolic_grade_is_deferred() {
+    let errs = check_source(
+        "def f<const N: usize>(@consume(<= N) x: Int<32>) -> Int<32> requires N >= 0 { return x + x; }",
+    )
+    .expect_err("no clause proves that two uses fit `<= N`");
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("only known at instantiation")),
+        "the grade obligation must be reported: {errs:?}"
+    );
+    assert!(
+        errs.iter().all(|e| !e.contains("undefined name")),
+        "the const parameter must resolve in the contract: {errs:?}"
+    );
+}
+
 fn test_check_fn_body_mismatched_key_folds_to_error_value() {
     use crate::hir::hir::HirStmt;
     use crate::hir::query::queries::{CheckFnBody, FnId};
@@ -12196,4 +12420,61 @@ fn test_check_fn_body_mismatched_key_folds_to_error_value() {
         )
         .expect("out-of-range key must return a VALUE, not poison the latch");
     assert!(matches!(oob.hir, HirStmt::Error));
+}
+
+/// Generic impls resolve their own type parameters in the self type. The trait branch used to be the
+/// only place that registered them, so `impl<T> Box2<T> { … }` reported `type 'T' not found` for a
+/// construct SYNTAX.md describes.
+#[test]
+fn generic_impls_resolve_their_type_parameters() {
+    assert!(
+        check_source(
+            "type Box2<T> = struct { v: T }\nimpl<T> Box2<T> {\n  def get(self) -> T { return self.v; }\n}"
+        )
+        .is_ok(),
+        "an inherent generic impl must see its own parameter in the self type"
+    );
+    assert!(
+        check_source(
+            "type Bucket<const N: usize> = struct { n: usize }\nimpl<const N: usize> Bucket<N> {\n  def take(self) -> Int<32> { return 1; }\n}"
+        )
+        .is_ok(),
+        "an inherent impl over a const parameter must see it in the self type"
+    );
+}
+
+/// A grade written in terms of the owner's `const` parameter is an obligation about an instantiation:
+/// it is discharged where the owner is instantiated with a literal const argument, and a violating
+/// instantiation is reported there.
+#[test]
+fn a_method_grade_is_discharged_at_its_instantiation() {
+    // Two uses of `x` under `<= N`: instantiated at 1 it is violated, at 2 it holds.
+    let violated = check_source(
+        "type Bucket<const N: usize> = struct { n: usize }\n\
+         impl<const N: usize> Bucket<N> {\n\
+             def take(@consume(<= N) x: Int<32>) -> Int<32> { return x + x; }\n\
+         }\n\
+         def use_it(b: Bucket<1>) -> Int<32> { return 1; }",
+    );
+    let errs = violated.expect_err("two uses do not fit a bound of one");
+    assert!(
+        errs.iter().any(|e| e.contains("is violated")),
+        "the violation must be reported at the instantiation: {errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .all(|e| !e.contains("only known at instantiation")),
+        "the obligation must not be deferred once the owner is instantiated: {errs:?}"
+    );
+
+    let accepted = check_source(
+        "type Bucket<const N: usize> = struct { n: usize }\n\
+         impl<const N: usize> Bucket<N> {\n\
+             def take(@consume(<= N) x: Int<32>) -> Int<32> { return x + x; }\n\
+         }\n\
+         def use_it(b: Bucket<2>) -> Int<32> { return 1; }",
+    );
+    if let Err(errs) = &accepted {
+        panic!("two uses fit a bound of two at this instantiation; diagnostics: {errs:?}");
+    }
 }

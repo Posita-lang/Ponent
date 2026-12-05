@@ -307,6 +307,10 @@ pub struct ComptimeEvalContext<'a, 'src, 'input> {
     /// Using a HashMap means only the slot IDs of actually-shadowed variables
     /// are stored — O(k) instead of O(n) per iteration.
     scope_shadows: Vec<HashMap<Symbol, SlotId>>,
+    /// A `return` reached inside a comptime function body.  The value unwinds out of the enclosing
+    /// block — and out of a loop — instead of letting the remaining statements run; the call site
+    /// consumes it.  `None` means "no return seen".
+    returning: Option<ComptimeValue<'input>>,
 }
 
 /// Compose a comptime traceback: the checker's outer frames first, then the inner call stack (most
@@ -358,6 +362,7 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
             enable_experimental: false,
             allow_trusted: false,
             scope_shadows: Vec::new(),
+            returning: None,
         }
     }
 
@@ -805,6 +810,16 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                         ));
                     }
                 }
+                HirStmt::Return { value, .. } => {
+                    // A comptime function body may `return`; the value unwinds to the call site. The
+                    // flag is propagated (not taken) so a `return` inside a nested block or a loop
+                    // stops those constructs too, and the call site clears it.
+                    let val = match value {
+                        Some(expr) => self.eval_expr(expr)?,
+                        None => ComptimeValue::Unit,
+                    };
+                    self.returning = Some(val);
+                }
                 HirStmt::While {
                     cond, body, span, ..
                 } => {
@@ -822,6 +837,9 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                                 let next_slot_at_entry = self.next_slot;
                                 self.scope_shadows.push(HashMap::new());
                                 self.eval_block(body)?;
+                                if let Some(value) = self.returning.clone() {
+                                    return Ok(value);
+                                }
                                 // Restore `cur_slot` for variables that were shadowed
                                 // by `set` (VariableDef) inside the body — name-based
                                 // lookups should find the outer slot again.
@@ -869,6 +887,10 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                         "only expressions, variable definitions, and assignments are allowed in comptime blocks".into(),
                     ));
                 }
+            }
+            // A `return` unwinds: the remaining statements must not run.
+            if self.returning.is_some() {
+                return Ok(self.returning.clone().expect("checked by is_some"));
             }
         }
         Ok(result)
@@ -1181,6 +1203,9 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                     let saved = std::mem::take(&mut self.variables);
                     let result = self.eval_block(&body);
                     self.variables = saved;
+                    if let Some(value) = self.returning.take() {
+                        return Ok(value);
+                    }
                     return result;
                 }
                 // 3. Check the symbol table for runtime variables.
@@ -1328,7 +1353,13 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                         self.variables = saved;
                         self.cur_slot = saved_cur_slot;
                         self.memory_used = saved_memory;
-                        result
+                        // A `return` leaves the *callee*, not the caller: consume the flag so the
+                        // enclosing block keeps evaluating with the returned value.
+                        if let Some(value) = self.returning.take() {
+                            Ok(value)
+                        } else {
+                            result
+                        }
                     } else if self.symbols.lookup_function(fn_name).is_some() {
                         // Known function but not a comptime function.
                         Err(ComptimeError::not_allowed(format!(

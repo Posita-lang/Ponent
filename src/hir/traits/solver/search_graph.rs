@@ -301,7 +301,7 @@ pub enum CanonicalTy {
     },
     Array {
         elem: Box<CanonicalTy>,
-        size: u64,
+        size: crate::hir::types::ArraySize,
     },
     Slice {
         elem: Box<CanonicalTy>,

@@ -80,6 +80,11 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "HINTS", default_value = "auto")]
     pub fix_hints: String,
 
+    /// How `--fix` verifies its own output before writing:
+    /// `parse` (default, the rewritten file must re-parse), `none` (write unverified).
+    #[arg(long, global = true, value_name = "LEVEL", default_value = "parse")]
+    pub fix_verify: String,
+
     /// Output format: `human` (default), `short` (one line per diagnostic), `json`.
     #[arg(long, global = true, value_name = "FORMAT", default_value = "human")]
     pub error_format: String,

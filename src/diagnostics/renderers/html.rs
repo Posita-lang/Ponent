@@ -680,61 +680,58 @@ impl HtmlRenderer {
             html.push_str(&self.escape(&suggestion.to_string()));
             html.push_str("</div>\n");
 
-            debug_assert!(
-                suggestion.parts().len() <= 1,
-                "grouped suggestions are not rendered yet: emit one diff block per part first \
-                 (research/suggestion-parts/DESIGN.md §6)"
-            );
-            let (Some(idx), Some(span), Some(replacement)) = (
-                idx_opt.as_ref(),
-                suggestion.span(),
-                suggestion.replacement().map(|r| r.as_ref()),
-            ) else {
-                continue;
-            };
-            let anchor_file = diag.spans().first().map(|s| s.file);
-            if anchor_file != Some(span.file)
-                || replacement.contains('\n')
-                || replacement.contains('\r')
-            {
-                continue;
+            // One diff block per part: a grouped suggestion is an atomic multi-edit fix, and rendering
+            // only its first edit would describe a different fix than the one that would be applied.
+            for part in suggestion.parts() {
+                let Some(idx) = idx_opt.as_ref() else {
+                    continue;
+                };
+                let span = part.span;
+                let replacement = part.replacement.as_ref();
+                let anchor_file = diag.spans().first().map(|s| s.file);
+                if anchor_file != Some(span.file)
+                    || replacement.contains('\n')
+                    || replacement.contains('\r')
+                {
+                    continue;
+                }
+                // Anchor source when there is one (this path renders in-place edits
+                // against it); otherwise the span is used as-is and `to_linecol`'s
+                // own bounds apply.
+                let span = match diag.source() {
+                    Some(src) => Self::clamp_span_to_source(span, src.len()),
+                    None => span,
+                };
+                let start_pos = idx.to_linecol(span.start_as_usize());
+                let end_pos = idx.to_linecol(span.end_as_usize());
+                let (line, col) = (start_pos.line, start_pos.col);
+                let (end_line, end_col) = (end_pos.line, end_pos.col);
+                if line != end_line {
+                    continue;
+                }
+                let old_line = idx.line(line);
+                if !old_line.is_char_boundary(col) || !old_line.is_char_boundary(end_col) {
+                    continue;
+                }
+                let new_line = format!(
+                    "{}{}{}",
+                    &old_line[..col],
+                    replacement,
+                    &old_line[end_col..]
+                );
+                let tab_width = cx.map_or(self.fallback_tab_width, |c| c.opts.tab_width.max(1));
+                // HTML's diff block has no line-number/`│` gutter: the `- `/`+ `
+                // payload starts at the block's left edge, so tab stops advance
+                // from column 0 (the CSS margin is a pixel offset, not a cell).
+                let diff_text_col = 0;
+                let old_display = expand_tabs_from_col(old_line, tab_width, diff_text_col);
+                let new_display = expand_tabs_from_col(&new_line, tab_width, diff_text_col);
+                html.push_str("<div class='suggestion-diff'><span class='diff-del'>- ");
+                html.push_str(&self.escape(old_display.as_ref()));
+                html.push_str("</span>\n<span class='diff-add'>+ ");
+                html.push_str(&self.escape(new_display.as_ref()));
+                html.push_str("</span></div>\n");
             }
-            // Anchor source when there is one (this path renders in-place edits
-            // against it); otherwise the span is used as-is and `to_linecol`'s
-            // own bounds apply.
-            let span = match diag.source() {
-                Some(src) => Self::clamp_span_to_source(span, src.len()),
-                None => span,
-            };
-            let start_pos = idx.to_linecol(span.start_as_usize());
-            let end_pos = idx.to_linecol(span.end_as_usize());
-            let (line, col) = (start_pos.line, start_pos.col);
-            let (end_line, end_col) = (end_pos.line, end_pos.col);
-            if line != end_line {
-                continue;
-            }
-            let old_line = idx.line(line);
-            if !old_line.is_char_boundary(col) || !old_line.is_char_boundary(end_col) {
-                continue;
-            }
-            let new_line = format!(
-                "{}{}{}",
-                &old_line[..col],
-                replacement,
-                &old_line[end_col..]
-            );
-            let tab_width = cx.map_or(self.fallback_tab_width, |c| c.opts.tab_width.max(1));
-            // HTML's diff block has no line-number/`│` gutter: the `- `/`+ `
-            // payload starts at the block's left edge, so tab stops advance
-            // from column 0 (the CSS margin is a pixel offset, not a cell).
-            let diff_text_col = 0;
-            let old_display = expand_tabs_from_col(old_line, tab_width, diff_text_col);
-            let new_display = expand_tabs_from_col(&new_line, tab_width, diff_text_col);
-            html.push_str("<div class='suggestion-diff'><span class='diff-del'>- ");
-            html.push_str(&self.escape(old_display.as_ref()));
-            html.push_str("</span>\n<span class='diff-add'>+ ");
-            html.push_str(&self.escape(new_display.as_ref()));
-            html.push_str("</span></div>\n");
         }
 
         // Help
