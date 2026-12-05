@@ -85,6 +85,11 @@ pub struct FunctionSignature<'input> {
     pub return_type: ReturnTypeSlot,
     pub type_params: Vec<TypeParam<'input>>,
     pub where_clause: Option<WhereClause<'input>>,
+    /// The declared `requires` / `ensures` clauses.
+    ///
+    /// Carried with the signature because a *trait* method's contract is what every implementation
+    /// inherits: the impl may repeat it, but the declaration alone already binds the caller.
+    pub contracts: Vec<crate::ast::Contract<'input>>,
 }
 
 #[derive(Debug, Clone)]

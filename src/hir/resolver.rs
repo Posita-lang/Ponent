@@ -443,6 +443,8 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     params,
                     return_type.as_ref(),
                     type_params,
+                    where_clause.clone(),
+                    contracts.to_vec(),
                 );
                 // Own the signature so the `&mut self` borrow from
                 // `collect_function_signature` ends before the root insert
@@ -1008,6 +1010,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
             Item::TraitDef {
                 span,
                 name,
+                super_traits,
                 methods,
                 associated_types,
                 attributes,
@@ -1029,6 +1032,12 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 }
                 self.current_impl_for_type = None;
 
+                // A subtrait's implementations owe whatever the parent declared, so the declaration list is
+                // resolved to trait ids here rather than left empty.
+                let resolved_super_traits: Vec<DefId> = super_traits
+                    .iter()
+                    .filter_map(|super_trait| self.resolve_trait_path_from_bound(super_trait))
+                    .collect();
                 let binding = TraitBinding {
                     def_id,
                     methods: method_bindings,
@@ -1036,7 +1045,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                         .iter()
                         .map(|at| (at.name, at.default.clone()))
                         .collect(),
-                    super_traits: vec![],
+                    super_traits: resolved_super_traits,
                     span: *span,
                     attributes: attributes.to_vec(),
                     crate_id: self.symbols.local_crate_id,
@@ -1152,10 +1161,12 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     resolved_methods.push(crate::hir::traits::MethodInfo {
                         def_id: method_def,
                         name: method.name,
+                        param_names: method.params.iter().map(|param| param.name).collect(),
                         param_tys,
                         ret_ty,
                         span: method.span,
                         attributes: method.attributes.clone(),
+                        contracts: method.contracts.clone(),
                         has_auto_deref,
                     });
                 }
@@ -1308,7 +1319,14 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 // `collect_function_signature` call.
                 let is_ieee_contracts = self.has_ieee_contracts_attribute(attributes);
                 let hints = self.extract_hints(attributes);
-                let sig = self.collect_function_signature(*name, params, Some(return_type), &[]);
+                let sig = self.collect_function_signature(
+                    *name,
+                    params,
+                    Some(return_type),
+                    &[],
+                    None,
+                    Vec::new(),
+                );
                 let binding = FunctionBinding {
                     def_id,
                     signature: sig,
@@ -2555,6 +2573,8 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
         params: &[Param<'input>],
         return_type: Option<&Type<'input>>,
         type_params: &[TypeParam<'input>],
+        where_clause: Option<WhereClause<'input>>,
+        contracts: Vec<crate::ast::Contract<'input>>,
     ) -> FunctionSignature<'input> {
         FunctionSignature {
             params: params
@@ -2576,7 +2596,10 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 None => self.ctx.unit(),
             }),
             type_params: type_params.to_vec(),
-            where_clause: None,
+            // A `where` bound is an obligation at every instantiation, so the signature has to carry the
+            // predicates that state it — a lookup-time `None` left the bound unenforceable.
+            where_clause,
+            contracts,
         }
     }
 
@@ -2603,6 +2626,9 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
             return_type: ReturnTypeSlot::new(self.resolve_type_expr(&method.return_type)),
             type_params: Vec::new(),
             where_clause: None,
+            // The declaration's clauses are the obligation an implementation inherits, so they travel with
+            // the trait's signature rather than being re-declared by every impl.
+            contracts: method.contracts.clone(),
         }
     }
 

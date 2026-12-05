@@ -31,7 +31,9 @@ pub enum HirStmt<'input> {
         return_type: Option<TypeId>,
         body: Option<Vec<HirStmt<'input>>>,
         type_params: Vec<TypeParam<'input>>,
-        where_clause: Option<()>,
+        /// The declared `where` clauses, carried rather than discarded: a bound is an obligation on every
+        /// instantiation, so the HIR has to keep the predicates that state it.
+        where_clause: Option<crate::ast::WhereClause<'input>>,
         finally: Option<Vec<HirStmt<'input>>>,
         is_comptime: bool,
         is_async: bool,

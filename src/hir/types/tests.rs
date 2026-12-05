@@ -1905,3 +1905,37 @@ fn constructor_depth_counts_through_revealed_opaque() {
         "defining-scope opacity stays 1"
     );
 }
+
+/// A `where` bound names its parameter, but the *identity* of a parameter is its index: two binders may
+/// perfectly well reuse a name. The walk therefore compares by index, and a binder that introduces the same
+/// index hides the outer parameter inside its body — otherwise a call site would attribute the bound's
+/// obligation to the wrong argument.
+#[test]
+fn mentions_generic_param_is_index_based_and_respects_shadowing() {
+    let mut ctx = new_ctx();
+    let outer = ctx.generic_param(0, crate::symbol::Symbol::intern("T"));
+    let inner = ctx.generic_param(1, crate::symbol::Symbol::intern("T"));
+
+    // Same spelling, different index: each parameter is found only by its own index.
+    assert!(ctx.mentions_generic_param(inner, 1));
+    assert!(!ctx.mentions_generic_param(inner, 0));
+    assert!(ctx.mentions_generic_param(outer, 0));
+    assert!(!ctx.mentions_generic_param(outer, 1));
+
+    // A binder reusing index 0 shadows the outer parameter of the same name inside its body, while a
+    // different parameter in that body is still reported.
+    let body = ctx.tuple(smallvec::smallvec![outer, inner]);
+    let recursive = ctx.alloc(TypeData::Mu {
+        param_index: 0,
+        param_name: crate::symbol::Symbol::intern("T"),
+        body,
+    });
+    assert!(
+        !ctx.mentions_generic_param(recursive, 0),
+        "a shadowed parameter must not count as a mention"
+    );
+    assert!(
+        ctx.mentions_generic_param(recursive, 1),
+        "a distinct parameter inside the binder is still a mention"
+    );
+}

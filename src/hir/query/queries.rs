@@ -871,19 +871,21 @@ fn hash_ast_param(h: &mut FxHasher, p: &crate::ast::Param<'_>) {
 
 fn hash_trait_method(h: &mut FxHasher, m: &crate::ast::TraitMethod<'_>) {
     // COVERAGE NOTE: if `TraitMethod` gains a default body, where-clause, or
-    // any field beyond name/params/return_type/span, that field MUST be
-    // hashed here — otherwise a change to a trait method's default
-    // implementation would not invalidate dependent queries.  The
-    // destructuring pattern below makes such an addition a compile error.
+    // any field beyond name/params/return_type/contracts/span, that field MUST be hashed here —
+    // otherwise a change to a trait method's default implementation would not invalidate dependent
+    // queries.  The destructuring pattern below makes such an addition a compile error.
     let crate::ast::TraitMethod {
         name,
         params,
         return_type,
+        contracts,
         span: _,
     } = m;
     name.hash(h);
     hash_seq(h, params, hash_ast_param);
     hash_ast_type(h, return_type);
+    // A trait's declared contract is an obligation on every implementation and every caller.
+    hash_seq(h, contracts, hash_contract);
 }
 
 fn hash_associated_type(h: &mut FxHasher, a: &crate::ast::AssociatedType<'_>) {
@@ -966,12 +968,15 @@ fn hash_ast_item(h: &mut FxHasher, item: &crate::ast::Item<'_>) {
             attributes,
             doc: _,
             name,
+            super_traits,
             methods,
             associated_types,
         } => {
             h.write_u8(2);
             hash_seq(h, attributes, hash_attribute);
             name.hash(h);
+            // Changing what a trait extends changes the obligations every implementation inherits.
+            hash_seq(h, super_traits, hash_ast_type);
             hash_seq(h, methods, hash_trait_method);
             hash_seq(h, associated_types, hash_associated_type);
         }
@@ -1609,13 +1614,14 @@ fn hash_impl_method(h: &mut FxHasher, m: &crate::ast::ImplMethod<'_>) {
     // INTENTIONAL — adding a field to `ImplMethod` becomes a compile error
     // here instead of a silently unhashed semantic field.  Only `span` is
     // skipped (trivia).  Verified against the current AST definition
-    // (name, attributes, params, return_type, body, span); there is no
-    // where-clause / type-param / contract set on an impl method today.
+    // (name, attributes, params, return_type, contracts, body, span); there
+    // is no where-clause / type-param set on an impl method today.
     let crate::ast::ImplMethod {
         name,
         attributes,
         params,
         return_type,
+        contracts,
         body,
         span: _,
     } = m;
@@ -1623,6 +1629,8 @@ fn hash_impl_method(h: &mut FxHasher, m: &crate::ast::ImplMethod<'_>) {
     hash_seq(h, attributes, hash_attribute);
     hash_seq(h, params, hash_ast_param);
     hash_ast_type(h, return_type);
+    // A contract edit is a semantic edit: it changes what callers owe and what they may assume.
+    hash_seq(h, contracts, hash_contract);
     // Raw impl-method bodies are AST (not HIR): use the span-free AST
     // walker above.
     hash_opt(h, body, |h, b| hash_ast_stmts(h, b));

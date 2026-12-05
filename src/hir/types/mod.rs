@@ -1972,6 +1972,63 @@ impl<'input> TypeContext<'input> {
         })
     }
 
+    /// Whether `ty` mentions the generic parameter at `index`.
+    ///
+    /// The comparison is by **index**, not by name: two binders may perfectly well reuse a name, and a
+    /// name-based test would attribute a `where` bound's obligation to the wrong argument — or miss that a
+    /// binder shadows the parameter entirely. Binders (`Exists`/`Forall`/`Mu`/`Nu`) that introduce the same
+    /// index hide it inside, so that subtree does not count as a mention.
+    ///
+    /// The walk covers every shape a parameter type can take; an unmodelled node answers `false`, which can
+    /// only leave an obligation unchecked, never invent one.
+    pub fn mentions_generic_param(&self, ty: TypeId, index: usize) -> bool {
+        let ty = self.resolve_binding(ty);
+        match self.get(ty) {
+            TypeData::GenericParam { index: param, .. } => *param == index,
+            TypeData::Ref { ty, .. } | TypeData::Pointer { ty, .. } => {
+                self.mentions_generic_param(*ty, index)
+            }
+            TypeData::Array { elem, .. } | TypeData::Slice { elem } => {
+                self.mentions_generic_param(*elem, index)
+            }
+            TypeData::Ptr { size, pointee, .. } => {
+                self.mentions_generic_param(*size, index)
+                    || self.mentions_generic_param(*pointee, index)
+            }
+            TypeData::Tuple { elems } => elems
+                .iter()
+                .any(|elem| self.mentions_generic_param(*elem, index)),
+            TypeData::Adt { args, .. } => args
+                .iter()
+                .any(|arg| self.mentions_generic_param(*arg, index)),
+            TypeData::Coproduct { alternatives } => alternatives
+                .iter()
+                .any(|alt| self.mentions_generic_param(*alt, index)),
+            TypeData::Fn { params, ret } => {
+                params
+                    .iter()
+                    .any(|param| self.mentions_generic_param(*param, index))
+                    || self.mentions_generic_param(*ret, index)
+            }
+            TypeData::AssociatedType { self_ty, .. } => {
+                self.mentions_generic_param(*self_ty, index)
+            }
+            TypeData::Exists {
+                param_index, base, ..
+            } => *param_index != index && self.mentions_generic_param(*base, index),
+            TypeData::Forall {
+                param_index, body, ..
+            }
+            | TypeData::Mu {
+                param_index, body, ..
+            }
+            | TypeData::Nu {
+                param_index, body, ..
+            } => *param_index != index && self.mentions_generic_param(*body, index),
+            _ => false,
+        }
+    }
+
     pub fn uint(&mut self, bits: u32) -> TypeId {
         debug_assert!(
             bits >= 1 && bits <= 128,

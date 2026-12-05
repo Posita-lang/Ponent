@@ -1935,6 +1935,7 @@ pub fn replace_ident_in_item<'input>(
             attributes,
             doc,
             name,
+            super_traits,
             methods,
             associated_types,
         } => arena.alloc(Item::TraitDef {
@@ -1942,6 +1943,7 @@ pub fn replace_ident_in_item<'input>(
             attributes: attributes.clone(),
             doc: doc.clone(),
             name: *name,
+            super_traits: super_traits.clone(),
             methods: methods.clone(),
             associated_types: associated_types.clone(),
         }),

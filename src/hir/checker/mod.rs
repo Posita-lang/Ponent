@@ -3279,7 +3279,6 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 let invariant_entailed = invariant
                     .as_ref()
                     .is_some_and(|invariant| self.facts_entail(invariant));
-                let mutation_marker = self.mutated_names.len();
                 self.push_ctx(
                     CtxKind::While,
                     *span,
@@ -3294,6 +3293,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 }
                 let body_hir = self.check_block(body)?;
                 let body_facts = self.facts_snapshot();
+                // The *inductive step*: what holds after one iteration must entail the invariant again. The
+                // body-end environment already reflects the writes (a write kills or replaces the fact), so
+                // this is the standard rule — `inv ∧ guard ⟹ body ⟹ inv'` — not a "must not write" ban.
+                let body_entails_invariant = invariant
+                    .as_ref()
+                    .is_some_and(|invariant| self.facts_entail(invariant));
                 self.pop_ctx();
                 // Leaving the loop: the entry facts the body did not invalidate, plus what the falsified
                 // condition proves. Anything the body proved internally is dropped — the body may not run
@@ -3304,17 +3309,9 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     self.refine_facts_from(invariant, true);
                 }
                 self.refine_facts_from(cond, false);
-                // An invariant the facts entail at entry, whose variables the body never writes, is
-                // preserved trivially — the analysis has verified it, so the SMT fallback is not asked to
-                // reject what is already proven.
-                self.invariant_discharged_by_facts = invariant_entailed
-                    && invariant.as_ref().is_none_or(|invariant| {
-                        let mut names = Vec::new();
-                        self.expr_vars(invariant, &mut names);
-                        !names
-                            .iter()
-                            .any(|name| self.mutated_names[mutation_marker..].contains(name))
-                    });
+                // Entry entailment plus the inductive step is the whole obligation: the analysis has
+                // verified the invariant, so the SMT fallback is not asked to reject what is already proven.
+                self.invariant_discharged_by_facts = invariant_entailed && body_entails_invariant;
                 self.infer_loop_hints(
                     &cond_hir,
                     &body_hir,
@@ -3499,10 +3496,11 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                                 elem
                             }
                         })
+                        .or_else(|| self.protocol_element_type(iter_shape))
                         .unwrap_or_else(|| {
                             self.diagnostics.push(
                                 Diagnostic::error(
-                                    "for loop iterable must be an array, a slice, or a range",
+                                    "for loop iterable must be an array, a slice, a range, or a value                                      with `next() -> Option<T>`",
                                 )
                                 .with_span(*span),
                             );
@@ -5147,10 +5145,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         })
                         .unwrap_or_else(crate::hir::types::alloc_def_id),
                     name: m.name,
+                    param_names: m.params.iter().map(|param| param.name).collect(),
                     param_tys,
                     ret_ty,
                     span: m.span,
                     attributes: m.attributes.clone(),
+                    contracts: m.contracts.clone(),
                     has_auto_deref: auto_deref,
                 });
             }
@@ -5379,10 +5379,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         .lookup_method_def_id(for_def_id, m.name)
                         .unwrap_or_else(crate::hir::types::alloc_def_id),
                     name: m.name,
+                    param_names: m.params.iter().map(|param| param.name).collect(),
                     param_tys,
                     ret_ty,
                     span: m.span,
                     attributes: m.attributes.clone(),
+                    contracts: m.contracts.clone(),
                     has_auto_deref: auto_deref,
                 });
             }
@@ -6059,7 +6061,27 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // SCAP: collect ensures conditions into the guarantee chain.
         // Each `ensures` becomes a postcondition that must hold at return.
         for contract in contracts.iter() {
-            if let Contract::Ensures { expr, .. } = contract {
+            if let Contract::Ensures { expr, target, .. } = contract {
+                // The clause names the returned value through its target (`on Ok(v) => v < 3`), so bind the
+                // pattern variable to the payload of the return type before the clause is checked — a
+                // return-value postcondition is exactly a clause that mentions the result.
+                if let Some((binding, position)) = Self::ensures_payload_binding(target) {
+                    let resolved = guard.checker.ctx.resolve_binding(return_ty);
+                    let payload = match guard.checker.ctx.get(resolved) {
+                        crate::hir::types::TypeData::Adt { args, .. } => {
+                            args.get(position).copied()
+                        }
+                        _ => None,
+                    };
+                    if let Some(payload) = payload {
+                        let payload = guard.checker.ctx.resolve_binding(payload);
+                        guard
+                            .checker
+                            .local_variable_types
+                            .insert_with_mut(binding, payload, false);
+                        guard.checker.span_insert(binding, *span);
+                    }
+                }
                 let expr_labels = extract_labels_from_expr(expr);
                 // Inject each label as a scoped variable with the
                 // return type, so that the expression can reference
@@ -6951,8 +6973,33 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     }
                 }
                 Contract::Ensures {
-                    expr, span: cspan, ..
+                    expr,
+                    span: cspan,
+                    target,
+                    ..
                 } => {
+                    // The clause names the returned value through its target (`on Ok(v) => v < 3`), so the
+                    // pattern variable is in scope while the clause is checked. Without this binding the
+                    // clause cannot mention the result at all, which is what a return-value postcondition
+                    // *is*.
+                    let _payload_scope = self.enter_var_scope();
+                    if let Some((binding, position)) = Self::ensures_payload_binding(target)
+                        && let Some(ret) = self.current_return_type
+                    {
+                        let ret = self.ctx.resolve_binding(ret);
+                        let payload = match self.ctx.get(ret) {
+                            crate::hir::types::TypeData::Adt { args, .. } => {
+                                args.get(position).copied()
+                            }
+                            _ => None,
+                        };
+                        if let Some(payload) = payload {
+                            let payload = self.ctx.resolve_binding(payload);
+                            self.local_variable_types
+                                .insert_with_mut(binding, payload, false);
+                            self.span_insert(binding, *cspan);
+                        }
+                    }
                     let (_, ty) = self.infer_expr(expr, None)?;
                     // Regex types cannot appear in contracts (SYNTAX.md).
                     if self.ctx.contains_regex(ty) {
@@ -7594,7 +7641,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             return_type: Some(return_ty),
             body: body_hir,
             type_params: type_params.to_vec(),
-            where_clause: where_clause.clone().map(|_| ()),
+            where_clause: where_clause.clone(),
             finally: finally_hir,
             is_comptime: *is_comptime,
             is_async: *is_async,
@@ -8257,6 +8304,64 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         }
     }
 
+    /// The contracts a trait *declares* for `method`, including everything it inherits.
+    ///
+    /// A subtrait's implementation owes its supertrait's contract too: the declaration is the obligation,
+    /// so the closure over `super_traits` is walked rather than only the directly named trait. The visited
+    /// set keeps a diamond-shaped (or malformed cyclic) hierarchy from looping.
+    fn declared_method_contracts(
+        &self,
+        trait_id: crate::hir::types::DefId,
+        method: Symbol,
+    ) -> Vec<crate::ast::Contract<'input>> {
+        let mut collected = Vec::new();
+        let mut visited: Vec<crate::hir::types::DefId> = Vec::new();
+        let mut pending = vec![trait_id];
+        while let Some(current) = pending.pop() {
+            if visited.contains(&current) {
+                continue;
+            }
+            visited.push(current);
+            let Some(binding) = self.symbols.lookup_trait_by_def_id(current) else {
+                continue;
+            };
+            for (name, signature) in &binding.methods {
+                if *name == method {
+                    collected.extend(signature.contracts.iter().cloned());
+                }
+            }
+            for super_trait in &binding.super_traits {
+                pending.push(*super_trait);
+            }
+        }
+        collected
+    }
+
+    /// The element type of a value that iterates through the protocol (`next() -> Option<T>`).
+    ///
+    /// `for item in iterable` is defined against `Iterator`, so anything exposing `next` iterates — the
+    /// loop is not restricted to arrays, slices and ranges. The element is the `Option`'s payload, and it is
+    /// the *protocol's* answer, not a structural guess about the type.
+    fn protocol_element_type(&mut self, value_ty: TypeId) -> Option<TypeId> {
+        let value_ty = self.ctx.resolve_binding(value_ty);
+        if self.ctx.is_array(value_ty) || self.ctx.is_slice(value_ty) {
+            return None;
+        }
+        let (_, ret_ty, _) = self.lookup_method(value_ty, Symbol::intern("next"))?;
+        let ret_ty = self.ctx.resolve_binding(ret_ty);
+        let option_def_id = self
+            .symbols
+            .lookup_type_by_path(&[Symbol::intern("Option")])
+            .unwrap_or(crate::hir::types::DefId(0));
+        match self.ctx.get(ret_ty) {
+            // `next() -> Option<T>`: the loop binds `T`.
+            crate::hir::types::TypeData::Adt { def_id, args, .. } if *def_id == option_def_id => {
+                args.first().copied()
+            }
+            _ => None,
+        }
+    }
+
     /// The interval an integer expression is known to lie in.
     fn interval_of_expr(&self, expr: &Expr<'input>) -> Option<ValueInterval> {
         match expr {
@@ -8304,6 +8409,24 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     _ => None,
                 }
             }
+            _ => None,
+        }
+    }
+
+    /// The variable an `ensures` target binds, and which type argument of the return type it is.
+    ///
+    /// `on Ok(v)` binds the first argument of the returned enum, `on Err(e)` the second. This is what makes
+    /// a return-value postcondition expressible: the clause names the value the caller will receive.
+    fn ensures_payload_binding(
+        target: &crate::ast::EnsuresTarget<'input>,
+    ) -> Option<(Symbol, usize)> {
+        let (pattern, position) = match target {
+            crate::ast::EnsuresTarget::OnOk(pattern) => (pattern.as_ref()?, 0),
+            crate::ast::EnsuresTarget::OnErr(pattern) => (pattern.as_ref()?, 1),
+            _ => return None,
+        };
+        match pattern {
+            crate::ast::Pattern::Ident(name, _) => Some((*name, position)),
             _ => None,
         }
     }
@@ -10269,6 +10392,41 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 .map(|c| c.trait_id)
                 .collect()
         };
+
+        // A builtin method on a builtin type: `Range<T>::next` belongs to the iteration protocol, and a
+        // sentinel ADT has no symbol-table impl whose methods could be found by the loops below. The
+        // element type comes from the receiver itself, so `next()` on `Range<UInt<32>>` is
+        // `Option<UInt<32>>` rather than an unsubstituted `T`.
+        {
+            let receiver = self.ctx.get(ty);
+            let range_elem = match receiver {
+                crate::hir::types::TypeData::Adt { def_id, args, .. }
+                    if *def_id == crate::hir::types::DefId::SENTINEL_RANGE =>
+                {
+                    args.first().copied()
+                }
+                _ => None,
+            };
+            if let Some(elem) = range_elem
+                && name.eq_str("next")
+            {
+                let elem = self.ctx.resolve_binding(elem);
+                let option_def_id = self
+                    .symbols
+                    .lookup_type_by_path(&[Symbol::intern("Option")])
+                    .unwrap_or(crate::hir::types::DefId(0));
+                let option_of = self.ctx.alloc(crate::hir::types::TypeData::Adt {
+                    kind: crate::hir::types::AdtKind::Enum,
+                    def_id: option_def_id,
+                    args: smallvec![elem],
+                });
+                return Some((
+                    smallvec![ty],
+                    option_of,
+                    crate::hir::types::DefId::SENTINEL_RANGE,
+                ));
+            }
+        }
 
         for current_ty in chain {
             // Check inherent methods first.

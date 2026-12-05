@@ -6581,7 +6581,7 @@ def main() -> Int<32> { return 0; }",
     fn test_must_handle_strict_escalation() {
         let source = "
             @must_handle(CriticalFault)
-            def operation() -> Result<Int<32>, Int<32>> { return 0; }
+            def operation() -> Result<USize, Int<32>> { return 0; }
 
             def caller() -> Int<32> {
                 return operation()?;
@@ -12347,6 +12347,220 @@ fn a_postcondition_crosses_back_through_a_mutable_reference() {
             .iter()
             .any(|e| e.contains("cannot prove") || e.contains("out of bounds")),
         "the caller's index must stay unproved: {not_transferred:?}"
+    );
+}
+
+/// Preservation is the inductive step, not a "must not write" ban: a body that *writes* the invariant's
+/// variable but re-establishes the bound keeps the invariant, and the access it justifies stays proved.
+#[test]
+fn a_body_that_reestablishes_the_bound_preserves_the_invariant() {
+    let written = check_source(
+        "def f(a: [Int<32>; 3], keep_going: Bool) -> Int<32> { set mut i: usize = 0; while keep_going invariant i < 3 { i = 1; a[i]; } return 0; }",
+    );
+    if let Err(errs) = &written {
+        panic!("a body that re-establishes `i < 3` preserves the invariant: {errs:?}");
+    }
+    // A body that leaves a value outside the invariant breaks it, so the clause is refused as well as the
+    // access it would have justified.
+    let broken = check_source(
+        "def f(a: [Int<32>; 3], keep_going: Bool) -> Int<32> { set mut i: usize = 0; while keep_going invariant i < 3 { i = 9; a[i]; } return 0; }",
+    )
+    .expect_err("a body that leaves `i = 9` does not preserve `i < 3`");
+    assert!(
+        broken.iter().any(|e| e.contains("invariant")
+            || e.contains("cannot prove")
+            || e.contains("out of bounds")),
+        "the broken invariant must be reported: {broken:?}"
+    );
+}
+
+/// A `where` bound is an obligation on every instantiation: the argument that supplies the parameter must
+/// implement the bound at that call, and a type that does not is refused. The clause is carried in the HIR
+/// (it is not a placeholder) and the check runs through the same solver pass as a function's own bounds.
+#[test]
+fn a_where_bound_is_an_obligation_at_the_call_site() {
+    let satisfied = check_source(
+        "def pull<I>(r: I) -> UInt<32> where I: Iterator { return 0; }\n\
+         def main() -> UInt<32> { return pull(0..10); }",
+    );
+    if let Err(errs) = &satisfied {
+        panic!("`Range<T>` satisfies `Iterator`, so the call must pass: {errs:?}");
+    }
+    // ... including when the parameter reaches the type through a reference: the bound still applies to
+    // the argument that supplies it.
+    let through_ref = check_source(
+        "def pull<I>(r: &I) -> UInt<32> where I: Iterator { return 0; }\n\
+         def main() -> UInt<32> { let x = 1; return pull(&x); }",
+    )
+    .expect_err("an integer behind a reference is still not an `Iterator`");
+    assert!(
+        through_ref
+            .iter()
+            .any(|e| e.contains("Iterator") || e.contains("bound") || e.contains("trait")),
+        "the bound must be seen through the reference: {through_ref:?}"
+    );
+    let refused = check_source(
+        "def pull<I>(r: I) -> UInt<32> where I: Iterator { return 0; }\n\
+         def main() -> UInt<32> { return pull(1); }",
+    )
+    .expect_err("an integer is not an `Iterator`");
+    assert!(
+        refused
+            .iter()
+            .any(|e| e.contains("Iterator") || e.contains("bound") || e.contains("trait")),
+        "the unsatisfied bound must be reported: {refused:?}"
+    );
+}
+
+/// A chained (method) call owes its preconditions exactly like a free-function call: the contract lives on
+/// the callee, not on the call syntax, and is found by (receiver type, method name).
+#[test]
+fn a_chained_call_checks_the_callee_precondition() {
+    let source = "trait At { def at(self, i: usize) -> Int<32>; }\n\
+         type Guard = Int<32> with default = 0;\n\
+         impl At for Guard { def at(self, i: usize) -> Int<32> requires i < 3 { return 0; } }\n\
+         def main(g: Guard) -> Int<32> { return g.at(7); }";
+    let refuted = check_source(source).expect_err("`g.at(7)` violates `requires i < 3`");
+    assert!(
+        refuted.iter().any(|e| e.contains("precondition")),
+        "the chained call's violated precondition must be reported: {refuted:?}"
+    );
+    // A caller that satisfies the clause passes, so the check is not a blanket rejection.
+    let satisfied = check_source(
+        "trait At { def at(self, i: usize) -> Int<32>; }\n\
+         type Guard = Int<32> with default = 0;\n\
+         impl At for Guard { def at(self, i: usize) -> Int<32> requires i < 3 { return 0; } }\n\
+         def main(g: Guard) -> Int<32> { set mut i: usize = 0; return g.at(i); }",
+    );
+    if let Err(errs) = &satisfied {
+        panic!("a satisfied method precondition must pass: {errs:?}");
+    }
+    // A method's postcondition crosses back through its `&mut` parameter exactly like a function's: the
+    // chained call is where the caller's variable is bounded.
+    let postcondition = check_source(
+        "trait Fill { def fill(self, p: &mut usize) -> Int<32>; }\n\
+         type Guard = Int<32> with default = 0;\n\
+         impl Fill for Guard { def fill(self, p: &mut usize) -> Int<32> ensures *p < 3 { *p = 0; return 0; } }\n\
+         def main(g: Guard) -> Int<32> { set mut i: usize = 9; g.fill(&mut i); let a = [1, 2, 3]; return a[i]; }",
+    );
+    if let Err(errs) = &postcondition {
+        panic!("a method's `ensures *p < 3` must bound the caller's variable: {errs:?}");
+    }
+    // A *trait's* declared clause binds the caller even when the implementation declares none: the
+    // declaration is the obligation, and the impl inherits it.
+    let inherited = check_source(
+        "trait At { def at(self, i: usize) -> Int<32> requires i < 3; }\n\
+         type Guard = Int<32> with default = 0;\n\
+         impl At for Guard { def at(self, i: usize) -> Int<32> { return 0; } }\n\
+         def main(g: Guard) -> Int<32> { return g.at(7); }",
+    )
+    .expect_err("the trait's declared `requires` binds the caller through any impl");
+    assert!(
+        inherited.iter().any(|e| e.contains("precondition")),
+        "the inherited precondition must be reported: {inherited:?}"
+    );
+}
+
+/// A contract declared on a supertrait binds the caller through a subtrait's implementation: the
+/// declaration is the obligation, and the closure over `super_traits` is what makes it visible.
+#[test]
+fn a_supertrait_contract_binds_the_subtrait_implementation() {
+    let inherited = check_source(
+        "trait Base { def at(self, i: usize) -> Int<32> requires i < 3; }\n\
+         trait Derived: Base { }\n\
+         type Guard = Int<32> with default = 0;\n\
+         impl Base for Guard { def at(self, i: usize) -> Int<32> { return 0; } }\n\
+         impl Derived for Guard { }\n\
+         def main(g: Guard) -> Int<32> { return g.at(7); }",
+    )
+    .expect_err("the supertrait's declared `requires` binds the caller");
+    assert!(
+        inherited.iter().any(|e| e.contains("precondition")),
+        "the inherited supertrait precondition must be reported: {inherited:?}"
+    );
+    // The same call inside the bound passes: the check is not a blanket rejection of subtrait calls.
+    let satisfied = check_source(
+        "trait Base { def at(self, i: usize) -> Int<32> requires i < 3; }\n\
+         trait Derived: Base { }\n\
+         type Guard = Int<32> with default = 0;\n\
+         impl Base for Guard { def at(self, i: usize) -> Int<32> { return 0; } }\n\
+         impl Derived for Guard { }\n\
+         def main(g: Guard) -> Int<32> { set mut i: usize = 2; return g.at(i); }",
+    );
+    if let Err(errs) = &satisfied {
+        panic!("a satisfied supertrait precondition must pass: {errs:?}");
+    }
+}
+
+/// `for item in iterable` is defined against the protocol: anything exposing `next() -> Option<T>` iterates,
+/// and the loop binds the payload type `T` — not only arrays, slices and ranges.
+#[test]
+fn a_for_loop_consumes_the_iteration_protocol() {
+    let iterates = check_source(
+        "trait Step { def next(self) -> Option<usize>; }\n\
+         type Counter = Int<32> with default = 0;\n\
+         impl Step for Counter { def next(self) -> Option<usize> { return Option::None; } }\n\
+         def main(c: Counter) -> Int<32> { for v in c { let held = v; } return 0; }",
+    );
+    if let Err(errs) = &iterates {
+        panic!("a value with `next() -> Option<T>` must iterate, binding `T`: {errs:?}");
+    }
+    // A type without the method is still refused — the protocol is the rule, not a free pass.
+    let refused = check_source(
+        "type Plain = Int<32> with default = 0;\n\
+         def main(p: Plain) -> Int<32> { for v in p { let held = v; } return 0; }",
+    )
+    .expect_err("a type with no `next` does not iterate");
+    assert!(
+        refused.iter().any(|e| e.contains("iterable")),
+        "the non-iterable must be reported: {refused:?}"
+    );
+}
+
+/// The iteration protocol is usable at the type level: `Range<T>` implements the builtin `Iterator` trait
+/// with `Item = T`, so `next()` resolves on a range value and yields `Option<T>` with the receiver's own
+/// element type (not an unsubstituted `T`).
+#[test]
+fn a_range_exposes_next_through_the_iterator_protocol() {
+    let resolved =
+        check_source("def step_once(r: Range<UInt<32>>) -> Option<UInt<32>> { return r.next(); }");
+    if let Err(errs) = &resolved {
+        panic!("`r.next()` must resolve through the iteration protocol: {errs:?}");
+    }
+    // The element type comes from the receiver: a `Range<Int<32>>` does not yield `Option<UInt<32>>`.
+    let mismatched =
+        check_source("def step_once(r: Range<Int<32>>) -> Option<UInt<32>> { return r.next(); }")
+            .expect_err("`Range<Int<32>>::next` is not `Option<UInt<32>>`");
+    assert!(
+        mismatched
+            .iter()
+            .any(|e| e.contains("mismatch") || e.contains("Option")),
+        "the mismatched element type must be reported: {mismatched:?}"
+    );
+}
+
+/// A postcondition about the returned payload becomes a fact in the arm that binds it: the clause
+/// describes the value the caller receives, and the arm pattern is where it becomes a name.
+#[test]
+fn a_return_value_postcondition_binds_in_the_arm_that_receives_it() {
+    let transferred = check_source(
+        "def looks_up(k: UInt<32>) -> Result<USize, Int<32>> ensures on Ok(v) => v < 3 { return Result::Ok(0); }\n\
+         def main() -> Int<32> { let a = [1, 2, 3]; return match looks_up(0) { Ok(v) => a[v], Err(e) => 0 }; }",
+    );
+    if let Err(errs) = &transferred {
+        panic!("`ensures on Ok(v) => v < 3` must bound the arm's binding: {errs:?}");
+    }
+    // Without the clause the same arm cannot prove the index, so the test above is not vacuous.
+    let without = check_source(
+        "def looks_up(k: UInt<32>) -> Result<Int<32>, Int<32>> { return Result::Ok(0); }\n\
+         def main() -> Int<32> { let a = [1, 2, 3]; return match looks_up(0) { Ok(v) => a[v], Err(e) => 0 }; }",
+    )
+    .expect_err("without the clause the index is unproved");
+    assert!(
+        without
+            .iter()
+            .any(|e| e.contains("cannot prove") || e.contains("out of bounds")),
+        "the unproved index must be refused: {without:?}"
     );
 }
 

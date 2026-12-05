@@ -657,6 +657,9 @@ pub enum Item<'input> {
         attributes: &'input [Attribute<'input>],
         doc: Option<String>,
         name: Symbol,
+        /// `trait Derived: Base + Other { … }` — the traits this one extends. Every implementation of
+        /// `Derived` also owes each supertrait's declared contract.
+        super_traits: &'input [Type<'input>],
         methods: &'input [TraitMethod<'input>],
         associated_types: &'input [AssociatedType<'input>],
     },
@@ -1083,6 +1086,9 @@ pub struct TraitMethod<'input> {
     pub name: Symbol,
     pub params: &'input [Param<'input>],
     pub return_type: Type<'input>,
+    /// The contract the trait *declares*: every implementation inherits the obligation, and every caller
+    /// owes it. Parsed by the same parser the function and impl-method forms use.
+    pub contracts: Vec<Contract<'input>>,
     pub span: Span,
 }
 
@@ -1104,6 +1110,11 @@ pub struct ImplMethod<'input> {
     pub attributes: Vec<Attribute<'input>>,
     pub params: &'input [Param<'input>],
     pub return_type: Type<'input>,
+    /// `requires` / `ensures` / `invariant` / `decreases` / `terminates` written on the method.
+    ///
+    /// A method owes and yields contracts exactly like a free function — a chained call is still a call —
+    /// so the clauses are parsed by the same parser and checked by the same machinery.
+    pub contracts: Vec<Contract<'input>>,
     pub body: Option<&'input [Stmt<'input>]>,
     pub span: Span,
 }

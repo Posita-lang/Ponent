@@ -618,6 +618,55 @@ pub fn register_builtins<'input>(
         let _ = e;
     }
 
+    // ── Iterator trait + `Range<T>: Iterator` ────────────────────────
+    //
+    // The iteration protocol the `for` loop is meant to be defined against: `Iterator` carries the element
+    // type as the associated type `Item`, and a range implements it with `Item = T`.
+    //
+    // What this establishes today: the trait, the associated type and the impl exist as type-level facts.
+    // What it does NOT establish: `r.next()` resolution — the method-call lookup unifies the impl's
+    // `for_type` against the receiver, and the impl is registered against a type built in this registration
+    // context, so that unification does not fire for a checker-side `Range<UInt<32>>` (observed: "no field or
+    // method 'next' on this type"). Registering a `next` signature without that resolution would be a claim
+    // the tree cannot back, so the method is deliberately absent until the lookup is fixed.
+    let mut iterator_trait_id = DefId(0);
+    insert_trait_with_assoc_types(
+        symbols,
+        "Iterator",
+        &mut iterator_trait_id,
+        vec![(Symbol::intern("Item"), None)],
+        Span::new(FileId::DUMMY, 0, 0),
+    );
+    {
+        let range_t = ctx.generic_param(0, Symbol::intern("T"));
+        let range_ty = ctx.alloc(crate::hir::types::TypeData::Adt {
+            kind: crate::hir::types::AdtKind::Struct,
+            def_id: crate::hir::types::DefId::SENTINEL_RANGE,
+            args: smallvec![range_t],
+        });
+        if let Err(e) = trait_env.add_impl(
+            ImplCandidate {
+                trait_id: iterator_trait_id,
+                for_type: range_ty,
+                methods: vec![],
+                resolved_methods: vec![],
+                assoc_tys: vec![(Symbol::intern("Item"), range_t)],
+                has_auto_deref: false,
+                context: vec![],
+                arity: 1,
+                trait_args: vec![],
+                where_clause_bounds: Vec::new(),
+                span: Span::new(FileId::DUMMY, 0, 0),
+            },
+            symbols,
+            ctx,
+            true,
+        ) {
+            // The orphan rule does not apply to a pre-registered builtin impl.
+            let _ = e;
+        }
+    }
+
     // Register standard traits for error suggestions and future use
     insert_trait(symbols, "From", &mut DefId(0));
     insert_trait(symbols, "Into", &mut DefId(0));

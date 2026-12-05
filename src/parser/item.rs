@@ -414,6 +414,20 @@ impl<'src, 'input> Parser<'src, 'input> {
         }
         let mut methods = Vec::new();
         let mut associated_types = Vec::new();
+        // Supertraits: `trait Derived: Base + Other { … }`. They are part of the declaration because a
+        // subtrait's implementations owe whatever the parent declared.
+        let mut super_traits = Vec::new();
+        if matches!(self.peek(), Some(Token::Colon)) {
+            self.advance();
+            loop {
+                super_traits.push(self.parse_type(bump)?);
+                if matches!(self.peek(), Some(Token::Plus)) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
         if matches!(self.peek(), Some(Token::LBrace)) {
             self.expect(Token::LBrace)?;
             loop {
@@ -488,11 +502,23 @@ impl<'src, 'input> Parser<'src, 'input> {
                         } else {
                             Type::Never(self.span())
                         };
+                        let mut contracts = Vec::new();
+                        while matches!(
+                            self.peek(),
+                            Some(Token::Requires)
+                                | Some(Token::Ensures)
+                                | Some(Token::Invariant)
+                                | Some(Token::Decreases)
+                                | Some(Token::Terminates)
+                        ) {
+                            contracts.push(self.parse_contract(bump)?);
+                        }
                         self.expect(Token::Semicolon)?;
                         methods.push(TraitMethod {
                             name: method_name,
                             params: params.into_bump_slice(),
                             return_type,
+                            contracts,
                             span: Span::new(self.file_id, start, self.span().end),
                         });
                     }
@@ -510,6 +536,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             attributes: bump.alloc_slice_clone(&attributes),
             doc,
             name,
+            super_traits: bump.alloc_slice_clone(&super_traits),
             methods: bump.alloc_slice_clone(&methods),
             associated_types: bump.alloc_slice_clone(&associated_types),
         })
@@ -673,6 +700,19 @@ impl<'src, 'input> Parser<'src, 'input> {
         } else {
             Type::Never(self.span())
         };
+        // A method's contracts sit exactly where a free function's do: after the return type, before the
+        // body (or the `;` of a trait declaration).
+        let mut contracts = Vec::new();
+        while matches!(
+            self.peek(),
+            Some(Token::Requires)
+                | Some(Token::Ensures)
+                | Some(Token::Invariant)
+                | Some(Token::Decreases)
+                | Some(Token::Terminates)
+        ) {
+            contracts.push(self.parse_contract(bump)?);
+        }
         let body = if matches!(self.peek(), Some(Token::LBrace)) {
             self.advance();
             let block = self.parse_block(bump)?;
@@ -687,6 +727,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             attributes,
             params: params.into_bump_slice(),
             return_type,
+            contracts,
             body,
             span: Span::new(self.file_id, start, end),
         })

@@ -61,10 +61,20 @@ pub struct MethodInfo<'input> {
     /// pipeline (lookup, effect labels, diagnostics).
     pub def_id: DefId,
     pub name: Symbol,
+    /// The parameter names, in declaration order.
+    ///
+    /// A contract is written in terms of these names (`requires i < 3`), so the call site needs them to
+    /// bind the argument intervals — types alone cannot reconstruct a `requires` clause's meaning.
+    pub param_names: SmallVec<[Symbol; 4]>,
     pub param_tys: SmallVec<[TypeId; 4]>,
     pub ret_ty: TypeId,
     pub span: Span,
     pub attributes: Vec<crate::ast::Attribute<'input>>,
+    /// The method's `requires` / `ensures` clauses.
+    ///
+    /// A method is called exactly like a free function, so the caller owes the same obligations; carrying
+    /// the clauses here is what lets the call site find them by receiver type and method name.
+    pub contracts: Vec<crate::ast::Contract<'input>>,
     /// Whether this method's `Deref` impl is marked `@auto_deref`.
     /// Without this flag, even if a type implements `Deref`, the compiler
     /// will NOT automatically dereference through it — the user must write `*x`.
@@ -817,10 +827,12 @@ mod tests {
         let method = MethodInfo {
             def_id: DefId(43),
             name: "foo".into(),
+            param_names: smallvec![],
             param_tys: smallvec![],
             ret_ty: ctx.int(32, true),
             span: crate::ast::Span::new(FileId::DUMMY, 0, 0),
             attributes: vec![],
+            contracts: vec![],
             has_auto_deref: false,
         };
         env.add_inherent_methods(def_id, vec![method]);

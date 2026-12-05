@@ -1230,6 +1230,9 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 // at call sites (SYNTAX.md) — mark this arg-check as
                 // a call-site unification.
                 let hir_args = self.check_call_args(args, &explicit_param_tys, *span)?;
+                // A chained call owes its callee's contracts exactly like a free-function call: the clauses
+                // are found by (receiver type, method name), and the same check runs.
+                self.check_method_contracts(base_ty, *field, args, *span);
                 // Build the HIR: the callee is the field access; we keep it as-is
                 let callee_hir = HirExpr::FieldAccess {
                     base: Box::new(base_hir),
@@ -1402,6 +1405,9 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         );
                     }
                     let hir_args = self.check_call_args(args, &param_tys, *span)?;
+                    // A method call owes its preconditions and yields its postconditions exactly like a free
+                    // function call: the contract lives on the callee, not on the call syntax.
+                    self.check_call_preconditions(method_name, &param_tys, args, *span);
                     let callee_hir = HirExpr::Ident(method_name, ret_ty, *span);
                     return Ok((
                         HirExpr::Call {
@@ -1496,7 +1502,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             }
             let hir_args = self.check_call_args(args, &param_tys, *span)?;
             if let Some(callee) = callee_name {
-                self.check_call_preconditions(callee, args, *span);
+                self.check_call_preconditions(callee, &param_tys, args, *span);
                 // Invoking an alias performs its writes: whatever it captured is no longer proved.
                 let written: Vec<Symbol> = self
                     .checker
@@ -1508,6 +1514,13 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 for name in written {
                     self.checker.facts_kill(name);
                 }
+            }
+            // A chained call (`receiver.method(args)`) arrives with a field-access callee: the callee's
+            // contracts are found by (receiver type, method name) and the same check runs.
+            if let HirExpr::FieldAccess { base, field, .. } = &callee_hir {
+                let receiver = base.ty();
+                let method_name = *field;
+                self.check_method_contracts(receiver, method_name, args, *span);
             }
             Ok((
                 HirExpr::Call {
@@ -1606,6 +1619,14 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         })
                     })
                     .transpose()?;
+                // A postcondition about the returned payload is a fact in the arm that binds it — installed
+                // after the pattern variables exist and before the body is checked.
+                if let Some((binding, interval)) =
+                    fctx.payload_postcondition(scrutinee, &arm.pattern)
+                {
+                    fctx.checker.facts_kill(binding);
+                    fctx.checker.facts_set(binding, interval);
+                }
                 let (body_hir, body_ty) = fctx.infer_expr(&arm.body, None)?;
                 // Seal: per-arm in-scope discharge (BEFORE pop, so
                 // the arm's facts are still visible to resolve_binding).
@@ -4379,6 +4400,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
     fn check_call_preconditions(
         &mut self,
         callee: Symbol,
+        instantiated_param_tys: &[TypeId],
         args: &[crate::ast::Expr<'input>],
         span: crate::ast::Span,
     ) {
@@ -4391,31 +4413,165 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             .iter()
             .map(|param| param.name)
             .collect();
-        // The clauses are cloned out of the binding: `function` is a local value, so a reference into it
-        // cannot outlive the lookup, while the cloned expression still lives in the AST arena.
-        let requires: Vec<crate::ast::Expr<'input>> = function
-            .contracts
-            .iter()
-            .filter_map(|contract| match contract {
-                crate::ast::Contract::Requires(expr, _) => Some(expr.clone()),
-                _ => None,
-            })
-            .collect();
-        let ensures: Vec<crate::ast::Expr<'input>> = function
-            .contracts
-            .iter()
-            .filter_map(|contract| match contract {
-                crate::ast::Contract::Ensures { expr, .. } => Some(expr.clone()),
-                _ => None,
-            })
-            .collect();
         let param_types: Vec<TypeId> = function
             .signature
             .params
             .iter()
             .map(|param| param.ty)
             .collect();
-        if requires.is_empty() && ensures.is_empty() {
+        // Cloned out of the binding: `function` is a local value, so a reference into it cannot outlive the
+        // lookup, while the cloned clauses still live in the AST arena.
+        let contracts = function.contracts.clone();
+        // A `where` bound is an obligation on *every* instantiation, so the call site owes it: the type that
+        // supplies the bound's parameter must implement the bound here. The obligation joins the same
+        // solver pass that checks a function's own bounds, so an unsatisfied one is reported like any other
+        // — a bound is not decoration.
+        if let Some(where_clause) = function.signature.where_clause.clone() {
+            for predicate in where_clause.predicates.iter() {
+                let crate::ast::Type::Path(path, _) = &predicate.ty else {
+                    continue;
+                };
+                if path.len() != 1 {
+                    continue;
+                }
+                // The parameter is identified by its declared position: names can collide with a binder,
+                // indices cannot.
+                let Some(param_index) = function
+                    .signature
+                    .type_params
+                    .iter()
+                    .position(|type_param| type_param.name == path[0])
+                else {
+                    continue;
+                };
+                for bound in predicate.bounds.iter() {
+                    let Some(trait_id) = self.checker.resolve_trait_path(bound) else {
+                        continue;
+                    };
+                    // Which argument supplies this parameter? Only a concretely supplied one can be checked
+                    // here; a still-generic argument leaves the obligation to the caller's own bounds.
+                    let self_ty = param_types
+                        .iter()
+                        .enumerate()
+                        .find_map(|(index, declared)| {
+                            if !self
+                                .checker
+                                .ctx
+                                .mentions_generic_param(*declared, param_index)
+                            {
+                                return None;
+                            }
+                            // The declared type still names the parameter; the *instantiated* one has the
+                            // argument's type, which is what owes the bound.
+                            let supplied = self.checker.ctx.resolve_binding(
+                                *instantiated_param_tys.get(index).unwrap_or(declared),
+                            );
+                            match self.checker.ctx.get(supplied) {
+                                crate::hir::types::TypeData::GenericParam { .. } => None,
+                                _ => Some(supplied),
+                            }
+                        });
+                    let Some(self_ty) = self_ty else {
+                        continue;
+                    };
+                    self.checker.trait_obligations.push((
+                        span,
+                        crate::hir::traits::solver::Predicate::Trait {
+                            trait_id,
+                            self_ty,
+                            args: Vec::new(),
+                        },
+                    ));
+                }
+            }
+        }
+        self.apply_call_contracts(callee, &param_names, &param_types, &contracts, args, span);
+    }
+
+    /// A *method* call carries the same obligations as a free-function call, resolved by (receiver type,
+    /// method name) instead of by name in the value namespace.
+    fn check_method_contracts(
+        &mut self,
+        receiver: TypeId,
+        name: Symbol,
+        args: &[crate::ast::Expr<'input>],
+        span: crate::ast::Span,
+    ) {
+        let receiver = self.checker.ctx.resolve_binding(receiver);
+        let mut found: Option<(Vec<Symbol>, Vec<TypeId>, Vec<crate::ast::Contract<'input>>)> = None;
+        for method in self
+            .checker
+            .trait_env
+            .lookup_inherent_methods(receiver, self.checker.ctx)
+        {
+            if method.name == name && !method.contracts.is_empty() {
+                found = Some((
+                    method.param_names.iter().copied().collect(),
+                    method.param_tys.iter().copied().collect(),
+                    method.contracts.clone(),
+                ));
+                break;
+            }
+        }
+        if found.is_none() {
+            for candidate in self.checker.trait_env.lookup_impls_for_type(receiver) {
+                for method in &candidate.resolved_methods {
+                    if method.name != name {
+                        continue;
+                    }
+                    // The implementation may repeat the trait's clauses, but the *declaration* alone already
+                    // binds the caller — so an impl that declares none still owes the trait's contract.
+                    let contracts = if method.contracts.is_empty() {
+                        // The trait's declaration binds the caller, and so does every supertrait it
+                        // inherits from — the closure is walked, not just the named trait.
+                        self.checker
+                            .declared_method_contracts(candidate.trait_id, name)
+                    } else {
+                        method.contracts.clone()
+                    };
+                    if contracts.is_empty() {
+                        continue;
+                    }
+                    found = Some((
+                        method.param_names.iter().copied().collect(),
+                        method.param_tys.iter().copied().collect(),
+                        contracts,
+                    ));
+                    break;
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+        }
+        let Some((param_names, param_types, contracts)) = found else {
+            return;
+        };
+        // The receiver occupies the first parameter slot (`self`), and it is the *base expression*, not one
+        // of `args` — so the argument list lines up with the remaining parameters.
+        let (param_names, param_types) = match param_names.first() {
+            Some(first) if first.eq_str("self") => (
+                param_names[1..].to_vec(),
+                param_types.get(1..).unwrap_or(&[]).to_vec(),
+            ),
+            _ => (param_names, param_types),
+        };
+        self.apply_call_contracts(name, &param_names, &param_types, &contracts, args, span);
+    }
+
+    /// The shared core both call shapes use: a precondition the arguments refute is reported (a definite
+    /// violation — an undecided one is not guessed), and a postcondition about a `&mut` parameter becomes a
+    /// fact about the caller's variable.
+    fn apply_call_contracts(
+        &mut self,
+        callee_label: Symbol,
+        param_names: &[Symbol],
+        param_types: &[TypeId],
+        contracts: &[crate::ast::Contract<'input>],
+        args: &[crate::ast::Expr<'input>],
+        span: crate::ast::Span,
+    ) {
+        if contracts.is_empty() {
             return;
         }
         let substitution: Vec<(Symbol, crate::hir::checker::ValueInterval)> = param_names
@@ -4427,26 +4583,25 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                     .map(|interval| (*param, interval))
             })
             .collect();
-        let mut refuted = Vec::new();
-        for clause in &requires {
+        for contract in contracts {
+            let crate::ast::Contract::Requires(clause, _) = contract else {
+                continue;
+            };
             if self.checker.refutes_with(clause, &substitution) {
-                refuted.push(clause);
+                self.checker.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "precondition of `{}` is not satisfied by these arguments",
+                        callee_label.as_str()
+                    ))
+                    .with_code_str(ErrCode::E120)
+                    .with_span(span)
+                    .with_span(clause.span())
+                    .with_help(
+                        "the `requires` clause is false for the values this call passes; establish the \
+                         bound before the call (a guard or a range loop), or pass values inside it",
+                    ),
+                );
             }
-        }
-        for clause in refuted {
-            self.checker.diagnostics.push(
-                Diagnostic::error(format!(
-                    "precondition of `{}` is not satisfied by these arguments",
-                    callee.as_str()
-                ))
-                .with_code_str(ErrCode::E120)
-                .with_span(span)
-                .with_span(clause.span())
-                .with_help(
-                    "the `requires` clause is false for the values this call passes; establish the bound \
-                     before the call (a guard or a range loop), or pass values inside it",
-                ),
-            );
         }
         // ── `ensures` crosses back to the caller ──
         //
@@ -4454,7 +4609,10 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         // `&mut` parameter aliases the caller's variable, so `ensures *p < 3` bounds that variable once the
         // call returns. A by-value parameter is a copy, so its postcondition says nothing about the
         // argument — transferring it would be unsound, and is not done.
-        for clause in &ensures {
+        for contract in contracts {
+            let crate::ast::Contract::Ensures { expr: clause, .. } = contract else {
+                continue;
+            };
             let crate::ast::Expr::BinaryOp {
                 left, op, right, ..
             } = clause
@@ -4525,6 +4683,83 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 self.checker.facts_set(caller_var, post);
             }
         }
+    }
+
+    /// The payload postcondition a call's `ensures` gives the arm that binds its result.
+    ///
+    /// `ensures on_ok Some(v) v < 3` describes the value the *caller receives*; the arm pattern is the
+    /// place that value becomes a name, so the clause refines the binding rather than the container. A
+    /// clause of the shape `v <op> const` is read directly; anything richer stays with the general
+    /// contract machinery instead of being guessed here.
+    fn payload_postcondition(
+        &mut self,
+        scrutinee: &crate::ast::Expr<'input>,
+        pattern: &crate::ast::Pattern<'input>,
+    ) -> Option<(Symbol, crate::hir::checker::ValueInterval)> {
+        let crate::ast::Expr::Call { callee, .. } = scrutinee else {
+            return None;
+        };
+        let crate::ast::Expr::Ident(callee_name, _) = &**callee else {
+            return None;
+        };
+        let crate::ast::Pattern::Enum { variant, inner, .. } = pattern else {
+            return None;
+        };
+        let binding = match inner.as_ref()? {
+            crate::ast::Pattern::Ident(name, _) => *name,
+            _ => return None,
+        };
+        let function = self.checker.symbols.lookup_function(*callee_name)?;
+        let mut found = None;
+        for contract in &function.contracts {
+            let crate::ast::Contract::Ensures { expr, target, .. } = contract else {
+                continue;
+            };
+            let pattern_var = match (target, variant.as_str()) {
+                (
+                    crate::ast::EnsuresTarget::OnOk(Some(crate::ast::Pattern::Ident(name, _))),
+                    "Ok" | "Some",
+                ) => *name,
+                (
+                    crate::ast::EnsuresTarget::OnErr(Some(crate::ast::Pattern::Ident(name, _))),
+                    "Err",
+                ) => *name,
+                _ => continue,
+            };
+            let crate::ast::Expr::BinaryOp {
+                left, op, right, ..
+            } = expr
+            else {
+                continue;
+            };
+            let crate::ast::Expr::Ident(subject, _) = &**left else {
+                continue;
+            };
+            if *subject != pattern_var {
+                continue;
+            }
+            let Some(bound) = self.checker.const_value(right) else {
+                continue;
+            };
+            let bound = i128::from(bound);
+            let interval = match op {
+                crate::ast::BinOp::Lt => Some(crate::hir::checker::ValueInterval::below(bound)),
+                crate::ast::BinOp::Le => Some(crate::hir::checker::ValueInterval::below(
+                    bound.saturating_add(1),
+                )),
+                crate::ast::BinOp::Gt => Some(crate::hir::checker::ValueInterval::at_least(
+                    bound.saturating_add(1),
+                )),
+                crate::ast::BinOp::Ge => Some(crate::hir::checker::ValueInterval::at_least(bound)),
+                crate::ast::BinOp::Eq => Some(crate::hir::checker::ValueInterval::exact(bound)),
+                _ => None,
+            };
+            if let Some(interval) = interval {
+                found = Some((binding, interval));
+                break;
+            }
+        }
+        found
     }
 
     fn check_call_args(
