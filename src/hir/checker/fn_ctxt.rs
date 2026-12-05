@@ -20,7 +20,8 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 /// Default bit width for `Int` / `UInt` when no explicit width is given.
-const DEFAULT_INT_WIDTH: u32 = 32;
+/// The language's default integer width, used when a literal's type is still an inference variable.
+pub(super) const DEFAULT_INT_WIDTH: u32 = 32;
 /// Default bit width for `Float` when no explicit width is given.
 const DEFAULT_FLOAT_WIDTH: u32 = 64;
 /// Maximum allowed bit count for `Rational` integer/fractional parts.
@@ -1494,6 +1495,20 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 );
             }
             let hir_args = self.check_call_args(args, &param_tys, *span)?;
+            if let Some(callee) = callee_name {
+                self.check_call_preconditions(callee, args, *span);
+                // Invoking an alias performs its writes: whatever it captured is no longer proved.
+                let written: Vec<Symbol> = self
+                    .checker
+                    .closure_writes
+                    .iter()
+                    .find(|(binding, _)| *binding == callee)
+                    .map(|(_, written)| written.clone())
+                    .unwrap_or_default();
+                for name in written {
+                    self.checker.facts_kill(name);
+                }
+            }
             Ok((
                 HirExpr::Call {
                     callee: Box::new(callee_hir),
@@ -3193,6 +3208,12 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 // generic param (e.g. `xs: T` with arm fact `T → &[Int<32>]`)
                 // must resolve to the slice so indexing works on it.
                 let base_ty = self.checker.ctx.resolve_binding(base_ty);
+                // A borrowed container is indexed through its pointee, the same way `s'len` reads the
+                // pointee of `s: &[T]` (an index dereferences implicitly, so `xs[i]` on `&[T]` must work).
+                let base_ty = match self.checker.ctx.get(base_ty) {
+                    TypeData::Ref { ty: pointee, .. } => self.checker.ctx.resolve_binding(*pointee),
+                    _ => base_ty,
+                };
                 // Fix A: the index must be an integer — propagate the
                 // expected integer type so a literal index (`arr[2]`)
                 // unifies with a concrete integer instead of leaving its
@@ -3215,6 +3236,52 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         );
                         self.checker.ctx.error()
                     });
+                // ── Static bounds verification ──────────────────────────────
+                // An array's length is part of its type, so the count is static. The index is accepted
+                // when the interval analysis proves every value it can take is a valid index; when the
+                // interval lies entirely past the end it is a definite error; otherwise the access is
+                // refused with a proof-oriented message. A slice carries no static length, so nothing is
+                // claimed for it.
+                if let Some(length) = self.checker.ctx.size_of_array(base_ty) {
+                    let interval = self.checker.interval_of_expr(index);
+                    let last_index_help = if length == 0 {
+                        "the array is empty, so it has no valid indices".to_string()
+                    } else {
+                        format!(
+                            "indices are 0-based; the last valid index is {}",
+                            length - 1
+                        )
+                    };
+                    match interval {
+                        Some(interval) if interval.indexes(length) => {}
+                        Some(interval) if interval.entirely_past(length) => {
+                            self.checker.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "index {} is out of bounds for an array of length {length}",
+                                    interval.lo
+                                ))
+                                .with_code_str(ErrCode::E119)
+                                .with_span(index.span())
+                                .with_help(last_index_help),
+                            );
+                        }
+                        _ => {
+                            self.checker.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "cannot prove this index is in bounds for an array of length {length}"
+                                ))
+                                .with_code_str(ErrCode::E119)
+                                .with_span(index.span())
+                                .with_help(
+                                    "bound the index before the access (`if i < len`), state it as a \
+                                     precondition (`requires i < arr'len`), iterate the range that \
+                                     indexes the array (`for i in 0..len`), use a constant index, or \
+                                     index a slice instead",
+                                ),
+                            );
+                        }
+                    }
+                }
                 if !self.checker.ctx.is_integer(index_ty) && !self.checker.ctx.is_usize(index_ty) {
                     self.checker.diagnostics.push(
                         Diagnostic::error("index must be an integer")
@@ -3325,15 +3392,22 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 // Keep the endpoints' INFERRED types instead of hardcoding
                 // `(Int<32>, Int<32>)` — a `Float`/`UInt` range must not
                 // lose its element type.
+                // The default endpoint type is `UInt<32>` (`0..10` is a `Range<UInt<32>>`): the
+                // expectation is passed to the endpoints so an unannotated literal takes it, while an
+                // explicit annotation still overrides and both ends must still agree.
+                // `UInt<32>` in the type system's own representation (`signed: false`), not the separate
+                // `TypeData::UInt` variant — otherwise a range variable and a `UInt<32>` parameter would be
+                // different types that never unify.
+                let default_elem = self.checker.ctx.int(DEFAULT_INT_WIDTH, false);
                 let (start_hir, start_ty) = start
                     .as_ref()
-                    .map(|s| self.infer_expr(s, None))
+                    .map(|s| self.infer_expr(s, Some(default_elem)))
                     .transpose()?
                     .map(|(h, t)| (Some(h), Some(t)))
                     .unwrap_or((None, None));
                 let (end_hir, end_ty) = end
                     .as_ref()
-                    .map(|e| self.infer_expr(e, None))
+                    .map(|e| self.infer_expr(e, Some(default_elem)))
                     .transpose()?
                     .map(|(h, t)| (Some(h), Some(t)))
                     .unwrap_or((None, None));
@@ -3369,9 +3443,16 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                     }
                     (Some(st), None) => st,
                     (None, Some(et)) => et,
-                    (None, None) => self.checker.ctx.int(DEFAULT_INT_WIDTH, true),
+                    (None, None) => default_elem,
                 };
-                let ty = self.checker.ctx.tuple(smallvec![elem_ty, elem_ty]);
+                // `a..b` is a first-class `Range<T>` value, not a pair: the endpoints share one type and
+                // the value carries it, so `for i in 0..n` consumes a range rather than destructuring a
+                // two-tuple. The bounds check reads the induction interval from the loop form itself.
+                let ty = self.checker.ctx.alloc(TypeData::Adt {
+                    kind: crate::hir::types::AdtKind::Struct,
+                    def_id: crate::hir::types::DefId::SENTINEL_RANGE,
+                    args: smallvec![elem_ty],
+                });
                 Ok((
                     HirExpr::Range {
                         start: start_hir.map(Box::new),
@@ -3565,10 +3646,28 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         .local_variable_types
                         .insert_with_mut(p.name, p.ty, true);
                 }
+                // A closure may be called any number of times (including never), so what it proves
+                // internally is not a fact outside it; what it writes is no longer what the enclosing
+                // scope proved. Entry facts stay visible *inside* the body, which is the useful half.
+                let closure_entry_facts = self.checker.facts_snapshot();
+                let mutation_marker = self.checker.mutated_names.len();
                 self.checker.push_ctx(CtxKind::Closure, *span, None);
-                let body_hir = self.check_block(body)?;
-                let body_ty = self.block_type(&body_hir);
+                let body_result = self.check_block(body);
                 self.checker.pop_ctx();
+                self.checker.facts_restore(closure_entry_facts);
+                // A closure is an *alias* over its captures: creating it does not perform the writes, so the
+                // facts about those variables stay valid until the alias can be invoked (a call on the
+                // binding) or escapes the analysis (it is not bound by a plain `let`).
+                let written: Vec<Symbol> = self.checker.mutated_names[mutation_marker..]
+                    .iter()
+                    .copied()
+                    .filter(|name| self.checker.facts_get(*name).is_some())
+                    .collect();
+                if !written.is_empty() {
+                    self.checker.pending_closure_writes = Some(written);
+                }
+                let body_hir = body_result?;
+                let body_ty = self.block_type(&body_hir);
                 // _closure_scope dropped here — removes closure parameter bindings
                 let ret_ty = match return_type {
                     Some(ty) => {
@@ -3733,12 +3832,22 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                             ),
                     );
                 }
+                // Each branch is checked under what the condition proves *on that path*; the join then
+                // keeps only what both paths prove. This is what makes `if i < len { a[i] }` justified.
+                let entry_facts = self.checker.facts_snapshot();
+                self.checker.refine_facts_from(cond, true);
                 let then_hir = self.check_block(then_branch)?;
                 let then_ty = self.block_type(&then_hir);
+                let then_facts = self.checker.facts_snapshot();
+                self.checker.facts_restore(entry_facts);
+                self.checker.refine_facts_from(cond, false);
                 let else_hir = else_branch
                     .as_ref()
                     .map(|b| self.check_block(b))
                     .transpose()?;
+                let else_facts = self.checker.facts_snapshot();
+                self.checker.facts_restore(then_facts);
+                self.checker.facts_join(&else_facts);
                 let else_ty = else_hir
                     .as_ref()
                     .map(|h| self.block_type(h))
@@ -4079,6 +4188,28 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         // but do NOT unify yet — the deref coercion (if `@auto_coerce` is
         // active) must be applied BEFORE the final unification.
         let (mut hir_arg, mut ty) = self.infer_expr(arg, Some(expected))?;
+        // A symbolic length is an *unevaluated* constant: the argument's known length instantiates it for
+        // this call (`[T; N]` against `[T; 3]` binds `N := 3`). The expected type is then refreshed so the
+        // unification below compares counts instead of an unbound symbol.
+        if let Some((name, previous, found)) =
+            self.checker.ctx.bind_const_lengths_from(expected, ty)
+        {
+            // A `const` parameter is instantiated once per call; saying which parameter and which two
+            // lengths turns an opaque array mismatch into a rule the author can act on.
+            return Err(Diagnostic::error(format!(
+                "`const` parameter `{}` is already instantiated to {} in this call, but this argument gives {}",
+                name.as_str(),
+                previous,
+                found
+            ))
+            .with_code_str(ErrCode::E030)
+            .with_span(arg.span())
+            .with_help(
+                "a call instantiates a `const` parameter once: pass arrays of the same length, or give \
+                 each length its own parameter",
+            ));
+        }
+        let expected = self.checker.ctx.instantiate_const_lengths(expected);
         self.check_kind_compat(ty, None, expected, None, hir_arg.span())?;
         self.check_kind_compat(expected, None, ty, None, hir_arg.span())?;
         // `@auto_coerce` also enables deref coercions (SYNTAX.md §Local
@@ -4238,6 +4369,164 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
 
     /// Check a call's arguments against the parameter types (shared by the
     /// direct-call, method-call and field-call paths).
+    /// Check a free function's `requires` clauses against the facts at the call site.
+    ///
+    /// A precondition is the callee's assumption, so the caller owes the proof — and that is how facts
+    /// cross *into* a function: the callee's parameters are bound to the arguments' intervals, so a caller
+    /// that already proved a bound (a guard, a range loop, a literal) satisfies the contract. A clause the
+    /// facts *refute* is a definite violation and is reported; a clause they cannot decide is left to the
+    /// ordinary contract machinery rather than guessed either way.
+    fn check_call_preconditions(
+        &mut self,
+        callee: Symbol,
+        args: &[crate::ast::Expr<'input>],
+        span: crate::ast::Span,
+    ) {
+        let Some(function) = self.checker.symbols.lookup_function(callee) else {
+            return;
+        };
+        let param_names: Vec<Symbol> = function
+            .signature
+            .params
+            .iter()
+            .map(|param| param.name)
+            .collect();
+        // The clauses are cloned out of the binding: `function` is a local value, so a reference into it
+        // cannot outlive the lookup, while the cloned expression still lives in the AST arena.
+        let requires: Vec<crate::ast::Expr<'input>> = function
+            .contracts
+            .iter()
+            .filter_map(|contract| match contract {
+                crate::ast::Contract::Requires(expr, _) => Some(expr.clone()),
+                _ => None,
+            })
+            .collect();
+        let ensures: Vec<crate::ast::Expr<'input>> = function
+            .contracts
+            .iter()
+            .filter_map(|contract| match contract {
+                crate::ast::Contract::Ensures { expr, .. } => Some(expr.clone()),
+                _ => None,
+            })
+            .collect();
+        let param_types: Vec<TypeId> = function
+            .signature
+            .params
+            .iter()
+            .map(|param| param.ty)
+            .collect();
+        if requires.is_empty() && ensures.is_empty() {
+            return;
+        }
+        let substitution: Vec<(Symbol, crate::hir::checker::ValueInterval)> = param_names
+            .iter()
+            .zip(args.iter())
+            .filter_map(|(param, arg)| {
+                self.checker
+                    .interval_with(arg, &[])
+                    .map(|interval| (*param, interval))
+            })
+            .collect();
+        let mut refuted = Vec::new();
+        for clause in &requires {
+            if self.checker.refutes_with(clause, &substitution) {
+                refuted.push(clause);
+            }
+        }
+        for clause in refuted {
+            self.checker.diagnostics.push(
+                Diagnostic::error(format!(
+                    "precondition of `{}` is not satisfied by these arguments",
+                    callee.as_str()
+                ))
+                .with_code_str(ErrCode::E120)
+                .with_span(span)
+                .with_span(clause.span())
+                .with_help(
+                    "the `requires` clause is false for the values this call passes; establish the bound \
+                     before the call (a guard or a range loop), or pass values inside it",
+                ),
+            );
+        }
+        // ── `ensures` crosses back to the caller ──
+        //
+        // A postcondition describes the callee's state at return, and only *shared* state transfers: a
+        // `&mut` parameter aliases the caller's variable, so `ensures *p < 3` bounds that variable once the
+        // call returns. A by-value parameter is a copy, so its postcondition says nothing about the
+        // argument — transferring it would be unsound, and is not done.
+        for clause in &ensures {
+            let crate::ast::Expr::BinaryOp {
+                left, op, right, ..
+            } = clause
+            else {
+                continue;
+            };
+            // `*p`: a write through the parameter. `left` (and the unary's inner expression) are fields of
+            // a borrowed expression, so each level of `&` in the AST costs one deref here.
+            let crate::ast::Expr::UnaryOp {
+                op: crate::ast::UnaryOp::Deref,
+                expr: inner,
+                ..
+            } = &**left
+            else {
+                continue;
+            };
+            let crate::ast::Expr::Ident(param, _) = &**inner else {
+                continue;
+            };
+            let Some(index) = param_names.iter().position(|name| name == param) else {
+                continue;
+            };
+            let aliases_caller = param_types.get(index).is_some_and(|ty| {
+                let ty = self.checker.ctx.resolve_binding(*ty);
+                matches!(
+                    self.checker.ctx.get(ty),
+                    TypeData::Ref { mutable: true, .. }
+                )
+            });
+            if !aliases_caller {
+                continue;
+            }
+            let caller_var = match args.get(index) {
+                Some(crate::ast::Expr::UnaryOp {
+                    op: crate::ast::UnaryOp::RefMut,
+                    expr,
+                    ..
+                }) => match &**expr {
+                    crate::ast::Expr::Ident(name, _) => Some(*name),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(caller_var) = caller_var else {
+                continue;
+            };
+            let Some(bound) = self.checker.const_value(right) else {
+                continue;
+            };
+            let bound = i128::from(bound);
+            // The callee wrote through the reference, so the postcondition *describes* the pointee now: it
+            // replaces the pre-call value rather than intersecting with it (an intersection would find a
+            // contradiction whenever the argument started at a different constant).
+            let post = match op {
+                crate::ast::BinOp::Lt => Some(crate::hir::checker::ValueInterval::below(bound)),
+                crate::ast::BinOp::Le => Some(crate::hir::checker::ValueInterval::below(
+                    bound.saturating_add(1),
+                )),
+                crate::ast::BinOp::Gt => Some(crate::hir::checker::ValueInterval::at_least(
+                    bound.saturating_add(1),
+                )),
+                crate::ast::BinOp::Ge => Some(crate::hir::checker::ValueInterval::at_least(bound)),
+                crate::ast::BinOp::Eq => Some(crate::hir::checker::ValueInterval::exact(bound)),
+                _ => None,
+            };
+            if let Some(post) = post {
+                self.checker.facts_kill(caller_var);
+                self.checker.facts_set(caller_var, post);
+            }
+        }
+    }
+
     fn check_call_args(
         &mut self,
         args: &[crate::ast::Expr<'input>],
@@ -4255,6 +4544,11 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         // call-time cleanup here (the previous closure wrapper claimed
         // cleanup on `?` early return but had none).
         let mut hir_args = Vec::new();
+        // One call is one instantiation: `[T; N]` unified with an argument's `[T; 3]` binds `N := 3` for
+        // this call only, so two arguments that disagree are a mismatch and the next call may bind it
+        // differently. The window is restored on the way out (an early `?` leaves it installed until the
+        // next call replaces it, which is why `enter` always installs a fresh map).
+        let saved_const_scope = self.checker.ctx.enter_const_length_scope();
         for (i, arg) in args.iter().enumerate() {
             let expected = param_tys
                 .get(i)
@@ -4263,6 +4557,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             let hir_arg = self.check_call_argument(arg, expected, i, args.len(), span)?;
             hir_args.push(hir_arg);
         }
+        self.checker.ctx.exit_const_length_scope(saved_const_scope);
         Ok(hir_args)
     }
 
@@ -4873,7 +5168,26 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 }
                 if let Type::Path(path, _) = base {
                     if path.len() == 1 {
-                        if path[0].eq_str("Int") {
+                        if path[0].eq_str("Range") {
+                            // `Range<T>` is nameable so a signature — or, once the language has a prelude
+                            // trait to implement, an `impl` — can target the type `a..b` already denotes.
+                            let elem = match args.first() {
+                                Some(crate::ast::GenericArg::Positional(elem))
+                                | Some(crate::ast::GenericArg::Named(_, elem)) => elem,
+                                _ => {
+                                    return Err(Diagnostic::error(
+                                        "`Range<T>` needs one type argument",
+                                    )
+                                    .with_span(*span));
+                                }
+                            };
+                            let elem = self.resolve_type(elem)?;
+                            return Ok(self.checker.ctx.alloc(crate::hir::types::TypeData::Adt {
+                                kind: crate::hir::types::AdtKind::Struct,
+                                def_id: crate::hir::types::DefId::SENTINEL_RANGE,
+                                args: smallvec::smallvec![elem],
+                            }));
+                        } else if path[0].eq_str("Int") {
                             let width = self.int_width_or_default(args);
                             return Ok(self.checker.ctx.int(width, true));
                         } else if path[0].eq_str("UInt") {
@@ -5396,6 +5710,9 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         stmts: &[Stmt<'input>],
     ) -> Result<Vec<HirStmt<'input>>, Diagnostic<'src>> {
         self.checker.push_literal_scope();
+        // Index facts live exactly as long as their bindings: a literal proven inside a nested block must
+        // not survive it (`if c { let i = 2 } a[i]` proves nothing about an outer `i`).
+        let index_facts_len = self.checker.index_facts.len();
         let _scope = self.checker.enter_var_scope();
         // Loan scoping: a borrow created inside a lexical block expires at
         // the block's end (the conservative lexical-block reading of the
@@ -5413,6 +5730,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         // scope drops here — pops the var scope frame (even on `?` early return)
         drop(_scope);
         self.checker.pop_literal_scope();
+        self.checker.index_facts.truncate(index_facts_len);
         result
     }
 

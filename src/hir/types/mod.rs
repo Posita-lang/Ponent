@@ -448,6 +448,13 @@ pub struct TypeContext<'input> {
     /// old context is dropped, so a stale harness from a dead session
     /// could pass an address tripwire silently; a monotonic id cannot.
     pub session_id: usize,
+    /// Call-scoped `const` parameter bindings.
+    ///
+    /// A symbolic array length is an *unevaluated* constant (rustc's `Const`): unifying `[T; N]` with
+    /// `[T; 3]` instantiates `N := 3` for the duration of one call, so a second argument of the same call
+    /// may not disagree while the next call may bind `N` differently. `None` outside a call — there is no
+    /// instantiation to record, and the unevaluated constant stands for any length.
+    pub const_length_bindings: Option<rustc_hash::FxHashMap<crate::symbol::Symbol, u64>>,
     pub builtin_unit: TypeId,
     pub builtin_never: TypeId,
     pub builtin_error: TypeId,
@@ -607,6 +614,7 @@ impl<'input> TypeContext<'input> {
             arena: None,
             interner: Arc::new(TypeFactory::new()),
             bindings: HashMap::default(),
+            const_length_bindings: None,
             builtin_unit: TypeId::NONE,
             builtin_never: TypeId::NONE,
             builtin_error: TypeId::NONE,
@@ -687,6 +695,7 @@ impl<'input> TypeContext<'input> {
             arena: other.arena,
             interner: Arc::clone(&other.interner),
             bindings: HashMap::default(),
+            const_length_bindings: None,
             builtin_unit: other.builtin_unit,
             builtin_never: other.builtin_never,
             builtin_error: other.builtin_error,
@@ -3914,9 +3923,201 @@ impl<'input> TypeContext<'input> {
     }
 
     pub fn size_of_array(&self, ty: TypeId) -> Option<u64> {
-        // A symbolic length is not a value until the owner is instantiated, so it is `None` here — the
-        // honest answer for every consumer that needs an actual count.
-        as_variant!(self.get(ty), TypeData::Array { size, .. } => size.known()).flatten()
+        match self.get(ty) {
+            TypeData::Array {
+                size: ArraySize::Known(n),
+                ..
+            } => Some(*n),
+            // A symbolic length is a value only inside the call that instantiated it.
+            TypeData::Array {
+                size: ArraySize::Symbolic(name),
+                ..
+            } => self.bound_const_length(*name),
+            _ => None,
+        }
+    }
+
+    /// Bind every symbolic `const` length in `expected` from the matching known length in `actual`.
+    ///
+    /// The structure is walked once into a work list and bound afterwards, so the immutable borrows the
+    /// walk needs never overlap the `&mut self` binding (which is why the small vectors exist).
+    pub fn bind_const_lengths_from(
+        &mut self,
+        expected: TypeId,
+        actual: TypeId,
+    ) -> Option<(crate::symbol::Symbol, u64, u64)> {
+        let mut pending: SmallVec<[(TypeId, TypeId); 8]> = SmallVec::new();
+        let mut bindings: SmallVec<[(crate::symbol::Symbol, u64); 4]> = SmallVec::new();
+        pending.push((expected, actual));
+        while let Some((expected, actual)) = pending.pop() {
+            let (expected, actual) = (self.resolve_binding(expected), self.resolve_binding(actual));
+            match (self.get(expected), self.get(actual)) {
+                (
+                    TypeData::Array {
+                        elem: expected_elem,
+                        size: ArraySize::Symbolic(name),
+                    },
+                    TypeData::Array {
+                        elem: actual_elem,
+                        size: ArraySize::Known(value),
+                    },
+                ) => {
+                    bindings.push((*name, *value));
+                    pending.push((*expected_elem, *actual_elem));
+                }
+                (
+                    TypeData::Array {
+                        elem: expected_elem,
+                        ..
+                    },
+                    TypeData::Array {
+                        elem: actual_elem, ..
+                    },
+                )
+                | (
+                    TypeData::Ref {
+                        ty: expected_elem, ..
+                    },
+                    TypeData::Ref {
+                        ty: actual_elem, ..
+                    },
+                )
+                | (
+                    TypeData::Ptr {
+                        pointee: expected_elem,
+                        ..
+                    },
+                    TypeData::Ptr {
+                        pointee: actual_elem,
+                        ..
+                    },
+                ) => pending.push((*expected_elem, *actual_elem)),
+                (TypeData::Tuple { elems: expected }, TypeData::Tuple { elems: actual })
+                    if expected.len() == actual.len() =>
+                {
+                    pending.extend(expected.iter().copied().zip(actual.iter().copied()));
+                }
+                (
+                    TypeData::Fn {
+                        params: expected,
+                        ret: expected_ret,
+                        ..
+                    },
+                    TypeData::Fn {
+                        params: actual,
+                        ret: actual_ret,
+                        ..
+                    },
+                ) if expected.len() == actual.len() => {
+                    pending.extend(expected.iter().copied().zip(actual.iter().copied()));
+                    pending.push((*expected_ret, *actual_ret));
+                }
+                _ => {}
+            }
+        }
+        // Report the first disagreement: one call instantiates a `const` parameter once, so two
+        // arguments that disagree are a genuine mismatch rather than a widening.
+        let mut conflict = None;
+        for (name, value) in bindings {
+            if !self.bind_const_length(name, value) {
+                let previous = self.bound_const_length(name).unwrap_or(value);
+                conflict = Some((name, previous, value));
+                break;
+            }
+        }
+        conflict
+    }
+
+    /// Refresh a type by replacing every symbolic length bound in this call with its value.
+    ///
+    /// Only the shapes where a length can appear are rebuilt; every other type is returned as it was, so
+    /// an unbound symbol simply keeps its previous (deferred) behaviour.
+    pub fn instantiate_const_lengths(&mut self, ty: TypeId) -> TypeId {
+        let ty = self.resolve_binding(ty);
+        let snapshot = self.get(ty).clone();
+        match snapshot {
+            TypeData::Array { elem, size } => {
+                let elem = self.instantiate_const_lengths(elem);
+                match size {
+                    ArraySize::Symbolic(name) => match self.bound_const_length(name) {
+                        Some(value) => self.array(elem, value),
+                        None => self.array_symbolic(elem, name),
+                    },
+                    ArraySize::Known(_) => self.array_sized(elem, size),
+                }
+            }
+            TypeData::Ref {
+                ty: inner,
+                mutable,
+                lifetime,
+            } => {
+                let inner = self.instantiate_const_lengths(inner);
+                self.reference_with_lifetime(inner, mutable, lifetime)
+            }
+            TypeData::Ptr {
+                size,
+                pointee,
+                mutable,
+            } => {
+                let pointee = self.instantiate_const_lengths(pointee);
+                self.alloc(TypeData::Ptr {
+                    size,
+                    pointee,
+                    mutable,
+                })
+            }
+            TypeData::Tuple { elems } => {
+                let elems: SmallVec<[TypeId; 4]> = elems
+                    .iter()
+                    .map(|&elem| self.instantiate_const_lengths(elem))
+                    .collect();
+                self.tuple(elems)
+            }
+            _ => ty,
+        }
+    }
+
+    /// Open a call-scoped const-length window, returning the previous one so it can be restored.
+    pub fn enter_const_length_scope(
+        &mut self,
+    ) -> Option<rustc_hash::FxHashMap<crate::symbol::Symbol, u64>> {
+        self.const_length_bindings
+            .replace(rustc_hash::FxHashMap::default())
+    }
+
+    /// Restore the window that was active before [`Self::enter_const_length_scope`].
+    pub fn exit_const_length_scope(
+        &mut self,
+        saved: Option<rustc_hash::FxHashMap<crate::symbol::Symbol, u64>>,
+    ) {
+        self.const_length_bindings = saved;
+    }
+
+    /// Bind a `const` parameter to the length it was unified with.
+    ///
+    /// Returns `false` when this call already bound the parameter to a *different* length: two arguments
+    /// cannot instantiate one `const` parameter twice, so the caller reports a real mismatch instead of
+    /// silently widening.
+    pub fn bind_const_length(&mut self, name: crate::symbol::Symbol, value: u64) -> bool {
+        match self.const_length_bindings.as_mut() {
+            Some(map) => match map.get(&name) {
+                Some(&previous) => previous == value,
+                None => {
+                    map.insert(name, value);
+                    true
+                }
+            },
+            // Outside a call there is no instantiation to record.
+            None => true,
+        }
+    }
+
+    /// The value bound to a `const` length inside the current call, if any.
+    #[must_use]
+    pub fn bound_const_length(&self, name: crate::symbol::Symbol) -> Option<u64> {
+        self.const_length_bindings
+            .as_ref()
+            .and_then(|map| map.get(&name).copied())
     }
 
     pub fn elem_of_array(&self, ty: TypeId) -> Option<TypeId> {

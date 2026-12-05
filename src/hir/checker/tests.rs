@@ -12104,6 +12104,338 @@ fn a_symbolic_obligation_that_needs_an_instantiation_is_reported() {
     );
 }
 
+/// An array's length is static, so a constant index is decided at compile time: an access at or past the
+/// length is a compile error (E119), not a runtime trap.
+#[test]
+fn a_constant_index_past_the_length_is_rejected() {
+    let in_bounds = check_source("def f(a: [Int<32>; 3]) -> Int<32> { return a[2]; }");
+    if let Err(errs) = &in_bounds {
+        panic!("index 2 of a length-3 array is valid: {errs:?}");
+    }
+    let errs = check_source("def f(a: [Int<32>; 3]) -> Int<32> { return a[3]; }")
+        .expect_err("index 3 of a length-3 array is out of bounds");
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("out of bounds") && e.contains("length 3")),
+        "the diagnostic must name the index and the length: {errs:?}"
+    );
+    // The length is part of the element lookup, so a badly-typed base is a different error and the
+    // bounds check must not fire on it.
+    let empty = check_source("def f(a: [Int<32>; 0]) -> Int<32> { return a[0]; }")
+        .expect_err("a length-0 array has no valid indices");
+    assert!(
+        empty.iter().any(|e| e.contains("out of bounds")),
+        "indexing an empty array must be rejected: {empty:?}"
+    );
+    // A variable index is accepted only when a fact proves it. A bare parameter is not a fact, so the
+    // access is refused with a proof-oriented message instead of being waved through.
+    let unproven = check_source("def f(a: [Int<32>; 3], i: usize) -> Int<32> { return a[i]; }")
+        .expect_err("an index with no proven bound is not justified");
+    assert!(
+        unproven.iter().any(|e| e.contains("cannot prove")),
+        "the diagnostic must ask for a proof, not report a runtime failure: {unproven:?}"
+    );
+    // A `requires` precondition is the fact that makes the same body legal.
+    let contracted =
+        check_source("def f(a: [Int<32>; 3], i: usize) -> Int<32> requires i < 3 { return a[i]; }");
+    if let Err(errs) = &contracted {
+        panic!("`requires i < 3` must prove `a[i]` in bounds: {errs:?}");
+    }
+    // A literal initializer is a fact too: `let i = 2` proves `a[i]` on a length-3 array.
+    let literal = check_source(
+        "def main() -> Int<32> { let a = [1, 2, 3]; let i: Int<32> = 2; return a[i]; }",
+    );
+    if let Err(errs) = &literal {
+        panic!("a literal-bound index must be proved: {errs:?}");
+    }
+    // ... and a fact that is too weak is still not a proof: `i = 5` on a length-3 array is rejected.
+    let too_big = check_source(
+        "def main() -> Int<32> { let a = [1, 2, 3]; let i: Int<32> = 5; return a[i]; }",
+    )
+    .expect_err("a literal index past the length is out of bounds");
+    assert!(
+        too_big
+            .iter()
+            .any(|e| e.contains("out of bounds") || e.contains("cannot prove")),
+        "a too-weak literal must be refused: {too_big:?}"
+    );
+}
+
+/// Index bounds are proved from the facts the control flow supplies: a range loop's induction interval,
+/// a guard that refines the branch it holds on, and `arr'len` folding to the static length. A write
+/// invalidates the fact, and a fact proved in a nested block never escapes it.
+#[test]
+fn range_and_guard_facts_justify_an_index() {
+    // `for i in 0..len` — the induction variable's interval proves the access.
+    let range_loop = check_source(
+        "def main() -> Int<32> { let a = [1, 2, 3]; for i in 0..3 { a[i]; } return 0; }",
+    );
+    if let Err(errs) = &range_loop {
+        panic!("a range loop proves its induction variable: {errs:?}");
+    }
+    // A range that runs past the length does not prove anything.
+    let too_wide = check_source(
+        "def main() -> Int<32> { let a = [1, 2, 3]; for i in 0..4 { a[i]; } return 0; }",
+    )
+    .expect_err("a range wider than the array leaves the access unjustified");
+    assert!(
+        too_wide
+            .iter()
+            .any(|e| e.contains("cannot prove") || e.contains("out of bounds")),
+        "the wider range must be refused: {too_wide:?}"
+    );
+    // `if i < 3 { a[i] }` — the guard holds inside the branch.
+    let guard = check_source(
+        "def f(a: [Int<32>; 3], i: usize) -> Int<32> { if i < 3 { return a[i]; } return 0; }",
+    );
+    if let Err(errs) = &guard {
+        panic!("a guard must justify the access it dominates: {errs:?}");
+    }
+    // The same access outside the guard is still refused — the fact does not leak out of the branch.
+    let outside = check_source(
+        "def f(a: [Int<32>; 3], i: usize) -> Int<32> { if i < 3 { a[i]; } return a[i]; }",
+    )
+    .expect_err("the guard does not hold after the branch");
+    assert!(
+        outside.iter().any(|e| e.contains("cannot prove")),
+        "the post-branch access must be refused: {outside:?}"
+    );
+    // `while i < a'len` — the condition holds in the body, and `arr'len` folds to the static length.
+    let while_guard = check_source(
+        "def f(a: [Int<32>; 3], i: usize) -> Int<32> { while i < a'len { a[i]; } return 0; }",
+    );
+    if let Err(errs) = &while_guard {
+        panic!("`while i < a'len` must justify `a[i]`: {errs:?}");
+    }
+    // A write invalidates what was proved: the reassigned `i` has no fact any more.
+    let killed = check_source(
+        "def f(a: [Int<32>; 3]) -> Int<32> { set mut i: usize = 2; i = 9; return a[i]; }",
+    )
+    .expect_err("a reassignment kills the earlier interval");
+    assert!(
+        killed
+            .iter()
+            .any(|e| e.contains("cannot prove") || e.contains("out of bounds")),
+        "the reassigned index must be refused: {killed:?}"
+    );
+    // A slice carries no static length, so nothing is claimed (and nothing is refused) for its indices.
+    let slice = check_source("def f(xs: &[Int<32>], i: usize) -> Int<32> { return xs[i]; }");
+    if let Err(errs) = &slice {
+        panic!("a slice index must stay exempt from the static length check: {errs:?}");
+    }
+    // A fact established in a nested block does not survive it.
+    let no_leak = check_source(
+        "def f(a: [Int<32>; 3]) -> Int<32> { let i: usize = 9; if i > 0 { let j: usize = 1; a[j]; } return a[i]; }",
+    )
+    .expect_err("the nested fact must not justify an outer index");
+    assert!(
+        no_leak
+            .iter()
+            .any(|e| e.contains("cannot prove") || e.contains("out of bounds")),
+        "the outer access must be refused: {no_leak:?}"
+    );
+}
+
+/// The remaining proof sources: interval-to-interval comparisons, compound-assignment shifts, declared
+/// invariants, element iteration, and the closure discipline. Each case would be an unprovable index if
+/// the corresponding fact were missing, so the acceptance is the assertion.
+#[test]
+fn every_proof_source_carries_its_weight() {
+    // `i < j` bounds `i` by `j`'s top: `j` runs over `0..3`, so `i` is below 3.
+    let compared = check_source(
+        "def f(a: [Int<32>; 3], i: usize, n: usize) -> Int<32> requires n < 3 { if i < n { a[i]; } return 0; }",
+    );
+    if let Err(errs) = &compared {
+        panic!("an interval-to-interval guard must bound the index: {errs:?}");
+    }
+    // A compound assignment shifts the proved interval instead of discarding it.
+    let shifted = check_source(
+        "def f(a: [Int<32>; 3]) -> Int<32> { set mut i: usize = 0; i += 2; return a[i]; }",
+    );
+    if let Err(errs) = &shifted {
+        panic!("`i += 2` must shift the interval: {errs:?}");
+    }
+    // ... and shifting past the length is caught, so the shift is real arithmetic, not a free pass.
+    let shifted_past = check_source(
+        "def f(a: [Int<32>; 3]) -> Int<32> { set mut i: usize = 2; i += 1; return a[i]; }",
+    )
+    .expect_err("`2 += 1` is past the end of a length-3 array");
+    assert!(
+        shifted_past
+            .iter()
+            .any(|e| e.contains("out of bounds") || e.contains("cannot prove")),
+        "the shifted index must be refused: {shifted_past:?}"
+    );
+    // A declared invariant holds inside the body even when the condition says nothing about the bound.
+    // A declared invariant the analysis can verify is accepted *and* usable as a fact: `i` starts at 0, so
+    // `i < 3` holds at entry, and the body never writes `i`, so preservation is immediate.
+    let invariant = check_source(
+        "def f(a: [Int<32>; 3], keep_going: Bool) -> Int<32> { set mut i: usize = 0; while keep_going invariant i < 3 { a[i]; } return 0; }",
+    );
+    if let Err(errs) = &invariant {
+        panic!("an invariant the facts entail must be accepted and usable: {errs:?}");
+    }
+    // ... and one the facts refute at entry is still rejected: the analysis must not wave it through.
+    let refuted = check_source(
+        "def f(a: [Int<32>; 3], keep_going: Bool) -> Int<32> { set mut i: usize = 7; while keep_going invariant i < 3 { a[i]; } return 0; }",
+    )
+    .expect_err("an invariant that is false at entry must be rejected");
+    assert!(
+        refuted
+            .iter()
+            .any(|e| e.contains("invariant") || e.contains("out of bounds")),
+        "a refuted invariant must be reported: {refuted:?}"
+    );
+    // Element iteration: a literal array bounds the iteration variable by its elements' hull.
+    let elements = check_source(
+        "def f(a: [Int<32>; 3]) -> Int<32> { for v in [0, 1, 2] { a[v]; } return 0; }",
+    );
+    if let Err(errs) = &elements {
+        panic!("a literal element must bound the index: {errs:?}");
+    }
+    let element_past = check_source(
+        "def f(a: [Int<32>; 3]) -> Int<32> { for v in [0, 1, 3] { a[v]; } return 0; }",
+    )
+    .expect_err("an element at the length is out of bounds");
+    assert!(
+        element_past
+            .iter()
+            .any(|e| e.contains("out of bounds") || e.contains("cannot prove")),
+        "the out-of-range element must be refused: {element_past:?}"
+    );
+    // A closure sees the enclosing facts ...
+    let inside_closure = check_source(
+        "def f(a: [Int<32>; 3], i: usize) -> Int<32> { if i < 3 { let pick = || a[i]; } return 0; }",
+    );
+    if let Err(errs) = &inside_closure {
+        panic!("a closure body must see the enclosing facts: {errs:?}");
+    }
+    // ... and *invoking* a closure that writes a captured variable invalidates the enclosing fact. (Merely
+    // creating it does not: an uncalled alias performs no write — see
+    // `a_closure_alias_invalidates_only_when_it_can_run`.)
+    let closure_writes = check_source(
+        "def f(a: [Int<32>; 3]) -> Int<32> { set mut i: usize = 0; let bump = || { i = 9; }; bump(); return a[i]; }",
+    )
+    .expect_err("an invoked closure write invalidates the enclosing interval");
+    assert!(
+        closure_writes
+            .iter()
+            .any(|e| e.contains("cannot prove") || e.contains("out of bounds")),
+        "the enclosing index must be refused after a closure write: {closure_writes:?}"
+    );
+}
+
+/// A postcondition about a `&mut` parameter is a fact about the caller's variable once the call returns;
+/// a postcondition about a by-value parameter is not (the callee saw a copy).
+#[test]
+fn a_postcondition_crosses_back_through_a_mutable_reference() {
+    let transferred = check_source(
+        "def setter(p: &mut usize) -> Int<32> ensures *p < 3 { *p = 0; return 0; }\n\
+         def caller() -> Int<32> { set mut i: usize = 9; setter(&mut i); let a = [1, 2, 3]; return a[i]; }",
+    );
+    if let Err(errs) = &transferred {
+        panic!("`ensures *p < 3` must bound the caller's variable: {errs:?}");
+    }
+    // The same clause about a by-value parameter transfers nothing, so the index stays unproved.
+    let not_transferred = check_source(
+        "def setter(p: usize) -> Int<32> ensures p < 3 { return 0; }\n\
+         def caller() -> Int<32> { set mut i: usize = 9; setter(i); let a = [1, 2, 3]; return a[i]; }",
+    )
+    .expect_err("a by-value parameter's postcondition says nothing about the argument");
+    assert!(
+        not_transferred
+            .iter()
+            .any(|e| e.contains("cannot prove") || e.contains("out of bounds")),
+        "the caller's index must stay unproved: {not_transferred:?}"
+    );
+}
+
+/// A closure is an alias over its captures: creating it performs no write, so the proved interval
+/// survives; invoking it does perform the write, so the interval is gone.
+#[test]
+fn a_closure_alias_invalidates_only_when_it_can_run() {
+    let created_only = check_source(
+        "def f(a: [Int<32>; 3]) -> Int<32> { set mut i: usize = 0; let bump = || { i = 9; }; return a[i]; }",
+    );
+    if let Err(errs) = &created_only {
+        panic!("an uncalled closure does not perform its writes: {errs:?}");
+    }
+    let invoked = check_source(
+        "def f(a: [Int<32>; 3]) -> Int<32> { set mut i: usize = 0; let bump = || { i = 9; }; bump(); return a[i]; }",
+    )
+    .expect_err("invoking the alias performs its write");
+    assert!(
+        invoked
+            .iter()
+            .any(|e| e.contains("cannot prove") || e.contains("out of bounds")),
+        "the index after an invoked alias must be refused: {invoked:?}"
+    );
+}
+
+/// Facts cross the call boundary in the caller's direction: a precondition the arguments refute is
+/// reported, and a precondition the caller has already proved is satisfied.
+#[test]
+fn preconditions_cross_the_call_boundary() {
+    let refuted = check_source(
+        "def callee(i: usize) -> Int<32> requires i < 3 { return 0; }\n\
+         def main() -> Int<32> { return callee(7); }",
+    )
+    .expect_err("passing 7 to `requires i < 3` is a definite violation");
+    assert!(
+        refuted.iter().any(|e| e.contains("precondition")),
+        "the violation must be named as a precondition: {refuted:?}"
+    );
+    // A proved bound satisfies the contract: the fact travels into the callee as the argument's interval.
+    let satisfied = check_source(
+        "def callee(i: usize) -> Int<32> requires i < 3 { return 0; }\n\
+         def main() -> Int<32> { set mut i: usize = 0; return callee(i); }",
+    );
+    if let Err(errs) = &satisfied {
+        panic!("a proved argument must satisfy the precondition: {errs:?}");
+    }
+    // ... including when the proof comes from a range loop rather than a literal.
+    // The range's induction variable is `UInt<32>` (the spec's default endpoint type), so the callee
+    // takes that type — the check is about the bound, not the width.
+    let from_loop = check_source(
+        "def callee(i: UInt<32>) -> Int<32> requires i < 3 { return 0; }\n\
+         def main() -> Int<32> { for i in 0..3 { callee(i); } return 0; }",
+    );
+    if let Err(errs) = &from_loop {
+        panic!("a range-loop index must satisfy the precondition: {errs:?}");
+    }
+}
+
+/// `a..b` is a `Range<T>` value, not a pair — the type is visible in diagnostics and carries the
+/// endpoint type.
+#[test]
+fn a_range_is_a_first_class_value() {
+    let value = check_source("def f() -> Int<32> { let r = 0..10; return 0; }");
+    if let Err(errs) = &value {
+        panic!("a range must be a value: {errs:?}");
+    }
+    // The type is nameable, which is what lets a signature target it instead of only the literal being
+    // usable inline ...
+    let named = check_source("def f(r: Range<UInt<32>>) -> UInt<32> { return 0; }");
+    if let Err(errs) = &named {
+        panic!("`Range<T>` must be a nameable type: {errs:?}");
+    }
+    // ... and a `Range<T>` value iterates exactly like the literal, through the same classified element
+    // type (the protocol the language has today is structural: there is no prelude `Iterator` trait).
+    let passed = check_source(
+        "def take(r: Range<UInt<32>>) -> UInt<32> { for i in r { return i; } return 0; }\n\
+         def main() -> UInt<32> { return take(0..10); }",
+    );
+    if let Err(errs) = &passed {
+        panic!("a range literal must be accepted where `Range<T>` is expected: {errs:?}");
+    }
+    let mismatched = check_source("def f() -> Int<32> { let r: Int<32> = 0..10; return 0; }")
+        .expect_err("a range is not an `Int<32>`");
+    assert!(
+        mismatched.iter().any(|e| e.contains("Range<")),
+        "the diagnostic must name the range type: {mismatched:?}"
+    );
+}
+
 /// The grade violation carries its own error code (`E118`), so a tool can tell it apart from a moved
 /// value (`E114`) or a value dropped under a live borrow (`E116`) — which is why the dedicated code
 /// exists at all.
@@ -12159,19 +12491,41 @@ fn a_const_parameter_lengths_an_array() {
     if let Err(errs) = &result {
         panic!("a `const`-parameter length must type-check: {errs:?}");
     }
-    // A literal length is not silently unified with a symbolic one: without instantiation the `const`
-    // parameter's value is unknown, so the mismatch names both sides instead of guessing.
-    let errs = check_source(
+    // Baseline: a concrete length already accepts an array literal (so the element types unify).
+    let concrete = check_source(
+        "def takes3(xs: [Int<32>; 3]) -> Int<32> { return 0; }\n\
+         def main() -> Int<32> { return takes3([1, 2, 3]); }",
+    );
+    if let Err(errs) = &concrete {
+        panic!("a concrete-length array must accept a literal argument: {errs:?}");
+    }
+    // A call instantiates the parameter: the argument's length binds `N := 3` for that call only.
+    let instantiated = check_source(
         "def takes<const N: usize>(xs: [Int<32>; N]) -> Int<32> { return 0; }\n\
          def main() -> Int<32> { return takes([1, 2, 3]); }",
-    )
-    .expect_err(
-        "a symbolic length cannot be matched against a literal length without instantiation",
     );
+    if let Err(errs) = &instantiated {
+        panic!("the argument's length must instantiate `N`: {errs:?}");
+    }
+    // The same parameter cannot be instantiated twice in one call: two arguments instantiating `N`
+    // with different lengths is a real mismatch, and the diagnostic names the symbolic length.
+    let errs = check_source(
+        "def pair<const N: usize>(xs: [Int<32>; N], ys: [Int<32>; N]) -> Int<32> { return 0; }\n\
+         def main() -> Int<32> { return pair([1, 2, 3], [1, 2, 3, 4]); }",
+    )
+    .expect_err("one `const` parameter cannot be instantiated with two different lengths");
     assert!(
         errs.iter().any(|e| e.contains("N")),
         "the diagnostic must name the symbolic length: {errs:?}"
     );
+    // Two calls may bind it differently — the window is per call, not per program.
+    let two_calls = check_source(
+        "def takes<const N: usize>(xs: [Int<32>; N]) -> Int<32> { return 0; }\n\
+         def main() -> Int<32> { takes([1, 2, 3]); return takes([1, 2]); }",
+    );
+    if let Err(errs) = &two_calls {
+        panic!("a later call may instantiate `N` differently: {errs:?}");
+    }
     // Indexing does not need the count — the element type is length-independent — so it must keep
     // working for a symbolic length instead of demanding an instantiation it does not need.
     let indexed =

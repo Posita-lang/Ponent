@@ -466,6 +466,85 @@ impl<'input> Default for SharedCheckState<'input> {
     }
 }
 
+/// A value interval proved for an integer variable.
+///
+/// Both ends are needed and both may be absent: `lo == i128::MIN` means "no lower bound proved",
+/// `hi_exclusive == i128::MAX` means "no upper bound proved". An index is in bounds when the interval is
+/// contained in `[0, len)` — that containment *is* the proof, so imprecision loses proofs but never
+/// produces one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ValueInterval {
+    /// Inclusive lower bound.
+    pub lo: i128,
+    /// Exclusive upper bound.
+    pub hi_exclusive: i128,
+}
+
+impl ValueInterval {
+    /// Unbounded on both ends: what a variable with no fact may be.
+    pub const FULL: Self = Self {
+        lo: i128::MIN,
+        hi_exclusive: i128::MAX,
+    };
+
+    /// The exact interval of one value.
+    #[must_use]
+    pub fn exact(value: i128) -> Self {
+        Self {
+            lo: value,
+            hi_exclusive: value.saturating_add(1),
+        }
+    }
+
+    /// Everything strictly below `bound`.
+    #[must_use]
+    pub fn below(bound: i128) -> Self {
+        Self {
+            lo: i128::MIN,
+            hi_exclusive: bound,
+        }
+    }
+
+    /// Everything at or above `bound`.
+    #[must_use]
+    pub fn at_least(bound: i128) -> Self {
+        Self {
+            lo: bound,
+            hi_exclusive: i128::MAX,
+        }
+    }
+
+    /// Both facts hold, so the tighter interval does. `None` when they contradict each other.
+    #[must_use]
+    pub fn intersect(self, other: Self) -> Option<Self> {
+        let lo = self.lo.max(other.lo);
+        let hi_exclusive = self.hi_exclusive.min(other.hi_exclusive);
+        (lo < hi_exclusive).then_some(Self { lo, hi_exclusive })
+    }
+
+    /// The smallest interval containing both — what a join may claim, since either path may have been
+    /// taken (intersecting here would be unsound: it would narrow to values only one path guarantees).
+    #[must_use]
+    pub fn hull(self, other: Self) -> Self {
+        Self {
+            lo: self.lo.min(other.lo),
+            hi_exclusive: self.hi_exclusive.max(other.hi_exclusive),
+        }
+    }
+
+    /// Whether every value in the interval is a valid index for `length`.
+    #[must_use]
+    pub fn indexes(self, length: u64) -> bool {
+        self.lo >= 0 && self.hi_exclusive <= i128::from(length)
+    }
+
+    /// Whether the interval is entirely past `length` (all of it out of bounds).
+    #[must_use]
+    pub fn entirely_past(self, length: u64) -> bool {
+        self.lo >= i128::from(length)
+    }
+}
+
 pub struct TypeChecker<'a, 'src, 'input> {
     ctx: &'a mut TypeContext<'input>,
     symbols: &'a SymbolTable<'input>,
@@ -533,6 +612,28 @@ pub struct TypeChecker<'a, 'src, 'input> {
     /// loop candidates during body checking (a user hint is an
     /// assertion, not decoration).
     pending_function_hints: Vec<crate::ast::Expr<'input>>,
+    /// Value intervals proved for integer variables — the facts the bounds check consumes.
+    ///
+    /// Flow-sensitive: a `let` with a known initializer establishes an exact interval, an assignment
+    /// kills it, a guard refines it on the branch where the guard holds, and joins intersect the two
+    /// branch environments. A precondition (`requires i < 3`) is the same fact, established on entry.
+    index_facts: Vec<(Symbol, ValueInterval)>,
+    /// Set while checking a loop whose declared invariant the interval analysis already discharged; the
+    /// SMT verifier is skipped for that invariant rather than rejecting what the facts prove.
+    invariant_discharged_by_facts: bool,
+    /// Closures that can write through their captures: `(closure binding, captured names it writes)`.
+    ///
+    /// A closure is an *alias*: creating one does not touch the variables it captures, so their facts stay
+    /// valid until the alias can actually be invoked (a call on the binding) or escapes the analysis (the
+    /// value is used as anything other than a plain `let` binding).
+    closure_writes: Vec<(Symbol, Vec<Symbol>)>,
+    /// The writes of the closure expression currently being checked, handed to the enclosing `let` (or
+    /// flushed as an escape when nothing consumes it).
+    pending_closure_writes: Option<Vec<Symbol>>,
+    /// Every variable written so far, in order. A closure body may write a captured variable, so the
+    /// enclosing environment must drop the facts about anything the body touched — the marker is the
+    /// length of this log.
+    mutated_names: Vec<Symbol>,
     /// The `const` parameters of the item currently being checked.  An array length may name one
     /// (`[T; N]`), which becomes a symbolic length rather than a request for a value that only an
     /// instantiation can supply.
@@ -986,6 +1087,11 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             current_return_type: None,
             pending_function_hints: Vec::new(),
             const_param_names: Vec::new(),
+            index_facts: Vec::new(),
+            invariant_discharged_by_facts: false,
+            closure_writes: Vec::new(),
+            pending_closure_writes: None,
+            mutated_names: Vec::new(),
             grade_obligations: std::collections::HashMap::new(),
             grade_owner_scope: None,
             resolving_aliases: HashSet::new(),
@@ -1989,7 +2095,11 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             // (fail-closed).  But a DECLARED invariant/decreases is an
             // obligation that cannot be discharged without a model —
             // reject it.
-            if let Some(inv) = invariant {
+            // An invariant the interval analysis already discharged needs no model, so the fail-closed
+            // rejection applies only to the ones nothing has proven.
+            if let Some(inv) = invariant
+                && !self.invariant_discharged_by_facts
+            {
                 self.reject_unverified_invariant(inv, span);
             }
             if let Some(dec) = decreases {
@@ -2345,6 +2455,13 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         span: crate::ast::Span,
         use_bv: bool,
     ) {
+        // The interval analysis may already know the invariant: at loop entry from the facts proved before
+        // the loop, and — when the body does not write the variables it mentions — preservation is
+        // immediate. Accepting it here is what makes an invariant usable as a fact instead of a gate that
+        // always rejects.
+        if self.invariant_discharged_by_facts {
+            return;
+        }
         if !self.obligation_provable(inv, candidates, vars, use_bv) {
             self.reject_unverified_invariant(inv, span);
         }
@@ -3043,6 +3160,13 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
     }
 
     fn check_stmt(&mut self, stmt: &Stmt<'input>) -> Result<HirStmt<'input>, Diagnostic<'src>> {
+        // A closure whose writes were not consumed by a `let` binding escaped the analysis (it was passed,
+        // returned, or discarded): from here on the captured writes may have happened.
+        if let Some(written) = self.pending_closure_writes.take() {
+            for name in written {
+                self.facts_kill(name);
+            }
+        }
         match stmt {
             Stmt::VariableDef { .. } => self.check_variable_def_stmt(stmt),
             Stmt::Item(item) => self.check_item_stmt(item),
@@ -3068,12 +3192,23 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                             .with_label(cond.span(), format!("got {:?}", self.ctx.get(cond_ty))),
                     );
                 }
+                // Each branch is checked under what the condition proves *on that path*; the join keeps
+                // only what both paths prove, hulled. Same discipline as the expression form — a statement
+                // `if` must justify the same accesses an expression `if` does.
+                let entry_facts = self.facts_snapshot();
+                self.refine_facts_from(cond, true);
                 let then_hir = self.check_block(then_branch)?;
+                let then_facts = self.facts_snapshot();
+                self.facts_restore(entry_facts);
+                self.refine_facts_from(cond, false);
                 let else_hir = if let Some(else_branch) = else_branch {
                     Some(self.check_block(else_branch)?)
                 } else {
                     None
                 };
+                let else_facts = self.facts_snapshot();
+                self.facts_restore(then_facts);
+                self.facts_join(&else_facts);
                 Ok(HirStmt::If {
                     cond: Box::new(cond_hir),
                     then_branch: then_hir,
@@ -3138,13 +3273,48 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     .as_ref()
                     .map(|dec| self.infer_expr(dec, None).map(|(h, _)| h))
                     .transpose()?;
+                let entry_facts = self.facts_snapshot();
+                // What the analysis already proves about the invariant at loop entry, and a marker so the
+                // body's writes can be compared with the invariant's variables.
+                let invariant_entailed = invariant
+                    .as_ref()
+                    .is_some_and(|invariant| self.facts_entail(invariant));
+                let mutation_marker = self.mutated_names.len();
                 self.push_ctx(
                     CtxKind::While,
                     *span,
                     label.as_ref().map(|l| l.as_str().to_string()),
                 );
+                // The body runs only while the condition holds, so the condition's facts hold inside it.
+                self.refine_facts_from(cond, true);
+                if let Some(invariant) = invariant {
+                    // A declared invariant holds on entry and after every iteration, so it is a fact
+                    // inside the body and at exit (re-applied below).
+                    self.refine_facts_from(invariant, true);
+                }
                 let body_hir = self.check_block(body)?;
+                let body_facts = self.facts_snapshot();
                 self.pop_ctx();
+                // Leaving the loop: the entry facts the body did not invalidate, plus what the falsified
+                // condition proves. Anything the body proved internally is dropped — the body may not run
+                // at all.
+                self.facts_restore(body_facts);
+                self.facts_restrict_to(&entry_facts);
+                if let Some(invariant) = invariant {
+                    self.refine_facts_from(invariant, true);
+                }
+                self.refine_facts_from(cond, false);
+                // An invariant the facts entail at entry, whose variables the body never writes, is
+                // preserved trivially — the analysis has verified it, so the SMT fallback is not asked to
+                // reject what is already proven.
+                self.invariant_discharged_by_facts = invariant_entailed
+                    && invariant.as_ref().is_none_or(|invariant| {
+                        let mut names = Vec::new();
+                        self.expr_vars(invariant, &mut names);
+                        !names
+                            .iter()
+                            .any(|name| self.mutated_names[mutation_marker..].contains(name))
+                    });
                 self.infer_loop_hints(
                     &cond_hir,
                     &body_hir,
@@ -3152,6 +3322,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     invariant.as_ref(),
                     decreases.as_ref(),
                 );
+                self.invariant_discharged_by_facts = false;
                 Ok(HirStmt::While {
                     label: *label,
                     cond: Box::new(cond_hir),
@@ -3171,6 +3342,9 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 span,
             } => {
                 let (scrut_hir, scrut_ty) = self.infer_expr(scrutinee, None)?;
+                // Same discipline as `while`: the body may run zero times, so only facts already true
+                // before the loop may survive it.
+                let entry_facts = self.facts_snapshot();
                 // Shared GADT arm lifecycle (enter/pop/region-restore
                 // encapsulated in `with_gadt_arm` — same sequence as the
                 // other three pattern-matching sites).
@@ -3198,6 +3372,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     let ty = ck.block_type(&body_hir);
                     Ok(((inv_hir, dec_hir, body_hir), ty))
                 })?;
+                self.facts_restrict_to(&entry_facts);
                 Ok(HirStmt::WhileLet {
                     label: *label,
                     pattern: pattern_hir,
@@ -3218,17 +3393,123 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 span,
             } => {
                 let (iter_hir, iter_ty) = self.infer_expr(iterable, None)?;
-                let elem_ty = self
-                    .ctx
-                    .elem_of_slice(iter_ty)
-                    .or_else(|| self.ctx.elem_of_array(iter_ty))
-                    .unwrap_or_else(|| {
-                        self.diagnostics.push(
-                            Diagnostic::error("for loop iterable must be an array or slice")
+                // `for i in lo..hi` — a range is an iterable (`for item in iterable`), and it is the
+                // natural way to index an array safely: the induction variable ranges over `[lo, hi)`,
+                // which is exactly the fact the bounds check consumes.
+                let range_bounds = match iterable {
+                    Expr::Range {
+                        start,
+                        end,
+                        inclusive,
+                        ..
+                    } => {
+                        match (
+                            start.as_ref().and_then(|expr| self.const_value(expr)),
+                            end.as_ref().and_then(|expr| self.const_value(expr)),
+                        ) {
+                            (Some(lo), Some(hi)) => {
+                                Some((lo, if *inclusive { hi.saturating_add(1) } else { hi }))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                // The endpoint type, with inference variables resolved: a literal endpoint starts as an
+                // inference variable and would otherwise fail the "index must be an integer" check.
+                // `for v in [1, 2, 3]` — the elements are known, so the iteration variable is bounded by
+                // their hull. This is the element-iteration counterpart of the range interval.
+                let element_hull = match iterable {
+                    Expr::Array(elems, _) => {
+                        let mut hull: Option<ValueInterval> = None;
+                        for elem in *elems {
+                            let Some(value) = self.const_value(elem) else {
+                                continue;
+                            };
+                            let interval = ValueInterval::exact(i128::from(value));
+                            hull = Some(match hull {
+                                Some(previous) => previous.hull(interval),
+                                None => interval,
+                            });
+                        }
+                        hull
+                    }
+                    _ => None,
+                };
+                // A `Range<T>`-typed *value* may arrive behind a reference, so unwrap those first: the
+                // iterable is the range itself, not the borrow of it.
+                let iter_shape = {
+                    let mut ty = self.ctx.resolve_binding(iter_ty);
+                    while let TypeData::Ref { ty: inner, .. } = self.ctx.get(ty) {
+                        let inner = *inner;
+                        ty = self.ctx.resolve_binding(inner);
+                    }
+                    ty
+                };
+                // A range *value* (`for i in r` where `r: Range<T>`) is classified first, before the
+                // structural array/slice match: the induction variable's type is the endpoint type.
+                let range_value_elem = match self.ctx.get(iter_shape) {
+                    TypeData::Adt { def_id, args, .. }
+                        if *def_id == crate::hir::types::DefId::SENTINEL_RANGE
+                            && args.len() == 1 =>
+                    {
+                        Some(args[0])
+                    }
+                    _ => None,
+                };
+                let range_elem_ty = match range_value_elem {
+                    Some(elem) => {
+                        let elem = self.ctx.resolve_binding(elem);
+                        Some(if self.ctx.is_integer(elem) || self.ctx.is_usize(elem) {
+                            elem
+                        } else {
+                            self.ctx.int(fn_ctxt::DEFAULT_INT_WIDTH, true)
+                        })
+                    }
+                    None => match self.ctx.get(iter_shape) {
+                        TypeData::Tuple { elems } if elems.len() == 2 => {
+                            let elem = self.ctx.resolve_binding(elems[0]);
+                            // A literal endpoint starts life as an inference variable; the induction variable
+                            // needs a real integer type, so fall back to the language's default width.
+                            Some(if self.ctx.is_integer(elem) || self.ctx.is_usize(elem) {
+                                elem
+                            } else {
+                                self.ctx.int(fn_ctxt::DEFAULT_INT_WIDTH, true)
+                            })
+                        }
+                        _ => None,
+                    },
+                };
+                let elem_ty = match range_elem_ty {
+                    // Both forms of a range — a literal (`0..n`) and a value of the type (`r`) — already
+                    // carry the induction variable's type; only an array or slice needs the element walk.
+                    Some(elem) => elem,
+                    _ => self
+                        .ctx
+                        .elem_of_slice(iter_ty)
+                        .or_else(|| self.ctx.elem_of_array(iter_ty))
+                        // The element type of a literal array starts as an inference variable; the
+                        // iteration variable needs a real type, so an unresolved one defaults to the
+                        // language's integer type (an unannotated `[0, 1, 2]` is integers).
+                        .map(|elem| {
+                            let elem = self.ctx.resolve_binding(elem);
+                            if matches!(self.ctx.get(elem), TypeData::InferVar { .. }) {
+                                self.ctx.int(fn_ctxt::DEFAULT_INT_WIDTH, true)
+                            } else {
+                                elem
+                            }
+                        })
+                        .unwrap_or_else(|| {
+                            self.diagnostics.push(
+                                Diagnostic::error(
+                                    "for loop iterable must be an array, a slice, or a range",
+                                )
                                 .with_span(*span),
-                        );
-                        self.ctx.error()
-                    });
+                            );
+                            self.ctx.error()
+                        }),
+                };
+                let entry_facts = self.facts_snapshot();
                 let _scope = self.enter_var_scope();
                 let pattern_hir = self.check_pattern(pattern, elem_ty)?;
                 let inv_hir = invariant
@@ -3244,8 +3525,33 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     *span,
                     label.as_ref().map(|l| l.as_str().to_string()),
                 );
+                // A range loop's induction variable is bounded by the range: this is the fact that makes
+                // `for i in 0..len { a[i] }` justified without a separate precondition.
+                if let Some(invariant) = invariant {
+                    self.refine_facts_from(invariant, true);
+                }
+                if let crate::ast::Pattern::Ident(name, _) = pattern {
+                    if let Some((lo, hi)) = range_bounds {
+                        self.facts_set(
+                            *name,
+                            ValueInterval {
+                                lo: i128::from(lo),
+                                hi_exclusive: i128::from(hi),
+                            },
+                        );
+                    } else if let Some(hull) = element_hull {
+                        self.facts_set(*name, hull);
+                    }
+                }
                 let body_hir = self.check_block(body)?;
+                let body_facts = self.facts_snapshot();
                 self.pop_ctx();
+                // Same survivor rule as `while`: the body may run zero times.
+                self.facts_restore(body_facts);
+                self.facts_restrict_to(&entry_facts);
+                if let Some(invariant) = invariant {
+                    self.refine_facts_from(invariant, true);
+                }
                 // scope drops here — removes pattern + block bindings
                 Ok(HirStmt::For {
                     label: *label,
@@ -3258,13 +3564,17 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 })
             }
             Stmt::Loop { label, body, span } => {
+                let entry_facts = self.facts_snapshot();
                 self.push_ctx(
                     CtxKind::Loop,
                     *span,
                     label.as_ref().map(|l| l.as_str().to_string()),
                 );
                 let body_hir = self.check_block(body)?;
+                let body_facts = self.facts_snapshot();
                 self.pop_ctx();
+                self.facts_restore(body_facts);
+                self.facts_restrict_to(&entry_facts);
                 Ok(HirStmt::Loop {
                     label: *label,
                     body: body_hir,
@@ -3660,6 +3970,43 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         else {
             unreachable!("check_stmt dispatch guarantees the statement variant");
         };
+        // A write invalidates what was proved about the target; a constant right-hand side establishes
+        // an exact interval instead. A compound assignment (`+=`) never produces a fact, since the
+        // result depends on the previous value.
+        if let Expr::Ident(name, _) = target.expr() {
+            self.mutated_names.push(*name);
+            match op {
+                // A plain assignment replaces the fact; a constant right-hand side makes it exact.
+                None => match self.const_value(value) {
+                    Some(value) => self.facts_set(*name, ValueInterval::exact(i128::from(value))),
+                    None => self.facts_kill(*name),
+                },
+                // A compound assignment is a shift of the interval, not a loss of it: `i += k` moves both
+                // ends by `k`. Saturation keeps the arithmetic total; an unbounded end stays unbounded.
+                Some(crate::ast::BinOp::Add) | Some(crate::ast::BinOp::Sub) => {
+                    let subtract = matches!(op, Some(crate::ast::BinOp::Sub));
+                    match (self.const_value(value), self.facts_get(*name)) {
+                        (Some(step), Some(interval)) => {
+                            let step = i128::from(step);
+                            let shift = |value: i128| {
+                                if subtract {
+                                    value.saturating_sub(step)
+                                } else {
+                                    value.saturating_add(step)
+                                }
+                            };
+                            let shifted = ValueInterval {
+                                lo: shift(interval.lo),
+                                hi_exclusive: shift(interval.hi_exclusive),
+                            };
+                            self.facts_set(*name, shifted);
+                        }
+                        _ => self.facts_kill(*name),
+                    }
+                }
+                _ => self.facts_kill(*name),
+            }
+        }
         // Mutation of a frozen place is enforced by the flow-sensitive
         // point-level borrow-check post-pass (see the FunctionDef<'input>
         // arm) — loans die at their borrow variable's last use.
@@ -4110,6 +4457,19 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             );
         }
 
+        // A literal initializer is a proven value: `let i = 2` means `i` is 2, which is what proves
+        // `a[i]` in bounds for a `[T; 3]`. Only an immutable binding qualifies (a mutable one may be
+        // reassigned), and only a foldable initializer — anything else is not a fact, not a guess. The
+        // fact is dropped when the enclosing block ends (`check_block` truncates), and a later
+        // declaration of the same name replaces it.
+        if let Some(name) = name {
+            match value.as_ref().and_then(|init| self.const_value(init)) {
+                // The initializer's value is known: an exact interval. A later assignment overwrites or
+                // kills it, so mutability costs nothing here.
+                Some(value) => self.facts_set(*name, ValueInterval::exact(i128::from(value))),
+                None => self.facts_kill(*name),
+            }
+        }
         // 'let' must have an explicit initializer
         if *kind == VariableKind::Let && value.is_none() {
             self.diagnostics.push(
@@ -4527,6 +4887,19 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             }
         }
 
+        // A `let name = <closure>` records the alias *after* the initializer is checked: the captured
+        // variables stay proved until the alias is invoked. A closure in any other position escapes the
+        // analysis, so its writes are applied immediately.
+        if let Some(written) = self.pending_closure_writes.take() {
+            match name {
+                Some(name) => self.closure_writes.push((*name, written)),
+                None => {
+                    for written in written {
+                        self.facts_kill(written);
+                    }
+                }
+            }
+        }
         Ok(HirStmt::VariableDef {
             kind: *kind,
             mutable: *mutable,
@@ -5215,6 +5588,16 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             .filter(|tp| matches!(tp.kind, crate::ast::TypeParamKind::Const { .. }))
             .map(|tp| tp.name)
             .collect();
+        // ── Bound facts from `requires` ─────────────────────────────
+        // A precondition holds inside the body, so `requires i < 3` is the proof a bounds check needs.
+        // The clause is read by the same refinement that handles `if`/`while` guards, so there is one
+        // definition of what a comparison proves.
+        self.index_facts.clear();
+        for contract in contracts.iter() {
+            if let crate::ast::Contract::Requires(expr, _) = contract {
+                self.refine_facts_from(expr, true);
+            }
+        }
         // ── Graded parameters (`@consume(<grade>)`, SYNTAX.md §Graded Function Types) ──
         //
         // The declared grade is a claim about the **body**, so it is checked here against the number
@@ -7556,6 +7939,538 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     ),
                 );
             }
+        }
+    }
+
+    // ── Bound facts ─────────────────────────────────────────────────────────
+    //
+    // An index is justified by an interval, so the analysis is interval-valued: a `let` with a known
+    // initializer gives an exact interval, an assignment kills it, a guard refines it on the branch where
+    // the guard holds, joins intersect the two branch environments, and a loop keeps only what survives
+    // its body. Imprecision loses proofs; it never manufactures one.
+
+    /// A snapshot of the fact environment, restored on the other side of a branch.
+    fn facts_snapshot(&self) -> Vec<(Symbol, ValueInterval)> {
+        self.index_facts.clone()
+    }
+
+    fn facts_restore(&mut self, snapshot: Vec<(Symbol, ValueInterval)>) {
+        self.index_facts = snapshot;
+    }
+
+    /// Drop every fact about `name` — its value changed, or it went out of scope.
+    fn facts_kill(&mut self, name: Symbol) {
+        self.index_facts.retain(|(fact, _)| *fact != name);
+    }
+
+    /// Record `interval` as the fact about `name`.
+    ///
+    /// An unsigned variable cannot be negative, so its declared type itself supplies the lower bound —
+    /// that is what makes `for i in 0..3 { a[i] }` provable while a signed `i < 3` alone is not.
+    fn facts_set(&mut self, name: Symbol, mut interval: ValueInterval) {
+        if let Some(zero) = self.unsigned_lower_bound(name) {
+            interval.lo = interval.lo.max(zero);
+        }
+        self.facts_kill(name);
+        self.index_facts.push((name, interval));
+    }
+
+    fn facts_get(&self, name: Symbol) -> Option<ValueInterval> {
+        self.index_facts
+            .iter()
+            .find(|(fact, _)| *fact == name)
+            .map(|(_, interval)| *interval)
+    }
+
+    /// Keep only facts that `other` also proves, tightening each to their intersection.
+    fn facts_meet(&mut self, other: &[(Symbol, ValueInterval)]) {
+        self.index_facts.retain_mut(|(name, interval)| {
+            match other.iter().find(|(fact, _)| fact == name) {
+                Some((_, other_interval)) => match interval.intersect(*other_interval) {
+                    Some(tighter) => {
+                        *interval = tighter;
+                        true
+                    }
+                    None => false,
+                },
+                None => false,
+            }
+        });
+    }
+
+    /// Join two branch environments: keep the facts both branches prove, hulled (either path may run).
+    fn facts_join(&mut self, other: &[(Symbol, ValueInterval)]) {
+        self.index_facts.retain_mut(|(name, interval)| {
+            match other.iter().find(|(fact, _)| fact == name) {
+                Some((_, other_interval)) => {
+                    *interval = interval.hull(*other_interval);
+                    true
+                }
+                None => false,
+            }
+        });
+    }
+
+    /// Keep only the facts that were already established `before` a loop body, restoring their intervals.
+    ///
+    /// A loop body runs an unknown number of times (possibly zero), so anything it proved internally is
+    /// lost; a fact already true at entry survives unless the body invalidated the variable, which shows
+    /// up as the fact being absent from the post-body environment.
+    fn facts_restrict_to(&mut self, before: &[(Symbol, ValueInterval)]) {
+        self.index_facts.retain_mut(|(name, interval)| {
+            match before.iter().find(|(fact, _)| fact == name) {
+                Some((_, before_interval)) => {
+                    *interval = *before_interval;
+                    true
+                }
+                None => false,
+            }
+        });
+    }
+
+    /// The lower bound a declared unsigned type supplies for `name`.
+    fn unsigned_lower_bound(&self, name: Symbol) -> Option<i128> {
+        let ty = self.local_variable_types.get(name)?;
+        let ty = self.ctx.resolve_binding(ty);
+        match self.ctx.get(ty) {
+            TypeData::USize | TypeData::UInt { .. } | TypeData::Byte => Some(0),
+            _ => None,
+        }
+    }
+
+    /// The static length of `array'len`, when the array's length is a known count.
+    fn static_array_length(&self, expr: &Expr<'input>) -> Option<u64> {
+        let Expr::AttrAccess { base, attr, .. } = expr else {
+            return None;
+        };
+        if !attr.eq_str("len") {
+            return None;
+        }
+        let Expr::Ident(name, _) = base else {
+            return None;
+        };
+        let ty = self.local_variable_types.get(*name)?;
+        let ty = self.ctx.resolve_binding(ty);
+        self.ctx.size_of_array(ty)
+    }
+
+    /// The folded value of an expression: a literal, a constant expression, or a static `arr'len`.
+    fn const_value(&self, expr: &Expr<'input>) -> Option<u64> {
+        if let Some(length) = self.static_array_length(expr) {
+            return Some(length);
+        }
+        match crate::grade::eval_const_expr(expr) {
+            Some(crate::grade::Grade::Nat(value)) => Some(u64::from(value)),
+            _ => None,
+        }
+    }
+
+    /// The interval an expression is known to lie in, with `substitution` overriding the local facts.
+    ///
+    /// The substitution is how a *caller's* facts reach a callee's contract: the callee's parameters are
+    /// not in scope at the call site, so their intervals come from the arguments.
+    fn interval_with(
+        &self,
+        expr: &Expr<'input>,
+        substitution: &[(Symbol, ValueInterval)],
+    ) -> Option<ValueInterval> {
+        match expr {
+            Expr::Ident(name, _) => substitution
+                .iter()
+                .find(|(param, _)| param == name)
+                .map(|(_, interval)| *interval)
+                .or_else(|| self.facts_get(*name)),
+            Expr::BinaryOp {
+                left, op, right, ..
+            } => {
+                let left = self.interval_with(left, substitution)?;
+                let right = self.interval_with(right, substitution)?;
+                match op {
+                    crate::ast::BinOp::Add => Some(ValueInterval {
+                        lo: left.lo.saturating_add(right.lo),
+                        hi_exclusive: left.hi_exclusive.saturating_add(right.hi_exclusive),
+                    }),
+                    crate::ast::BinOp::Sub => Some(ValueInterval {
+                        lo: left.lo.saturating_sub(right.hi_exclusive.saturating_sub(1)),
+                        hi_exclusive: left.hi_exclusive.saturating_sub(right.lo),
+                    }),
+                    crate::ast::BinOp::Mul => Some(ValueInterval {
+                        lo: left.lo.saturating_mul(right.lo),
+                        hi_exclusive: left.hi_exclusive.saturating_mul(right.hi_exclusive),
+                    }),
+                    _ => None,
+                }
+            }
+            Expr::UnaryOp {
+                op: crate::ast::UnaryOp::Neg,
+                expr,
+                ..
+            } => self
+                .interval_with(expr, substitution)
+                .map(|interval| ValueInterval {
+                    lo: interval.hi_exclusive.saturating_sub(1).saturating_neg(),
+                    hi_exclusive: interval.lo.saturating_neg().saturating_add(1),
+                }),
+            other => self.interval_of_expr(other),
+        }
+    }
+
+    /// Whether the proved intervals entail `cond`.
+    ///
+    /// This is the analysis counterpart of an SMT obligation: when the bounds analysis already knows the
+    /// claim, the claim is discharged here instead of being sent to the fallback and rejected there.
+    fn facts_entail(&self, cond: &Expr<'input>) -> bool {
+        self.entails_with(cond, &[])
+    }
+
+    fn entails_with(&self, cond: &Expr<'input>, substitution: &[(Symbol, ValueInterval)]) -> bool {
+        match cond {
+            Expr::UnaryOp {
+                op: crate::ast::UnaryOp::Not,
+                expr,
+                ..
+            } => self.refutes_with(expr, substitution),
+            Expr::BinaryOp {
+                left, op, right, ..
+            } => match op {
+                crate::ast::BinOp::And => {
+                    self.entails_with(left, substitution) && self.entails_with(right, substitution)
+                }
+                crate::ast::BinOp::Or => {
+                    self.entails_with(left, substitution) || self.entails_with(right, substitution)
+                }
+                _ => {
+                    let (Some(left_interval), Some(right_interval)) = (
+                        self.interval_with(left, substitution),
+                        self.interval_with(right, substitution),
+                    ) else {
+                        return false;
+                    };
+                    let one: i128 = 1;
+                    match op {
+                        // Every value of the left side is below every value of the right side.
+                        crate::ast::BinOp::Lt => {
+                            left_interval.hi_exclusive.saturating_sub(one) < right_interval.lo
+                        }
+                        crate::ast::BinOp::Le => {
+                            left_interval.hi_exclusive.saturating_sub(one) <= right_interval.lo
+                        }
+                        crate::ast::BinOp::Gt => {
+                            left_interval.lo > right_interval.hi_exclusive.saturating_sub(one)
+                        }
+                        crate::ast::BinOp::Ge => {
+                            left_interval.lo >= right_interval.hi_exclusive.saturating_sub(one)
+                        }
+                        crate::ast::BinOp::Eq => {
+                            left_interval == right_interval
+                                && left_interval.hi_exclusive
+                                    == left_interval.lo.saturating_add(one)
+                        }
+                        _ => false,
+                    }
+                }
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether the proved intervals refute `cond` (i.e. entail its negation).
+    fn refutes_with(&self, cond: &Expr<'input>, substitution: &[(Symbol, ValueInterval)]) -> bool {
+        match cond {
+            Expr::UnaryOp {
+                op: crate::ast::UnaryOp::Not,
+                expr,
+                ..
+            } => self.entails_with(expr, substitution),
+            Expr::BinaryOp {
+                left, op, right, ..
+            } => {
+                // `¬(a < b)` is `a >= b`, and so on: flip the operator and ask for entailment.
+                let flipped = match op {
+                    crate::ast::BinOp::Lt => Some(crate::ast::BinOp::Ge),
+                    crate::ast::BinOp::Le => Some(crate::ast::BinOp::Gt),
+                    crate::ast::BinOp::Gt => Some(crate::ast::BinOp::Le),
+                    crate::ast::BinOp::Ge => Some(crate::ast::BinOp::Lt),
+                    crate::ast::BinOp::And | crate::ast::BinOp::Or => None,
+                    _ => None,
+                };
+                match flipped {
+                    Some(flipped) => {
+                        let (Some(left_interval), Some(right_interval)) = (
+                            self.interval_with(left, substitution),
+                            self.interval_with(right, substitution),
+                        ) else {
+                            return false;
+                        };
+                        let one: i128 = 1;
+                        match flipped {
+                            crate::ast::BinOp::Lt => {
+                                left_interval.hi_exclusive.saturating_sub(one) < right_interval.lo
+                            }
+                            crate::ast::BinOp::Le => {
+                                left_interval.hi_exclusive.saturating_sub(one) <= right_interval.lo
+                            }
+                            crate::ast::BinOp::Gt => {
+                                left_interval.lo > right_interval.hi_exclusive.saturating_sub(one)
+                            }
+                            crate::ast::BinOp::Ge => {
+                                left_interval.lo >= right_interval.hi_exclusive.saturating_sub(one)
+                            }
+                            _ => false,
+                        }
+                    }
+                    // `¬(a && b)` is `¬a || ¬b`; `¬(a || b)` is `¬a && ¬b`.
+                    None => match op {
+                        crate::ast::BinOp::And => {
+                            self.refutes_with(left, substitution)
+                                || self.refutes_with(right, substitution)
+                        }
+                        crate::ast::BinOp::Or => {
+                            self.refutes_with(left, substitution)
+                                && self.refutes_with(right, substitution)
+                        }
+                        _ => false,
+                    },
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// The variables an expression mentions (used to decide whether a loop body can disturb a claim).
+    fn expr_vars(&self, expr: &Expr<'input>, out: &mut Vec<Symbol>) {
+        match expr {
+            Expr::Ident(name, _) => out.push(*name),
+            Expr::BinaryOp { left, right, .. } => {
+                self.expr_vars(left, out);
+                self.expr_vars(right, out);
+            }
+            Expr::UnaryOp { expr, .. } => self.expr_vars(expr, out),
+            Expr::AttrAccess { base, .. } => self.expr_vars(base, out),
+            Expr::Call { callee, args, .. } => {
+                self.expr_vars(callee, out);
+                for arg in *args {
+                    self.expr_vars(arg, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The interval an integer expression is known to lie in.
+    fn interval_of_expr(&self, expr: &Expr<'input>) -> Option<ValueInterval> {
+        match expr {
+            Expr::Literal(crate::ast::Literal::Int(literal), _) => literal
+                .to_u64()
+                .map(|value| ValueInterval::exact(i128::from(value))),
+            Expr::Ident(name, _) => self.facts_get(*name).map(|mut interval| {
+                // The declared unsigned type supplies the lower bound at the point of use, not when the
+                // fact is recorded: a `requires` clause is read before the parameters are bound, and the
+                // type is what says the value cannot be negative.
+                if let Some(zero) = self.unsigned_lower_bound(*name) {
+                    interval.lo = interval.lo.max(zero);
+                }
+                interval
+            }),
+            Expr::AttrAccess { .. } => self
+                .const_value(expr)
+                .map(|value| ValueInterval::exact(i128::from(value))),
+            Expr::UnaryOp {
+                op: crate::ast::UnaryOp::Neg,
+                expr,
+                ..
+            } => self.interval_of_expr(expr).map(|interval| ValueInterval {
+                lo: interval.hi_exclusive.saturating_sub(1).saturating_neg(),
+                hi_exclusive: interval.lo.saturating_neg().saturating_add(1),
+            }),
+            Expr::BinaryOp {
+                left, op, right, ..
+            } => {
+                let left = self.interval_of_expr(left)?;
+                let right = self.interval_of_expr(right)?;
+                match op {
+                    crate::ast::BinOp::Add => Some(ValueInterval {
+                        lo: left.lo.saturating_add(right.lo),
+                        hi_exclusive: left.hi_exclusive.saturating_add(right.hi_exclusive),
+                    }),
+                    crate::ast::BinOp::Sub => Some(ValueInterval {
+                        lo: left.lo.saturating_sub(right.hi_exclusive.saturating_sub(1)),
+                        hi_exclusive: left.hi_exclusive.saturating_sub(right.lo),
+                    }),
+                    crate::ast::BinOp::Mul => Some(ValueInterval {
+                        lo: left.lo.saturating_mul(right.lo),
+                        hi_exclusive: left.hi_exclusive.saturating_mul(right.hi_exclusive),
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// A variable and a constant offset, when an expression reduces to one (`i`, `i + 1`, `1 + i`,
+    /// `i - 2`).
+    ///
+    /// Solving for the variable is what lets `i + 1 < n` refine `i` instead of being thrown away as "not
+    /// a bare comparison".
+    fn linear_form(&self, expr: &Expr<'input>) -> Option<(Symbol, i128)> {
+        match expr {
+            Expr::Ident(name, _) => Some((*name, 0)),
+            Expr::BinaryOp {
+                left, op, right, ..
+            } => match op {
+                crate::ast::BinOp::Add => match (self.linear_form(left), self.const_value(right)) {
+                    (Some((name, offset)), Some(k)) => Some((name, offset + i128::from(k))),
+                    _ => match (self.const_value(left), self.linear_form(right)) {
+                        (Some(k), Some((name, offset))) => Some((name, offset + i128::from(k))),
+                        _ => None,
+                    },
+                },
+                crate::ast::BinOp::Sub => match (self.linear_form(left), self.const_value(right)) {
+                    (Some((name, offset)), Some(k)) => Some((name, offset - i128::from(k))),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Intersect `name`'s fact with `narrowed`; a contradiction drops the fact instead of keeping an
+    /// empty interval.
+    fn refine_with(&mut self, name: Symbol, narrowed: ValueInterval) {
+        match self.facts_get(name) {
+            Some(existing) => match existing.intersect(narrowed) {
+                Some(tighter) => self.facts_set(name, tighter),
+                None => self.facts_kill(name),
+            },
+            None => self.facts_set(name, narrowed),
+        }
+    }
+
+    /// Record that `name < hi_exclusive`.
+    fn refine_upper(&mut self, name: Symbol, hi_exclusive: i128) {
+        self.refine_with(
+            name,
+            ValueInterval {
+                lo: i128::MIN,
+                hi_exclusive,
+            },
+        );
+    }
+
+    /// Record that `name >= lo`.
+    fn refine_lower(&mut self, name: Symbol, lo: i128) {
+        self.refine_with(
+            name,
+            ValueInterval {
+                lo,
+                hi_exclusive: i128::MAX,
+            },
+        );
+    }
+
+    /// Refine the environment with what `cond` proves when it evaluates to `truth`.
+    ///
+    /// Comparisons are read in interval form, so a variable bound, a `const` and `arr'len` are all the
+    /// same fact source: `i < j` bounds `i` by `j`'s top and `j` by `i`'s bottom, `i + 1 < n` bounds `i`,
+    /// and equality pins a value only through an exact side. A shape this pass cannot read proves
+    /// nothing — but the shapes it *can* read are not given up on.
+    fn refine_facts_from(&mut self, cond: &Expr<'input>, truth: bool) {
+        match cond {
+            Expr::UnaryOp {
+                op: crate::ast::UnaryOp::Not,
+                expr,
+                ..
+            } => self.refine_facts_from(expr, !truth),
+            Expr::BinaryOp {
+                left, op, right, ..
+            } => {
+                match op {
+                    crate::ast::BinOp::And if truth => {
+                        self.refine_facts_from(left, true);
+                        self.refine_facts_from(right, true);
+                        return;
+                    }
+                    // `!(a && b)` is `!a || !b`: nothing is common to both sides.
+                    crate::ast::BinOp::Or if !truth => {
+                        self.refine_facts_from(left, false);
+                        self.refine_facts_from(right, false);
+                        return;
+                    }
+                    _ => {}
+                }
+                // Canonicalise every comparison to `a < b` or `a <= b`; equality is handled apart because
+                // it pins a value rather than bounding it.
+                if matches!(op, crate::ast::BinOp::Neq) && truth {
+                    // Excluding a single value is not representable by an interval, so the refinement an
+                    // inequality can support is the contradiction it exposes: a fact pinned to exactly the
+                    // excluded value is dead.
+                    for (side, other) in [(left, right), (right, left)] {
+                        if let Some((name, offset)) = self.linear_form(side)
+                            && let Some(value) = self.const_value(other)
+                        {
+                            let excluded = i128::from(value).saturating_sub(offset);
+                            if let Some(interval) = self.facts_get(name)
+                                && interval.lo == excluded
+                                && interval.hi_exclusive == excluded.saturating_add(1)
+                            {
+                                self.facts_kill(name);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if matches!(op, crate::ast::BinOp::Eq) && truth {
+                    for (side, other) in [(left, right), (right, left)] {
+                        if let Some((name, offset)) = self.linear_form(side)
+                            && let Some(interval) = self.interval_of_expr(other)
+                            && interval.lo.saturating_add(1) == interval.hi_exclusive
+                        {
+                            self.refine_with(
+                                name,
+                                ValueInterval::exact(interval.lo.saturating_sub(offset)),
+                            );
+                        }
+                    }
+                    return;
+                }
+                let canonical = match (op, truth) {
+                    (crate::ast::BinOp::Lt, true) => (left, right, true),
+                    (crate::ast::BinOp::Lt, false) => (right, left, false),
+                    (crate::ast::BinOp::Le, true) => (left, right, false),
+                    (crate::ast::BinOp::Le, false) => (right, left, true),
+                    (crate::ast::BinOp::Gt, true) => (right, left, true),
+                    (crate::ast::BinOp::Gt, false) => (left, right, false),
+                    (crate::ast::BinOp::Ge, true) => (right, left, false),
+                    (crate::ast::BinOp::Ge, false) => (left, right, true),
+                    _ => return,
+                };
+                let (a, b, strict) = canonical;
+                // `a < b`: a's top is bounded by b's top, b's bottom by a's bottom.
+                if let Some((name, offset)) = self.linear_form(a)
+                    && let Some(other) = self.interval_of_expr(b)
+                    && other.hi_exclusive != i128::MAX
+                {
+                    // `b < hi_b` so `b <= hi_b - 1`; a strict `a < b` therefore allows `a <= hi_b - 2`.
+                    let mut bound = other.hi_exclusive.saturating_sub(offset);
+                    if strict {
+                        bound = bound.saturating_sub(1);
+                    }
+                    self.refine_upper(name, bound);
+                }
+                if let Some((name, offset)) = self.linear_form(b)
+                    && let Some(other) = self.interval_of_expr(a)
+                    && other.lo != i128::MIN
+                {
+                    let mut lo = other.lo;
+                    if strict {
+                        lo = lo.saturating_add(1);
+                    }
+                    self.refine_lower(name, lo.saturating_sub(offset));
+                }
+            }
+            _ => {}
         }
     }
 

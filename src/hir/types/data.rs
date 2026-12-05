@@ -502,8 +502,13 @@ impl fmt::Display for TypeData {
             TypeData::Char => write!(f, "Char"),
             TypeData::Byte => write!(f, "Byte"),
             TypeData::USize => write!(f, "USize"),
-            TypeData::Adt { kind, def_id, .. } => {
-                if def_id == &DefId::SENTINEL_STR {
+            TypeData::Adt { kind, def_id, args } => {
+                if def_id == &DefId::SENTINEL_RANGE {
+                    match args.first() {
+                        Some(elem) => write!(f, "Range<{}>", elem.tag()),
+                        None => write!(f, "Range"),
+                    }
+                } else if def_id == &DefId::SENTINEL_STR {
                     write!(f, "Str")
                 } else {
                     match kind {
@@ -656,8 +661,16 @@ impl TypeData {
                     ))
                 }
             }
-            TypeData::Adt { kind, def_id, .. } => {
-                if def_id == &DefId::SENTINEL_STR {
+            TypeData::Adt { kind, def_id, args } => {
+                if def_id == &DefId::SENTINEL_RANGE {
+                    match args.first() {
+                        Some(elem) => Cow::Owned(format!(
+                            "Range<{}>",
+                            ctx.get(*elem).display_with(ctx, symbols)
+                        )),
+                        None => Cow::Borrowed("Range"),
+                    }
+                } else if def_id == &DefId::SENTINEL_STR {
                     Cow::Borrowed("Str")
                 } else if let Some(symbols) = symbols {
                     if let Some(name) = symbols.type_name_by_def_id(*def_id) {
@@ -751,6 +764,8 @@ pub struct DefId(pub usize);
 impl DefId {
     pub const SENTINEL_STR: DefId = DefId(usize::MAX);
     pub const SENTINEL_LAYOUT_DESC: DefId = DefId(usize::MAX - 1);
+    /// `Range<T>`: `a..b` is a first-class value, not a pair.
+    pub const SENTINEL_RANGE: DefId = DefId(usize::MAX - 2);
 }
 
 #[derive(Debug, Clone)]

@@ -348,6 +348,75 @@ impl<'input> TypeContext<'input> {
                     self.unify_internal(*ve, *te, Variance::Invariant, None, 0)?;
                 }
             }
+            // A symbolic length is an *unevaluated* constant (rustc's `Const`): unifying `[T; N]` with
+            // `[T; 3]` instantiates `N := 3` for the enclosing call. One parameter cannot be instantiated
+            // twice in one call, so a second, different value is a genuine mismatch — and the message
+            // renders both lengths (`[Int<32>; N]` vs `[Int<32>; 4]`).
+            (
+                TypeData::Array {
+                    size: ArraySize::Symbolic(_),
+                    ..
+                },
+                TypeData::Array {
+                    size: ArraySize::Known(_),
+                    ..
+                },
+            )
+            | (
+                TypeData::Array {
+                    size: ArraySize::Known(_),
+                    ..
+                },
+                TypeData::Array {
+                    size: ArraySize::Symbolic(_),
+                    ..
+                },
+            ) => {
+                // Copy what is needed out of the borrowed views first: binding is a `&mut self`
+                // operation, and the two `get` borrows must end before it.
+                let (name, value, ve, te) = {
+                    let (var_data, target_data) = (self.get(var), self.get(target));
+                    match (var_data, target_data) {
+                        (
+                            TypeData::Array {
+                                elem: ve,
+                                size: ArraySize::Symbolic(n),
+                            },
+                            TypeData::Array {
+                                elem: te,
+                                size: ArraySize::Known(v),
+                            },
+                        )
+                        | (
+                            TypeData::Array {
+                                elem: ve,
+                                size: ArraySize::Known(v),
+                            },
+                            TypeData::Array {
+                                elem: te,
+                                size: ArraySize::Symbolic(n),
+                            },
+                        ) => (*n, *v, *ve, *te),
+                        _ => unreachable!("the arm pattern matched a symbolic/known pair"),
+                    }
+                };
+                if !self.bind_const_length(name, value) {
+                    return Err(TypeError::Mismatch {
+                        expected: var,
+                        found: target,
+                        span: (*&self.current_unify_span).unwrap_or(crate::ast::Span::new(
+                            FileId::DUMMY,
+                            0,
+                            0,
+                        )),
+                    });
+                }
+                if self.is_infer_var(ve) {
+                    self.bias_fresh_vars(ve, te)?;
+                } else {
+                    self.unify_internal(ve, te, Variance::Invariant, None, 0)?;
+                }
+            }
             // Both slices: bias element.
             (TypeData::Slice { elem: ve }, TypeData::Slice { elem: te }) => {
                 if self.is_infer_var(*ve) {

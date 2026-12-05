@@ -93,7 +93,10 @@ fn rhs_is_provably_concrete<'input>(
                     || p[0].eq_str("Bool")
                     || p[0].eq_str("Char")
                     || p[0].eq_str("Byte")
-                    || p[0].eq_str("USize"))
+                    || p[0].eq_str("USize")
+                    // `Range<T>` is a builtin value type — the sentinel ADT a range literal denotes — so it
+                    // is concrete by construction; there is no symbol-table binding to look up.
+                    || p[0].eq_str("Range"))
             {
                 return true;
             }
@@ -2196,6 +2199,24 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                             Some(bits) => self.ctx.int(bits, true),
                             None => self.ctx.error(),
                         };
+                    } else if path[0].eq_str("Range") {
+                        let elem = match args.first() {
+                            Some(crate::ast::GenericArg::Positional(elem))
+                            | Some(crate::ast::GenericArg::Named(_, elem)) => elem,
+                            _ => {
+                                self.diagnostics.push(
+                                    Diagnostic::error("`Range<T>` needs one type argument")
+                                        .with_span(*span),
+                                );
+                                return self.ctx.error();
+                            }
+                        };
+                        let elem = self.resolve_type_expr(elem);
+                        return self.ctx.alloc(crate::hir::types::TypeData::Adt {
+                            kind: crate::hir::types::AdtKind::Struct,
+                            def_id: crate::hir::types::DefId::SENTINEL_RANGE,
+                            args: smallvec::smallvec![elem],
+                        });
                     } else if path[0].eq_str("UInt") {
                         return match self.resolve_int_width(args.get(0)) {
                             Some(bits) => self.ctx.int(bits, false),

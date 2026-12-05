@@ -459,6 +459,16 @@ title = "`@compile_error` triggered"
 category = "generic"
 explain = "E099.md"
 
+[codes.E119]
+title = "array index out of bounds"
+category = "type"
+explain = "E119.md"
+
+[codes.E120]
+title = "precondition not satisfied by these arguments"
+category = "type"
+explain = "E120.md"
+
 [codes.E601]
 title = "invalid safe cast"
 category = "type"
