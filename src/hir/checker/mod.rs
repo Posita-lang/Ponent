@@ -696,6 +696,12 @@ pub struct TypeChecker<'a, 'src, 'input> {
     /// `auto<T>` entry is overwritten when a later function declares its own
     /// `T` as a generic parameter.  The leak is real but unexploitable.
     local_type_param_cache: FxSmallMap<16, Symbol, TypeId>,
+    /// The capability set of the trait declaration whose default bodies are being checked, if any.
+    ///
+    /// Every trait's `Self` is the same interned type, so a *global* registry of "what `Self` can do" would
+    /// leak one declaration's promises into another's body. Scoping the set to the declaration under
+    /// inspection makes the visibility exactly as wide as the source states.
+    declared_body_caps: Option<Vec<crate::hir::traits::MethodInfo<'input>>>,
     /// SCAP-style guarantee chain: tracks outstanding postconditions that must
     /// be discharged on function return (Feng & Shao 2006 §4).
     guarantee_chain: GuaranteeChain<'input>,
@@ -1101,6 +1107,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             local_variable_types: ScopedVarMap::new(),
             local_variable_spans: Rc::new(RefCell::new(vec![HashMap::new()])),
             local_type_param_cache: FxSmallMap::new(),
+            declared_body_caps: None,
             resolution_map: resolution_map.into(),
             guarantee_chain: GuaranteeChain::new(),
             ghost_var_scopes: Rc::new(RefCell::new(Vec::new())),
@@ -4452,6 +4459,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 // promises: this trait's methods and every supertrait's, transitively. Registering that set
                 // keeps the body check single-site — a default body is checked where its capabilities are
                 // stated, so no implementation needs a second check and one defect is never reported twice.
+                let prev_caps;
                 {
                     let mut declared = Vec::new();
                     for method in methods.iter() {
@@ -4519,7 +4527,9 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         }
                         pending.extend(super_binding.super_traits.iter().copied());
                     }
-                    self.trait_env.add_declared_caps(self_ty, declared);
+                    // Scoped to this declaration: set before the bodies, restored afterwards, so an
+                    // unrelated trait's `Self` can never see these promises.
+                    prev_caps = self.declared_body_caps.replace(declared);
                 }
                 for method in methods.iter() {
                     let Some(body) = method.body else {
@@ -4558,6 +4568,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     self.current_return_type = prev_return_ty;
                     self.pop_ctx();
                 }
+                self.declared_body_caps = prev_caps;
                 match prev_self {
                     Some(previous) => {
                         self.local_type_param_cache.insert(self_name, previous);
@@ -10747,8 +10758,13 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             // What a *declaration* promises for this very type — a trait's `Self`, and the methods a body
             // written against it may therefore call. Consulted before the impl paths because the
             // declaration is where the capability comes from, and it never takes part in coherence.
-            if let Some(method) = self.trait_env.lookup_declared_cap(current_ty, name) {
-                return Some((method.param_tys.clone(), method.ret_ty, method.def_id));
+            if let Some(caps) = &self.declared_body_caps
+                && self.ctx.resolve_binding(current_ty)
+                    == self.ctx.generic_param(0, Symbol::intern("Self"))
+                && let Some(method) = caps.iter().find(|method| method.name == name)
+            {
+                let found = (method.param_tys.clone(), method.ret_ty, method.def_id);
+                return Some(found);
             }
 
             // Check inherent methods first.

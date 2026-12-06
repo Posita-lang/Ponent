@@ -85,14 +85,6 @@ pub struct TraitEnv<'input> {
     impls: Vec<ImplCandidate<'input>>,
     /// Inherent (non-trait) methods indexed by the DefId of the type they're implemented on.
     inherent_methods: HashMap<DefId, Vec<MethodInfo<'input>>>,
-    /// Methods a *declaration* promises for a type, keyed by that type's identity.
-    ///
-    /// Resolution otherwise runs through concrete impls, and a declaration is not an impl — yet a trait's
-    /// `Self` does carry the declaration's whole capability set (its own methods plus every supertrait's),
-    /// and a body written against `Self` must be able to call them. Keying the set by the type it describes
-    /// means it is never a blanket impl: it takes no part in coherence and is reachable only for the
-    /// identical type.
-    declared_caps: Vec<(TypeId, Vec<MethodInfo<'input>>)>,
     /// Cache for `lookup_impl_generic`: (trait_id, target_ty) → Some(cand_idx, subst)
     /// on match, None on miss (negative cache).  Stores the candidate index alongside
     /// the substitution so that a cache hit returns the exact same candidate that
@@ -120,7 +112,6 @@ impl<'input> Clone for TraitEnv<'input> {
         TraitEnv {
             impls: self.impls.clone(),
             inherent_methods: self.inherent_methods.clone(),
-            declared_caps: self.declared_caps.clone(),
             impl_generic_cache: RwLock::new(self.impl_generic_cache.read().clone()),
         }
     }
@@ -140,7 +131,6 @@ impl<'input> TraitEnv<'input> {
         TraitEnv {
             impls: self.impls.clone(),
             inherent_methods: self.inherent_methods.clone(),
-            declared_caps: self.declared_caps.clone(),
             impl_generic_cache: RwLock::new(HashMap::default()),
         }
     }
@@ -187,7 +177,6 @@ impl<'input> TraitEnv<'input> {
         TraitEnv {
             impls: Vec::new(),
             inherent_methods: HashMap::default(),
-            declared_caps: Vec::new(),
             impl_generic_cache: RwLock::new(HashMap::default()),
         }
     }
@@ -596,31 +585,6 @@ impl<'input> TraitEnv<'input> {
 
     /// Find all impl candidates whose `for_type` matches the given type exactly.
     /// This is used for inherent method lookup (methods on a type without a trait).
-    /// Register the capability set a declaration promises for `type_id` (a trait's `Self`).
-    pub fn add_declared_caps(&mut self, type_id: TypeId, methods: Vec<MethodInfo<'input>>) {
-        if let Some(entry) = self
-            .declared_caps
-            .iter_mut()
-            .find(|(registered, _)| *registered == type_id)
-        {
-            entry.1.extend(methods);
-            return;
-        }
-        self.declared_caps.push((type_id, methods));
-    }
-
-    /// The declared capability `name` on `type_id`, if a declaration promised one.
-    pub fn lookup_declared_cap(
-        &self,
-        type_id: TypeId,
-        name: Symbol,
-    ) -> Option<&MethodInfo<'input>> {
-        self.declared_caps
-            .iter()
-            .find(|(registered, _)| *registered == type_id)
-            .and_then(|(_, methods)| methods.iter().find(|method| method.name == name))
-    }
-
     pub fn lookup_impls_for_type(&self, type_id: TypeId) -> Vec<&ImplCandidate<'input>> {
         self.impls
             .iter()

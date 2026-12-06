@@ -12618,6 +12618,26 @@ fn a_default_body_may_call_the_capabilities_the_declaration_promises() {
     );
 }
 
+/// A declaration promises capabilities for its *own* `Self`, not for every `Self` in the program: a default
+/// body must not reach a method that only an unrelated trait declares.
+#[test]
+fn unrelated_traits_do_not_share_capabilities() {
+    let probe = check_source(
+        "trait Left { def left_only(self) -> Int<32>; }\n\
+         trait Right { def right_only(self) -> Int<32>;\n\
+                       def probe(self) -> Int<32> { return self.left_only(); } }\n\
+         type Guard = Int<32> with default = 0;\n\
+         impl Left for Guard { def left_only(self) -> Int<32> { return 0; } }\n\
+         impl Right for Guard { def right_only(self) -> Int<32> { return 0; } }\n\
+         def main(g: Guard) -> Int<32> { return 0; }",
+    );
+    let errs = probe.expect_err("an unrelated trait's method must not be visible on `Self`");
+    assert!(
+        errs.iter().any(|e| e.contains("left_only")),
+        "the out-of-scope method must be named: {errs:?}"
+    );
+}
+
 /// `self.method(args)` parses as a path, but its first segment is the receiver *value*, not a type: it must
 /// not be routed through the static-call path, which compares the method's full parameter list (receiver
 /// slot included) against the call's arguments and would report a phantom missing argument.
