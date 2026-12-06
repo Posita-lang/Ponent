@@ -144,37 +144,42 @@ fn push_flattened(out: &mut String, msg: &str, first: Option<usize>) {
 
 /// Could these bytes require a sanitize/flatten change at all?
 ///
-/// Exact for everything the two rules care about:
+/// The shipped predicate is **sequence-precise**, not the coarse four-byte-presence mask an
+/// earlier version of this doc described.  It is `ascii::special_at`, byte for byte:
 ///
-/// * `< 0x20` — the C0 controls, which includes the three breaks (`\n`, `\r`, `\t`);
+/// * `0x00..=0x1F` — the C0 controls, which includes the three breaks (`\n`, `\r`, `\t`);
 /// * `0x7F` — DEL;
-/// * `0xC2` — the lead byte of every C1 control (`U+0080..=U+009F`), the only
-///   controls outside C0/DEL;
-/// * `0xD8` — the lead of U+061C ARABIC LETTER MARK (a bidi override).  It is *shared* with
-///   U+0600–U+063F (ordinary Arabic letters), so ordinary Arabic text takes the slow path here:
-///   over-stopping is safe (the slow path is the reference), and precision would cost a decode in
-///   the hot gate.  `is_bidi_override` strips the ALM when the slow path reaches it;
-/// * `0xE2` — the lead byte of U+200E/U+200F, U+2028/U+2029 (the Unicode line
-///   separators) and the whole bidi override/isolate block, which is every
-///   non-ASCII break or direction character this renderer touches.
+/// * `0xC2` **followed by `0x80..=0x9F`** — a C1 control (`U+0080..=U+009F`), the only
+///   controls outside C0/DEL.  A bare `0xC2` is *not* an event (NBSP is `C2 A0` and must stay
+///   on the borrowed fast path);
+/// * `0xD8` **followed by `0x9C`** — U+061C ARABIC LETTER MARK.  Ordinary Arabic letters share
+///   the `0xD8` lead but not the continuation byte, so they stay clean; the old
+///   lead-only over-stop is recorded as a known tradeoff in the gate's history, not as the
+///   shipped rule;
+/// * `0xE2` followed by the exact second/third-byte sets for `U+200E`/`U+200F`,
+///   `U+2028`/`U+2029`, the `U+202A..=U+202E` overrides and the `U+2066..=U+2069` isolates —
+///   every non-ASCII break or direction character this renderer touches.
 ///
-/// False positives (an en dash, NBSP, any other U+2xxx) merely take the slow path,
-/// so the predicate is *conservative-complete*: no byte that could change is
-/// skipped.  That is what makes "no such byte ⇒ output is byte-identical to the
-/// input" a proof rather than a hope, and it is the same argument `ascii.rs` proves
-/// for its `has_e2` gate.
+/// **The coarse form (`< 0x20 || 0x7F || 0xC2 || 0xD8 || 0xE2` with no continuation check) is
+/// not what ships**, and must not be substituted for this one: it would take NBSP and ordinary
+/// Arabic down the slow path (harmless), but a maintainer "simplifying" in the other direction —
+/// loosening `special_at` while keeping a coarse mask — would create a false *negative* (a C1
+/// control riding the borrowed "clean" path), which is a sanitizer bypass.  The mask has one
+/// home (`ascii::first_special`), and its candidates are resolved through `special_at`.
 ///
-/// Deferred (measurement-gated): the 8-byte SWAR form has a straight SSE2/AVX2 port — unsigned
-/// `min_epu8(v, 0x1F) == v` plus four `cmpeq` (0x7F/0xC2/0xD8/0xE2), OR-merged into one `movemask`
-/// (the unsigned compare avoids mis-flagging 0x80..0x9F the way a signed `cmpgt` would).
-/// The predicate is sub-ns today, so it needs a `short/clean_message` A/B before landing.
+/// Deferred (measurement-gated): vectorizing this **sequence-precise** predicate.  The 8-byte
+/// SWAR form has a straight SSE2/AVX2 port for the candidate mask — unsigned `min_epu8(v, 0x1F)
+/// == v` plus `cmpeq` for `0x7F`/`0xC2`/`0xD8`/`0xE2` (the unsigned compare avoids
+/// mis-flagging `0x80..0x9F` the way a signed `cmpgt` would) — followed by a scalar resolve of
+/// each candidate through `special_at`, exactly as the shipped scan does.  The predicate is
+/// sub-ns today, so it needs a `short/clean_message` A/B before landing.
 #[inline]
 fn needs_flatten_or_sanitize(s: &[u8]) -> bool {
-    // The mask has **one home**: `ascii::first_special` (per-lane-exact SWAR over
-    // `< 0x20 || 0x7F || 0xC2 || 0xD8 || 0xE2`, with `below_20` masked by `!x` so continuation
-    // bytes are not misread as controls).  This predicate is its dirty-gate form — space is not an
-    // event for the gate, because a space run is emitted byte-identically and need not pay the
-    // machine.
+    // The mask has **one home**: `ascii::first_special` (per-lane-exact SWAR candidate scan,
+    // with `below_20` masked by `!x` so continuation bytes are not misread as controls), whose
+    // candidates are resolved by `special_at`.  This predicate is its dirty-gate form — space is
+    // not an event for the gate, because a space run is emitted byte-identically and need not pay
+    // the machine.
     //
     // A false positive would only be slower; a false negative would leak a break/control/bidi
     // character into the "one physical line" output, which is why
@@ -197,8 +202,84 @@ fn push_sanitized_flattened(out: &mut String, msg: &str) {
     push_sanitized_flattened_unchecked(out, msg);
 }
 
+/// The writes the flatten machine needs, so it can run once into a counter (sizing) and once
+/// into the real buffer (write) with **no intermediate `String`**.
+trait FlattenSink {
+    fn len(&self) -> usize;
+    fn push_str(&mut self, s: &str);
+    fn push(&mut self, c: char);
+    fn truncate(&mut self, n: usize);
+}
+
+impl FlattenSink for String {
+    #[inline]
+    fn len(&self) -> usize {
+        String::len(self)
+    }
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        String::push_str(self, s);
+    }
+    #[inline]
+    fn push(&mut self, c: char) {
+        String::push(self, c);
+    }
+    #[inline]
+    fn truncate(&mut self, n: usize) {
+        String::truncate(self, n);
+    }
+}
+
+/// Sizing twin: same machine, byte arithmetic only.
+#[derive(Default)]
+struct FlatLen(usize);
+
+impl FlattenSink for FlatLen {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0
+    }
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        self.0 += s.len();
+    }
+    #[inline]
+    fn push(&mut self, c: char) {
+        self.0 += c.len_utf8();
+    }
+    #[inline]
+    fn truncate(&mut self, n: usize) {
+        debug_assert!(n <= self.0, "truncate past the written prefix");
+        self.0 = n;
+    }
+}
+
+/// Emit the pending plain run, bridging a preceding break with the joiner rule.
+fn flush_run<S: FlattenSink>(
+    out: &mut S,
+    msg: &str,
+    upto: usize,
+    run_start: &mut Option<usize>,
+    pending_break: &mut bool,
+    space_run: &mut Option<usize>,
+    emitted: &mut bool,
+) {
+    let Some(start) = run_start.take() else {
+        return;
+    };
+    if *pending_break {
+        if *emitted {
+            out.push(' ');
+        }
+        *pending_break = false;
+    }
+    out.push_str(&msg[start..upto]);
+    *space_run = None;
+    *emitted = true;
+}
+
 /// The sanitize/flatten state machine alone: the caller has already proven the bytes are dirty.
-fn push_sanitized_flattened_unchecked(out: &mut String, msg: &str) {
+fn push_sanitized_flattened_unchecked<S: FlattenSink>(out: &mut S, msg: &str) {
     // Sanitize and flatten in one pass, byte-identical to `push_flattened`'s
     // split/trim/join rule: segment edges abut a break, so a space there belongs
     // to the run — the *trailing* spaces of a segment a break follows are
@@ -219,26 +300,6 @@ fn push_sanitized_flattened_unchecked(out: &mut String, msg: &str) {
     // changes.  Messages are the hot component of this format, and the dominant
     // case is a long ASCII sentence.
     let mut run_start: Option<usize> = None;
-    let mut flush_run = |out: &mut String,
-                         msg: &str,
-                         upto: usize,
-                         run_start: &mut Option<usize>,
-                         pending_break: &mut bool,
-                         space_run: &mut Option<usize>,
-                         emitted: &mut bool| {
-        let Some(start) = run_start.take() else {
-            return;
-        };
-        if *pending_break {
-            if *emitted {
-                out.push(' ');
-            }
-            *pending_break = false;
-        }
-        out.push_str(&msg[start..upto]);
-        *space_run = None;
-        *emitted = true;
-    };
     // A **byte cursor**, not a `Peekable<char_indices>`: the ASCII-run scan below finds the run end
     // in 8-byte SWAR steps, and the old loop then walked back over that run one `peek()` + one
     // `next()` per byte — the exact bytes the scan had just touched, now re-decoded singly.  With a
@@ -281,10 +342,6 @@ fn push_sanitized_flattened_unchecked(out: &mut String, msg: &str) {
             .next()
             .expect("pos is a char boundary and < len");
         let next = pos + c.len_utf8();
-        // Bind the two predicate results once: both are consulted up to three times below, and
-        // `is_bidi_override` is a range/table check.
-        let is_ctrl = c.is_control();
-        let is_bidi = crate::diagnostics::is_bidi_override(c);
         flush_run(
             out,
             msg,
@@ -294,6 +351,38 @@ fn push_sanitized_flattened_unchecked(out: &mut String, msg: &str) {
             &mut space_run,
             &mut emitted,
         );
+        // A space cannot be a control or a bidi override, so it takes its own path before either
+        // predicate is evaluated: on space-heavy prose (the common case) that saves two calls per
+        // word.  The `pending_break` sub-case moves with it unchanged — a space after a break is
+        // absorbed and the loop stays pending, so a whole run collapses.
+        if c == ' ' {
+            if pending_break {
+                let mut end = next;
+                while end < bytes.len() && bytes[end] == b' ' {
+                    end += 1;
+                }
+                pos = end;
+                continue;
+            }
+            if space_run.is_none() {
+                // Char-boundary by construction: recorded right after a non-space char or at the
+                // start of the buffer.
+                space_run = Some(out.len());
+            }
+            // Consume the whole run and store it with one `push_str`.  A space is one byte, so the
+            // run is a byte scan — no decode, no capacity check per space.
+            let mut end = next;
+            while end < bytes.len() && bytes[end] == b' ' {
+                end += 1;
+            }
+            out.push_str(&msg[pos..end]);
+            pos = end;
+            continue;
+        }
+        // The two predicates are each consulted exactly once (`is_bidi` in the drop branch,
+        // `is_ctrl` in the replacement branch); the space path above bypassed both.
+        let is_ctrl = c.is_control();
+        let is_bidi = crate::diagnostics::is_bidi_override(c);
         if is_bidi {
             pos = next;
             continue;
@@ -314,39 +403,10 @@ fn push_sanitized_flattened_unchecked(out: &mut String, msg: &str) {
         }
         let c = if is_ctrl { '\u{FFFD}' } else { c };
         if pending_break {
-            // Leading spaces of the segment a break precedes are absorbed; the
-            // loop stays "pending" so a whole run collapses.  Skip the run in one byte scan
-            // instead of one loop iteration + one `first_special_or_space` call per space: an
-            // indented multi-line message paid per-space overhead here.  A space is one byte, so
-            // `end` stays a char boundary.
-            if c == ' ' {
-                let mut end = next;
-                while end < bytes.len() && bytes[end] == b' ' {
-                    end += 1;
-                }
-                pos = end;
-                continue;
-            }
             if emitted {
                 out.push(' ');
             }
             pending_break = false;
-        }
-        if c == ' ' {
-            if space_run.is_none() {
-                // Char-boundary by construction: recorded right after a
-                // non-space char or at the start of the buffer.
-                space_run = Some(out.len());
-            }
-            // Consume the whole run and store it with one `push_str`.  A space is one byte, so the
-            // run is a byte scan — no decode, no capacity check per space.
-            let mut end = next;
-            while end < bytes.len() && bytes[end] == b' ' {
-                end += 1;
-            }
-            out.push_str(&msg[pos..end]);
-            pos = end;
-            continue;
         }
         space_run = None;
         emitted = true;
@@ -364,15 +424,15 @@ fn push_sanitized_flattened_unchecked(out: &mut String, msg: &str) {
     );
 }
 
-/// Flatten one untrusted single-line component (`file` name, unknown code, **and** the message),
+/// Flatten one untrusted single-line component (the file name and an unknown code),
 /// borrowing when it is already clean.
 ///
-/// All three components go through this function; on a dirty component they **materialize** (one
-/// pass into an owned `String`) so the reservation can be sized from the exact flattened length.
-/// An earlier version of this doc claimed the message path "flattens inline (one pass straight into
-/// `out`)" — that was true before the exact-reservation pass landed, and is false now: `render_into`
-/// calls `flatten_component(&raw_msg)` and copies the `Cow` into `out`.  Clean input remains
-/// borrowed and allocation-free, and the break-collapsing rules live in exactly one function
+/// The **message** does not go through this function: `render_into` runs the same state machine
+/// once into a [`FlatLen`] counter to size the reservation and once directly into `out`, so a dirty
+/// message pays neither an intermediate `String` nor a second copy.  Components that must return a
+/// value (the file name, an unknown code) still materialize here, because their `Cow` is the thing
+/// the reservation and the writer consume.  Clean input remains borrowed and allocation-free, and
+/// the break-collapsing rules live in exactly one function
 /// (`push_sanitized_flattened_unchecked`, the production state machine;
 /// `push_sanitized_flattened` is its gate-wrapped test twin) instead of being implied by the
 /// sanitizer's break semantics.
@@ -395,12 +455,11 @@ fn flatten_component(s: &str) -> Cow<'_, str> {
 
 impl Renderer for ShortRenderer {
     fn render_into(&self, diag: &Diagnostic<'_>, cx: &RenderCtx<'_>, out: &mut String) {
-        // The contract `json.rs` states explicitly instead of relying on an
-        // undocumented convention: the caller hands in an empty buffer.  A non-empty
-        // one would concatenate two "greppable one-liners" into one, and the emitters'
-        // panic-containment path (placeholder → clear → refill) is exactly the
-        // machinery whose future regression this guards.
-        debug_assert!(
+        // Hard assert, in every profile: the emitters guarantee an empty buffer, and a violation
+        // splices two "greppable one-liners" into one row.  A release splice is silent cross-line
+        // corruption in exactly the format whose contract is one row per diagnostic, so this is
+        // one of the cases where the codebase chooses the panic over the plausible output.
+        assert!(
             out.is_empty(),
             "short renderer expects an empty buffer, got {} bytes",
             out.len()
@@ -476,9 +535,18 @@ impl Renderer for ShortRenderer {
                     span.file,
                     diag.source_file(),
                 );
+                let start = span.start_as_usize();
+                // The clamp keeps release resilient, but a start past the end is a producer bug:
+                // without this it silently renders a plausible EOF coordinate.  `start == len` is
+                // legitimate (an EOF span), so the bound is `<=`.
+                debug_assert!(
+                    start <= source.len(),
+                    "span start {start} is past the attached source (len {})",
+                    source.len()
+                );
                 let (line, col) = cx
                     .line_index(source)
-                    .linecol_display(span.start_as_usize().min(source.len()));
+                    .linecol_display(start.min(source.len()));
                 Some((line + 1, col + 1))
             }
             _ => None,
@@ -521,8 +589,20 @@ impl Renderer for ShortRenderer {
         // lower-bound reserve (`raw_msg.len()`) would remove one allocation + one memcpy, at the
         // cost of the "exact reservation" claim; dirty messages are rare, so it is gated on a
         // profile rather than taken speculatively.
-        let flat_msg = flatten_component(&raw_msg);
-        let msg_len = flat_msg.len();
+        // One size pass over the *same* machine, then one write pass straight into `out`: no
+        // intermediate `String`, and no `flatten_component` allocation for the message.  A clean
+        // message has no size pass at all (its length is the input length).  The counter implements
+        // `FlattenSink`, so sizing and writing cannot disagree about the state machine — the
+        // differential corpus pins the machine, and `reservation_is_exact_and_never_reallocates`
+        // pins the arithmetic.
+        let dirty_msg = needs_flatten_or_sanitize(raw_msg.as_bytes());
+        let msg_len = if dirty_msg {
+            let mut count = FlatLen::default();
+            push_sanitized_flattened_unchecked(&mut count, &raw_msg);
+            count.0
+        } else {
+            raw_msg.len()
+        };
         let mut len = msg_len
             .saturating_add(2 /* ": " */)
             .saturating_add(1 /* "\n" */);
@@ -541,17 +621,10 @@ impl Renderer for ShortRenderer {
                 // one stack buffer) would halve the integer-to-decimal work per coordinate;
                 // negligible next to the sink write, so it waits for a profile.
             }
-            // Byte-range fallback: two `push_uint` calls (start, end) need at
-            // most 20 digits each plus 2 for `..` and 2 for `: ` — **44** bytes, and the writes
-            // cannot grow the buffer past that.  (`48` was a 4-byte/diagnostic over-reservation
-            // left over from a stale "upper bound" note; the top-of-function "size the reservation
-            // exactly" claim is only true for the arms that are exact, so the end-of-function
-            // `debug_assert!(out.len() <= len)` pins the lockstep.)
             // Byte-range fallback: `push_uint(start) + ".." + push_uint(end) + ": "`.  Both
-            // offsets are `u32`-sized (json.rs pins that; `push_u32` exists because of it), so
-            // each is ≤ 10 digits — an exact bound of `digits + 4`, not the stale "2×20 digits"
-            // 44 that assumed u64 coordinates.  With this arm exact, every reservation arm is,
-            // so the lockstep assert below upgrades to `==`.
+            // offsets are `u32`-sized (`json.rs` pins that), so each is ≤ 10 digits — an exact
+            // bound, not the old 44-byte u64 assumption.  With this arm exact, every reservation
+            // arm is, so the lockstep assert below upgrades to `==`.
             (None, Some(span)) => {
                 // A corrupt span with `start > end` is printed in the order given.  This branch
                 // is a backstop for malformed input, and echoing the values unchanged is the
@@ -593,9 +666,14 @@ impl Renderer for ShortRenderer {
                     out.push_str(file);
                     out.push(':');
                 }
-                fmt::push_uint(out, line as u64);
+                let w = fmt::write_uint(out, line as u64);
                 out.push(':');
-                fmt::push_uint(out, col as u64);
+                let w2 = fmt::write_uint(out, col as u64);
+                debug_assert_eq!(
+                    (w, w2),
+                    (fmt::dec_digits(line as u64), fmt::dec_digits(col as u64)),
+                    "reservation measured a different digit width than it wrote"
+                );
                 out.push_str(": ");
             }
             // No source: a byte range is the best we can print.
@@ -608,9 +686,17 @@ impl Renderer for ShortRenderer {
                 // `usize → u32` cast silently truncates if an offset ever
                 // exceeds 4 GiB, and this renderer's whole purpose is printing
                 // the range faithfully.
-                fmt::push_uint(out, span.start_as_usize() as u64);
+                let w = fmt::write_uint(out, span.start_as_usize() as u64);
                 out.push_str("..");
-                fmt::push_uint(out, span.end_as_usize() as u64);
+                let w2 = fmt::write_uint(out, span.end_as_usize() as u64);
+                debug_assert_eq!(
+                    (w, w2),
+                    (
+                        fmt::dec_digits(span.start_as_usize() as u64),
+                        fmt::dec_digits(span.end_as_usize() as u64)
+                    ),
+                    "reservation measured a different digit width than it wrote"
+                );
                 out.push_str(": ");
             }
             // No span at all: the file name is printed only when a source is
@@ -655,12 +741,15 @@ impl Renderer for ShortRenderer {
         // ---- Message, sanitized and flattened in a single pass ----------
         // A multi-line message would break the one-line format, and a stray
         // `\r` would make a terminal redraw the line.
-        out.push_str(flat_msg.as_ref());
+        if dirty_msg {
+            push_sanitized_flattened_unchecked(out, &raw_msg);
+        } else {
+            out.push_str(raw_msg.as_ref());
+        }
         out.push('\n');
-        // Pin the reservation/write lockstep.  Every arm above is now exact (the byte-range term
-        // computes both digit widths instead of the stale 44-byte upper bound), so this is `==`:
-        // a drift on either side becomes a debug failure, and — because `reserve` from an empty
-        // buffer allocates exactly the requested capacity — the test
+        // Pin the reservation/write lockstep.  Every arm above computes its exact width, so this is
+        // `==`: a drift on either side becomes a debug failure, and — because `reserve` from an
+        // empty buffer allocates exactly the requested capacity — the test
         // `reservation_is_exact_and_never_reallocates` can also pin `capacity == len`.
         debug_assert_eq!(
             out.len(),
@@ -753,10 +842,26 @@ mod tests {
             "a  \t  b",
             "a\t ",
             "a \t ",
+            // Bidi × break × space interleavings: the machine drops a bidi override **without**
+            // resetting `space_run` and relies on the next break's `truncate(mark)` to retract
+            // the trailing space run.  That is the subtlest part of the state machine, and the
+            // fixed corpus previously had only `a\u{202E}b` — no break or space adjacent to the
+            // bidi char — so a regression that reset `space_run` (or mishandled `pending_break`
+            // after a drop) passed the suite.
+            "a \u{202E}\tb",
+            "a  \u{202E}\tb",
+            "a \u{202E} \tb",
+            "\t\u{202E} a",
+            "a\u{202E}  ",
+            "a\u{202E}\u{2028}b",
+            "\u{202E} \tb",
+            "a \u{202E}\r\nb",
+            "a\u{200E} \r\nb",
+            "a \u{2066}\tb\u{2069}",
             // Bidi/continuation adjacency: `ĉ` is U+0109 (C4 89), so the continuation byte sits
-            // immediately before the first `\t`.  Pins that the flatten scanner's standalone
-            // `breaks` mask uses `& !xh` (continuation bytes cannot be break starts) for the
-            // *flatten* path, not just for the multiline scanner that already had this case.
+            // immediately before the first `\t`.  Pins that the flatten scanner's `special_at`
+            // scan does not treat a continuation byte as a break start (the standalone `breaks`
+            // mask this rationale used to cite no longer exists; the property is the same).
             "ĉ\ta",
             "\u{0109}\tb",
             "aĉ\tb",
@@ -894,14 +999,30 @@ mod tests {
             for _ in 0..len {
                 // Bias toward the dirty ranges: C0, DEL, C1 lead/continuation,
                 // tab/newline/CR, plain ASCII, non-ASCII lead.
-                let c = match next() % 8 {
+                let c = match next() % 10 {
                     0 => (next() % 0x20) as u8,
                     1 => 0x7F,
                     2 => 0xC2,
                     3 => 0x80 + (next() % 0x20) as u8,
                     4 => [b'\t', b'\n', b'\r'][(next() % 3) as usize],
                     5..=6 => 0x20 + (next() % 0x5F) as u8,
-                    _ => 0xC0 + (next() % 0x20) as u8,
+                    7 => 0xC0 + (next() % 0x20) as u8,
+                    // `0xE2` leads U+200E/U+200F, U+2028/U+2029, the overrides and the
+                    // isolates.  Without this branch those chars are unreachable, so the
+                    // bidi/break machine had no random coverage at all.  Bias the second
+                    // byte toward the event window (`0x80`, then `0x8E/0x8F/0xA8..=0xAE` /
+                    // `0xA6..=0xA9`) and occasionally emit a plain `0x2xxx` char instead.
+                    8 => 0xE2,
+                    _ => {
+                        if next() % 3 == 0 {
+                            // Force the ALM pair (`D8 9C`) rather than waiting for the
+                            // astronomically unlikely accidental pair.
+                            bytes.push(0xD8);
+                            0x9C
+                        } else {
+                            0xD8
+                        }
+                    }
                 };
                 bytes.push(c);
             }
@@ -1103,6 +1224,15 @@ mod tests {
             (
                 Diagnostic::error("boom")
                     .with_code_str(ErrCode::E030)
+                    .with_file_name("src/main.pn")
+                    .with_source("abc\n")
+                    .with_span(span),
+                true,
+            ),
+            // coloured tag **without** a code: the arm whose reservation adds the level tag but
+            // no `code` term, so it is the likeliest to drift if the colour reservation is edited
+            (
+                Diagnostic::error("boom")
                     .with_file_name("src/main.pn")
                     .with_source("abc\n")
                     .with_span(span),

@@ -1299,7 +1299,14 @@ impl<'src> CallChain<'src> {
                     // bypasses `render_into` with a source but no index falls
                     // through to the kind label rather than rescanning the file
                     // per entry.
-                    let (line, col) = idx.linecol_display(span.start_as_usize());
+                    // Clamp before the index walk: a foreign span's offset is an offset into *another*
+                    // file, so it can exceed this source outright, and `floor_char_boundary` (inside
+                    // `to_linecol`) panics past the end.  The clamp keeps a producer bug a wrong-but-total
+                    // coordinate instead of a render panic; `anchor` normally prevents this arm from
+                    // being reached for a foreign entry, but the legacy `anchor == None` shape still maps
+                    // everything through this index.
+                    let (line, col) =
+                        idx.linecol_display(span.start_as_usize().min(idx.source_len()));
                     if file_name.is_empty() {
                         ChainSuffix::LineCol { line, col }
                     } else {

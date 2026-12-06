@@ -48,6 +48,19 @@ pub fn push_u32(out: &mut String, n: u32) {
     out.push_str(buf.format(n));
 }
 
+/// [`push_uint`] returning the byte width it wrote.
+///
+/// The width comes from the same `itoa` buffer that produced the digits, so a caller that measures
+/// with [`dec_digits`] and writes with this can pin the two against each other instead of
+/// trusting two independent derivations.
+#[inline]
+pub fn write_uint(out: &mut String, n: u64) -> usize {
+    let mut buf = itoa::Buffer::new();
+    let s = buf.format(n);
+    out.push_str(s);
+    s.len()
+}
+
 /// Const-built table mapping each `u8` to its two lowercase hex digits,
 /// laid out as `[h0(0), h1(0), h0(1), h1(1), …]`.  Lets `push_hex64` emit a
 /// byte's two hex chars per iteration and one `push_str` at the end.

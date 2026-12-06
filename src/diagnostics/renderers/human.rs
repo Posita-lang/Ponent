@@ -73,42 +73,26 @@ impl Renderer for HumanRenderer {
         // when `anchor == None` (`chain::ChainFacts::has_span_in(None)` returns "any spanned
         // entry"), pinned by `a_chain_only_diagnostic_renders_located_footer_entries`.
         //
-        // The **labels** disjunct is defensive, not load-bearing today.  Glyph picks its excerpt
-        // from `diag.spans.primary_ref()`, so a labels-only diagnostic has no anchor excerpt and
-        // every label is "foreign" against its `anchor_file == None` — it renders a byte range
-        // (`here at 16..19`), pinned by
-        // `a_labels_only_diagnostic_renders_a_byte_range_note`.  Keeping the disjunct means a
-        // renderer change that starts drawing label markers against an excerpt still finds the
-        // index; it is not current coverage for coordinates.
+        // The gate is exactly three cases, and this list is the contract:
+        //   1. `first_primary.is_some()` → true.  A primary span always anchors an excerpt, and
+        //      this short-circuit skips both scans below on the dominant shape.
+        //   2. else any *spanned* chain entry whose file matches `anchor_file` → true.  The chain
+        //      footer locates such an entry through `idx`; `anchor_file == None` is the documented
+        //      legacy (the footer maps any spanned entry, so the answer is true).
+        //   3. else false.
         //
-        // Keep the policies divergent on purpose: narrowing to match JSON would drop the live
-        // chain disjunct.
+        // There is **no related-error disjunct**: it was evaluated only when
+        // `first_primary.is_none()`, and in that state glyph draws every related error as a
+        // numbered item with no coordinates (a probe pinned `2. see also`), so the index it built
+        // was never read.  An earlier block here defended that disjunct as "load-bearing" and
+        // simultaneously recorded anchor-less related spans as "never mapped"; the rendered output
+        // resolves the disagreement in favor of the latter.  This does NOT mirror the JSON
+        // renderer (`anchor_file.is_some()`), and the divergence is deliberate: JSON has no chain
+        // footer to feed.
         //
-        // `related_errors` is here for the same reason, and it was the missing
-        // disjunct: glyph turns every related error that has a span into a
-        // synthetic label drawn against the excerpt, so a diagnostic carrying
-        // only related errors would otherwise render unplaceable.  Children and
-        // suggestions are message-and-diff only — no coordinates, so they stay
-        // out.
-        //
-        // **Verified, not argued:** a review proposed narrowing this disjunct to related spans in
-        // the *anchor* file so the O(file) index build is skipped when every related error is
-        // foreign, and deferred on "verify glyph internals first".  Re-checking `glyph.rs`
-        // (`write_labels`/`merged_labels`) shows the synthetic label built from every *spanned*
-        // related error is merged into the label set, and `glyph` maps each remaining label through
-        // `idx.span_lines`/`idx.to_linecol` (the `anchor_file.is_none_or(..)` arm computes them even
-        // when no primary span anchors the excerpt).  So a spanned related error's offsets **are**
-        // mapped, and the disjunct is load-bearing — the narrower claim ("never maps related
-        // offsets") is false and was the stale half.  Restricting to the anchor file is therefore
-        // the correct precision (a foreign related span cannot resolve against this buffer).
-        //
-        // The unknown-anchor case resolves to **false**, matching the code below: `anchor_file`
-        // falls back to the first label's file, so with no primary *and* no labels there is no
-        // excerpt to draw related errors against and `related_needs_index` is left `false`.  (An
-        // earlier paragraph here claimed the opposite — that the index was "still built" — which
-        // contradicted the `None => false` arm; that divergence is what this note now records as
-        // resolved.)  The chain disjunct below is what keeps the no-primary path building an index
-        // when the footer needs it.
+        // `anchor_file` fallback: primary span → first label → `None`.  Narrowing it to the first
+        // primary was the previous correction; the label fallback remains because a labels-only
+        // diagnostic still needs an anchor for the chain footer's foreign-file test.
         // One `call_chain()` walk per diagnostic: the `needs_index` gate and the footer
         // below both need it, and every other accessor in this file is bound once for the
         // same reason ("the renderer's contract is one accessor call each").
@@ -122,14 +106,14 @@ impl Renderer for HumanRenderer {
         // Bound once: the `needs_index` gate and the anchor-file derivation both read it, and this
         // file's contract is one accessor call per field.
         let labels = diag.labels();
-        // The file the attached excerpt belongs to is not a field of `Diagnostic` (there is no
-        // `source_file: FileId`), so it is derived from the spans the diagnostic draws against that
-        // excerpt — the same model `short.rs` documents.  The labels fallback therefore *assumes*
-        // `diag.source()` belongs to the first label's file; a chain entry in that file is mapped
-        // through that buffer on the strength of this pairing, which the model does not record.
-        // The deferred `source_file: Option<FileId>` change is the structural fix.
-        let anchor_file = first_primary
-            .map(|s| s.file)
+        // The file the attached excerpt belongs to.  When the producer recorded it
+        // (`with_source_for`/`set_source_for`), that is authoritative — a chain entry in a
+        // different file must fall back to its kind label instead of being mapped through this
+        // buffer.  Older producers still set `source` without the id, so the primary-span and
+        // label fallbacks remain as the documented legacy derivation.
+        let anchor_file = diag
+            .source_file()
+            .or_else(|| first_primary.map(|s| s.file))
             .or_else(|| labels.first().map(|l| l.span.file));
         // The **labels** disjunct was removed: glyph picks its excerpt from `spans.primary_ref()`,
         // so a labels-only diagnostic has no excerpt at all and its labels render as byte ranges
@@ -150,25 +134,19 @@ impl Renderer for HumanRenderer {
         let needs_index = if first_primary.is_some() {
             true
         } else {
-            let related_needs_index = match anchor_file {
-                None => false,
-                Some(file) => diag
-                    .related_errors
-                    .iter()
-                    .any(|r| r.span.is_some_and(|s| s.file == file)),
-            };
-            // The **chain** disjunct is precise rather than "any non-empty chain": the footer
-            // locates only *spanned* entries, and only those in the anchor file can use this buffer
-            // (`anchor == None` keeps the documented legacy `true`, since the footer then maps an
-            // entry through `idx` unconditionally).  A span-less or wholly foreign chain used to
-            // force an O(file) scan plus an LRU insert that could evict a hotter entry.
-            let chain_needs_index = call_chain.is_some_and(|c| {
+            // Only the chain can consume an index when no primary span anchors an excerpt.
+            // The old `related_needs_index` disjunct was evaluated exactly here — i.e. only when
+            // `first_primary.is_none()` — and in that state glyph has no anchor excerpt, so it
+            // renders every related error as a numbered item (`2. see also`) and never maps its
+            // offset; the label side already renders byte ranges.  A probe pinned the rendered
+            // form, so the O(related + file) scan and its LRU insert were dead work, not the
+            // "load-bearing" the previous comment claimed.
+            call_chain.is_some_and(|c| {
                 c.entries().iter().any(|e| match e.span {
                     Some(s) => anchor_file.is_none_or(|f| s.file == f),
                     None => false,
                 })
-            });
-            chain_needs_index || related_needs_index
+            })
         };
         // One `source()` call for both consumers — the `needs_index` arm and the chain footer.
         // `source()` is the accessor `json.rs` documents as the future caching/metrics seam, and
@@ -184,7 +162,10 @@ impl Renderer for HumanRenderer {
         // empty chain, so no emptiness check is needed here.
         self.glyph
             .render_diagnostic_into(diag, idx.as_ref(), Some(cx), out);
-        if let Some(chain) = call_chain {
+        // `render_into` is a no-op for an empty chain, but the context construction below
+        // (`max_width`, `tab_width`, the struct) is not free: a batch of diagnostics each carrying
+        // an empty `Some(chain)` paid it per diagnostic.  `entries()` is already read by the gate.
+        if let Some(chain) = call_chain.filter(|c| !c.entries().is_empty()) {
             chain.render_into(
                 &super::super::chain::ChainRenderCtx {
                     use_color: self.glyph.use_color(),
@@ -214,7 +195,10 @@ impl Renderer for HumanRenderer {
     }
 
     fn render_summary(&self, errors: usize, warnings: usize) -> String {
-        let mut s = self.glyph.render_summary(errors, warnings);
+        // Mirror `render_summary_full`: write through the `_into` hook instead of asking glyph for
+        // an owned `String` and then appending a newline to it (an extra allocation + copy).
+        let mut s = String::new();
+        self.glyph.render_summary_into(errors, warnings, &mut s);
         if !s.is_empty() {
             s.push('\n');
         }
@@ -350,14 +334,13 @@ mod tests {
     /// `spans.primary_ref()`, so with no primary span every label is foreign to
     /// `anchor_file == None` and renders as a **byte range**, not coordinates.  Pinned as the
     /// actual contract; the index is no longer built for this shape.
-    /// The reachable middle shape the `related_needs_index` disjunct exists for: **no primary
-    /// span**, but a related-error span in the same file as the first label.  `anchor_file` falls
-    /// back to the label's file, so `related_needs_index` is true and the index is built; `glyph`
-    /// then maps the synthetic related label through it (`merged_labels` →
-    /// `anchor_file.is_none_or(..)` computes `span_lines` even with no excerpt).  Pinned because the
-    /// comment record previously disagreed about whether this shape consumes the index.
+    /// The shape the removed `related_needs_index` disjunct used to build an index for: **no primary
+    /// span**, a related-error span in the same file as the first label.  The probe behind this
+    /// test showed glyph renders the related error as a numbered item with no coordinates and the
+    /// label as a byte range, so nothing consumes an index here — the disjunct was dead work.
+    /// Pinned so a future "restore the disjunct" edit fails a test.
     #[test]
-    fn a_labels_only_diagnostic_with_an_anchor_file_related_span_builds_an_index() {
+    fn a_labels_only_diagnostic_with_an_anchor_file_related_span_renders_numbered() {
         use crate::ast::{FileId, Span};
         use crate::diagnostics::RelatedError;
         use crate::diagnostics::render::{RenderCtx, Renderer as _};
@@ -384,8 +367,16 @@ mod tests {
         let mut out = String::new();
         HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
         assert!(
-            out.contains("see also"),
-            "the related item must render: {out}"
+            out.contains("2. see also"),
+            "the related error renders as an unlocated numbered item: {out}"
+        );
+        assert!(
+            !out.contains("a.pn:") && !out.contains("2:5"),
+            "no excerpt means no mapped coordinates for the related item: {out}"
+        );
+        assert!(
+            out.contains("here at 16..19"),
+            "the label still renders as a byte range (no excerpt): {out}"
         );
         assert!(
             out.contains("here at 16..19"),
@@ -518,6 +509,97 @@ mod tests {
         assert!(
             out.contains("a.pn:2:"),
             "legacy behaviour: the foreign entry is mapped through the anchor index: {out}"
+        );
+    }
+
+    /// The structural fix in action: a producer that records the source's file with
+    /// `with_source_for` makes the anchor authoritative, so a foreign chain entry falls back to
+    /// its kind label instead of being mapped through this buffer.
+    #[test]
+    fn recorded_source_file_makes_a_foreign_chain_entry_a_kind_label() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::chain::{CallChain, ChainEntry, ChainEntryKind};
+        use crate::diagnostics::render::{RenderCtx, Renderer as _};
+
+        let src = "fn main() {\n    bad();\n}\n";
+        let home = FileId::from_raw(1);
+        let foreign = FileId::from_raw(2);
+        let mut chain = CallChain::new();
+        chain.push(ChainEntry::new(
+            ChainEntryKind::Call,
+            Some(Span::new(foreign, 0, 3)),
+            "caller",
+        ));
+        let diag = Diagnostic::error("boom")
+            .with_source_for(home, src)
+            .with_file_name("a.pn")
+            .with_span(Span::new(home, 16, 19))
+            .with_call_chain(chain);
+        let opts = crate::diagnostics::DiagOpts::default();
+        let cx = RenderCtx::new(&opts, None);
+        let mut out = String::new();
+        HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
+        assert!(out.contains("caller"), "the entry still renders: {out}");
+        assert!(
+            !out.contains("a.pn:1:1"),
+            "a foreign entry must not be mapped through the anchor source: {out}"
+        );
+    }
+
+    /// A foreign offset past the end of the attached source must not panic; the legacy
+    /// `anchor == None` path clamps to EOF (the same clamp `short.rs` applies).
+    #[test]
+    fn chain_only_foreign_entry_past_the_source_end_does_not_panic() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::chain::{CallChain, ChainEntry, ChainEntryKind};
+        use crate::diagnostics::render::{RenderCtx, Renderer as _};
+
+        let mut chain = CallChain::new();
+        chain.push(ChainEntry::new(
+            ChainEntryKind::Call,
+            Some(Span::new(FileId::from_raw(2), 5000, 5003)),
+            "caller",
+        ));
+        let diag = Diagnostic::error("boom")
+            .with_source("fn main() {}\n")
+            .with_file_name("a.pn")
+            .with_call_chain(chain);
+        let opts = crate::diagnostics::DiagOpts::default();
+        let cx = RenderCtx::new(&opts, None);
+        let mut out = String::new();
+        HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
+        assert!(out.contains("caller"), "the entry renders: {out}");
+        assert!(out.contains("a.pn:2:1"), "clamped to EOF: {out}");
+    }
+
+    /// `needs_index` short-circuits on a primary span even when no source is attached, so the
+    /// footer receives `anchor: Some(..)` with `idx: None`.  That arm must fall back to the kind
+    /// label rather than assume an index exists.
+    #[test]
+    fn chain_with_a_primary_span_but_no_source_does_not_panic() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::chain::{CallChain, ChainEntry, ChainEntryKind};
+        use crate::diagnostics::render::{RenderCtx, Renderer as _};
+
+        let f = FileId::from_raw(1);
+        let mut chain = CallChain::new();
+        chain.push(ChainEntry::new(
+            ChainEntryKind::Call,
+            Some(Span::new(f, 0, 3)),
+            "caller",
+        ));
+        let diag = Diagnostic::error("boom")
+            .with_file_name("a.pn")
+            .with_span(Span::new(f, 0, 3))
+            .with_call_chain(chain);
+        let opts = crate::diagnostics::DiagOpts::default();
+        let cx = RenderCtx::new(&opts, None);
+        let mut out = String::new();
+        HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
+        assert!(out.contains("caller"), "the entry renders: {out}");
+        assert!(
+            !out.contains("a.pn:"),
+            "no source means no coordinates: {out}"
         );
     }
 }

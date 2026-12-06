@@ -2630,12 +2630,18 @@ where
         // `threads` is already `min(units / 2)` with a floor of 1, and this arm only runs for
         // `threads > 1`, so it is `>= 2` here and can never exceed `units.len()` (the old
         // `.min(units.len())` and an inner serial branch were both dead).
-        let chunks = std::sync::Mutex::new(units);
+        let chunks_mutex = std::sync::Mutex::new(units);
+        let chunks: &std::sync::Mutex<_> = &chunks_mutex;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
+            // `Builder::spawn_scoped`, not `scope.spawn`: the latter panics on an OS spawn
+            // failure, so a diagnostic dump under memory pressure would abort instead of
+            // degrading.  If a spawn fails, the workers already running drain the shared queue
+            // (the unit list is claimed under a mutex), so breaking is a correct degradation, not a
+            // partial batch.  Only the zero-spawned case needs the serial drain below.
+            let mut spawned = 0usize;
             for _ in 0..threads {
-                let chunks = &chunks;
-                handles.push(scope.spawn(move || {
+                match std::thread::Builder::new().spawn_scoped(scope, move || {
                     let mut dropped_unhumanized = false;
                     loop {
                         let claimed = chunks.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -2651,7 +2657,13 @@ where
                         }
                     }
                     dropped_unhumanized
-                }));
+                }) {
+                    Ok(handle) => {
+                        handles.push(handle);
+                        spawned += 1;
+                    }
+                    Err(_) => break,
+                }
             }
             let mut dropped_unhumanized = false;
             for handle in handles {
@@ -2661,6 +2673,23 @@ where
                 match handle.join() {
                     Ok(chunk_dropped) => dropped_unhumanized |= chunk_dropped,
                     Err(payload) => std::panic::resume_unwind(payload),
+                }
+            }
+            if spawned == 0 {
+                // No worker ever started: run the same loop on this thread over the untouched
+                // claim list, so the batch is still fully processed.
+                loop {
+                    let claimed = chunks.lock().unwrap_or_else(|e| e.into_inner()).pop();
+                    let Some((base, slice)) = claimed else {
+                        break;
+                    };
+                    for (i, diag) in slice.iter_mut().enumerate() {
+                        if keep(diag, base + i) {
+                            diag.humanize_contained();
+                        } else if !diag.is_humanized() {
+                            dropped_unhumanized = true;
+                        }
+                    }
                 }
             }
             dropped_unhumanized
@@ -4038,7 +4067,22 @@ fn push_explain_body(
                 }
                 in_code_block = true;
             }
-            let highlighted = crate::diagnostics::glyph::highlight_code(line, use_color);
+            let mut truncated = String::new();
+            let highlighted = {
+                // Code lines are emitted with a two-column indent and no wrapping, so a long
+                // example soft-wraps in the terminal and breaks the column alignment the whole
+                // explain page (and every rendered diagnostic) shares.  Truncate to the content
+                // budget with an ellipsis, the same contract prose already honours.
+                let budget = max_width.saturating_sub(2).max(1);
+                let code: &str = if line.chars().count() > budget {
+                    truncated.extend(line.chars().take(budget - 1));
+                    truncated.push('…');
+                    truncated.as_str()
+                } else {
+                    line
+                };
+                crate::diagnostics::glyph::highlight_code(code, use_color)
+            };
             if use_color {
                 swriteln!(out, "  {code_bg}{highlighted}{RESET}");
             } else {
