@@ -4215,6 +4215,62 @@ mod tests {
         );
     }
 
+    /// Measurement-only gate for the **uncacheable** (slot-less) spelling's streaming
+    /// URL path — the ledger's "Streaming write_url: a writer core so an uncacheable
+    /// spelling stops allocating a String per render."  `slot_cache_hit_path_cost`
+    /// guards the slot-*ful* warm-hit quadrants; this guards the complement: a
+    /// spelling with no `code_slot` and therefore no cache entry, whose URL must be
+    /// streamed on every render.  A regression to a per-call owned-wrapper build
+    /// (a `String`) is exactly what the streaming `write_ansi_hyperlink` core was
+    /// added to avoid, so this pins that it stays allocation-light.
+    ///
+    /// In-crate rather than in `benches/`: same build-time dependency on the
+    /// generated code table + Fluent bundles as `slot_cache_hit_path_cost`.
+    ///
+    /// ```text
+    /// cargo test --bin ponent unspeakable_spelling_streams_url_without_owned_wrapper -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "measurement only"]
+    fn unspeakable_spelling_streams_url_without_owned_wrapper() {
+        // Serialized against the port-flipping test, for the same comparability
+        // reason as `slot_cache_hit_path_cost`.
+        let _port = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // A slot-less spelling: `code_slot("junk…")` is `None`, so no slot-keyed
+        // cache entry exists and the URL is built fresh on every render.  The
+        // embedded control byte makes it the ledger's genuinely "unspeakable"
+        // (uncacheable) class.
+        let code = ErrCode::unknown("junk\x1b[31m");
+        const BENCH_PORT: u16 = 41_234;
+        const N: usize = 200_000;
+        let mut sink = String::new();
+        // `explain_port()` is what `write_ansi_hyperlink` reads, so the port must be
+        // scoped for the timed region: a concrete port routes the slot-less spelling
+        // through the streaming `explain_server_url_into` (alloc-free `itoa` port
+        // render) with no owned OSC-8 wrapper — the exact path the ledger item guards.
+        let ns = with_explain_port(Some(BENCH_PORT), || {
+            let t0 = std::time::Instant::now();
+            let mut acc = 0usize;
+            for _ in 0..N {
+                sink.clear();
+                let _ = code.write_ansi_hyperlink(&mut sink);
+                acc = acc.wrapping_add(sink.len());
+            }
+            let ns = t0.elapsed().as_secs_f64() * 1e9 / N as f64;
+            let sink_len = sink.len();
+            println!("streamed unspeakable URL: {ns:.1} ns/call (sink={sink_len} B, acc={acc})");
+            ns
+        });
+        // Sanity ceiling, not a performance assertion: the streaming path is a few
+        // `write_str`/`write_char` pushes plus an `itoa` stack render (no
+        // allocation).  A regression to a per-call owned-wrapper build is measured
+        // in the thousands of ns and trips this.
+        assert!(
+            ns < 4000.0,
+            "streamed unspeakable-URL path regressed to {ns:.1} ns/call (owned-wrapper build?)"
+        );
+    }
+
     #[test]
     fn slot_keyed_caches_require_an_injective_code_slot() {
         // Port-sensitive: this test compares two `url()` results, and
