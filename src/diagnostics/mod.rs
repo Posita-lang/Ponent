@@ -511,25 +511,23 @@ impl FilesMatcher {
     const AHO_MIN_PATTERNS: usize = 8;
 
     fn build(patterns: &[CompactString]) -> Self {
-        let finders: Vec<memchr::memmem::Finder<'static>> = patterns
-            .iter()
-            .filter(|pat| !pat.is_empty())
-            .map(|pat| memchr::memmem::Finder::new(pat.as_bytes()).into_owned())
-            .collect();
-        if finders.len() < Self::AHO_MIN_PATTERNS {
-            return Self::Finders(finders);
+        let non_empty: Vec<&CompactString> =
+            patterns.iter().filter(|pat| !pat.is_empty()).collect();
+        // Automaton first: above the crossover it is the arm that will be kept, so building the
+        // `memmem` finders first would allocate a vector only to drop it.  Finders remain the
+        // fallback for short lists and for an automaton build failure (pattern-set size limits).
+        if non_empty.len() >= Self::AHO_MIN_PATTERNS
+            && let Ok(ac) =
+                aho_corasick::AhoCorasick::new(non_empty.iter().map(|pat| pat.as_bytes()))
+        {
+            return Self::Automaton(Box::new(ac));
         }
-        // `AhoCorasick::new` copies the patterns; a build failure (pattern-set size limits) keeps
-        // the finder arm, so the filter stays total instead of panicking at construction.
-        match aho_corasick::AhoCorasick::new(
-            patterns
-                .iter()
-                .filter(|pat| !pat.is_empty())
-                .map(|pat| pat.as_bytes()),
-        ) {
-            Ok(ac) => Self::Automaton(Box::new(ac)),
-            Err(_) => Self::Finders(finders),
-        }
+        Self::Finders(
+            non_empty
+                .into_iter()
+                .map(|pat| memchr::memmem::Finder::new(pat.as_bytes()).into_owned())
+                .collect(),
+        )
     }
 
     #[cfg(test)]
@@ -760,6 +758,16 @@ impl DiagFilter {
         // rare.  This replaces an O(filter_size) case-insensitive scan on the
         // per-diagnostic path.
         if canonical.bytes().all(|b| !b.is_ascii_lowercase()) {
+            return false;
+        }
+        // Bound the one allocation this path can make: `verbatim_max_len` is caller-controlled
+        // (`--allow <garbage>`), so without this a long unknown mixed-case code would heap-
+        // allocate its own length per diagnostic in the emit loop.  Registry codes are <= 5
+        // bytes and rustc-style ones <= 6; a >64-byte suppressible spelling is not a workload.
+        // Exact matches above the bound were already answered by `verbatim.contains` above, so
+        // this only gives up the *case-insensitive retry* for pathological spellings.
+        const MAX_UPPERCASE_RETRY_BYTES: usize = 64;
+        if canonical.len() > MAX_UPPERCASE_RETRY_BYTES {
             return false;
         }
         // Stack buffer, not `String`: codes are ≤ 5 bytes and the no-allocation
@@ -1219,6 +1227,23 @@ impl MultiSpan {
     /// Clear all primary spans.
     pub fn clear(&mut self) {
         self.primary.clear();
+        self.dirty = false;
+        self.sorted_cache = std::sync::OnceLock::new();
+    }
+
+    /// Sort and dedup in place, returning the dirty set to its canonical clean form.
+    ///
+    /// The clean state is a plain sorted inline vector, so `primary_ref` takes its O(1) borrow
+    /// arm and `Clone` shares the inline data — instead of the dirty path's per-read sort +
+    /// `Box<[Span]>` + cache probe.  Batches call this once at their prep point; the dirty arm
+    /// of `primary_ref` stays as the cold fallback for `&self` readers that skip prep.
+    /// Idempotent.
+    pub(crate) fn compact(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.primary.sort_unstable();
+        self.primary.dedup();
         self.dirty = false;
         self.sorted_cache = std::sync::OnceLock::new();
     }
@@ -2201,7 +2226,12 @@ impl<'src> Diagnostic<'src> {
         match self.spans().first() {
             Some(span) => {
                 feed_bytes!(&[1u8]);
-                feed_bytes!(&span.file.as_u32().to_le_bytes());
+                // **Not** `span.file`: `FileId` is process-local (assignment varies with file-set
+                // order and LSP re-opens), so hashing it made the same finding carry different
+                // ids across runs — the opposite of this accessor's cross-run contract.  It also
+                // contributed nothing: for the first primary span `file_name_for(span.file)` is
+                // exactly `self.file_name()`, which is hashed below.  Ids change once (the
+                // accessor's documented latitude).
                 feed_bytes!(&span.start.to_le_bytes());
                 feed_bytes!(&span.end.to_le_bytes());
             }
@@ -2573,12 +2603,13 @@ where
         // single-threaded — the claim loop never got units to balance.  Two units per worker keeps
         // the worst case at one idle worker.
         //
-        // **The effective serial cutoff is `2 * PARALLEL_STEAL_UNIT + 1` (97), not
-        // `PARALLEL_HUMANIZE_MIN` (64):** `units / 2 == 1` for `len ∈ [64, 96]`, so `MIN` is only
-        // a *necessary* floor, not the point where parallelism begins.  That window is handled by
-        // the outer `else` below (the direct per-diagnostic serial loop); `threads > 1` here
-        // therefore implies `threads >= 2`, and there is no second serial path.  This note exists
-        // so the next person tuning the constant does not "fix" the comparison and silently
+        // **The effective serial cutoff is `3 * PARALLEL_STEAL_UNIT + 1` (97), not
+        // `PARALLEL_HUMANIZE_MIN` (64):** parallelism needs `units / 2 >= 2` ⇒ `ceil(len/32) >= 4`
+        // ⇒ `len >= 97`; `units / 2 == 1` for `len ∈ [64, 96]`, so `MIN` is only a *necessary*
+        // floor, not the point where parallelism begins.  That window is handled by the outer
+        // `else` below (the direct per-diagnostic serial loop); `threads > 1` here therefore
+        // implies `threads >= 2`, and there is no second serial path.  This note exists so the
+        // next person tuning the constant does not "fix" the comparison and silently
         // reintroduce the loss window.
         let units = diags.len().div_ceil(PARALLEL_STEAL_UNIT);
         workers.min(units / 2).max(1)
@@ -3433,6 +3464,12 @@ impl<'src> Diagnostic<'src> {
                     parts: Box::default(),
                 }));
         }
+        // Batch prep: this diagnostic is about to be rendered (or inspected), and `spans` may
+        // have been left dirty by builder pushes.  Compacting here is one in-place sort at
+        // derivation time instead of a `Box<[Span]>` allocation plus a cache probe on each of
+        // the renderer's per-span reads.  Idempotent, so a re-humanize on a language switch pays
+        // the `!dirty` early return.
+        self.spans.compact();
         self.humanized = true;
         self.poisoned = false;
         self.humanized_lang = lang;

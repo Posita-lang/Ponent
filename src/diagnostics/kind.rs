@@ -730,7 +730,12 @@ fn name_not_found_help<'src>(suggestions: &[Cow<'src, str>]) -> Option<Cow<'src,
     // The conjunction is language-specific: the old `join("` or `")` baked
     // English "or" into every locale's output.
     let joined = crate::diagnostics::i18n::join_with_or(first, rest.iter().map(capped_payload_ref));
-    Some(crate::diagnostics::i18n::fluent::did_you_mean(joined).lift())
+    // One lift at the boundary: `into_owned` moves an owned join (the multi-suggestion case) and
+    // clones only a borrowed single suggestion, which the old `'src`-pinned helper already did
+    // per suggestion.
+    Some(Cow::Owned(
+        crate::diagnostics::i18n::fluent::did_you_mean(joined).into_owned(),
+    ))
 }
 
 /// Hard cap on a type/identifier payload rendered into a message or a label.
@@ -785,12 +790,11 @@ fn capped_payload<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
 /// `capped_payload(s.clone())` copied the whole payload and then truncated into a second `String`,
 /// so an over-cap owned payload was copied twice.  This copies only the surviving prefix, computed
 /// by the same [`payload_cut`] rule.
-fn capped_payload_ref<'src>(text: &Cow<'src, str>) -> Cow<'src, str> {
+fn capped_payload_ref<'a, 'src>(text: &'a Cow<'src, str>) -> Cow<'a, str> {
     let Some(cut) = payload_cut(text.as_ref()) else {
-        return match text {
-            Cow::Borrowed(borrowed) => Cow::Borrowed(borrowed),
-            Cow::Owned(owned) => Cow::Owned(owned.clone()),
-        };
+        // Borrow from the *caller's* slice borrow: an owned payload that fits no longer pays the
+        // full `String` clone the `'src`-pinned signature forced.
+        return Cow::Borrowed(text.as_ref());
     };
     let mut out = String::with_capacity(cut + '…'.len_utf8());
     out.push_str(&text[..cut]);
@@ -905,20 +909,21 @@ fn comptime_traceback_labels<'src>(
     traceback: &Traceback,
 ) -> crate::diagnostics::CovariantVec<'src, Label<'src>, 1> {
     // One base label, at most one secondary label per distinct frame up to the cap, plus the
-    // truncation marker.  The *upper bound* is `1 + frames + marker`: span dedup can leave slots
-    // unused (16 window frames sharing one span collapse to a single secondary), so this is not an
-    // exact count — a counting pass to make it exact would cost more than the unused capacity it
-    // would save.  A traceback that yields only the base label stays **inline** (`with_capacity`
-    // does not allocate at or below `N = 1`), so the cheap case keeps its zero allocations while the
-    // deep case — the one the cap exists for — pays one allocation instead of the 1→2→4→8→16 chain.
+    // truncation marker.  The *upper bound* is `1 + frames + marker`; the common recursive shape
+    // yields only the base label (every frame sits at the primary span), so `wanted` is an upper
+    // bound, not a count.  Construct inline and reserve that bound **only before the first
+    // secondary push**: the one-label case keeps its zero allocations (the old `with_capacity`
+    // allocated ~17 slots for it), while the multi-label case still pays one exact reserve instead
+    // of the 1→2→4→8→16 growth chain.
     let frames_cap = traceback.len().min(MAX_TRACEBACK_FRAMES);
     let wanted = 1 + frames_cap + usize::from(traceback.dropped_new());
     let mut labels: crate::diagnostics::CovariantVec<'src, Label<'src>, 1> =
-        crate::diagnostics::CovariantVec::with_capacity(wanted);
+        crate::diagnostics::CovariantVec::new();
     labels.push(Label::new(
         span,
         crate::diagnostics::i18n::fluent::label_comptime_eval_error().lift(),
     ));
+    let mut reserved = false;
     // Dedup key is the span alone — one underline cannot show two texts — and it
     // is a **set**, not a run: `[fnDef@(7,9), Assertion@(2,3), fnDef@(7,9)]` is a
     // legitimate recursive traceback shape, and a run-based check emitted two
@@ -953,6 +958,10 @@ fn comptime_traceback_labels<'src>(
         );
         emitted_spans.push(tb);
         emitted += 1;
+        if !reserved {
+            labels.reserve(wanted.saturating_sub(1));
+            reserved = true;
+        }
         labels.push(Label::secondary(tb, reason.as_str()));
     }
     // The marker is decided at push time: `dropped_new` is true iff the window elided a frame
@@ -1004,19 +1013,27 @@ fn comptime_message_with_traceback<'src>(
     // mid-session language switch reproduces the whole block in the new language.
     //
     // The layout pieces (`"\n\n"`, the per-frame `"\n"` separator, the two-space
-    // indent) stay static because they are layout, not words; the bullet is
-    // locale-owned and is fetched here for the same reason it cannot live inside the
-    // Fluent templates (pattern edges are trimmed).
-    let bullet = crate::diagnostics::i18n::fluent::comptime_frame_bullet();
+    // indent) stay static because they are layout, not words.  The bullet is a **zero-arg slug**,
+    // not a `Static` captured here: fetching `comptime_frame_bullet()` at construction froze the
+    // bullet's locale into the `Joined`, which was the one remaining eager component in a form
+    // whose whole point is render-time localization (`Joined` defers the base message and the
+    // header).  As a slug it resolves through the same zero-arg cache the streaming renderer
+    // uses, so the two paths stay byte-identical under a mid-message language switch.
+    let bullet = || DiagMessage::Slug {
+        slug: "comptime-frame-bullet",
+        pairs: smallvec::smallvec![],
+    };
     // Four layout parts up front, five per frame (`"\n"`, indent, bullet, gap, slug) and
     // up to four for the truncation marker.  The old `4 + frames` under-provisioned by
     // ~3x, so a 16-frame traceback regrew this ~130-byte-element vector twice and then
     // shrank it again in `into_boxed_slice`.
     let frames_cap = traceback.len().min(MAX_TRACEBACK_FRAMES);
-    // Derived, not hand-summed: the three leading layout parts plus `msg` plus the per-frame
-    // five plus the four-part truncation marker.  The old `8 + 5*frames` was *one* part short at
-    // the cap (87 vs 88), so the exact-fit claim held only by luck — and the next added part
-    // (a localized separator, say) would have reintroduced a silent reallocation.
+    // Derived, not hand-summed.  Four parts before the frames (`msg`, blank line, header, leading
+    // newline); the **first** frame contributes four (indent, bullet, gap, slug — it has no
+    // separator), each later frame five (`"\n"` + those four), and the truncation marker four.
+    // At the cap that is 4 + 4 + 5 * (16 - 1) + 4 = 87 parts, while the reserve below is
+    // 4 + 5 * 16 + 4 = 88 — exactly one slot of slack.  (The old `8 + 5*frames` parenthetical
+    // claimed 87 vs 88, but 8 + 5*16 evaluates to 88; the formula, not the constant, was wrong.)
     const PARTS_BEFORE_FRAMES: usize = 4; // msg, blank line, header, leading newline
     const PARTS_PER_FRAME: usize = 5; // newline, indent, bullet, gap, slug
     const PARTS_FOR_MARKER: usize = 4;
@@ -1067,12 +1084,10 @@ fn comptime_message_with_traceback<'src>(
             parts.push(DiagMessage::Static(Cow::Borrowed("\n")));
         }
         emitted += 1;
-        // Indent is layout; the marker itself is locale-owned.  Three static parts
-        // instead of one `format!`: the bullet comes from the cached zero-arg table, so
-        // its `Clone` is a pointer copy, and this removes up to 16 small allocations per
-        // traceback message.
+        // Indent is layout; the bullet itself is a zero-arg slug resolved at render, so it
+        // cannot freeze the construction-time locale the way a `Static` would.
         parts.push(DiagMessage::Static(Cow::Borrowed("  ")));
-        parts.push(DiagMessage::Static(bullet.clone()));
+        parts.push(bullet());
         parts.push(DiagMessage::Static(Cow::Borrowed(" ")));
         parts.push(match span {
             Some(span) => DiagMessage::Slug {
@@ -1093,7 +1108,7 @@ fn comptime_message_with_traceback<'src>(
         // translated words and cannot drift from the locales.
         parts.push(DiagMessage::Static(Cow::Borrowed("\n")));
         parts.push(DiagMessage::Static(Cow::Borrowed("  ")));
-        parts.push(DiagMessage::Static(bullet.clone()));
+        parts.push(bullet());
         parts.push(DiagMessage::Static(Cow::Borrowed(" …")));
     }
     DiagMessage::joined(parts)
@@ -1348,6 +1363,9 @@ fn feed_comptime_identity(
         match span {
             Some(span) => {
                 feed(&[1u8]);
+                // Only `start`: the frame line renders the offset `start` and nothing reads `end`,
+                // so two frames differing solely in `end` render identically and deliberately
+                // share an id.  Feed `end` too if a future surface ever shows it.
                 feed(&span.start.to_le_bytes());
             }
             None => feed(&[0u8]),
@@ -1390,10 +1408,9 @@ fn render_comptime_into(kind: &ComptimeErrorKind, traceback: &Traceback, out: &m
     out.push_str("\n\n");
     render_slug_ref_with(lang_idx, "comptime-call-stack-header", &[], out);
     out.push('\n');
-    let bullet = crate::diagnostics::i18n::fluent::comptime_frame_bullet();
     // Exactly `comptime_message_with_traceback`'s loop: dedup before the cap (an identical frame
     // would be skipped anyway and must not consume a slot or arm the marker), then the per-frame
-    // `"\n"` separator, two-space indent, locale bullet, gap and frame slug.
+    // `"\n"` separator, two-space indent, locale bullet slug, gap and frame slug.
     let mut emitted = 0usize;
     let mut prev: Option<(ComptimeReason, Option<Span>)> = None;
     let mut truncated = traceback.dropped_new();
@@ -1411,7 +1428,7 @@ fn render_comptime_into(kind: &ComptimeErrorKind, traceback: &Traceback, out: &m
         }
         emitted += 1;
         out.push_str("  ");
-        out.push_str(&bullet);
+        render_slug_ref_with(lang_idx, "comptime-frame-bullet", &[], out);
         out.push(' ');
         match span {
             Some(span) => render_slug_ref_with(
@@ -1433,7 +1450,7 @@ fn render_comptime_into(kind: &ComptimeErrorKind, traceback: &Traceback, out: &m
     }
     if truncated {
         out.push_str("\n  ");
-        out.push_str(&bullet);
+        render_slug_ref_with(lang_idx, "comptime-frame-bullet", &[], out);
         out.push_str(" …");
     }
 }

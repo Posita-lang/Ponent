@@ -709,6 +709,12 @@ struct BatchScratch {
     /// the enemy.  The collector already owns this pattern (`verdict_scratch` take/restore); this
     /// gives the emitter the same discipline.
     verdicts: Vec<crate::diagnostics::FilterVerdict>,
+    /// Reused admission mask for the budgeted publish path.
+    ///
+    /// Same argument as `verdicts`: `admission_mask_by` allocated a fresh `Vec<bool>` (plus a
+    /// full memset) on every LSP publish.  The mask is a cache — dropping it on an unwind costs
+    /// nothing but the next publish's allocation.
+    admitted: Vec<bool>,
 }
 
 impl BatchScratch {
@@ -1974,9 +1980,9 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                     // (`shared_lookup` needs an id, so `shared_may_match` is false), so no
                     // FileId-less source pays for a hash nothing consumes.
                     // Same bound and eviction as the batch path: newest at the
-                    // front, oldest dropped from the back (FIFO by insertion —
-                    // the *render* path's `line_cache` is the real LRU, keyed by
-                    // a timestamp; this one is a small recent-files window).
+                    // front, oldest dropped from the back, and a hit promotes to
+                    // the front (see `lru_tables` in `render.rs` — a pure FIFO
+                    // was the bug this mirrors' fix removed).
                     let mut cache = self.file_index_cache.borrow_mut();
                     if cache.len() >= 8 {
                         cache.pop();
@@ -2214,8 +2220,8 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     ///
     /// `verdicts` is aligned with `diags`; the batch loop uses them instead of evaluating the filter,
     /// so the collector's pre-humanize pass and this loop agree by construction rather than by two
-    /// functions calling the same predicate.  A length mismatch is refused in debug builds (a silent
-    /// misalignment would drop or render the wrong diagnostics).
+    /// functions calling the same predicate.  A length mismatch is refused by a release `assert_eq!`
+    /// (a silent misalignment would drop or render the wrong diagnostics).
     pub fn emit_all_prefiltered(
         &mut self,
         diags: &[Diagnostic<'_>],
@@ -2503,7 +2509,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     /// need a second implementation of the ordering rule) keeps the previous
     /// "humanize everything the filter keeps" behaviour.
     pub(crate) fn admission_mask(
-        &self,
+        &mut self,
         diags: &[Diagnostic<'_>],
         verdicts: &[crate::diagnostics::FilterVerdict],
     ) -> Option<Vec<bool>> {
@@ -2511,12 +2517,20 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     }
 
     /// [`Self::admission_mask`] for a batch with an empty filter (no verdict slice exists).
-    pub(crate) fn admission_mask_unfiltered(&self, diags: &[Diagnostic<'_>]) -> Option<Vec<bool>> {
+    pub(crate) fn admission_mask_unfiltered(
+        &mut self,
+        diags: &[Diagnostic<'_>],
+    ) -> Option<Vec<bool>> {
         self.admission_mask_by(diags, |_| true)
     }
 
+    /// Hand an admission mask back to the batch scratch so the next publish reuses its allocation.
+    pub(crate) fn recycle_admission(&mut self, mask: Vec<bool>) {
+        self.batch.admitted = mask;
+    }
+
     fn admission_mask_by(
-        &self,
+        &mut self,
         diags: &[Diagnostic<'_>],
         keeps: impl Fn(usize) -> bool,
     ) -> Option<Vec<bool>> {
@@ -2524,7 +2538,9 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         if self.opts.reverse_errors {
             return None;
         }
-        let mut mask = vec![false; diags.len()];
+        let mut mask = std::mem::take(&mut self.batch.admitted);
+        mask.clear();
+        mask.resize(diags.len(), false);
         let mut emitted = 0usize;
         for (i, d) in diags.iter().enumerate() {
             if !keeps(i) {
@@ -2579,6 +2595,9 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         let iter = diags.iter().zip(verdicts.iter().copied());
         let result = self.emit_ordered(iter, sink, streaming, admitted.as_deref());
         self.batch.verdicts = verdicts;
+        if let Some(mask) = admitted {
+            self.batch.admitted = mask;
+        }
         result
     }
 
@@ -2621,6 +2640,34 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         'src: 'r,
         I: Iterator<Item = (&'r Diagnostic<'src>, crate::diagnostics::FilterVerdict)>,
     {
+        // The hoisted scratch must return on **every** exit, including unwind: `phase1` can resume
+        // a worker panic, and a debug tripwire can fire after the take.  A `Drop` guard cannot hold
+        // `&mut self` across the body (the body re-borrows `self`), so restore around
+        // `catch_unwind` — the same containment shape `render_window` already uses, one level up.
+        let mut batch = std::mem::take(&mut self.batch);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.emit_batch_iter_inner(iter, sink, streaming, admitted, &mut batch)
+        }));
+        self.batch = batch;
+        match result {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    fn emit_batch_iter_inner<'r, 'src, S, I>(
+        &mut self,
+        iter: I,
+        sink: &mut S,
+        streaming: bool,
+        admitted: Option<&[bool]>,
+        batch: &mut BatchScratch,
+    ) -> io::Result<()>
+    where
+        S: DiagnosticSink,
+        'src: 'r,
+        I: Iterator<Item = (&'r Diagnostic<'src>, crate::diagnostics::FilterVerdict)>,
+    {
         #[cfg(debug_assertions)]
         let _in_flight = crate::diagnostics::i18n::EmitInFlight::new();
         // Same partial-write contract as `emit`: every sink-touching `?` flushes best-effort
@@ -2652,6 +2699,13 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // A filter-only predicate rejected that legitimate state — the same distinction the original
         // single-predicate helper had to make for collector-side suppression.
         #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            admitted.map_or(items.len(), |m| m.len()),
+            items.len(),
+            "the admission mask must align with the batch — a short mask would silently skip the \
+             kept-implies-humanized tripwire exactly where an off-by-one hides"
+        );
+        #[cfg(debug_assertions)]
         for (i, (d, verdict)) in items.iter().copied().enumerate() {
             let kept = match admitted {
                 Some(mask) => mask.get(i).copied().unwrap_or(false),
@@ -2662,7 +2716,6 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 "a diagnostic the filter keeps must be humanized — run `DiagCtxt::humanize_pending[_for]` first"
             );
         }
-        let mut batch = std::mem::take(&mut self.batch);
         batch.weights.clear();
         // `items.len()` is an upper bound, not the exact size: `weights` only ever gains
         // `filtered.len()` entries.  Sizing it after Phase 1 would mean a second pass or a resized
@@ -2740,13 +2793,13 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 && total_weight >= WEIGHT_THRESHOLD
                 && num_threads > 1
             {
-                self.render_streaming(filtered.as_slice(), &mut batch, sink, num_threads)
+                self.render_streaming(filtered.as_slice(), batch, sink, num_threads)
             } else if pool_usable
                 && num_renderable >= PARALLEL_THRESHOLD
                 && total_weight >= WEIGHT_THRESHOLD
                 && num_threads > 1
             {
-                self.render_dynamic(filtered.as_slice(), &mut batch, sink, num_threads)
+                self.render_dynamic(filtered.as_slice(), batch, sink, num_threads)
             } else {
                 // Opportunistic content-keyed reuse, on the serial path too.
                 //
@@ -2771,7 +2824,6 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 self.render_sequential(filtered.as_slice(), sink, &cx)
             }
         }));
-        self.batch = batch;
         let render_result = match render_window {
             Ok(result) => result,
             // The scratch is already back in `self`; re-raise so the diagnosis is preserved rather
@@ -3329,46 +3381,66 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // the exact disconnect `render_streaming`'s post-error drain already fixes on the
         // streaming path.  Now the first error is recorded, every slot is still recycled, and
         // the error is reported once the pool and the scratch are intact.
-        let mut first = true;
-        let mut write_err: Option<io::Error> = None;
-        for slot in &mut slots[..n] {
-            let (mut buf, owner) = slot
-                .0
-                .get_mut()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .expect("every claimed render slot must be filled before stitch");
-            // Return the buffer even when the render was empty: dropping it here
-            // evicted half the pool on an every-other-empty workload, forcing a
-            // fresh allocation on the next pop — the churn the pool exists to
-            // remove.  A cleared buffer is worth exactly as much as before.
-            // After the first sink failure the remaining writes are doomed (a dead pipe / full
-            // disk), so skip the attempt entirely — the buffer is still recycled below, which is
-            // the part that must happen for every slot.
-            if !buf.is_empty() && write_err.is_none() {
-                // Separator + body in **one** boundary crossing (same bytes; the per-`write_str`
-                // framing is not a contract).  Kept byte-identical to `render_sequential`'s
-                // stitcher, which the tests pin across both paths.
-                let written = if first {
-                    first = false;
-                    sink.write_str(&buf)
-                } else if separator.is_empty() {
-                    sink.write_str(&buf)
-                } else {
-                    sink.write_parts(&[separator, buf.as_str()])
-                };
-                if let Err(e) = written {
-                    write_err = Some(e);
+        let stitch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut first = true;
+            let mut write_err: Option<io::Error> = None;
+            for slot in &mut slots[..n] {
+                let (mut buf, owner) = slot
+                    .0
+                    .get_mut()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .expect("every claimed render slot must be filled before stitch");
+                // Return the buffer even when the render was empty: dropping it here
+                // evicted half the pool on an every-other-empty workload, forcing a
+                // fresh allocation on the next pop — the churn the pool exists to
+                // remove.  A cleared buffer is worth exactly as much as before.
+                // After the first sink failure the remaining writes are doomed (a dead pipe / full
+                // disk), so skip the attempt entirely — the buffer is still recycled below, which is
+                // the part that must happen for every slot.
+                if !buf.is_empty() && write_err.is_none() {
+                    // Separator + body in **one** boundary crossing (same bytes; the per-`write_str`
+                    // framing is not a contract).  Kept byte-identical to `render_sequential`'s
+                    // stitcher, which the tests pin across both paths.
+                    let written = if first {
+                        first = false;
+                        sink.write_str(&buf)
+                    } else if separator.is_empty() {
+                        sink.write_str(&buf)
+                    } else {
+                        sink.write_parts(&[separator, buf.as_str()])
+                    };
+                    if let Err(e) = written {
+                        write_err = Some(e);
+                    }
                 }
+                // Keep one oversize buffer per pool (bounded by
+                // `POOL_OVERSIZE_CAP`): a single huge diagnostic used to evict its
+                // size class from the pool permanently, so every later batch
+                // re-allocated.
+                pools[owner].recycle(std::mem::take(&mut buf));
             }
-            // Keep one oversize buffer per pool (bounded by
-            // `POOL_OVERSIZE_CAP`): a single huge diagnostic used to evict its
-            // size class from the pool permanently, so every later batch
-            // re-allocated.
-            pools[owner].recycle(std::mem::take(&mut buf));
-        }
-        // The slot vector lives in the scratch itself now (borrowed in place), so there is
-        // nothing to hand back — and nothing an early `?` can drop.  See the note above.
+            // The slot vector lives in the scratch itself now (borrowed in place), so there is
+            // nothing to hand back — and nothing an early `?` can drop.  See the note above.
+            write_err
+        }));
+        let write_err = match stitch {
+            Ok(err) => err,
+            Err(payload) => {
+                // Workers are joined, so `get_mut` is sound; every slot the loop had not reached
+                // still holds a rendered buffer.  Recycling it before resuming keeps the next
+                // batch's survived-slot tripwire from misattributing the residue — the same
+                // drain-then-resume ordering `render_streaming` already uses.
+                for slot in &mut slots[..n] {
+                    if let Some((buf, owner)) =
+                        slot.0.get_mut().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        pools[owner].recycle(buf);
+                    }
+                }
+                std::panic::resume_unwind(payload)
+            }
+        };
         if let Some(e) = write_err {
             return Err(e);
         }

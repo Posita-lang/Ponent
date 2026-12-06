@@ -1384,6 +1384,9 @@ impl<'src> DiagCtxt<'src> {
         if !filter_empty {
             self.verdict_scratch = verdicts;
         }
+        if let Some(mask) = admission {
+            emitter.recycle_admission(mask);
+        }
         emit_result?;
         // Repair path (not a detector): an external checkpoint consumer may
         // have called `recount_derived_state` between emits, and this keeps the
@@ -1588,6 +1591,13 @@ impl<'src> DiagCtxt<'src> {
         else {
             return false;
         };
+        // Documented precondition, now checked: a humanized target keeps its pre-augment derived
+        // labels, so the injected span/source would never appear.  Callers are the closure-growth
+        // path, i.e. immediately after `push`, before any humanize.
+        debug_assert!(
+            !diag.is_humanized(),
+            "augment_last_diagnostic must run before the diagnostic is humanized"
+        );
         if diag.spans.first().is_none() {
             diag.spans = super::MultiSpan::new(span);
             diag.mark_spans_user_set();
@@ -1746,6 +1756,15 @@ impl<'src> DiagCtxt<'src> {
     #[must_use = "dropping the drained diagnostics destroys them"]
     pub fn drain_unreported(&mut self) -> Vec<Diagnostic<'src>> {
         if self.reported_len == 0 {
+            // The reset below is only correct because an empty reported prefix implies zero
+            // reported tallies.  Every current mutator maintains that, but nothing stated it: a
+            // future one leaving a stale tally behind would be silently *erased* here instead of
+            // folded.  Make the precondition loud in debug.
+            debug_assert_eq!(
+                (self.reported_errors, self.reported_warnings),
+                (0, 0),
+                "empty reported prefix with non-zero reported tallies"
+            );
             self.errors = 0;
             self.warnings = 0;
             self.unreported_errors = 0;
@@ -2889,6 +2908,53 @@ mod tests {
             c.iter().all(|d| d.is_humanized()),
             "inspection must cover budget-suppressed diagnostics"
         );
+    }
+
+    #[test]
+    fn filtered_and_budgeted_emit_humanizes_only_the_admitted_survivor() {
+        use crate::ast::{FileId, Span};
+        use crate::diagnostics::kind::DiagnosticKind;
+
+        let named = |i: u32, file: &'static str| {
+            Diagnostic::error_kind(DiagnosticKind::NameNotFound {
+                name: format!("n{i}").into(),
+                span: Span::new(FileId::DUMMY, i, i + 1),
+                suggestions: crate::smallvec::SmallVec::new(),
+            })
+            .with_file_name(file)
+        };
+        let mut opts = crate::diagnostics::DiagOpts::default();
+        opts.only_files = vec![compact_str::CompactString::from("keep.pn")];
+        opts.max_errors = Some(1);
+        let mut emitter = Emitter::new(
+            crate::diagnostics::JsonRenderer::new(false),
+            crate::diagnostics::sink::string(),
+            opts,
+        );
+        let mut c = DiagCtxt::new();
+        // The one arm composing two index spaces — verdicts align to `[base..]`, the admission
+        // mask to `[emit_base..]` — was unpinned; an off-by-one here silently drops a survivor or
+        // renders a rejected diagnostic.
+        c.push(named(0, "keep.pn"));
+        c.push(named(1, "drop.pn"));
+        c.push(named(2, "keep.pn"));
+        c.push(named(3, "keep.pn"));
+
+        c.emit(&mut emitter).expect("emit");
+
+        // The filter keeps 0/2/3; the budget admits only the first, so exactly that one paid for
+        // a message.  The filtered-out and budget-suppressed diagnostics stay raw and counted.
+        assert!(
+            c.iter().next().expect("first").is_humanized(),
+            "the admitted survivor renders"
+        );
+        assert_eq!(
+            c.iter().filter(|d| d.is_humanized()).count(),
+            1,
+            "filter-rejected and budget-suppressed diagnostics must not be humanized"
+        );
+        assert_eq!(c.summary(), (4, 0), "every diagnostic still counts");
+        assert!(c.emit_frontier.dropped_unhumanized());
     }
 
     #[test]

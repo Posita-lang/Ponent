@@ -146,9 +146,12 @@ fn detect_unicode_fresh() -> bool {
     let locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|v| {
         std::env::var_os(v).filter(|s| {
             // Non-empty **and** not whitespace-only: a blank locale is as unset as an
-            // empty one, the same rule `env_trimmed` and the no-color.org presence
-            // check use.  A non-UTF-8 locale stays "set" on purpose — that is what lets
-            // `unicode_decision_os` answer "set but not UTF-8", which is the truth.
+            // empty one (the rule `env_trimmed` also applies).  This is *not* the
+            // `NO_COLOR` presence rule, which is pinned to the opposite convention
+            // (`NO_COLOR=" "` is present and suppresses).  A non-UTF-8 locale stays
+            // "set" on purpose — that is what lets `unicode_decision_os` answer
+            // "set but not UTF-8", which is the truth.  Kept here as well as in the
+            // core so a blank `LC_ALL` still defers to `LC_CTYPE`/`LANG`.
             !s.is_empty() && s.to_str().is_none_or(|t| !t.trim().is_empty())
         })
     });
@@ -253,7 +256,10 @@ fn signed_digits(s: &str) -> Option<(bool, &str)> {
 /// saved pass, a single parser is what makes it structurally impossible for the
 /// two to disagree on whether a value is numeric.
 fn classify_force_color(v: &OsStr) -> (bool, Option<ColorDepth>) {
-    let Some(s) = v.to_str().map(str::trim) else {
+    // `env_trimmed` is the module's one trim convention for the numeric-ish colour switches;
+    // `FORCE_COLOR` is one of the three it names, so it must not keep a private copy of
+    // `to_str().trim()` (blank and non-UTF-8 both collapse to `None`, exactly as before).
+    let Some(s) = env_trimmed(v) else {
         return (false, None);
     };
     match signed_digits(s) {
@@ -346,6 +352,10 @@ fn force_color_is_off(v: &OsStr) -> bool {
 ///   6. `TERM` ends with `256color` → [`ColorDepth::TwoFiftySix`]
 ///   7. Otherwise → [`ColorDepth::Sixteen`]
 ///
+/// The three `TERM` conditions (5–6) are pairwise disjoint over the byte domain (no exact
+/// name ends in `truecolor`/`256color`, and `wezterm` is not `wezterm-truecolor`), so the
+/// order *within* that block is immaterial; the block's position relative to `COLORTERM` is not.
+///
 /// The authoritative chain for *forced* levels lives in `color_depth_parts`; the
 /// `*_decision_env` wrappers only cover the `FORCE_COLOR` half, so a reader checking
 /// precedence must start there rather than at the wrapper.
@@ -356,10 +366,10 @@ pub fn detect_color_depth() -> ColorDepth {
 
 /// The colour-related environment as one named value.
 ///
-/// Replaces ten positional parameters.  `colorterm` and `term` are both
-/// `Option<&str>`, so a swapped pair type-checks and can even *pass* (a
-/// `COLORTERM` value shaped like a `TERM`); named fields make every call site
-/// auditable and turn the literal into its own documentation.  `Default` is the
+/// Replaces ten positional parameters.  `colorterm` and `term` (like every other
+/// env field here) are `Option<&OsStr>`, so a swapped pair type-checks and can even
+/// *pass* (a `COLORTERM` value shaped like a `TERM`); named fields make every call
+/// site auditable and turn the literal into its own documentation.  `Default` is the
 /// "nothing set" environment, which is what the decision-core tests want.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ColorEnv<'a> {
@@ -600,6 +610,11 @@ fn color_decision_parts(env: &ColorEnv<'_>, force_off: Option<bool>) -> bool {
     // `" "`) as forced; this code trims and special-cases `"0"` so a templated
     // matrix cannot silence or force colour by accident.  Do not attribute our
     // behaviour to upstream when reading these rows.
+    // A non-UTF-8 `CLICOLOR`/`CLICOLOR_FORCE` value is deliberately treated as unset here
+    // (`env_trimmed` is UTF-8-gated): failing to *force* colour on an undecodable value is the
+    // safe direction.  The byte-faithful rule elsewhere (`COLORTERM`, `FORCE_COLOR`) exists
+    // because those carry a capability signal or a Node-compatible verdict, not this three-way
+    // off/on/default switch.  Named so the asymmetry cannot be "unified" by accident.
     if let Some(v) = env.clicolor_force.and_then(env_trimmed)
         && v != "0"
     {
@@ -647,11 +662,15 @@ pub fn detect_unicode() -> bool {
 }
 
 fn unicode_decision_os(locale: Option<&OsStr>, term_dumb: bool) -> bool {
-    // An empty locale name means "unset", not "set to something that is not
-    // UTF-8".  This rule used to live at two call sites (`unicode_decision` and
-    // `TermCaps::detect`), so a new caller of this function got the
-    // plausible-but-wrong answer instead of the documented one; own it here.
-    let locale = locale.filter(|v| !v.is_empty());
+    // The locale-emptiness rule lives here, not only at the call sites: an empty name and a
+    // **whitespace-only** name both mean "unset" (they are the same class, and answering
+    // "set but not UTF-8" for `LC_ALL=" "` was the plausible-but-wrong answer this function
+    // exists to prevent).  A non-UTF-8 locale deliberately stays "set" — it is bytes, and it
+    // may legitimately contain `utf-8` in an encoding we cannot decode the rest of.  The
+    // call sites keep the same filter so precedence is preserved (`LC_ALL=" "` still defers
+    // to `LC_CTYPE`/`LANG`), but the decision no longer depends on them.
+    let locale =
+        locale.filter(|v| !v.is_empty() && v.to_str().is_none_or(|t| !t.trim().is_empty()));
     if term_dumb {
         return false;
     }
@@ -1387,21 +1406,26 @@ fn file_url_cached(path: &[u8]) -> std::sync::Arc<str> {
         // `remove_entry` moves the key's allocation into `hot`; the old shape
         // cloned the `Arc`, re-`to_vec()`d the key and then removed the cold entry
         // — one allocation, one copy and two refcount bumps for a move.
-        if let Some((key, url)) = cache.cold.remove_entry(path) {
-            let entry_bytes = path.len() + url.len();
-            if cache.hot.len() < cache.cap
-                && cache.hot_bytes.saturating_add(entry_bytes) <= cache.max_bytes
-            {
-                cache.account(&key, &url);
-                cache.hot.insert(key, std::sync::Arc::clone(&url));
-                return url;
+        // Peek first: for the cycling-working-set shape this cache targets (working set slightly
+        // larger than `cap`, hot permanently full), *every* cold hit of an unfittable entry used to
+        // pay `remove_entry` + re-`insert` — two map operations and two key moves — to return a value
+        // a plain `get` would have returned.  Refused hits are now one read; a fitting hit pays one
+        // extra lookup (get, then the move), which is the rarer side of that workload.
+        if let Some(url) = cache.cold.get(path) {
+            let fits = cache.hot.len() < cache.cap
+                && cache.hot_bytes.saturating_add(path.len() + url.len()) <= cache.max_bytes;
+            if !fits {
+                // No promotion: the entry stays reachable in `cold`, and this is O(1) memory.
+                return std::sync::Arc::clone(url);
             }
-            // Budget refused: put the entry back so it stays reachable in `cold`.
-            // Removing first and re-inserting keeps the budget check *before* the
-            // move, exactly as before.
-            let hit = std::sync::Arc::clone(&url);
-            cache.cold.insert(key, url);
-            return hit;
+        }
+        if let Some((key, url)) = cache.cold.remove_entry(path) {
+            // `remove_entry` moves the key's allocation into `hot`; cloning the `Arc` and
+            // re-`to_vec()`ing the key would be one allocation, one copy and two refcount
+            // bumps for a move.
+            cache.account(&key, &url);
+            cache.hot.insert(key, std::sync::Arc::clone(&url));
+            return url;
         }
         let url: std::sync::Arc<str> =
             std::sync::Arc::from(format_file_url(path, wsl_distro_name()));
@@ -1552,7 +1576,10 @@ fn format_file_url(path: &[u8], distro: Option<&str>) -> String {
         // pins the real shape so a future edit cannot silently switch encoders.
         static WSL_PREFIX: std::sync::OnceLock<(Box<str>, Box<[u8]>)> = std::sync::OnceLock::new();
         let cached = WSL_PREFIX.get_or_init(|| {
-            let mut v: Vec<u8> = Vec::with_capacity(32);
+            let mut v: Vec<u8> = Vec::with_capacity(21 + distro.len() * 3);
+            // `21` is exactly `len("file://wsl.localhost/")` and `3 * len` bounds the encoder's
+            // worst case, so the buffer is sized once for the life of the process instead of
+            // growing on the first distro longer than ~3 characters.
             v.extend_from_slice(b"file://wsl.localhost/");
             encode_url_component_into(&mut v, distro.as_bytes());
             (Box::from(distro), v.into_boxed_slice())
@@ -2272,6 +2299,27 @@ mod tests {
         assert!(unicode(None, false));
         // `TERM=dumb` is a veto regardless of locale.
         assert!(!unicode(Some("en_US.UTF-8"), true));
+    }
+
+    #[test]
+    fn blank_locale_is_unset_in_the_core() {
+        // A blank value is as unset as `""`; the plausible-but-wrong answer ("set but not
+        // UTF-8") is what moving the rule into the core exists to prevent.
+        assert!(unicode(Some(""), false));
+        assert!(unicode(Some(" "), false));
+        assert!(unicode(Some("\t\n "), false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_locale_stays_set() {
+        use std::os::unix::ffi::OsStrExt;
+        // Non-UTF-8 and non-empty: deliberately "set", so the answer is "set but not UTF-8".
+        let raw = std::ffi::OsStr::from_bytes(&[0xff, b'C']);
+        assert!(!unicode_decision_os(Some(raw), false));
+        // Whitespace-only bytes of any encoding are still unset.
+        let blank = std::ffi::OsStr::from_bytes(b" ");
+        assert!(unicode_decision_os(Some(blank), false));
     }
 
     #[test]

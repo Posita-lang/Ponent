@@ -603,10 +603,13 @@ impl<'a> RenderCtx<'a> {
     /// shared-tier check, stable-tier text compare, or `SharedSourceTables::of` from this source), so
     /// one check at insertion covers every later hit.
     #[cfg(debug_assertions)]
-    fn debug_assert_tables_match_source(tables: &SharedSourceTables, source: &str) {
+    fn debug_assert_tables_fingerprint(tables: &SharedSourceTables, expected: u128) {
+        // Takes the value the caller already content-verified.  Recomputing `source_fingerprint`
+        // here paid an up-to-64-window scan per insertion for a comparison the caller could make
+        // for free, and it contradicted the module's own "one content, one fingerprint" rule.
         debug_assert_eq!(
             tables.fingerprint(),
-            source_fingerprint(source),
+            expected,
             "(ptr,len) collision — line table belongs to a different source"
         );
     }
@@ -618,7 +621,7 @@ impl<'a> RenderCtx<'a> {
         let pos = cache
             .iter()
             .position(|c| c.ptr == ptr && c.tables.len() == len)?;
-        // Debug ABA tripwire: see `debug_assert_tables_match_source` — the check runs at insertion,
+        // Debug ABA tripwire: see `debug_assert_tables_fingerprint` — the check runs at insertion,
         // not once per hit (a hit is the hot path).  `0` is the "unknown" sentinel `preload` sets for
         // tables built without source text; it is refused at every insertion site.
         // LRU: promote the hit to MRU so it survives eviction longest.  `rotate_right(1)` on
@@ -733,7 +736,7 @@ impl<'a> RenderCtx<'a> {
                     cache.pop();
                 }
                 #[cfg(debug_assertions)]
-                Self::debug_assert_tables_match_source(&e.tables, source);
+                Self::debug_assert_tables_fingerprint(&e.tables, fp);
                 cache.insert(
                     0,
                     CachedSourceIndex {
@@ -808,7 +811,7 @@ impl<'a> RenderCtx<'a> {
                         cache.pop();
                     }
                     #[cfg(debug_assertions)]
-                    Self::debug_assert_tables_match_source(e, source);
+                    Self::debug_assert_tables_fingerprint(e, fp);
                     // Insert first, then build the returned index from the cached entry.  Counting
                     // both orderings shows the same clone cost either way; the ordering is kept
                     // because building from the cache entry keeps the borrow scope in one place.
@@ -871,7 +874,7 @@ impl<'a> RenderCtx<'a> {
                             lru.pop();
                         }
                         #[cfg(debug_assertions)]
-                        Self::debug_assert_tables_match_source(&tables, source);
+                        Self::debug_assert_tables_fingerprint(&tables, fingerprint);
                         lru.insert(
                             0,
                             CachedSourceIndex {
@@ -933,8 +936,9 @@ impl<'a> RenderCtx<'a> {
         if cache.len() >= CACHE_SLOTS {
             cache.pop();
         }
-        #[cfg(debug_assertions)]
-        Self::debug_assert_tables_match_source(&shared_entry, source);
+        // No tripwire here: the entry API above *is* the proof — an occupied entry whose fingerprint
+        // differs is replaced, so `shared_entry.fingerprint() == rebuilt_fingerprint` holds by
+        // construction and re-checking it only compared a value against itself.
         cache.insert(
             0,
             CachedSourceIndex {

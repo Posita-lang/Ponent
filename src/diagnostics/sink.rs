@@ -629,6 +629,30 @@ impl<S: DiagnosticSink> DiagnosticSink for CoalescingSink<S> {
         Ok(())
     }
 
+    fn try_write_str(&mut self, s: &str) -> io::Result<()> {
+        // Non-blocking twin of `write_str`: only `inner.try_write_str` is ever called, so a
+        // `CoalescingSink` nested inside another wrapper still honours the panic-time contract one
+        // level down.  The trait default routes to the blocking `write_str`, which here would
+        // reach a channel `send` while unwinding — the deadlock this method exists to prevent.
+        // Clearing follows `drain`'s invariant: the bytes were handed to the inner sink even when
+        // the write fails, so replaying them would violate "bytes before the error stay written".
+        if s.len() >= self.capacity {
+            if !self.buf.is_empty() {
+                let result = self.inner.try_write_str(&self.buf);
+                self.buf.clear();
+                result?;
+            }
+            return self.inner.try_write_str(s);
+        }
+        if self.buf.len() + s.len() > self.capacity {
+            let result = self.inner.try_write_str(&self.buf);
+            self.buf.clear();
+            result?;
+        }
+        self.buf.push_str(s);
+        Ok(())
+    }
+
     fn try_flush(&mut self) -> io::Result<()> {
         // While unwinding, the buffered tail must reach the inner sink without the blocking
         // `send` a channel sink's `write_str` performs.  `try_write_str` is the trait's
@@ -2058,6 +2082,57 @@ mod tests {
 
     /// One batch, one message — and a batch that is dropped without an explicit
     /// `flush` still reaches the receiver (the panic-containment path).
+    /// The panic-time contract must survive composition: a nested `CoalescingSink` must never
+    /// reach its inner sink's blocking `write_str`/`flush` through the `try_*` entry points.
+    #[test]
+    fn nested_coalescing_try_path_never_blocks() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct TryOnly {
+            out: Rc<RefCell<String>>,
+        }
+        // Not a `Write`: the blanket impl would supply the default `try_write_str` (which routes
+        // to the blocking `write_str`).  Sealing directly is what lets this fixture own the
+        // non-blocking arm the assertion is about.
+        impl sealed::Sealed for TryOnly {}
+        impl DiagnosticSink for TryOnly {
+            fn write_str(&mut self, _s: &str) -> io::Result<()> {
+                panic!("blocking write_str reached during the try path");
+            }
+            fn write_fmt(&mut self, _args: fmt::Arguments<'_>) -> io::Result<()> {
+                panic!("blocking write_fmt reached during the try path");
+            }
+            fn try_write_str(&mut self, s: &str) -> io::Result<()> {
+                self.out.borrow_mut().push_str(s);
+                Ok(())
+            }
+            fn try_flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let out = Rc::new(RefCell::new(String::new()));
+        let mut outer = CoalescingSink::with_capacity(
+            CoalescingSink::with_capacity(
+                TryOnly {
+                    out: Rc::clone(&out),
+                },
+                4,
+            ),
+            4,
+        );
+        // Small piece buffers; the overflow drains through the try path; an oversized piece
+        // bypasses both buffers; the final flush must also stay non-blocking at every level.
+        outer.write_str("abc").expect("buffer");
+        outer.try_write_str("de").expect("overflow drains via try");
+        outer
+            .try_write_str("wxyz")
+            .expect("oversized bypass via try");
+        outer.try_flush().expect("try flush");
+        assert_eq!(&*out.borrow(), "abcdewxyz");
+    }
+
     /// `write_parts` must be byte-identical to the sequential default even when
     /// the sink reports vectored support but only ever consumes a *prefix* of the
     /// iovecs — the case std's (still unstable) `write_all_vectored` exists for,
