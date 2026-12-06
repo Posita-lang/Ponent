@@ -352,6 +352,18 @@ impl<'src, 'input> Parser<'src, 'input> {
                         Ok(Type::Path(bump.alloc_slice_clone(&path), Span::new(self.file_id, start, end)))
                     }
                 }
+                // `Self` in a *type* position (`-> Self`, a parameter type): the implementing type. Only
+                // the `self` *parameter* accepted the keyword, so every signature written in terms of
+                // `Self` failed to parse. Identity is resolved later; it has to parse first.
+                Some(Token::SelfKw) => {
+                    // The primary dispatch has already moved past the keyword, exactly as every sibling
+                    // arm assumes — advancing again would swallow the token that follows the type.
+                    let end = self.span().end;
+                    Ok(Type::Path(
+                        bump.alloc_slice_clone(&[Symbol::intern("Self")]),
+                        Span::new(self.file_id, start, end),
+                    ))
+                }
                 Some(Token::LParen) => {
                     let params = if matches!(self.peek(), Some(Token::RParen)) {
                         self.advance();

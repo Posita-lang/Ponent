@@ -83,6 +83,11 @@ pub struct MethodInfo<'input> {
 
 pub struct TraitEnv<'input> {
     impls: Vec<ImplCandidate<'input>>,
+    /// The distinct trait ids among `impls`, in first-registration order.
+    ///
+    /// Derived state, maintained by `add_impl`: method resolution consumes this set on every lookup, so
+    /// deriving it once per registration keeps the lookup a slice read rather than a per-call set build.
+    trait_ids: Vec<DefId>,
     /// Inherent (non-trait) methods indexed by the DefId of the type they're implemented on.
     inherent_methods: HashMap<DefId, Vec<MethodInfo<'input>>>,
     /// Cache for `lookup_impl_generic`: (trait_id, target_ty) → Some(cand_idx, subst)
@@ -111,6 +116,7 @@ impl<'input> Clone for TraitEnv<'input> {
     fn clone(&self) -> Self {
         TraitEnv {
             impls: self.impls.clone(),
+            trait_ids: self.trait_ids.clone(),
             inherent_methods: self.inherent_methods.clone(),
             impl_generic_cache: RwLock::new(self.impl_generic_cache.read().clone()),
         }
@@ -130,6 +136,7 @@ impl<'input> TraitEnv<'input> {
     pub fn clone_for_worker(&self) -> Self {
         TraitEnv {
             impls: self.impls.clone(),
+            trait_ids: self.trait_ids.clone(),
             inherent_methods: self.inherent_methods.clone(),
             impl_generic_cache: RwLock::new(HashMap::default()),
         }
@@ -157,6 +164,8 @@ impl<'input> TraitEnv<'input> {
         if self.impls.len() != origin.impls.len() {
             self.impls.clear();
             self.impls.extend_from_slice(&origin.impls);
+            // Derived state: the distinct trait ids are exactly what `add_impl` accumulates from `impls`.
+            self.trait_ids.clone_from(&origin.trait_ids);
         }
         if self.inherent_methods.len() != origin.inherent_methods.len() {
             self.inherent_methods.clone_from(&origin.inherent_methods);
@@ -176,6 +185,7 @@ impl<'input> TraitEnv<'input> {
     pub fn new() -> Self {
         TraitEnv {
             impls: Vec::new(),
+            trait_ids: Vec::new(),
             inherent_methods: HashMap::default(),
             impl_generic_cache: RwLock::new(HashMap::default()),
         }
@@ -184,6 +194,14 @@ impl<'input> TraitEnv<'input> {
     /// Return all registered impl candidates.
     pub fn all_impls(&self) -> &[ImplCandidate<'input>] {
         &self.impls
+    }
+
+    /// The distinct trait ids that have at least one registered impl, in first-registration order.
+    ///
+    /// Method resolution needs this set for *every* lookup; deriving it here (once per registration)
+    /// keeps the lookup a slice read instead of a per-call HashSet build.
+    pub fn all_trait_ids(&self) -> &[DefId] {
+        &self.trait_ids
     }
 
     pub fn add_impl(
@@ -297,7 +315,13 @@ impl<'input> TraitEnv<'input> {
             }
         }
 
+        let added_trait = candidate.trait_id;
         self.impls.push(candidate);
+        // `lookup_method` needs the *distinct* trait ids on every call; keeping them here turns that
+        // per-lookup HashSet + Vec construction into a plain slice read.
+        if !self.trait_ids.contains(&added_trait) {
+            self.trait_ids.push(added_trait);
+        }
         // Invalidate the generic impl cache: a new impl may change the
         // result of future lookups, and stale entries could produce
         // incorrect candidate matches.

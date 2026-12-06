@@ -416,6 +416,49 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
         }
     }
 
+    /// Install pattern bindings in a fresh scope; returns the slot watermark for
+    /// [`Self::leave_pattern_scope`].
+    ///
+    /// Bindings shadow outer names for the visited region only and their slots are reclaimed afterwards —
+    /// the same discipline `VariableDef` follows inside a scoped block. Both consumers (`match` arms and
+    /// `if let` branches) go through this pair, so the scoping rule exists once.
+    fn enter_pattern_scope(
+        &mut self,
+        bindings: Vec<(Symbol, ComptimeValue<'input>)>,
+    ) -> Result<u32, ComptimeError> {
+        let next_slot_at_entry = self.next_slot;
+        self.scope_shadows.push(HashMap::new());
+        for (name, value) in bindings {
+            let slot = self.allocate_slot();
+            if let Some(shadows) = self.scope_shadows.last_mut()
+                && let Some(&old_slot) = self.cur_slot.get(&name)
+            {
+                shadows.entry(name).or_insert(old_slot);
+            }
+            self.track_variable_memory(None, &value)?;
+            self.cur_slot.insert(name, slot);
+            self.variables.insert(slot, value);
+        }
+        Ok(next_slot_at_entry)
+    }
+
+    /// Leave a pattern scope opened by [`Self::enter_pattern_scope`]: restore shadowed slots, drop the
+    /// names that were introduced, and reclaim their storage.
+    fn leave_pattern_scope(&mut self, next_slot_at_entry: u32, bound_names: Vec<Symbol>) {
+        let shadows = self.scope_shadows.pop().unwrap_or_default();
+        for name in bound_names {
+            match shadows.get(&name) {
+                Some(&old_slot) => {
+                    self.cur_slot.insert(name, old_slot);
+                }
+                None => {
+                    self.cur_slot.remove(&name);
+                }
+            }
+        }
+        self.remove_new_slots_since(next_slot_at_entry);
+    }
+
     /// Emit a comptime diagnostic via the diagnostic context.
     /// Converts the error to a structured DiagnosticKind::Comptime.
     fn emit_comptime_error(&mut self, err: &ComptimeError, span: crate::ast::Span) {
@@ -1671,11 +1714,14 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                 ..
             } => {
                 let val = self.eval_expr(scrutinee)?;
-                if self.eval_pattern(pattern, &val) {
-                    // ⚠️  Pattern<'input> bindings are not yet extracted (see
-                    // eval_pattern doc) — this is a known limitation until
-                    // we have a MIR layer.
-                    self.eval_block(then_branch)
+                let mut bindings = Vec::new();
+                if self.eval_pattern(pattern, &val, &mut bindings) {
+                    // `if let` binds its pattern exactly like a `match` arm does.
+                    let bound_names: Vec<Symbol> = bindings.iter().map(|(name, _)| *name).collect();
+                    let next_slot_at_entry = self.enter_pattern_scope(bindings)?;
+                    let outcome = self.eval_block(then_branch);
+                    self.leave_pattern_scope(next_slot_at_entry, bound_names);
+                    outcome
                 } else if let Some(else_branch) = else_branch {
                     self.eval_block(else_branch)
                 } else {
@@ -1763,23 +1809,30 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
     ) -> Result<ComptimeValue<'input>, ComptimeError> {
         let val = self.eval_expr(scrutinee)?;
         for arm in arms {
-            if self.eval_pattern(&arm.pattern, &val) {
-                // ⚠️  Pattern<'input> bindings are not yet extracted (see
-                // eval_pattern doc) — this is a known limitation until
-                // we have a MIR layer.
-                if let Some(guard) = &arm.guard {
-                    let guard_val = self.eval_expr(guard)?;
-                    match guard_val {
-                        ComptimeValue::Bool(true) => return self.eval_expr(&arm.body),
-                        ComptimeValue::Bool(false) => continue,
+            let mut bindings = Vec::new();
+            if self.eval_pattern(&arm.pattern, &val, &mut bindings) {
+                // Pattern bindings live in the arm's own scope: they shadow outer names for the guard and
+                // the body only, and their slots are reclaimed when the arm finishes — the same discipline
+                // `VariableDef` follows inside a scoped block.
+                let bound_names: Vec<Symbol> = bindings.iter().map(|(name, _)| *name).collect();
+                let next_slot_at_entry = self.enter_pattern_scope(bindings)?;
+                let outcome = match &arm.guard {
+                    Some(guard) => match self.eval_expr(guard)? {
+                        ComptimeValue::Bool(true) => Some(self.eval_expr(&arm.body)),
+                        ComptimeValue::Bool(false) => None,
                         _ => {
                             return Err(ComptimeError::type_error(
                                 "match arm guard must evaluate to a boolean",
                             ));
                         }
-                    }
+                    },
+                    None => Some(self.eval_expr(&arm.body)),
+                };
+                // Leave the arm's scope: restore shadowed slots, drop the rest, reclaim the slots.
+                self.leave_pattern_scope(next_slot_at_entry, bound_names);
+                if let Some(result) = outcome {
+                    return result;
                 }
-                return self.eval_expr(&arm.body);
             }
         }
         Err(ComptimeError::type_error(
@@ -1787,22 +1840,22 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
         ))
     }
 
-    /// Check if a comptime value matches a pattern.
+    /// Check if a comptime value matches a pattern, collecting the bindings it introduces.
     ///
-    /// Returns `true` if the pattern matches, `false` otherwise.
-    ///
-    /// ⚠️  Variable bindings (HirPattern::Ident → named bindings like `Some(n)`)
-    /// are NOT extracted here — they are intentionally skipped because we do not
-    /// yet have a MIR layer.  In a MIR-based lowering, each arm's bindings would
-    /// be assigned to dedicated locals scoped to that arm's block (see rustc's
-    /// `bind_matched_candidate_for_arm_body`).  Until then, pattern-bound
-    /// variables are simply ignored; code that references them in comptime will
-    /// hit "unknown identifier" at eval time.
-    // TODO: implement pattern variable binding at the MIR layer.
-    fn eval_pattern(&mut self, pattern: &HirPattern<'input>, val: &ComptimeValue<'input>) -> bool {
+    /// Named patterns (`Some(n)`, `x`) append `(name, value)` pairs to `bindings`; the caller installs them
+    /// in the arm's scope, so a comptime body may reference what its pattern bound.
+    fn eval_pattern(
+        &mut self,
+        pattern: &HirPattern<'input>,
+        val: &ComptimeValue<'input>,
+        bindings: &mut Vec<(Symbol, ComptimeValue<'input>)>,
+    ) -> bool {
         match pattern {
             HirPattern::Wildcard(_) => true,
-            HirPattern::Ident(_, _, _) => true,
+            HirPattern::Ident(name, _, _) => {
+                bindings.push((*name, val.clone()));
+                true
+            }
             HirPattern::Literal(pat_expr, _) => {
                 match self.eval_expr(pat_expr) {
                     Ok(pat_val) => {
@@ -1874,7 +1927,7 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                             fields
                                 .iter()
                                 .find(|(name, _)| name.eq_str(PAYLOAD_FIELD))
-                                .map(|(_, v)| self.eval_pattern(inner_pat, v))
+                                .map(|(_, v)| self.eval_pattern(inner_pat, v, bindings))
                                 .unwrap_or(false)
                         } else {
                             true
@@ -1889,7 +1942,7 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                         && patterns
                             .iter()
                             .zip(fields.iter())
-                            .all(|(p, (_, v))| self.eval_pattern(p, v))
+                            .all(|(p, (_, v))| self.eval_pattern(p, v, bindings))
                 }
                 _ => false,
             },
@@ -1899,7 +1952,7 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                         let field_val = val_fields.iter().find(|(n, _)| n == field_name);
                         match field_val {
                             Some((_, v)) => {
-                                if !self.eval_pattern(pat, v) {
+                                if !self.eval_pattern(pat, v, bindings) {
                                     return false;
                                 }
                             }
@@ -1914,9 +1967,9 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                 }
                 _ => false,
             },
-            HirPattern::Or(alternatives, _) => {
-                alternatives.iter().any(|alt| self.eval_pattern(alt, val))
-            }
+            HirPattern::Or(alternatives, _) => alternatives
+                .iter()
+                .any(|alt| self.eval_pattern(alt, val, bindings)),
             HirPattern::Slice(before, mid, after, _) => match val {
                 ComptimeValue::Aggregate { fields } => {
                     let total = before.len() + after.len();
@@ -1929,7 +1982,7 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                     }
                     let mut pos = 0;
                     for p in before {
-                        if !self.eval_pattern(p, &fields[pos].1) {
+                        if !self.eval_pattern(p, &fields[pos].1, bindings) {
                             return false;
                         }
                         pos += 1;
@@ -1937,15 +1990,17 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                     if let Some(mid_pat) = mid {
                         let mid_fields: Vec<(Symbol, ComptimeValue)> =
                             fields.iter().skip(pos).take(remaining).cloned().collect();
-                        if !self
-                            .eval_pattern(mid_pat, &ComptimeValue::Aggregate { fields: mid_fields })
-                        {
+                        if !self.eval_pattern(
+                            mid_pat,
+                            &ComptimeValue::Aggregate { fields: mid_fields },
+                            bindings,
+                        ) {
                             return false;
                         }
                         pos += remaining;
                     }
                     for p in after {
-                        if !self.eval_pattern(p, &fields[pos].1) {
+                        if !self.eval_pattern(p, &fields[pos].1, bindings) {
                             return false;
                         }
                         pos += 1;

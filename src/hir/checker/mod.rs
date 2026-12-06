@@ -696,12 +696,13 @@ pub struct TypeChecker<'a, 'src, 'input> {
     /// `auto<T>` entry is overwritten when a later function declares its own
     /// `T` as a generic parameter.  The leak is real but unexploitable.
     local_type_param_cache: FxSmallMap<16, Symbol, TypeId>,
-    /// The capability set of the trait declaration whose default bodies are being checked, if any.
+    /// The declaration whose default bodies are being checked, if any.
     ///
     /// Every trait's `Self` is the same interned type, so a *global* registry of "what `Self` can do" would
-    /// leak one declaration's promises into another's body. Scoping the set to the declaration under
-    /// inspection makes the visibility exactly as wide as the source states.
-    declared_body_caps: Option<Vec<crate::hir::traits::MethodInfo<'input>>>,
+    /// leak one declaration's promises into another's body. Scoping the context to the declaration under
+    /// inspection makes the visibility exactly as wide as the source states; keeping it in one value (see
+    /// [`DeclarationCtx`]) makes installing and restoring it one operation instead of three.
+    declaration_ctx: Option<DeclarationCtx<'input>>,
     /// SCAP-style guarantee chain: tracks outstanding postconditions that must
     /// be discharged on function return (Feng & Shao 2006 §4).
     guarantee_chain: GuaranteeChain<'input>,
@@ -1107,7 +1108,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             local_variable_types: ScopedVarMap::new(),
             local_variable_spans: Rc::new(RefCell::new(vec![HashMap::new()])),
             local_type_param_cache: FxSmallMap::new(),
-            declared_body_caps: None,
+            declaration_ctx: None,
             resolution_map: resolution_map.into(),
             guarantee_chain: GuaranteeChain::new(),
             ghost_var_scopes: Rc::new(RefCell::new(Vec::new())),
@@ -4453,14 +4454,15 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 let self_ty = self.ctx.generic_param(0, Symbol::intern("Self"));
                 // `Self` must resolve *inside* the declaration too — in a written parameter or return type,
                 // nested or not — so it is bound for the duration of the bodies.
-                let self_name = Symbol::intern("Self");
-                let prev_self = self.local_type_param_cache.insert(self_name, self_ty);
+
                 // A default body is written against `Self`, so it may use exactly what the declaration
                 // promises: this trait's methods and every supertrait's, transitively. Registering that set
                 // keeps the body check single-site — a default body is checked where its capabilities are
                 // stated, so no implementation needs a second check and one defect is never reported twice.
-                let prev_caps;
-                {
+                // `Self` has to be bound *before* the capability set is built: a method's written `self`
+                // parameter is literally the type `Self`, so resolving it is the first thing the set needs.
+                let displaced = self.enter_declaration_ctx(self_ty, Vec::new());
+                let declared = {
                     let mut declared = Vec::new();
                     for method in methods.iter() {
                         let ret = match self.resolve_type(&method.return_type) {
@@ -4527,9 +4529,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         }
                         pending.extend(super_binding.super_traits.iter().copied());
                     }
-                    // Scoped to this declaration: set before the bodies, restored afterwards, so an
-                    // unrelated trait's `Self` can never see these promises.
-                    prev_caps = self.declared_body_caps.replace(declared);
+                    declared
+                };
+                if let Some(ctx) = &mut self.declaration_ctx {
+                    ctx.caps = declared;
                 }
                 for method in methods.iter() {
                     let Some(body) = method.body else {
@@ -4543,8 +4546,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         }
                     };
                     self.push_ctx(CtxKind::Function, method.span, None);
-                    let prev_return_ty = self.current_return_type;
-                    self.current_return_type = Some(ret_ty);
+                    let prev_return_ty = self.enter_return_type(ret_ty);
                     let _scope = self.enter_var_scope();
                     for param in method.params.iter() {
                         let ty = match &param.ty {
@@ -4565,18 +4567,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     if let Err(err) = self.check_block(body) {
                         self.diagnostics.push(err);
                     }
-                    self.current_return_type = prev_return_ty;
+                    self.leave_return_type(prev_return_ty);
                     self.pop_ctx();
                 }
-                self.declared_body_caps = prev_caps;
-                match prev_self {
-                    Some(previous) => {
-                        self.local_type_param_cache.insert(self_name, previous);
-                    }
-                    None => {
-                        self.local_type_param_cache.remove(&self_name);
-                    }
-                }
+                self.leave_declaration_ctx(displaced);
                 Ok(HirStmt::Stripped { span: *span })
             }
             Item::Import {
@@ -5429,6 +5423,9 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     Some(first) if first.name.eq_str("self") => &trait_sig.params[1..],
                     _ => &trait_sig.params[..],
                 };
+                // The declaration's signature is written against `Self`; at this call site `Self` *is* this
+                // implementation's type. Substituting it here is what makes an inherited `-> Self` method
+                // return the concrete type instead of the declaration's type parameter.
                 method_infos.push(crate::hir::traits::MethodInfo {
                     def_id: self
                         .ctx
@@ -5993,23 +5990,16 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 }
             }
         }
-        // ── Save per-function state for nested `def` support ──
-        let prev_seal = self.ctx.seal_violations;
-        let prev_return_ty = self.current_return_type;
-        let prev_must_handle = self.must_handle_sources.borrow().clone();
-        // The function's `@hint(assertion)` list — verified against
-        // loop candidates during body checking (a user hint is an
-        // assertion, not decoration).
-        let prev_hints = std::mem::take(&mut self.pending_function_hints);
-        self.pending_function_hints = attributes
-            .iter()
-            .filter(|a| a.name.eq_str("hint"))
-            .flat_map(|a| a.args.clone())
-            .collect();
-        // The GADT-seal violation counter is function-scoped too —
-        // a violation in one function must not be misattributed to
-        // a later, clean function in strict mode.
-        self.ctx.seal_violations = 0;
+        // ── Per-function state, as one explicit scope (nested `def` support) ──
+        // The function's `@hint(assertion)` list — verified against loop candidates during body
+        // checking (a user hint is an assertion, not decoration).
+        let body_scope = self.enter_function_body(
+            attributes
+                .iter()
+                .filter(|a| a.name.eq_str("hint"))
+                .flat_map(|a| a.args.clone())
+                .collect(),
+        );
         // ── Salvage per-function trait_obligations ──
         // Each function body starts with a fresh accumulator.
         // If a previous function failed, its stale obligations
@@ -6209,7 +6199,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 .checker
                 .new_infer_var(TypeVariableKind::Any, VarOrigin::Expression(Some(*span)))
         };
-        guard.checker.current_return_type = Some(return_ty);
+        guard.checker.enter_return_type(return_ty);
 
         // ── Explicit-lifetime region constraints ─────────────
         // (SYNTAX.md §Explicit Lifetime Parameters: "verified by
@@ -6739,10 +6729,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // the outer function's `seal_violations` must survive the
         // nested function's body checking (the loans bookkeeping is
         // removed ).
-        guard.checker.ctx.seal_violations = prev_seal;
-        guard.checker.current_return_type = prev_return_ty;
-        guard.checker.pending_function_hints = prev_hints;
-        *guard.checker.must_handle_sources.borrow_mut() = prev_must_handle;
+        guard.checker.leave_function_body(body_scope);
         // Fail closed (strict mode): a nonzero seal-violation count
         // means a GenericParam binding was skipped inside a GADT arm
         // and never recovered — surface it instead of silently
@@ -8042,8 +8029,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             let resolved = self.resolve_self_ty(&m.return_type, self_ty);
             self.resolve_type(&resolved)?
         };
-        let prev_return = self.current_return_type;
-        self.current_return_type = Some(ret_ty);
+        let prev_return = self.enter_return_type(ret_ty);
         let prev_function = self.current_function;
         self.current_function = Some(DefId(0));
         // ── Grade obligations for a `const`-parameterized owner ──
@@ -8100,7 +8086,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             );
         }
         self.current_function = prev_function;
-        self.current_return_type = prev_return;
+        self.leave_return_type(prev_return);
         // ── E104 generality check ──────────────────────────────────────
         // Methods are generic definitions too: the impl's type params must
         // not be specialized to a concrete type by the method body (the
@@ -10697,23 +10683,99 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         result
     }
 
+    /// Enter a function body: a fresh GADT-seal counter, this function's `@hint` list, and the
+    /// surrounding function's state saved for restoration by [`Self::leave_function_body`].
+    ///
+    /// The saved pieces are the *whole* per-function state, so a nested `def` cannot inherit them.
+    #[must_use = "restore the surrounding function's state with `leave_function_body`"]
+    fn enter_function_body(
+        &mut self,
+        hints: Vec<crate::ast::Expr<'input>>,
+    ) -> FunctionBodyScope<'input> {
+        FunctionBodyScope {
+            // The GADT-seal violation counter is function-scoped: a violation in one function must never
+            // be misattributed to a later, clean function in strict mode.
+            seal_violations: std::mem::replace(&mut self.ctx.seal_violations, 0),
+            return_type: self.current_return_type,
+            must_handle: self.must_handle_sources.borrow().clone(),
+            hints: std::mem::replace(&mut self.pending_function_hints, hints),
+        }
+    }
+
+    /// Restore what [`Self::enter_function_body`] displaced.
+    fn leave_function_body(&mut self, scope: FunctionBodyScope<'input>) {
+        self.ctx.seal_violations = scope.seal_violations;
+        self.current_return_type = scope.return_type;
+        *self.must_handle_sources.borrow_mut() = scope.must_handle;
+        self.pending_function_hints = scope.hints;
+    }
+
+    /// Enter a region whose `return` statements check against `ret`; hand the result to
+    /// [`Self::leave_return_type`].
+    ///
+    /// The previous return type is the *only* way to leave the region, so entering and leaving is one
+    /// operation instead of a scattered save/restore pair that a later edit can half-undo.
+    #[must_use = "restore the previous return type with `leave_return_type`"]
+    fn enter_return_type(&mut self, ret: TypeId) -> Option<TypeId> {
+        self.current_return_type.replace(ret)
+    }
+
+    /// Restore what [`Self::enter_return_type`] displaced.
+    fn leave_return_type(&mut self, previous: Option<TypeId>) {
+        self.current_return_type = previous;
+    }
+
+    /// Install the declaration context for the trait whose default bodies are about to be checked.
+    ///
+    /// This is the *only* place that binds `Self` for a declaration and publishes its capability set, and
+    /// the returned value is the only way to undo it.
+    fn enter_declaration_ctx(
+        &mut self,
+        self_ty: TypeId,
+        caps: Vec<crate::hir::traits::MethodInfo<'input>>,
+    ) -> DisplacedDeclarationCtx<'input> {
+        let self_name = Symbol::intern("Self");
+        let prev_self_binding = self.local_type_param_cache.insert(self_name, self_ty);
+        let ctx = self
+            .declaration_ctx
+            .replace(DeclarationCtx { self_ty, caps });
+        debug_assert!(
+            ctx.is_none(),
+            "a declaration context must be restored before the next declaration is entered"
+        );
+        DisplacedDeclarationCtx {
+            ctx,
+            prev_self_binding,
+        }
+    }
+
+    /// Restore what [`Self::enter_declaration_ctx`] displaced: the `Self` binding and the context itself.
+    fn leave_declaration_ctx(&mut self, displaced: DisplacedDeclarationCtx<'input>) {
+        let self_name = Symbol::intern("Self");
+        match displaced.prev_self_binding {
+            Some(previous) => {
+                self.local_type_param_cache.insert(self_name, previous);
+            }
+            None => {
+                self.local_type_param_cache.remove(&self_name);
+            }
+        }
+        self.declaration_ctx = displaced.ctx;
+    }
+
     fn lookup_method_uncached(
         &mut self,
         ty: TypeId,
         name: Symbol,
     ) -> Option<(SmallVec<[TypeId; 4]>, TypeId, DefId)> {
         // Collect autoderef chain first to avoid borrow conflicts with self.ctx.
-        let chain: Vec<TypeId> = self.autoderef_chain(ty).collect();
-        // Pre-collect all unique trait IDs.
-        let all_trait_ids: Vec<DefId> = {
-            let mut seen = std::collections::HashSet::new();
-            self.trait_env
-                .all_impls()
-                .iter()
-                .filter(|c| seen.insert(c.trait_id))
-                .map(|c| c.trait_id)
-                .collect()
-        };
+        // Inline until four derefs: an autoderef chain is one or two links in practice, and this runs on
+        // every uncached method lookup.
+        let chain: SmallVec<[TypeId; 4]> = self.autoderef_chain(ty).collect();
+        // The distinct trait ids are maintained by `TraitEnv` on registration. Iterating by index keeps the
+        // borrow at the point of use: the probing loop below needs `&mut self`, and holding a slice borrow
+        // across it would force a copy of the whole list on every lookup.
+        let trait_count = self.trait_env.all_trait_ids().len();
 
         // A builtin method on a builtin type: `Range<T>::next` belongs to the iteration protocol, and a
         // sentinel ADT has no symbol-table impl whose methods could be found by the loops below. The
@@ -10758,13 +10820,11 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             // What a *declaration* promises for this very type — a trait's `Self`, and the methods a body
             // written against it may therefore call. Consulted before the impl paths because the
             // declaration is where the capability comes from, and it never takes part in coherence.
-            if let Some(caps) = &self.declared_body_caps
-                && self.ctx.resolve_binding(current_ty)
-                    == self.ctx.generic_param(0, Symbol::intern("Self"))
-                && let Some(method) = caps.iter().find(|method| method.name == name)
+            if let Some(ctx) = &self.declaration_ctx
+                && current_ty == ctx.self_ty
+                && let Some(method) = ctx.caps.iter().find(|method| method.name == name)
             {
-                let found = (method.param_tys.clone(), method.ret_ty, method.def_id);
-                return Some(found);
+                return Some((method.param_tys.clone(), method.ret_ty, method.def_id));
             }
 
             // Check inherent methods first.
@@ -10793,7 +10853,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             // even though the candidate is skipped.  Commit only when the
             // method is actually found; dropping the probe rolls the
             // attempt back (bindings, inference state, diagnostics).
-            for &trait_id in &all_trait_ids {
+            for trait_index in 0..trait_count {
+                let trait_id = self.trait_env.all_trait_ids()[trait_index];
                 let mut probe = self.begin_probe();
                 let found = probe
                     .with(|c| {
@@ -14394,4 +14455,37 @@ fn collect_returns_ast(stmts: &[crate::ast::Stmt], params: &[Symbol], out: &mut 
             _ => {}
         }
     }
+}
+
+/// What a trait *declaration* contributes while its default bodies are checked.
+///
+/// `Self` is one interned type shared by every trait, so the capability set must be scoped to the
+/// declaration being inspected: installing it for exactly one declaration is what keeps an unrelated
+/// trait's promises invisible. Keeping the pieces in one value turns the state machine into a single
+/// install/restore pair instead of three independent save/restore sites that a later edit can half-undo.
+struct DeclarationCtx<'input> {
+    self_ty: TypeId,
+    caps: Vec<crate::hir::traits::MethodInfo<'input>>,
+}
+
+/// What installing a [`DeclarationCtx`] displaced.
+///
+/// Linear by convention: `leave_declaration_ctx` consumes it, and `#[must_use]` turns a dropped one into a
+/// warning rather than a silent leak.
+#[must_use = "restore the previous declaration context with `leave_declaration_ctx`"]
+struct DisplacedDeclarationCtx<'input> {
+    ctx: Option<DeclarationCtx<'input>>,
+    prev_self_binding: Option<TypeId>,
+}
+
+/// The per-function state a body check owns.
+///
+/// Four pieces used to be saved and restored independently at two sites far apart in the item arm, which
+/// made a missed restore a leak of one function's state into the next. One value, entered once and left
+/// once, is the explicit form of that machine.
+struct FunctionBodyScope<'input> {
+    seal_violations: usize,
+    return_type: Option<TypeId>,
+    must_handle: std::collections::HashSet<Symbol>,
+    hints: Vec<crate::ast::Expr<'input>>,
 }

@@ -2726,3 +2726,29 @@ fn test_comptime_recursive_step_limit() {
         r
     );
 }
+
+// ── Pattern bindings in comptime ──────────────────────────────────
+
+/// A pattern that names its payload must make that name available to the arm's body: the binding is
+/// installed for the arm only, and the same machinery serves `if let`.
+#[test]
+fn a_comptime_match_binds_its_pattern_variables() {
+    let mut ctx = TypeContext::new();
+    let span = Span::new(FileId::DUMMY, 0, 0);
+    let name = Symbol::intern("n");
+    let expr = HirExpr::Match {
+        scrutinee: Box::new(make_int(7)),
+        arms: vec![HirMatchArm {
+            pattern: HirPattern::Ident(name, TypeId::NONE, span),
+            guard: None,
+            body: Box::new(HirExpr::Ident(name, TypeId::NONE, span)),
+            span,
+        }],
+        ty: TypeId::NONE,
+        span,
+    };
+    match eval(&mut ctx, &expr) {
+        Ok(ComptimeValue::Int(7)) => {}
+        other => panic!("a pattern binding must be visible in the arm body: {other:?}"),
+    }
+}

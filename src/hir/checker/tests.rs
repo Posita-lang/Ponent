@@ -12618,6 +12618,23 @@ fn a_default_body_may_call_the_capabilities_the_declaration_promises() {
     );
 }
 
+/// `Self` is the implementing type: a default method returning it must yield the *concrete* type when an
+/// implementation omits the method. This covers the whole chain — the keyword has to parse in a type
+/// position, the declaration's signature has to resolve it, and the implementation's entry has to
+/// substitute it.
+#[test]
+fn a_default_method_returning_self_yields_the_implementing_type() {
+    let inherited = check_source(
+        "trait Id { def dup(self) -> Self { return self; } }\n\
+         type Guard = Int<32> with default = 0;\n\
+         impl Id for Guard { }\n\
+         def main(g: Guard) -> Guard { return g.dup(); }",
+    );
+    if let Err(errs) = &inherited {
+        panic!("an inherited `-> Self` method must return the implementing type: {errs:?}");
+    }
+}
+
 /// A declaration promises capabilities for its *own* `Self`, not for every `Self` in the program: a default
 /// body must not reach a method that only an unrelated trait declares.
 #[test]
