@@ -152,8 +152,9 @@ pub struct TraitBinding<'input> {
     pub def_id: DefId,
     pub methods: Vec<(Symbol, FunctionSignature<'input>)>,
     /// Methods that declare a default body. An implementation may omit these — the declaration supplies
-    /// the behaviour — so the impl-completeness check must not demand a `def` for them.
-    pub default_methods: Vec<Symbol>,
+    /// the behaviour — so the impl-completeness check must not demand a `def` for them, and the impl block
+    /// materialises them so lowering has real code to run.
+    pub default_methods: Vec<DefaultMethod<'input>>,
     pub associated_types: Vec<(Symbol, Option<Type<'input>>)>,
     /// Direct supertraits this trait extends, e.g. `trait Copy: Clone { }`
     /// stores `Clone`'s DefId here.
@@ -161,6 +162,20 @@ pub struct TraitBinding<'input> {
     pub span: Span,
     pub attributes: Vec<Attribute<'input>>,
     pub crate_id: CrateId,
+}
+
+/// A trait method's default implementation, carried with the declaration.
+///
+/// The *declaration* is what binds callers; the body here is what a conforming impl inherits, so it must
+/// travel from the trait item to every impl that omits the method — otherwise the call resolves to a
+/// signature with no code behind it.
+#[derive(Debug, Clone)]
+pub struct DefaultMethod<'input> {
+    pub name: Symbol,
+    pub params: &'input [Param<'input>],
+    pub return_type: Type<'input>,
+    pub contracts: Vec<Contract<'input>>,
+    pub body: &'input [Stmt<'input>],
 }
 
 #[derive(Debug, Clone)]

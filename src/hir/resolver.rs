@@ -1038,10 +1038,17 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     .iter()
                     .filter_map(|super_trait| self.resolve_trait_path_from_bound(super_trait))
                     .collect();
-                let default_methods: Vec<Symbol> = methods
+                let default_methods: Vec<crate::hir::symbol::DefaultMethod<'input>> = methods
                     .iter()
-                    .filter(|method| method.body.is_some())
-                    .map(|method| method.name)
+                    .filter_map(|method| {
+                        method.body.map(|body| crate::hir::symbol::DefaultMethod {
+                            name: method.name,
+                            params: method.params,
+                            return_type: method.return_type.clone(),
+                            contracts: method.contracts.clone(),
+                            body,
+                        })
+                    })
                     .collect();
                 let binding = TraitBinding {
                     def_id,

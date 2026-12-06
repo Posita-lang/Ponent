@@ -1452,8 +1452,13 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         }
 
         // Check if this is a static method call: `Type::method(args)`
+        //
+        // `self.a(...)` also parses as a path, but its first segment is the *receiver value*, not a type:
+        // routing it here would compare the method's full parameter list (including the `self` slot) against
+        // the call's arguments and reject a perfectly good call. The receiver path below skips that slot.
         if let Expr::Path(path, _) = callee
             && path.len() >= 2
+            && !path[0].eq_str("self")
         {
             // Resolve the type from the first path segment.
             let type_name = path[0];

@@ -4434,7 +4434,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 // The checker simply passes it through.
                 Ok(HirStmt::Edition(version.clone(), *span))
             }
-            Item::TraitDef { span, methods, .. } => {
+            Item::TraitDef {
+                span,
+                methods,
+                super_traits,
+                ..
+            } => {
                 // The *declaration* is registered by the resolver, but a default body is real code: an error
                 // inside it must be reported at its own span instead of surfacing only when some
                 // implementation inherits the behaviour.
@@ -4443,6 +4448,79 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 // nested or not — so it is bound for the duration of the bodies.
                 let self_name = Symbol::intern("Self");
                 let prev_self = self.local_type_param_cache.insert(self_name, self_ty);
+                // A default body is written against `Self`, so it may use exactly what the declaration
+                // promises: this trait's methods and every supertrait's, transitively. Registering that set
+                // keeps the body check single-site — a default body is checked where its capabilities are
+                // stated, so no implementation needs a second check and one defect is never reported twice.
+                {
+                    let mut declared = Vec::new();
+                    for method in methods.iter() {
+                        let ret = match self.resolve_type(&method.return_type) {
+                            Ok(ty) => ty,
+                            Err(err) => {
+                                self.diagnostics.push(err);
+                                self.ctx.error()
+                            }
+                        };
+                        let mut param_tys: SmallVec<[TypeId; 4]> = SmallVec::new();
+                        let mut param_names: SmallVec<[Symbol; 4]> = SmallVec::new();
+                        for param in method.params.iter() {
+                            let ty = match &param.ty {
+                                Some(written) => match self.resolve_type(written) {
+                                    Ok(ty) => ty,
+                                    Err(err) => {
+                                        self.diagnostics.push(err);
+                                        self.ctx.error()
+                                    }
+                                },
+                                None => self_ty,
+                            };
+                            param_tys.push(ty);
+                            param_names.push(param.name);
+                        }
+                        declared.push(crate::hir::traits::MethodInfo {
+                            def_id: crate::hir::types::alloc_def_id(),
+                            name: method.name,
+                            param_names: param_names.into_iter().collect(),
+                            param_tys: param_tys.into_iter().collect(),
+                            ret_ty: ret,
+                            span: method.span,
+                            attributes: Vec::new(),
+                            contracts: method.contracts.clone(),
+                            has_auto_deref: false,
+                        });
+                    }
+                    let mut pending: Vec<crate::hir::types::DefId> = super_traits
+                        .iter()
+                        .filter_map(|super_trait| self.resolve_trait_path(super_trait))
+                        .collect();
+                    let mut visited: Vec<crate::hir::types::DefId> = Vec::new();
+                    while let Some(super_id) = pending.pop() {
+                        if visited.contains(&super_id) {
+                            continue;
+                        }
+                        visited.push(super_id);
+                        let Some(super_binding) = self.symbols.lookup_trait_by_def_id(super_id)
+                        else {
+                            continue;
+                        };
+                        for (name, signature) in &super_binding.methods {
+                            declared.push(crate::hir::traits::MethodInfo {
+                                def_id: crate::hir::types::alloc_def_id(),
+                                name: *name,
+                                param_names: signature.params.iter().map(|p| p.name).collect(),
+                                param_tys: signature.params.iter().map(|p| p.ty).collect(),
+                                ret_ty: signature.return_type.get(),
+                                span: super_binding.span,
+                                attributes: Vec::new(),
+                                contracts: signature.contracts.clone(),
+                                has_auto_deref: false,
+                            });
+                        }
+                        pending.extend(super_binding.super_traits.iter().copied());
+                    }
+                    self.trait_env.add_declared_caps(self_ty, declared);
+                }
                 for method in methods.iter() {
                     let Some(body) = method.body else {
                         continue;
@@ -5232,7 +5310,11 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             for (tm_name, _tm_sig) in &trait_binding.methods {
                 // A method the trait declares with a default body need not be repeated here: the
                 // declaration supplies the behaviour, so demanding a `def` would be wrong.
-                if trait_binding.default_methods.contains(tm_name) {
+                if trait_binding
+                    .default_methods
+                    .iter()
+                    .any(|default| default.name == *tm_name)
+                {
                     continue;
                 }
                 if !impl_method_names.contains(tm_name) {
@@ -5323,7 +5405,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             // even though the trait declared it and the impl was accepted as complete.
             for (trait_method_name, trait_sig) in &trait_binding.methods {
                 if impl_method_names.contains(trait_method_name)
-                    || !trait_binding.default_methods.contains(trait_method_name)
+                    || !trait_binding
+                        .default_methods
+                        .iter()
+                        .any(|default| default.name == *trait_method_name)
                 {
                     continue;
                 }
@@ -5525,12 +5610,30 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 self.local_type_param_cache.remove(name);
             }
 
+            // Materialise the trait's default bodies. An impl that omits such a method is *complete*, so the
+            // call must have real code behind it rather than only a signature: the declaration's own body
+            // becomes an ordinary impl method here, which is what lowering consumes.
+            let mut impl_methods = methods.to_vec();
+            for default in &trait_binding.default_methods {
+                if impl_method_names.contains(&default.name) {
+                    continue;
+                }
+                impl_methods.push(crate::ast::ImplMethod {
+                    name: default.name,
+                    attributes: Vec::new(),
+                    params: default.params,
+                    return_type: default.return_type.clone(),
+                    contracts: default.contracts.clone(),
+                    body: Some(default.body),
+                    span: trait_binding.span,
+                });
+            }
             Ok(HirStmt::ImplBlock {
                 span,
                 attributes: attributes.to_vec(),
                 trait_path: Some(trait_id),
                 for_type: for_ty,
-                methods: methods.to_vec(),
+                methods: impl_methods,
                 associated_types: Vec::new(),
             })
         } else {
@@ -10152,12 +10255,25 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             .collect();
         let substituted_ret = self.ctx.subst(ret, &subst);
 
+        // A method callee's parameter list starts with the receiver, and the receiver is the *base
+        // expression*, not a call argument. Every other call site on the receiver path skips that slot;
+        // this path has to skip it too, or a call like `self.a(1)` is reported as missing an argument.
+        let callable_params: &[TypeId] = if !substituted_params.is_empty()
+            && matches!(
+                callee_hir,
+                HirExpr::FieldAccess { .. } | HirExpr::AttrAccess { .. }
+            ) {
+            &substituted_params[1..]
+        } else {
+            &substituted_params[..]
+        };
+
         // Check arity
-        if substituted_params.len() != args.len() {
+        if callable_params.len() != args.len() {
             self.infer.rollback_to(self.ctx, _snap);
             return Err(Diagnostic::error(format!(
                 "wrong number of arguments: expected {}, found {}",
-                substituted_params.len(),
+                callable_params.len(),
                 args.len()
             ))
             .with_span(span));
@@ -10204,10 +10320,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // guarantee rollback.
         let mut hir_args = Vec::new();
         for (i, arg) in args.iter().enumerate() {
-            let expected_param_ty = substituted_params
-                .get(i)
-                .copied()
-                .unwrap_or(self.ctx.error());
+            let expected_param_ty = callable_params.get(i).copied().unwrap_or(self.ctx.error());
             match self.check_expr(
                 arg,
                 Expectation::HasType(expected_param_ty),
@@ -10631,6 +10744,13 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         }
 
         for current_ty in chain {
+            // What a *declaration* promises for this very type — a trait's `Self`, and the methods a body
+            // written against it may therefore call. Consulted before the impl paths because the
+            // declaration is where the capability comes from, and it never takes part in coherence.
+            if let Some(method) = self.trait_env.lookup_declared_cap(current_ty, name) {
+                return Some((method.param_tys.clone(), method.ret_ty, method.def_id));
+            }
+
             // Check inherent methods first.
             for method in self.trait_env.lookup_inherent_methods(current_ty, self.ctx) {
                 if method.name == name {

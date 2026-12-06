@@ -5705,7 +5705,19 @@ pub(crate) struct DisplayColumns {
     checkpoints: Vec<(u32, u32)>,
     /// `true` when the line is pure ASCII and tab-free — the query is the byte offset.
     trivial: bool,
+    /// The line had more checkpoints than [`MAX_DISPLAY_CHECKPOINTS`].  `checkpoints` is then
+    /// partial and [`Self::col`] falls back to the scalar walk: the table is a cache, and
+    /// retaining one O(line) table per memo slot for a tab-dense pathological line is the OOM
+    /// shape the high-byte gate exists to avoid.  Slow, not dead.
+    overflowed: bool,
 }
+
+/// Checkpoints a single line's display table may retain (~8 MB of `(u32, u32)`).
+///
+/// `LineIndex`'s `display_cols` memo holds up to eight such tables, so the total bound stays in
+/// the same family as `MAX_MEMO_ENTRIES`/`MAX_PREFIX_HIGH_BYTES`.  A tab-dense 50 MB line would
+/// otherwise build ~50 M checkpoints (~400 MB) *per slot*.
+const MAX_DISPLAY_CHECKPOINTS: usize = 1 << 20;
 
 impl DisplayColumns {
     /// Build the checkpoints for one line, or record it as trivial.
@@ -5715,12 +5727,19 @@ impl DisplayColumns {
         let mut checkpoints: Vec<(u32, u32)> = Vec::new();
         let mut col = 0usize;
         let mut byte = 0usize;
+        let mut overflowed = false;
         let mut trivial = line.is_ascii() && !line.as_bytes().contains(&b'\t');
         if !trivial {
             for g in line.graphemes(true) {
                 // A tab or a non-ASCII cluster changes the byte↔column relationship from
                 // this offset onward, so it must be a checkpoint.
                 if g == "\t" || !g.is_ascii() {
+                    if checkpoints.len() >= MAX_DISPLAY_CHECKPOINTS {
+                        // Stop growing; the table is no longer usable as a cache and `col`
+                        // walks the line instead.
+                        overflowed = true;
+                        break;
+                    }
                     // `u32` holds any realistic line; saturate rather than wrap so a
                     // pathological line degrades to "checkpoint at the end" (correct, just
                     // useless) instead of wrapping to a small column.
@@ -5736,6 +5755,7 @@ impl DisplayColumns {
         Self {
             checkpoints,
             trivial,
+            overflowed,
         }
     }
 
@@ -5743,6 +5763,11 @@ impl DisplayColumns {
     pub(crate) fn col(&self, line: &str, byte_offset: usize, tab_width: usize) -> usize {
         if self.trivial {
             return byte_offset;
+        }
+        if self.overflowed {
+            // The retained prefix cannot answer correctly; pay the scalar walk per query rather
+            // than pin an unbounded table in the memo.
+            return byte_offset_to_display(line, byte_offset, tab_width);
         }
         let at = self
             .checkpoints
@@ -5771,6 +5796,27 @@ impl DisplayColumns {
 #[cfg(test)]
 mod display_columns_tests {
     use super::{DisplayColumns, byte_offset_to_display, byte_range_to_display};
+
+    /// The checkpoint table is a cache, not an obligation: a tab-dense line beyond the cap must
+    /// stop growing and answer through the scalar walk.  Without the cap this fixture built
+    /// `MAX_DISPLAY_CHECKPOINTS + 8` entries (~8 MB) for one line, per memo slot.
+    #[test]
+    fn oversized_tab_dense_line_is_capped_and_falls_back() {
+        let line = "\t".repeat(super::MAX_DISPLAY_CHECKPOINTS + 8);
+        let table = DisplayColumns::new(&line, 4);
+        assert!(table.overflowed, "the retention cap must fire");
+        assert!(
+            table.checkpoints.len() <= super::MAX_DISPLAY_CHECKPOINTS,
+            "the retained table outgrew the cap"
+        );
+        for off in [0, 1, line.len() / 2, line.len()] {
+            assert_eq!(
+                table.col(&line, off, 4),
+                byte_offset_to_display(&line, off, 4),
+                "a capped table must fall back to the scalar walk at offset {off}"
+            );
+        }
+    }
 
     /// The checkpoint table must answer *exactly* what the scalar walk answers.
     ///

@@ -12576,6 +12576,94 @@ fn a_labelled_protocol_loop_keeps_its_label() {
     );
 }
 
+/// A default body is written against `Self`, so it may use exactly what the declaration promises: this
+/// trait's own methods and every supertrait's, transitively.
+#[test]
+fn a_default_body_may_call_the_capabilities_the_declaration_promises() {
+    let same_trait = check_source(
+        "trait Pair { def a(self, i: usize) -> Int<32>; def b(self) -> Int<32> { return self.a(1); } }\n\
+         type Guard = Int<32> with default = 0;\n\
+         impl Pair for Guard { def a(self, i: usize) -> Int<32> { return 0; } }\n\
+         def main(g: Guard) -> Int<32> { return 0; }",
+    );
+    if let Err(errs) = &same_trait {
+        panic!("a default body may call a method of its own declaration: {errs:?}");
+    }
+
+    let via_supertrait = check_source(
+        "trait Base { def at(self, i: usize) -> Int<32>; }\n\
+         trait Derived: Base { def twice(self) -> Int<32> { return self.at(1); } }\n\
+         type Guard = Int<32> with default = 0;\n\
+         impl Base for Guard { def at(self, i: usize) -> Int<32> { return 0; } }\n\
+         impl Derived for Guard { }\n\
+         def main(g: Guard) -> Int<32> { return 0; }",
+    );
+    if let Err(errs) = &via_supertrait {
+        panic!("a default body may call a supertrait's method: {errs:?}");
+    }
+
+    // A capability the declaration does *not* promise stays out of reach.
+    let outside = check_source(
+        "trait Base { def at(self, i: usize) -> Int<32>; }\n\
+         trait Derived: Base { def twice(self) -> Int<32> { return self.missing(1); } }\n\
+         type Guard = Int<32> with default = 0;\n\
+         impl Base for Guard { def at(self, i: usize) -> Int<32> { return 0; } }\n\
+         impl Derived for Guard { }\n\
+         def main(g: Guard) -> Int<32> { return 0; }",
+    )
+    .expect_err("a capability the declaration does not promise must be refused");
+    assert!(
+        outside.iter().any(|e| e.contains("missing")),
+        "the unresolvable method must be named: {outside:?}"
+    );
+}
+
+/// `self.method(args)` parses as a path, but its first segment is the receiver *value*, not a type: it must
+/// not be routed through the static-call path, which compares the method's full parameter list (receiver
+/// slot included) against the call's arguments and would report a phantom missing argument.
+#[test]
+fn a_self_call_is_not_routed_through_the_static_path() {
+    let checked = check_source(
+        "trait Pair { def a(self, i: usize) -> Int<32>; def b(self) -> Int<32>; }\n\
+         type Guard = Int<32> with default = 0;\n\
+         impl Pair for Guard {\n\
+             def a(self, i: usize) -> Int<32> { return 0; }\n\
+             def b(self) -> Int<32> { return self.a(1); }\n\
+         }\n\
+         def main(g: Guard) -> Int<32> { return g.b(); }",
+    );
+    if let Err(errs) = &checked {
+        panic!("`self.at(1)` must resolve as a receiver call: {errs:?}");
+    }
+}
+
+/// An impl that omits a defaulted method is complete **and** carries real code: the declaration's body is
+/// materialised as an impl method, so lowering has something to run instead of a bare signature.
+///
+/// The complementary direction — omitting a method the declaration does *not* supply is still an error — is
+/// pinned by `a_trait_method_may_carry_a_default_body`.
+#[test]
+fn an_omitted_default_method_is_materialised_in_the_impl_block() {
+    let (program, errors) = check_source_keep_hir(
+        "trait Greet { def greet(self) -> Int<32> { return 0; } }\n\
+         type Greeter = Int<32> with default = 0;\n\
+         impl Greet for Greeter { }\n\
+         def main(g: Greeter) -> Int<32> { return g.greet(); }",
+    );
+    assert!(errors.is_empty(), "the program must check: {errors:?}");
+    let hir = format!("{program:?}");
+    assert!(
+        hir.contains("ImplBlock"),
+        "the impl block must reach the HIR: {hir}"
+    );
+    // The trait item itself is stripped from the HIR, so `greet` can only appear because the impl block
+    // materialised the declaration's body.
+    assert!(
+        hir.contains("greet"),
+        "the default body must be materialised into the impl: {hir}"
+    );
+}
+
 /// Advancing a range is a *mutable* operation on a *place*: an immutable binding is refused, a place receiver
 /// is written through, and a temporary receiver is hoisted so its effects run exactly once (its advance is
 /// still discarded — the warning says so).

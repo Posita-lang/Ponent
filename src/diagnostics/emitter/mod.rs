@@ -10,7 +10,7 @@ use crate::diagnostics::render::{
     source_fingerprint,
 };
 use crate::diagnostics::sink::{DiagnosticSink, MakeSink};
-use crate::diagnostics::{DiagFilter, DiagOpts, Diagnostic, LineIndex};
+use crate::diagnostics::{DiagFilter, DiagOpts, Diagnostic, LineIndex, SharedSourceTables};
 use crate::smallvec::SmallVec;
 use compact_str::CompactString;
 use std::io;
@@ -1883,7 +1883,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                     // `(idx, hash, fingerprint)` only: cloning every same-length candidate's
                     // `PreloadedSource` (four `Arc` bumps each) and discarding all but the winner
                     // was pure refcount churn on the hot single-emit path.
-                    candidates.push((idx, *ch, p.fingerprint));
+                    candidates.push((idx, *ch, p.tables.fingerprint()));
                 }
             }
         }
@@ -1947,12 +1947,9 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             // carried set invisible, so a future field would be inherited by accident.
             Some(p) => PreloadedSource {
                 ptr,
-                len,
-                fingerprint,
-                starts: std::sync::Arc::clone(&p.starts),
-                ascii: p.ascii,
-                char_prefixes: p.char_prefixes.clone(),
-                generation: p.generation,
+                // Content identity was proved by the hash+len hit, so the cached handle is
+                // reusable as-is: its `len`/`fingerprint` are those of this identical content.
+                tables: p.tables.clone(),
             },
             None => {
                 // Fuse the line table and the cache key into one pass, exactly as
@@ -1967,12 +1964,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 };
                 let entry = PreloadedSource {
                     ptr,
-                    len,
-                    starts: std::sync::Arc::clone(idx.starts_arc()),
-                    ascii: idx.ascii(),
-                    char_prefixes: idx.char_prefixes_arc().clone(),
-                    generation: idx.generation(),
-                    fingerprint,
+                    tables: SharedSourceTables::of(&idx),
                 };
                 if let Some(id) = file_id {
                     // The hash fallback below cannot be a wasted pass: `hash` is `Some` only when
@@ -2121,7 +2113,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // The single path always has exactly one entry (`prebuilt_for_single`), so this
         // is a one-element no-op there; it is load-bearing for the batch path, whose
         // tier-0 hit ordering must not depend on the prebuild's emission order.
-        prebuilt.sort_unstable_by_key(|e| (e.ptr, e.len));
+        prebuilt.sort_unstable_by_key(|e| (e.ptr, e.tables.len()));
         let cx = if prebuilt.is_empty() {
             RenderCtx::hoisted(&self.opts, None, &self.shared)
         } else {
@@ -2712,7 +2704,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 // The single path always has exactly one entry (`prebuilt_for_single`), so this
                 // is a one-element no-op there; it is load-bearing for the batch path, whose
                 // tier-0 hit ordering must not depend on the prebuild's emission order.
-                prebuilt.sort_unstable_by_key(|e| (e.ptr, e.len));
+                prebuilt.sort_unstable_by_key(|e| (e.ptr, e.tables.len()));
                 let cx =
                     RenderCtx::hoisted_with_prebuilt(&self.opts, None, &self.shared, &prebuilt);
                 self.render_sequential(filtered.as_slice(), sink, &cx)
@@ -2879,9 +2871,9 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // a warm **miss** (a same-length edit, the classic LSP keystroke shape) from
         // `source_content_hash` + `new_hashed` (2×O(n)) into the fused pass alone (1×O(n)).
         let warm = file_id.is_some_and(|id| {
-            snapshot
-                .iter()
-                .any(|(f, _, n, p)| *f == id && *n == key.1 && p.fingerprint == fingerprint)
+            snapshot.iter().any(|(f, _, n, p)| {
+                *f == id && *n == key.1 && p.tables.fingerprint() == fingerprint
+            })
         });
         // Same process-wide warm start as the single-emit path; the hash below confirms it.
         let shared = file_id.and_then(|id| shared_lookup(id, key.1, fingerprint));
@@ -2910,23 +2902,15 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             // content-derived and stay valid).
             Prebuilt {
                 ptr: key.0,
-                len: key.1,
-                fingerprint,
-                starts: std::sync::Arc::clone(&p.starts),
-                ascii: p.ascii,
-                char_prefixes: p.char_prefixes.clone(),
-                generation: p.generation,
+                // The hash+len hit proves content identity, so `p`'s opaque tables are
+                // reusable as-is; only the pointer (allocation identity) is restamped.
+                tables: p.tables.clone(),
             }
         } else {
             let idx = prebuilt_idx.unwrap_or_else(|| LineIndex::new(src));
             Prebuilt {
                 ptr: key.0,
-                len: key.1,
-                starts: std::sync::Arc::clone(idx.starts_arc()),
-                ascii: idx.ascii(),
-                char_prefixes: idx.char_prefixes_arc().clone(),
-                generation: idx.generation(),
-                fingerprint,
+                tables: SharedSourceTables::of(&idx),
             }
         };
         // Publish to the process (the batch path's counterpart of the single-emit insert).
@@ -3084,7 +3068,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                     if cache.len() >= 8 {
                         cache.pop();
                     }
-                    cache.insert(0, (id, hash, entry.len, entry));
+                    cache.insert(0, (id, hash, entry.tables.len(), entry));
                 }
                 // No `FileId` to key the cache on, so the entry moves straight into the worker
                 // list: the clone here was four `Arc` bumps per entry for nobody.
@@ -3101,7 +3085,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             // Value is `(weight, pushed)`; the flag exists only to keep discovery to one probe.
             std::cmp::Reverse(
                 source_weight
-                    .get(&(entry.ptr, entry.len))
+                    .get(&(entry.ptr, entry.tables.len()))
                     .map_or(0, |(w, _)| *w),
             )
         };
@@ -3143,7 +3127,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             out.iter().take(PRELOAD_SLOTS).cloned().collect();
         // Same key the tier-0 `binary_search` below uses; `sort_unstable` because
         // duplicate keys (one pointer, one length) are indistinguishable to it.
-        out.sort_unstable_by_key(|e| (e.ptr, e.len));
+        out.sort_unstable_by_key(|e| (e.ptr, e.tables.len()));
         let shared = SharedSources::from_entries(&out);
         (out, preload, shared)
     }
@@ -3549,14 +3533,14 @@ mod tests {
         // coincide by accident (whichever way the allocator ordered the two strings).
         let (prebuilt, preload, _shared) = emitter.prebuild_sources(&refs, &[1, 9]);
 
-        let keys: Vec<(usize, usize)> = prebuilt.iter().map(|e| (e.ptr, e.len)).collect();
+        let keys: Vec<(usize, usize)> = prebuilt.iter().map(|e| (e.ptr, e.tables.len())).collect();
         assert!(
             keys.windows(2).all(|w| w[0] <= w[1]),
             "the tier-0 binary search needs (ptr, len) order, got {keys:?}"
         );
         assert_eq!(preload.len(), 2, "every buildable source fits the seed");
         assert_eq!(
-            preload[0].len,
+            preload[0].tables.len(),
             heavy.len(),
             "the preload prefix is chosen by weight, not by pointer order"
         );
@@ -3713,7 +3697,8 @@ mod tests {
         assert_eq!(batch.len(), 1);
         assert_eq!(single.len(), 1);
         assert_eq!(
-            single[0].generation, batch[0].generation,
+            single[0].tables.generation(),
+            batch[0].tables.generation(),
             "the single path must hit the batch's cached table instead of rebuilding it"
         );
     }
@@ -4071,12 +4056,7 @@ mod tests {
         let fingerprint = crate::diagnostics::render::source_fingerprint(src);
         let published = Prebuilt {
             ptr: src.as_ptr() as usize,
-            len: src.len(),
-            starts: std::sync::Arc::clone(idx.starts_arc()),
-            ascii: idx.ascii(),
-            char_prefixes: idx.char_prefixes_arc().clone(),
-            generation: idx.generation(),
-            fingerprint,
+            tables: SharedSourceTables::of(&idx),
         };
         shared_insert(id, src.len(), fingerprint, 0xabc, &published);
 
@@ -4084,7 +4064,8 @@ mod tests {
             shared_lookup(id, src.len(), fingerprint).expect("a published table is visible");
         assert_eq!(hash, 0xabc, "the content hash travels with the table");
         assert_eq!(
-            reused.generation, published.generation,
+            reused.tables.generation(),
+            published.tables.generation(),
             "the table is reused rather than rebuilt"
         );
         assert!(
@@ -4192,7 +4173,8 @@ mod tests {
         let first = first.first().expect("one prebuilt entry");
         let second = second.first().expect("one prebuilt entry");
         assert_eq!(
-            first.generation, second.generation,
+            first.tables.generation(),
+            second.tables.generation(),
             "the second emitter rebuilt a table the first had already published"
         );
     }

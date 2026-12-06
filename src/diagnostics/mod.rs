@@ -458,6 +458,16 @@ impl SlotSet {
 /// bitset prototype against — it cannot by itself decide the change.  Decision rule: adopt only if
 /// an in-probe bitset prototype shows a real `ns/diag` win at 10⁵ that also moves the humanize
 /// predicate's read side; this codebase does not take a representation change on intuition.
+///
+/// **Concrete prototype design** (so the gated A/B is cheap to run): `struct VerdictSet { words:
+/// Box<[u64]>, all_kept: bool }`.  At 10⁵ diagnostics that is 1563 words ≈ 12.5 KB against 100 KB
+/// today — the recorded 8× `verdict_scratch` shrink.  `all_kept` is a word-compare fold
+/// (`w == !0`) computed once at construction; the reader is `(words[i / 64] >> (i % 64)) & 1`,
+/// ~1 cycle like the byte read, so the win must come from cache footprint plus the second
+/// predicate evaluation it removes — exactly why the decision rule measures both sides.  The
+/// versioning cost is real: either a `VerdictSet` newtype or keep the public byte-slice API and
+/// use the bitset internally for the collector's scratch only.  Differential-test the bit
+/// indexing against the byte slice (the file's established oracle pattern) before benchmarking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilterVerdict(bool);
 
@@ -1700,6 +1710,16 @@ const DERIVED_ALIGNMENT_UNKNOWN: u32 = u32::MAX;
 /// which are language-invariant `Span` data, so a restore leaves them alone (they are already
 /// populated by the first derivation).
 #[derive(Clone, Debug)]
+/// **Recorded (gated, not taken):** this memo dedups superseded views across *languages* per
+/// diagnostic; nothing dedups humanized text across *diagnostics*.  At rustc-scale batches the
+/// message text repeats heavily (thousands of the same kind with the same argument values), so a
+/// sharded `(lang, kind identity bytes) → Arc<str>` intern consulted in `humanize`'s slug arm
+/// before the Fluent render would turn rendering into O(distinct findings).  Gated because it is
+/// high-churn and needs measurement first: `DiagnosticKind::feed_identity` already supplies the
+/// identity bytes for free, but the lifetime shift (`'src Cow` → interned `Arc<str>`), LRU
+/// eviction to bound retention, and the humanize latch interaction are not free.  Profile at 10⁵
+/// with realistic kind repetition (the same measured-decision discipline as the `VerdictSet`
+/// gate) before adopting.
 struct SupersededView<'src> {
     /// The language this view was derived for.
     lang: u8,
@@ -2151,11 +2171,13 @@ impl<'src> Diagnostic<'src> {
             // The variant tags (`0`/`1`/`2`) and the length prefixes are exactly the ones the
             // inline arms used, so this refactors the walk, not the encoding.  Parts are
             // pushed reversed so they are fed in order.
-            // **Open (recorded):** `kind.message()` for a `Comptime` with a traceback builds the
-            // whole `Joined` (`Vec` + boxed slice) on every `compute_stable_id` call, and the walk
-            // hashes the locale-owned bullet `Static` — so a locale that changed the bullet would
-            // change the id for the same finding.  All three locales use "·" today; a borrowed
-            // identity visitor plus a locale-independent marker closes both.
+            // **Resolved:** `kind.message()` for a `Comptime` with a traceback *did* build the
+            // whole `Joined` (`Vec` + boxed slice) per `compute_stable_id`, and the walk hashed
+            // the locale-owned bullet `Static`.  `DiagnosticKind::feed_identity` now walks the
+            // message data structurally (slugs + argument values) and overrides the `Comptime`
+            // arm with a locale-independent frame-list encoding, so neither cost remains; the
+            // structural arms are byte-equivalent to the generic walk at a fixed locale
+            // (`structural_identity_feeding_matches_the_generic_walk`).
             // One source of truth: `DiagnosticKind::feed_identity` walks the message data
             // (slugs + argument values), and overrides the Comptime arm to hash its traceback
             // frame-by-frame — without materializing the `Joined` and without the locale-owned
@@ -2182,6 +2204,16 @@ impl<'src> Diagnostic<'src> {
         // dedups or suppresses by `id` merge a genuine diagnostic with the
         // placeholder.  Steer the collision away deterministically rather than
         // asserting: this accessor must stay total.
+        // The `!h` argument below is total *for the first steer*, but the zero-steer after it
+        // maps an exact-0 hash to `1`.  If the reserved id were ever `1`, that remains the one
+        // reachable collision: case-analysis gives `h != IEI` → output `h` (or `1` when `h == 0`)
+        // and `h == IEI` → `!IEI ≠ 1`, so the hole is exactly `INTERNAL_ERROR_ID == 1`.  Pin it
+        // here so a future constant change fails the build instead of silently merging a real
+        // diagnostic with the JSON placeholder in downstream dedup sets.
+        const _: () = assert!(
+            crate::diagnostics::renderers::json::INTERNAL_ERROR_ID != 1,
+            "stable_id's zero-steer maps an exact-0 hash to 1; 1 must not be the reserved placeholder id"
+        );
         let h = if h == crate::diagnostics::renderers::json::INTERNAL_ERROR_ID {
             // Complement, not `^ 1`: `h ^ 1` is total *unless* `INTERNAL_ERROR_ID == 1`, in which
             // case `h == 1 -> 0` and the zero-steer below restores `1` — right back onto the
@@ -5343,16 +5375,11 @@ pub(crate) fn sanitize_for_terminal_multiline(s: &str) -> Cow<'_, str> {
 /// The four table fields a [`LineIndex`] shares with the batch cache.
 ///
 /// Fields are private and construction goes through [`SharedSourceTables::of`] (from a
-/// freshly built index — the only place that knows all four agree) or
-/// [`SharedSourceTables::from_cache`] (the cache layer, whose entries were themselves
-/// produced by `of`).  A positional `(starts, ascii, char_prefixes, generation)` list — the
-/// shape that let a caller mix tables from different sources — is no longer spellable.
-///
-/// Airtightness note: `from_cache` still accepts four loose values, so the *cache* layer can
-/// in principle mix them; `from_shared` therefore keeps its release-mode consistency checks
-/// and falls back to a fresh scan instead of rendering wrong columns.  Removing even that
-/// window means the cache entries themselves hold a `SharedSourceTables`, which is a
-/// cross-module field change (`emitter`'s `Prebuilt`, `render`'s two index structs).
+/// freshly built index — the only place that knows all four agree).  Cache entries store a
+/// `SharedSourceTables` **opaque handle** and clone/replace it as a unit, so the cache layer
+/// cannot spell mixed tables at all: the old `from_cache(starts, ascii, char_prefixes,
+/// generation)` re-assembly is gone.  `from_shared` keeps its release-mode consistency checks
+/// as defence in depth against a bypassed tier, not as the primary guarantee.
 #[derive(Clone)]
 pub(crate) struct SharedSourceTables {
     starts: Arc<[u32]>,
@@ -5381,9 +5408,42 @@ impl SharedSourceTables {
         }
     }
 
-    /// Re-assemble from a cache entry's fields (cache layer only — see the type doc).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_cache(
+    #[inline]
+    pub(crate) fn starts(&self) -> &Arc<[u32]> {
+        &self.starts
+    }
+
+    #[inline]
+    pub(crate) fn ascii(&self) -> bool {
+        self.ascii
+    }
+
+    #[inline]
+    pub(crate) fn char_prefixes(&self) -> &LinePrefixTables {
+        &self.char_prefixes
+    }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Content fingerprint; `0` is the "built without source text" sentinel the tiers refuse.
+    #[inline]
+    pub(crate) fn fingerprint(&self) -> u128 {
+        self.fingerprint
+    }
+
+    /// Test-only: assemble from a deliberately budget-capped scan, so the high-byte gate path
+    /// (and the on-demand fallback against it) can be exercised without a 16 MiB fixture.
+    /// Production has no loose-arg constructor — every cache entry carries an opaque value.
+    #[cfg(test)]
+    pub(crate) fn from_scan_for_test(
         starts: Arc<[u32]>,
         ascii: bool,
         char_prefixes: LinePrefixTables,
@@ -5442,17 +5502,26 @@ pub(crate) struct LineIndex<'a> {
     /// argument.  None of that shipped — no lock, no hint, no per-line map — and the
     /// correct description already lives on the type.  Keeping one home is the point.
     char_prefixes: LinePrefixTables,
-    /// One-slot memo for lines **past** the high-byte gate, where no scan-built table
+    /// Direct-mapped memo for lines **past** the high-byte gate, where no scan-built table
     /// exists and the sparse table is rebuilt on demand.
     ///
     /// The gate exists so a pathological source (16 MiB of high bytes) cannot make the
     /// line table cost `O(file)` memory; without a memo the fallback instead made *time*
     /// `O(line)` per query, so a 50 MB single-line CJK bundle degraded to the
     /// `O(spans × file)` behaviour `LineIndex` exists to prevent.  Spans cluster on one
-    /// line in real renders, so one slot captures nearly all reuse, and keeping the memo
+    /// line in real renders, so a few slots capture nearly all reuse, and keeping the memo
     /// here (not in `LinePrefixTables`, which is scan-owned and immutable) preserves the
     /// immutability the parallel render path relies on.  `Mutex`, not `RefCell`: an index
     /// is `Arc`-shared across workers.
+    ///
+    /// One `Mutex` **per slot**, mirroring `display_cols`: the scope-threaded render path
+    /// shares one index across workers, and a single lock over the array serialized even
+    /// disjoint-line hits — and held the lock across the O(line) rebuild below.
+    ///
+    /// Retention is capped at [`MAX_MEMO_ENTRIES`]: the gate bounds the *scan's* tables, and
+    /// an uncapped memo would reopen the same OOM hole through the fallback (one 50 MB CJK
+    /// line is ~130 MB).  A table above the cap is built per query and not stored, which is
+    /// the pre-memo time cliff the gate doc documents as the intended degradation.
     ///
     /// A bare `OnceLock`, not `Arc<OnceLock<…>>`: `LineIndex` is not `Clone` (nothing in-tree
     /// clones it), and the `Arc` shell allocated on **every** construction — including the
@@ -5460,7 +5529,7 @@ pub(crate) struct LineIndex<'a> {
     /// clean-ASCII path never touches.  `OnceLock::new()` is const and allocation-free until
     /// first use; the memo is a pure cache, so per-index ownership loses nothing.
     untrusted_memo: std::sync::OnceLock<
-        std::sync::Mutex<[(usize, SmallVec<[(u32, u32); 8]>); LINE_MEMO_SLOTS]>,
+        [std::sync::Mutex<(usize, SmallVec<[(u32, u32); 8]>)>; LINE_MEMO_SLOTS],
     >,
     /// Display-column checkpoint tables, direct-mapped by `(line, tab_width)`.
     ///
@@ -5524,9 +5593,18 @@ static LINE_INDEX_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// miss into a hit, never a wrong answer.
 const LINE_MEMO_SLOTS: usize = 8;
 
+/// Entries a single past-gate line table may retain in `untrusted_memo`.
+///
+/// The scan-side cap ([`MAX_PREFIX_HIGH_BYTES`]) is 16 Mi *entries* across the whole file;
+/// retaining one memoized line of that size would already be ~128 MB, and eight slots could
+/// hold eight of them.  Cap each retained table at 1 Mi entries (~8 MB) so the memo's total
+/// bound stays in the same family as the scan budget; a larger line is rebuilt per query
+/// without being stored, degrading to the pre-memo time cliff rather than to OOM.
+const MAX_MEMO_ENTRIES: usize = 1 << 20;
+
 /// Fresh, all-empty `untrusted_memo` table — built on the first past-gate query.
-fn new_untrusted_memo() -> std::sync::Mutex<[(usize, SmallVec<[(u32, u32); 8]>); LINE_MEMO_SLOTS]> {
-    std::sync::Mutex::new(std::array::from_fn(|_| (usize::MAX, SmallVec::new())))
+fn new_untrusted_memo() -> [std::sync::Mutex<(usize, SmallVec<[(u32, u32); 8]>)>; LINE_MEMO_SLOTS] {
+    std::array::from_fn(|_| std::sync::Mutex::new((usize::MAX, SmallVec::new())))
 }
 
 /// Fresh, all-empty `display_cols` table — built on the first tab/non-ASCII column query.
@@ -5637,9 +5715,11 @@ fn content_hash_finish(lanes: [u64; 4]) -> u64 {
 /// `trusted` is the frontier the slots are authoritative for.  The high-byte gate
 /// can fire **mid-source**, and the tables already built are inside the budget by
 /// construction, so they are kept; only lines at or past the frontier fall back to
-/// `char_col`'s on-demand build.  Without the frontier, a gated source had to
-/// discard every table (a `None` slot must mean "proven ASCII", so it cannot also
-/// mean "unknown") and every later render of that file silently reverted to
+/// `char_col`'s on-demand build — except a line past the frontier that the scan proved
+/// ASCII, which carries the `(u32::MAX, 0)` sentinel and stays O(1) lock-free.  A line
+/// the gate actually cut short carries `(u32::MAX, 1)` "unknown".  Without the frontier,
+/// a gated source had to discard every table (a `None` slot must mean "proven ASCII", so
+/// it cannot also mean "unknown") and every later render of that file silently reverted to
 /// per-query builds for *all* lines, the pre-fusion cost.
 #[derive(Clone, Debug, Default)]
 /// Cloning this is **O(1)**: both tables are `Arc`-shared, which is what makes the per-backfill
@@ -5653,14 +5733,15 @@ pub(crate) struct LinePrefixTables {
     /// thousands for a large file.  Two levels instead: this buffer plus the per-line
     /// index below, i.e. two allocations total.
     entries: Arc<[(u32, u32)]>,
-    /// Per line: `(offset into `entries`, len)`, or the sentinel `(u32::MAX, 0)` for a
-    /// line the scan proved ASCII (char col == byte col).
+    /// Per line: `(offset into `entries`, len)`, or a sentinel pair:
+    /// `(u32::MAX, 0)` for a line the scan proved ASCII (char col == byte col), and
+    /// `(u32::MAX, 1)` for a line the high-byte gate cut short ("unknown", rebuilt on demand).
     ///
     /// Packed rather than `Option<(u32, u32)>`: the `Option` niche did not apply to a
     /// two-`u32` tuple, so each slot cost 12 bytes (padding) against 8 here.  A real
     /// offset can never be `u32::MAX` — `entries` is bounded by `MAX_PREFIX_HIGH_BYTES`
-    /// (16 Mi) — so the sentinel is unreachable as data; `get` treats it as "proven
-    /// ASCII", and `close_line` debug-asserts the collision cannot happen.
+    /// (16 Mi) — so the sentinel is unreachable as data; `close_line` debug-asserts the
+    /// collision cannot happen.
     spans: Arc<[(u32, u32)]>,
     trusted: usize,
 }
@@ -5672,17 +5753,27 @@ impl LinePrefixTables {
     pub(crate) fn get(&self, line: usize) -> Option<&[(u32, u32)]> {
         let &(off, len) = self.spans.get(line)?;
         if off == u32::MAX {
-            // Proven-ASCII sentinel (see the field doc).
-            debug_assert_eq!(len, 0, "the ASCII sentinel must not carry a length");
+            // `(MAX, 0)` is proven ASCII; `(MAX, 1)` is "the gate cut this line short".
+            // Both have no table; only the former is authoritative without a rebuild.
+            debug_assert!(
+                len <= 1,
+                "unknown/ASCII sentinel must not carry a table length"
+            );
             return None;
         }
         Some(&self.entries[off as usize..off as usize + len as usize])
     }
 
     /// Is this line's slot authoritative (a real table, or a proven-ASCII line)?
+    ///
+    /// Past the frontier only the ASCII sentinel is authoritative: a line the gate cut
+    /// short carries `(MAX, 1)` and must take the on-demand rebuild.
     #[inline]
     pub(crate) fn is_trusted(&self, line: usize) -> bool {
-        line < self.trusted
+        if line < self.trusted {
+            return true;
+        }
+        matches!(self.spans.get(line), Some(&(u32::MAX, 0)))
     }
 
     #[inline]
@@ -5702,7 +5793,9 @@ impl LinePrefixTables {
 /// falls back to building one line's table on demand — so a pathological
 /// all-CJK source keeps O(1) memory per query instead of 12 bytes per non-ASCII
 /// byte.  16 Mi entries is ~128 MB of `(u32, u32)`; real sources are orders of
-/// magnitude below it.
+/// magnitude below it.  The *fallback* is separately bounded: `untrusted_memo`
+/// retains at most [`MAX_MEMO_ENTRIES`] per line, so the memo cannot reopen this
+/// hole with one oversized table.
 const MAX_PREFIX_HIGH_BYTES: usize = 16 * 1024 * 1024;
 
 /// Bytes of continuation following the lead byte at `p` (0..=3).
@@ -5796,10 +5889,11 @@ unsafe fn scan_chunk_avx2(ptr: *const u8) -> (u32, u32) {
 /// budget as the memory escape hatch — resuming table building would then carry a stale cumulative
 /// offset into fresh entries, i.e. wrong character columns with no crash.
 macro_rules! gate_fired {
-    ($trusted:ident, $spans:ident, $cur:ident, $extra:ident) => {{
+    ($trusted:ident, $line_gated:ident, $spans:ident, $cur:ident, $extra:ident) => {{
         if $trusted == usize::MAX {
             $trusted = $spans.len();
         }
+        $line_gated = true;
         $cur.clear();
         $extra = 0;
     }};
@@ -5852,16 +5946,22 @@ fn scan_line_starts_and_ascii_capped(
     let mut high_bytes: usize = 0;
     // Slot count reached when the gate fired; `usize::MAX` while it has not.
     let mut trusted: usize = usize::MAX;
+    // Whether the gate fired *on the line currently being closed*.  Past the gate a line that
+    // saw no high byte is still provably ASCII, so it must encode `(MAX, 0)` and keep the
+    // lock-free fast path; only a line the gate actually cut short encodes `(MAX, 1)` "unknown".
+    let mut line_gated = false;
 
-    /// Close the current line: record its table (or `None` for a pure-ASCII line).
+    /// Close the current line: record its table (`None` for a pure-ASCII line, "unknown" for a
+    /// line the high-byte gate cut short).
     macro_rules! close_line {
         () => {{
             // Always push, even past the gate: skipping a push would break the
             // one-slot-per-line invariant and force the wholesale reset that used to
             // throw away the tables built *before* the gate.
-            match cur.len() {
-                0 => spans.push((u32::MAX, 0)),
-                len => {
+            match (line_gated, cur.len()) {
+                (true, _) => spans.push((u32::MAX, 1)),
+                (false, 0) => spans.push((u32::MAX, 0)),
+                (false, len) => {
                     let off = entries.len() as u32;
                     debug_assert_ne!(
                         off,
@@ -5874,6 +5974,7 @@ fn scan_line_starts_and_ascii_capped(
             }
             cur.clear();
             extra = 0;
+            line_gated = false;
         }};
     }
 
@@ -5929,7 +6030,7 @@ fn scan_line_starts_and_ascii_capped(
                 } else {
                     high_bytes += 1;
                     if high_bytes > max_high_bytes {
-                        gate_fired!(trusted, spans, cur, extra);
+                        gate_fired!(trusted, line_gated, spans, cur, extra);
                     } else if bytes[pos] & 0xC0 != 0x80 {
                         let k = continuation_len(bytes, pos);
                         extra += k;
@@ -5971,7 +6072,7 @@ fn scan_line_starts_and_ascii_capped(
                 // the convention is one `(start, cumulative_extra)` per char).
                 high_bytes += 1;
                 if high_bytes > max_high_bytes {
-                    gate_fired!(trusted, spans, cur, extra);
+                    gate_fired!(trusted, line_gated, spans, cur, extra);
                 } else if bytes[pos] & 0xC0 != 0x80 {
                     let k = continuation_len(bytes, pos);
                     extra += k;
@@ -5995,7 +6096,7 @@ fn scan_line_starts_and_ascii_capped(
         } else if b >= 0x80 {
             high_bytes += 1;
             if high_bytes > max_high_bytes {
-                gate_fired!(trusted, spans, cur, extra);
+                gate_fired!(trusted, line_gated, spans, cur, extra);
             } else if b & 0xC0 != 0x80 {
                 let k = continuation_len(bytes, i);
                 extra += k;
@@ -6146,7 +6247,7 @@ impl<'a> LineIndex<'a> {
         // tiers could still serve a stale `ascii == true` and render every char column wrong.
         // Debug builds close it with the assert below; closing it structurally means making the
         // four fields impossible to mismatch (an opaque `SharedSourceTables` held by the cache entry
-        // type in `emitter`) — a separate, larger change.
+        // type in `emitter` and `render` — done: those entries now carry the whole struct).
         //
         // **Trust argument, in the right order.**  For safe code a `&str` cannot be mutated in
         // place, so `(ptr, len)` equality plus the cache keying every entry by its
@@ -6157,9 +6258,8 @@ impl<'a> LineIndex<'a> {
         // which its own doc records).  `ascii` cannot simply be
         // derived from `char_prefixes.is_empty()`: that predicate is the *missing-table*
         // sentinel, not "all ASCII" (an all-ASCII source still has one `spans` slot per line).
-        // Closing the last mismatch window structurally means making the four fields
-        // impossible to mismatch (an opaque `SharedSourceTables` held by the cache entry
-        // type in `emitter`) — a separate, larger change.
+        // The residual window is now adversarial text reached through bypassed tiers, not a
+        // mixed-tables entry the cache layer can spell.
         //
         // `len` + `fingerprint` close the window this function itself had: a table built for
         // one source and served for another with a stale `ascii == true` rendered every char
@@ -6399,18 +6499,17 @@ impl<'a> LineIndex<'a> {
         // memo every span on the line paid a full `build_line_sparse` walk, which is the
         // `O(spans × file)` cliff the gate was supposed to avoid trading into.
         {
-            let mut memo = self
-                .untrusted_memo
-                .get_or_init(new_untrusted_memo)
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             // Eight direct-mapped slots, not one (and not four): interleaved lines (label + source row
             // + note on different lines) thrashed a single slot into a rebuild per query, and a
             // diagnostic touching five distinct lines still cycled four.  The full `line_idx` is
-            // validated below, so a wider table can only turn a miss into a hit.
+            // validated below, so a wider table can only turn a miss into a hit.  One lock per slot,
+            // so disjoint lines never contend; the guard covers only this line's cell.
             let slot = line_idx & (LINE_MEMO_SLOTS - 1);
-            if memo[slot].0 == line_idx {
-                let table = &memo[slot].1;
+            let mut cell = self.untrusted_memo.get_or_init(new_untrusted_memo)[slot]
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cell.0 == line_idx {
+                let table = &cell.1;
                 return char_col_from_sparse(
                     if table.is_empty() {
                         None
@@ -6429,7 +6528,12 @@ impl<'a> LineIndex<'a> {
                 },
                 b,
             );
-            memo[slot] = (line_idx, sparse);
+            // Cap retention: a single past-gate line larger than the per-table budget is
+            // rebuilt on every query instead of pinning one O(line) table per slot for the
+            // index's lifetime.  Slow beats OOM for a pathological source.
+            if sparse.len() <= MAX_MEMO_ENTRIES {
+                *cell = (line_idx, sparse);
+            }
             answer
         }
     }
@@ -8558,19 +8662,28 @@ mod tests {
         );
         assert!(tables.is_trusted(0) && tables.is_trusted(1));
         assert!(
-            !tables.is_trusted(2) && !tables.is_trusted(3),
-            "the frontier sits at the line the gate fired in"
+            !tables.is_trusted(2),
+            "the line the gate cut short is unknown and must take the rebuild path"
+        );
+        assert!(
+            tables.is_trusted(3),
+            "an ASCII line *after* the gate is still provably ASCII — the gate's budget \
+             bounds table memory, not the per-line ASCII proof"
         );
         assert!(
             tables.get(0).is_some(),
             "line 0's table was built inside the budget and must survive the gate"
         );
         assert!(tables.get(1).is_none(), "line 1 is proven ASCII");
+        assert!(
+            tables.get(3).is_none(),
+            "line 3 is proven ASCII past the gate (a `(MAX, 0)` sentinel)"
+        );
         // Columns stay exact on both sides of the frontier — the trusted table and
         // the on-demand fallback are the same rule.
         let idx = super::LineIndex::from_shared(
             src,
-            SharedSourceTables::from_cache(
+            SharedSourceTables::from_scan_for_test(
                 starts.into(),
                 ascii,
                 tables,

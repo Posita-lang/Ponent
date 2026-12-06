@@ -131,27 +131,10 @@ pub(crate) type FileUrlMap =
 /// One cached line index, keyed by source identity `(ptr, len)`.
 struct CachedSourceIndex {
     ptr: usize,
-    len: usize,
-    starts: Arc<[u32]>,
-    ascii: bool,
-    /// Shared sparse non-ASCII char-extra cache, threaded through so a cache
-    /// hit reuses the per-line tables a previous render built instead of
-    /// rebuilding them per diagnostic.
-    char_prefixes: crate::diagnostics::LinePrefixTables,
-    /// Generation id from the `LineIndex::new` that built these tables —
-    /// threaded through so `from_shared` indexes keep the ABA-proof memo key.
-    generation: u64,
-    /// Debug-only content fingerprint, checked on every hit.  The `(ptr, len)`
-    /// liveness argument is airtight (every `Diagnostic<'src>` in a batch
-    /// borrows a source alive for the whole batch), but it is an invariant on
-    /// callers enforced by nothing; if it ever breaks, the failure mode is
-    /// *wrong line numbers with no crash*.  This converts that into a loud
-    /// debug panic at the exact render that would have corrupted output.
-    ///
-    /// No longer `#[cfg(debug_assertions)]`: the value feeds `SharedSourceTables::from_cache` in
-    /// **every** profile, where `LineIndex::from_shared` verifies it before trusting a recycled
-    /// table.
-    fingerprint: u128,
+    /// The opaque table handle: `starts`, `ascii`, `char_prefixes`, `generation`, `len` and the
+    /// content fingerprint travel as one value, so no insertion site here can spell a mixed
+    /// entry (the old four-loose-field re-assembly is gone).
+    tables: SharedSourceTables,
 }
 
 /// Cross-emit line-index entry.  Unlike [`CachedSourceIndex`], the key is a
@@ -161,11 +144,7 @@ struct CachedSourceIndex {
 /// line numbers.
 struct StableSourceIndex {
     text: String,
-    fingerprint: u128,
-    starts: Arc<[u32]>,
-    ascii: bool,
-    char_prefixes: crate::diagnostics::LinePrefixTables,
-    generation: u64,
+    tables: SharedSourceTables,
 }
 
 /// Cheap content fingerprint: evenly spaced 8-byte windows plus the length.  The window count
@@ -239,12 +218,9 @@ pub(crate) fn source_fingerprint(s: &str) -> u128 {
 #[derive(Clone)]
 pub(crate) struct PreloadedSource {
     pub ptr: usize,
-    pub len: usize,
-    pub starts: Arc<[u32]>,
-    pub ascii: bool,
-    pub char_prefixes: crate::diagnostics::LinePrefixTables,
-    pub generation: u64,
-    pub fingerprint: u128,
+    /// Opaque tables plus their content `(len, fingerprint)`.  `ptr` is the only identity field
+    /// that must be stamped from the call site; everything describing the tables is inseparable.
+    pub tables: SharedSourceTables,
 }
 
 /// Debug tripwire for the tier-0 binary search's construction invariant.
@@ -266,21 +242,9 @@ fn debug_assert_prebuilt_sorted(prebuilt: &[PreloadedSource]) {
     debug_assert!(
         prebuilt
             .windows(2)
-            .all(|w| (w[0].ptr, w[0].len) <= (w[1].ptr, w[1].len)),
+            .all(|w| (w[0].ptr, w[0].tables.len()) <= (w[1].ptr, w[1].tables.len())),
         "prebuilt must be sorted by (ptr, len) for the tier-0 binary search"
     );
-}
-
-/// The line-table half of a [`CachedSourceIndex`], shareable across the
-/// workers of one parallel batch.
-#[derive(Clone)]
-struct SharedSourceIndex {
-    starts: Arc<[u32]>,
-    ascii: bool,
-    char_prefixes: crate::diagnostics::LinePrefixTables,
-    generation: u64,
-    /// Load-bearing in every profile — see `CachedSourceIndex::fingerprint`.
-    fingerprint: u128,
 }
 
 /// Cross-worker share of line tables for one parallel batch.
@@ -292,7 +256,7 @@ struct SharedSourceIndex {
 /// builds at most once per batch.  It is dropped with the batch, so a
 /// `(ptr, len)` key can never outlive its source.
 pub(crate) struct SharedSources {
-    map: std::sync::RwLock<FxHashMap<SourceKey, SharedSourceIndex>>,
+    map: std::sync::RwLock<FxHashMap<SourceKey, SharedSourceTables>>,
 }
 
 /// Identity of a source buffer: base pointer + length.
@@ -319,24 +283,18 @@ impl SharedSources {
             // ABA tripwire skippable (`fingerprint != 0` guards) for that entry
             // forever — tier-0's fix was not propagated here.
             debug_assert!(
-                e.fingerprint != 0,
+                e.tables.fingerprint() != 0,
                 "sentinel entry passed to SharedSources::from_entries — a table built without source text cannot be pointer-keyed"
             );
-            if e.fingerprint == 0 {
+            if e.tables.fingerprint() == 0 {
                 continue;
             }
             map.insert(
                 SourceKey {
                     ptr: e.ptr,
-                    len: e.len,
+                    len: e.tables.len(),
                 },
-                SharedSourceIndex {
-                    starts: Arc::clone(&e.starts),
-                    ascii: e.ascii,
-                    char_prefixes: e.char_prefixes.clone(),
-                    generation: e.generation,
-                    fingerprint: e.fingerprint,
-                },
+                e.tables.clone(),
             );
         }
         Arc::new(SharedSources {
@@ -641,7 +599,9 @@ impl<'a> RenderCtx<'a> {
         let ptr = source.as_ptr() as usize;
         let len = source.len();
         let mut cache = self.source_index.borrow_mut();
-        let pos = cache.iter().position(|c| c.ptr == ptr && c.len == len)?;
+        let pos = cache
+            .iter()
+            .position(|c| c.ptr == ptr && c.tables.len() == len)?;
         // Debug ABA tripwire: a hit means the same `(ptr, len)`, but if the cached table
         // belonged to a *different* source that reused the allocation, every line number would
         // be silently wrong.  `0` is the "unknown" sentinel `preload` sets for tables built
@@ -650,7 +610,7 @@ impl<'a> RenderCtx<'a> {
         // invariant was violated rather than "unverifiable".
         #[cfg(debug_assertions)]
         debug_assert_eq!(
-            cache[pos].fingerprint,
+            cache[pos].tables.fingerprint(),
             source_fingerprint(source),
             "(ptr,len) collision — cached line table belongs to a different source"
         );
@@ -665,14 +625,7 @@ impl<'a> RenderCtx<'a> {
         if pos > 0 {
             cache[..=pos].rotate_right(1);
         }
-        Some(SharedSourceTables::from_cache(
-            Arc::clone(&cache[0].starts),
-            cache[0].ascii,
-            cache[0].char_prefixes.clone(),
-            cache[0].generation,
-            len,
-            cache[0].fingerprint,
-        ))
+        Some(cache[0].tables.clone())
     }
 
     pub(crate) fn line_index<'s>(&self, source: &'s str) -> LineIndex<'s> {
@@ -735,7 +688,7 @@ impl<'a> RenderCtx<'a> {
             // a correct entry that is also present.  The equal range is 0 or 1 long in practice,
             // so the scan is O(1) average.
             let key = (ptr, len);
-            let lo = prebuilt.partition_point(|e| (e.ptr, e.len) < key);
+            let lo = prebuilt.partition_point(|e| (e.ptr, e.tables.len()) < key);
             // One search, then a forward scan while the key stays equal.  The equal range is 0 or 1
             // long in practice, so this is O(1) and drops the second `partition_point` — two
             // searches over the same traversal, which this module's "one content, one traversal"
@@ -743,7 +696,7 @@ impl<'a> RenderCtx<'a> {
             let hi = lo
                 + prebuilt[lo..]
                     .iter()
-                    .take_while(|e| (e.ptr, e.len) == key)
+                    .take_while(|e| (e.ptr, e.tables.len()) == key)
                     .count();
             if lo == hi {
                 None
@@ -752,7 +705,7 @@ impl<'a> RenderCtx<'a> {
                 tier0_fp = Some(fp);
                 prebuilt[lo..hi]
                     .iter()
-                    .find(|e| e.fingerprint != 0 && e.fingerprint == fp)
+                    .find(|e| e.tables.fingerprint() != 0 && e.tables.fingerprint() == fp)
                     .map(|e| (e, fp))
             }
         } else {
@@ -776,27 +729,11 @@ impl<'a> RenderCtx<'a> {
                     0,
                     CachedSourceIndex {
                         ptr,
-                        len,
-                        starts: Arc::clone(&e.starts),
-                        ascii: e.ascii,
-                        char_prefixes: e.char_prefixes.clone(),
-                        generation: e.generation,
-                        fingerprint: fp,
+                        tables: e.tables.clone(),
                     },
                 );
             }
-            return LineIndex::from_shared_with_fp(
-                source,
-                SharedSourceTables::from_cache(
-                    Arc::clone(&e.starts),
-                    e.ascii,
-                    e.char_prefixes.clone(),
-                    e.generation,
-                    len,
-                    fp,
-                ),
-                fp,
-            );
+            return LineIndex::from_shared_with_fp(source, e.tables.clone(), fp);
         }
         // (The per-ctx LRU was consulted at the top of this function; reaching here means it
         // missed, so there is nothing left to check.)
@@ -851,44 +788,32 @@ impl<'a> RenderCtx<'a> {
                 // to a fresh scan, never to wrong line numbers.
                 let fp = source_fp;
                 debug_assert_eq!(
-                    e.fingerprint, fp,
+                    e.fingerprint(),
+                    fp,
                     "SharedSources entry belongs to a different source — \
                      batch-scoped lifetime violated"
                 );
-                if e.fingerprint == fp {
+                if e.fingerprint() == fp {
                     let mut cache = self.source_index.borrow_mut();
                     if cache.len() >= CACHE_SLOTS {
                         cache.pop();
                     }
                     // Insert first, then build the returned index from the cached entry.  Counting
-                    // both orderings shows the same two `Arc` + two `char_prefixes` clones, so the
-                    // old "clones two `Arc`s instead of four" claim here was simply wrong; the
-                    // ordering is kept because building from the cache entry keeps the borrow scope
-                    // in one place.  Storing `e.fingerprint` (not `fp`) keeps the LRU tripwire live.
+                    // both orderings shows the same clone cost either way; the ordering is kept
+                    // because building from the cache entry keeps the borrow scope in one place.
+                    // Storing the entry's own tables keeps the LRU tripwire live.
                     cache.insert(
                         0,
                         CachedSourceIndex {
                             ptr,
-                            len,
-                            starts: Arc::clone(&e.starts),
-                            ascii: e.ascii,
-                            char_prefixes: e.char_prefixes.clone(),
-                            generation: e.generation,
-                            fingerprint: e.fingerprint,
+                            tables: e.clone(),
                         },
                     );
                     let cached = &cache[0];
                     return LineIndex::from_shared_with_fp(
                         source,
-                        SharedSourceTables::from_cache(
-                            Arc::clone(&cached.starts),
-                            cached.ascii,
-                            cached.char_prefixes.clone(),
-                            cached.generation,
-                            len,
-                            cached.fingerprint,
-                        ),
-                        cached.fingerprint,
+                        cached.tables.clone(),
+                        cached.tables.fingerprint(),
                     );
                 }
             }
@@ -907,7 +832,7 @@ impl<'a> RenderCtx<'a> {
             if let Some(cache_ref) = self.line_cache {
                 let mut cache = cache_ref.borrow_mut();
                 if let Some(pos) = cache.iter().position(|entry| {
-                    entry.fingerprint == fingerprint
+                    entry.tables.fingerprint() == fingerprint
                         && entry.text.len() == len
                         && entry.text == source
                 }) {
@@ -915,13 +840,7 @@ impl<'a> RenderCtx<'a> {
                         // Same promotion as the per-ctx LRU: rotate, never `swap` (see `lru_tables`).
                         cache[..=pos].rotate_right(1);
                     }
-                    let entry = &cache[0];
-                    let (starts, ascii, char_prefixes, generation) = (
-                        Arc::clone(&entry.starts),
-                        entry.ascii,
-                        entry.char_prefixes.clone(),
-                        entry.generation,
-                    );
+                    let tables = cache[0].tables.clone();
                     drop(cache);
                     // Backfill the per-ctx LRU.  Scope, stated correctly: this
                     // saves the whole tier walk (including the O(len)
@@ -944,27 +863,15 @@ impl<'a> RenderCtx<'a> {
                             0,
                             CachedSourceIndex {
                                 ptr,
-                                len,
-                                starts: Arc::clone(&starts),
-                                ascii,
-                                char_prefixes: char_prefixes.clone(),
-                                generation,
-                                fingerprint,
+                                tables: tables.clone(),
                             },
                         );
                     }
                     return LineIndex::from_shared_with_fp(
                         source,
-                        SharedSourceTables::from_cache(
-                            starts,
-                            ascii,
-                            char_prefixes,
-                            generation,
-                            len,
-                            fingerprint,
-                        ),
+                        tables,
                         // The fingerprint is already computed and content-verified above
-                        // (`entry.fingerprint == fingerprint` && `entry.text == source`).
+                        // (`entry.tables.fingerprint() == fingerprint` && `entry.text == source`).
                         // Calling `from_shared` here re-derived it, contradicting the
                         // "one content, one fingerprint" invariant this function documents.
                         fingerprint,
@@ -990,39 +897,23 @@ impl<'a> RenderCtx<'a> {
             // that entry would then pass the release guard and render the wrong lines.  Replace
             // it.  A matching entry is kept so a losing racer still adopts the winner's `Arc`s
             // (the memory argument in the comment above).
-            let fresh = || SharedSourceIndex {
-                starts: Arc::clone(idx.starts_arc()),
-                ascii: idx.ascii(),
-                char_prefixes: idx.char_prefixes_arc().clone(),
-                generation: idx.generation(),
-                fingerprint: rebuilt_fingerprint,
-            };
+            let fresh = || SharedSourceTables::of(&idx);
             // One probe: an occupied entry with a matching fingerprint is adopted (a losing racer
             // still uses the winner's `Arc`s), a mismatched one is replaced, and a vacant one is
             // inserted.  The old get → insert → entry shape probed up to three times and kept two
             // branches agreeing about what "mismatch" means.
             let e = match map.entry(key) {
                 std::collections::hash_map::Entry::Occupied(mut e) => {
-                    if e.get().fingerprint != rebuilt_fingerprint {
+                    if e.get().fingerprint() != rebuilt_fingerprint {
                         e.insert(fresh());
                     }
                     e.into_mut()
                 }
                 std::collections::hash_map::Entry::Vacant(e) => e.insert(fresh()),
             };
-            (
-                Arc::clone(&e.starts),
-                e.ascii,
-                e.char_prefixes.clone(),
-                e.generation,
-            )
+            e.clone()
         } else {
-            (
-                Arc::clone(idx.starts_arc()),
-                idx.ascii(),
-                idx.char_prefixes_arc().clone(),
-                idx.generation(),
-            )
+            SharedSourceTables::of(&idx)
         };
         let mut cache = self.source_index.borrow_mut();
         // Full: evict the LRU slot (the tail) to keep the cache bounded.
@@ -1033,12 +924,7 @@ impl<'a> RenderCtx<'a> {
             0,
             CachedSourceIndex {
                 ptr,
-                len,
-                starts: Arc::clone(&shared_entry.0),
-                ascii: shared_entry.1,
-                char_prefixes: shared_entry.2.clone(),
-                generation: shared_entry.3,
-                fingerprint: rebuilt_fingerprint,
+                tables: shared_entry.clone(),
             },
         );
         // Same single gate as the read above — `cold_fingerprint.is_some()` **is**
@@ -1053,11 +939,7 @@ impl<'a> RenderCtx<'a> {
                     0,
                     StableSourceIndex {
                         text: source.to_owned(),
-                        fingerprint,
-                        starts: Arc::clone(&shared_entry.0),
-                        ascii: shared_entry.1,
-                        char_prefixes: shared_entry.2.clone(),
-                        generation: shared_entry.3,
+                        tables: shared_entry,
                     },
                 );
             }
@@ -1176,10 +1058,10 @@ impl<'a> RenderCtx<'a> {
         let mut cache = self.source_index.borrow_mut();
         for e in entries.iter().rev() {
             debug_assert!(
-                e.fingerprint != 0,
+                e.tables.fingerprint() != 0,
                 "sentinel entry seeded into the LRU — a table built without source                  text cannot be pointer-keyed (see `from_entries`)"
             );
-            if e.fingerprint == 0 {
+            if e.tables.fingerprint() == 0 {
                 continue;
             }
             if cache.len() >= CACHE_SLOTS {
@@ -1189,12 +1071,7 @@ impl<'a> RenderCtx<'a> {
                 0,
                 CachedSourceIndex {
                     ptr: e.ptr,
-                    len: e.len,
-                    starts: Arc::clone(&e.starts),
-                    ascii: e.ascii,
-                    char_prefixes: e.char_prefixes.clone(),
-                    generation: e.generation,
-                    fingerprint: e.fingerprint,
+                    tables: e.tables.clone(),
                 },
             );
         }
@@ -1482,12 +1359,14 @@ mod tests {
         assert_ne!(source_fingerprint(src), source_fingerprint(other));
         let entries = [PreloadedSource {
             ptr: src.as_ptr() as usize,
-            len: src.len(),
-            starts: Arc::from(wrong.starts_arc().to_vec()),
-            ascii: true,
-            char_prefixes: crate::diagnostics::LinePrefixTables::default(),
-            generation: 9,
-            fingerprint: source_fingerprint(other),
+            tables: SharedSourceTables::from_scan_for_test(
+                Arc::from(wrong.starts_arc().to_vec()),
+                true,
+                crate::diagnostics::LinePrefixTables::default(),
+                9,
+                src.len(),
+                source_fingerprint(other),
+            ),
         }];
         let mut cx = RenderCtx::new(&opts, None);
         cx.set_shared_sources(SharedSources::from_entries(&entries));
@@ -1557,12 +1436,14 @@ q2
 
         let entry = |src: &str, fingerprint: u128| PreloadedSource {
             ptr: src.as_ptr() as usize,
-            len: src.len(),
-            starts: Arc::from(LineIndex::new(src).starts_arc().to_vec()),
-            ascii: true,
-            char_prefixes: crate::diagnostics::LinePrefixTables::default(),
-            generation: 7,
-            fingerprint,
+            tables: SharedSourceTables::from_scan_for_test(
+                Arc::from(LineIndex::new(src).starts_arc().to_vec()),
+                true,
+                crate::diagnostics::LinePrefixTables::default(),
+                7,
+                src.len(),
+                fingerprint,
+            ),
         };
         let mut prebuilt = vec![
             entry(a, 0), // sentinel: must never be trusted
@@ -1570,7 +1451,7 @@ q2
             entry(same_len_a, source_fingerprint(same_len_a)),
             entry(same_len_b, source_fingerprint(same_len_b)),
         ];
-        prebuilt.sort_unstable_by_key(|e| (e.ptr, e.len));
+        prebuilt.sort_unstable_by_key(|e| (e.ptr, e.tables.len()));
         let shared = SharedRenderState::new();
         let cx = RenderCtx::hoisted_with_prebuilt(&opts, None, &shared, &prebuilt);
 
@@ -2000,12 +1881,7 @@ mod perf_probes {
             let idx = c.line_index(&src);
             [PreloadedSource {
                 ptr: src.as_ptr() as usize,
-                len: src.len(),
-                starts: Arc::clone(idx.starts_arc()),
-                ascii: idx.ascii(),
-                char_prefixes: idx.char_prefixes_arc().clone(),
-                generation: idx.generation(),
-                fingerprint: source_fingerprint(&src),
+                tables: SharedSourceTables::of(&idx),
             }]
         };
 
