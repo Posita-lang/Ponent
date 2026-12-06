@@ -2235,6 +2235,54 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         self.emit_ordered(iter, &mut sink, false, None)
     }
 
+    /// [`Self::emit_all_prefiltered`] with the `max_errors` pre-pass mask already computed.
+    ///
+    /// The mask is what lets the collector skip humanizing budget-suppressed survivors without
+    /// changing `phase1`'s counters: it still sees every diagnostic, and a kept-but-unadmitted one
+    /// is recorded from level facts exactly as in `humanize_and_emit_to`.
+    pub(crate) fn emit_all_prefiltered_admitted(
+        &mut self,
+        diags: &[Diagnostic<'_>],
+        verdicts: &[crate::diagnostics::FilterVerdict],
+        admitted: &[bool],
+    ) -> io::Result<()> {
+        assert_eq!(
+            diags.len(),
+            verdicts.len(),
+            "prefiltered emit needs one verdict per diagnostic"
+        );
+        assert_eq!(
+            diags.len(),
+            admitted.len(),
+            "the max_errors mask must be aligned with the batch"
+        );
+        let mut sink = self.make_sink.make();
+        let iter = diags.iter().zip(verdicts.iter().copied());
+        self.emit_ordered(iter, &mut sink, false, Some(admitted))
+    }
+
+    /// [`Self::emit_all_unfiltered`] with the `max_errors` pre-pass mask already computed.
+    pub(crate) fn emit_all_unfiltered_admitted(
+        &mut self,
+        diags: &[Diagnostic<'_>],
+        admitted: &[bool],
+    ) -> io::Result<()> {
+        assert!(
+            self.filter.is_empty(),
+            "emit_all_unfiltered_admitted requires an empty filter"
+        );
+        assert_eq!(
+            diags.len(),
+            admitted.len(),
+            "the max_errors mask must be aligned with the batch"
+        );
+        let mut sink = self.make_sink.make();
+        let iter = diags
+            .iter()
+            .map(|d| (d, crate::diagnostics::FilterVerdict::KEPT));
+        self.emit_ordered(iter, &mut sink, false, Some(admitted))
+    }
+
     /// Emit a batch known to have an **empty** filter: no verdict slice is built.
     ///
     /// [`Self::emit_all_prefiltered`] otherwise needs one `FilterVerdict` per diagnostic, and the
@@ -2444,20 +2492,33 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     /// verdict computed before humanization is the verdict after it.
     /// Admission mask for the `max_errors` budget, or `None` when the pre-pass does not apply.
     ///
-    /// `phase1` drops budget-suppressed diagnostics *after* humanization today, so a 500-diagnostic
-    /// publish capped at 10 pays ~490 Fluent renders and label derivations for output that is
-    /// provably never shown (1–5 µs each).  Admission depends only on level-derived facts, so it can
-    /// be taken before humanizing: `mask[i]` is "the filter keeps it **and** the error budget admits
-    /// it", and `phase1` records the rest from level facts (see `phase1_chunk`), so the two agree by
+    /// The budget is applied *after* humanization today, so a 100 000-diagnostic run capped at 100
+    /// pays ~99 900 Fluent renders and label derivations for output that is provably never shown
+    /// (1–5 µs each).  Admission depends only on level-derived facts, so it can be taken before
+    /// humanizing: `mask[i]` is "the filter keeps it **and** the error budget admits it", and
+    /// `phase1` records the rest from level facts (see `phase1_chunk`), so the two agree by
     /// construction.  `phase1` remains the authority for the counters.
     ///
     /// `None` (no budget, or `reverse_errors`, which consumes the budget from the other end and would
     /// need a second implementation of the ordering rule) keeps the previous
     /// "humanize everything the filter keeps" behaviour.
-    fn admission_mask(
+    pub(crate) fn admission_mask(
         &self,
         diags: &[Diagnostic<'_>],
         verdicts: &[crate::diagnostics::FilterVerdict],
+    ) -> Option<Vec<bool>> {
+        self.admission_mask_by(diags, |i| verdicts[i].keeps())
+    }
+
+    /// [`Self::admission_mask`] for a batch with an empty filter (no verdict slice exists).
+    pub(crate) fn admission_mask_unfiltered(&self, diags: &[Diagnostic<'_>]) -> Option<Vec<bool>> {
+        self.admission_mask_by(diags, |_| true)
+    }
+
+    fn admission_mask_by(
+        &self,
+        diags: &[Diagnostic<'_>],
+        keeps: impl Fn(usize) -> bool,
     ) -> Option<Vec<bool>> {
         let limit = self.opts.max_errors?;
         if self.opts.reverse_errors {
@@ -2466,7 +2527,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         let mut mask = vec![false; diags.len()];
         let mut emitted = 0usize;
         for (i, d) in diags.iter().enumerate() {
-            if !verdicts[i].keeps() {
+            if !keeps(i) {
                 continue;
             }
             // Exactly `classify`'s derivation: a promoted warning counts against the budget as an

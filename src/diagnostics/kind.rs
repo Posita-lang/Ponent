@@ -1173,10 +1173,12 @@ impl<'src> DiagnosticKind<'src> {
         // the `Slug` (which clones every `Cow::Owned` payload and allocates the pairs `SmallVec`).
         // `Comptime` was the only structural arm before; it avoids a whole `Joined`.
         //
-        // `TypeMismatch` deliberately stays on the generic walk: its slug *and* pair list are
-        // selected by a two-predicate composition (context × reason) that lives in
-        // `type_mismatch_message`.  Re-deriving that here would be a second source of truth for the
-        // very thing the ids must track, which is worse than the four clones it saves.
+        // `Comptime` avoids a whole `Joined`; `TypeMismatch` is structural too, because the
+        // generic walk would hash the `ctx` pair's Fluent-resolved value (a locale dependency);
+        // its slug/pair order come from the same predicates `type_mismatch_message` uses.  The
+        // former trailing `TypeMismatch => feed_message_identity(&self.message(), feed)` arm was
+        // unreachable (the structural arm above matches every value) and is deleted — deleting the
+        // structural arm instead would silently restore the locale-dependent ids.
         match self {
             DiagnosticKind::TypeMismatch {
                 expected,
@@ -1279,7 +1281,6 @@ impl<'src> DiagnosticKind<'src> {
                 field(feed, "method");
                 field_capped(feed, method_name);
             }
-            DiagnosticKind::TypeMismatch { .. } => feed_message_identity(&self.message(), feed),
         }
     }
 }
@@ -1353,6 +1354,88 @@ fn feed_comptime_identity(
         }
     }
     feed(&[u8::from(truncated)]);
+}
+
+impl<'src> DiagnosticKind<'src> {
+    /// Render this kind's message straight into `out`, without materializing a `DiagMessage`.
+    ///
+    /// `Comptime` with a traceback is the reason this exists: `message()` builds a `Joined` of up
+    /// to `4 + 5 * frames + 4` parts (a `Vec`, a boxed slice, and a `Cow` shell per part) that
+    /// `humanize` immediately consumes.  Every other variant's message is one small slug or a
+    /// static, so the generic walk is already allocation-light there.
+    ///
+    /// Byte-identical to `self.message().render_into(out)`; pinned by
+    /// `render_message_into_matches_the_joined_walk`.
+    pub(crate) fn render_message_into(&self, out: &mut String) {
+        match self {
+            DiagnosticKind::Comptime {
+                kind, traceback, ..
+            } if !traceback.is_empty() => render_comptime_into(kind, traceback, out),
+            _ => self.message().render_into(out),
+        }
+    }
+}
+
+/// The streaming twin of `comptime_message_with_traceback`'s `Joined` layout.
+///
+/// One `lang_idx` for the whole composition — the `Joined` walker resolves the language once, and
+/// resolving it per part would let a concurrent `Lang::set` mix languages inside one message.
+fn render_comptime_into(kind: &ComptimeErrorKind, traceback: &Traceback, out: &mut String) {
+    use crate::diagnostics::i18n::{Lang, render_slug_ref_with};
+    let lang_idx = Lang::current().index();
+    match comptime_message(kind) {
+        DiagMessage::Slug { slug, pairs } => render_slug_ref_with(lang_idx, slug, &pairs, out),
+        other => other.render_into(out),
+    }
+    out.push_str("\n\n");
+    render_slug_ref_with(lang_idx, "comptime-call-stack-header", &[], out);
+    out.push('\n');
+    let bullet = crate::diagnostics::i18n::fluent::comptime_frame_bullet();
+    // Exactly `comptime_message_with_traceback`'s loop: dedup before the cap (an identical frame
+    // would be skipped anyway and must not consume a slot or arm the marker), then the per-frame
+    // `"\n"` separator, two-space indent, locale bullet, gap and frame slug.
+    let mut emitted = 0usize;
+    let mut prev: Option<(ComptimeReason, Option<Span>)> = None;
+    let mut truncated = traceback.dropped_new();
+    for (reason, span) in traceback.iter() {
+        if prev == Some((*reason, *span)) {
+            continue;
+        }
+        if emitted == MAX_TRACEBACK_FRAMES {
+            truncated = true;
+            break;
+        }
+        prev = Some((*reason, *span));
+        if emitted > 0 {
+            out.push('\n');
+        }
+        emitted += 1;
+        out.push_str("  ");
+        out.push_str(&bullet);
+        out.push(' ');
+        match span {
+            Some(span) => render_slug_ref_with(
+                lang_idx,
+                "comptime-frame-offset",
+                &[
+                    ("reason", Cow::Borrowed(reason.as_str())),
+                    ("offset", Cow::Owned(span.start.to_string())),
+                ],
+                out,
+            ),
+            None => render_slug_ref_with(
+                lang_idx,
+                "comptime-frame",
+                &[("reason", Cow::Borrowed(reason.as_str()))],
+                out,
+            ),
+        }
+    }
+    if truncated {
+        out.push_str("\n  ");
+        out.push_str(&bullet);
+        out.push_str(" …");
+    }
 }
 
 impl<'src> Humanizer<'src> for DiagnosticKind<'src> {
@@ -1878,6 +1961,57 @@ mod humanizer_differential_tests {
                 generic_bytes(kind),
                 "structural identity feeding drifted for {kind:?}"
             );
+        }
+    }
+
+    /// The streaming render must be byte-identical to materializing `kind.message()` and rendering
+    /// it: the point is to remove the `Joined`, not to change a byte.
+    #[test]
+    fn render_message_into_matches_the_joined_walk() {
+        use crate::diagnostics::i18n::{Lang, LangGuard, acquire_test_lang_lock};
+
+        let _lock = acquire_test_lang_lock();
+        let _en = LangGuard::new(Lang::En);
+
+        let mut cases = corpus();
+        // A full window plus evictions arms the truncation marker.
+        let mut long = Traceback::new();
+        for i in 0..(Traceback::WINDOW + 8) {
+            let reason = if i % 3 == 0 {
+                ComptimeReason::Assertion
+            } else {
+                ComptimeReason::ComptimeBlock
+            };
+            long.push((reason, Some(span(i as usize, i as usize + 1))));
+        }
+        cases.push(DiagnosticKind::Comptime {
+            kind: ComptimeErrorKind::Overflow,
+            span: span(0, 1),
+            traceback: long,
+        });
+        // Consecutive identical frames: the dedup-before-cap branch.
+        let mut dup = Traceback::new();
+        for _ in 0..6 {
+            dup.push((ComptimeReason::ComptimeBlock, Some(span(2, 3))));
+        }
+        cases.push(DiagnosticKind::Comptime {
+            kind: ComptimeErrorKind::TypeError("boom".into()),
+            span: span(0, 1),
+            traceback: dup,
+        });
+        // A span-less frame takes the other slug arm.
+        cases.push(DiagnosticKind::Comptime {
+            kind: ComptimeErrorKind::AssertionFailed("x".into()),
+            span: span(0, 1),
+            traceback: Traceback::from(vec![(ComptimeReason::ComptimeBlock, None)]),
+        });
+
+        for kind in &cases {
+            let mut streamed = String::new();
+            kind.render_message_into(&mut streamed);
+            let joined = kind.message().to_rendered();
+            assert_eq!(streamed, joined, "streamed render diverged for {kind:?}");
+            assert!(!streamed.is_empty(), "empty render for {kind:?}");
         }
     }
 

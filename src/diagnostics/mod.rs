@@ -237,7 +237,8 @@ pub struct DiagOpts {
     /// Unlike `only_codes`/`only_categories`, a code-less diagnostic *does*
     /// participate: the file name is independent of the code.
     ///
-    /// Empty patterns are ignored (see `DiagFilter::from_opts`).
+    /// Empty patterns are dropped when a filter is built; an empty pattern here is inert, not
+    /// match-everything.
     pub only_files: Vec<CompactString>,
     /// Codes to *suppress*, rustc `-A`-style: a diagnostic whose code is in
     /// this list is filtered out (not rendered, not counted).  The name
@@ -384,10 +385,7 @@ impl Default for DiagOpts {
 /// The exact-match code filters (`allow_codes`, `only_codes`) are hashed once at
 /// construction; `only_categories` is folded into a `u16` bitmask (one bit per
 /// category, tested with a single `&`), and `only_files` holds `memmem::Finder`s
-/// matched by substring.
-/// substring — the field's own doc records that a parallel `Vec` of patterns was
-/// kept "in lockstep" and then never read, and this sentence used to repeat that
-/// stale claim.  Building this once per batch turns filter matching from
+/// matched by substring.  Building this once per batch turns filter matching from
 /// `O(diagnostics × filter_size)` into `O(filter_size + diagnostics)`; the common
 /// empty-filter case builds three empty sets and an empty vec, so a diagnostic
 /// pays no lookup work at all.
@@ -490,6 +488,82 @@ impl FilterVerdict {
     }
 }
 
+/// Multi-pattern matcher for `--only-files` substring patterns.
+///
+/// `memmem::Finder`'s SIMD constants win for the short lists this flag usually sees, but its cost
+/// is one pass **per pattern**; an Aho-Corasick automaton is one pass regardless of count.  The
+/// crossover is measured at ~8 patterns, so the choice is made once at filter construction and
+/// both arms are pinned equivalent by `files_matcher_arms_agree_across_the_crossover`.
+#[derive(Debug, Clone)]
+enum FilesMatcher {
+    Finders(Vec<memchr::memmem::Finder<'static>>),
+    Automaton(Box<aho_corasick::AhoCorasick>),
+}
+
+impl Default for FilesMatcher {
+    fn default() -> Self {
+        Self::Finders(Vec::new())
+    }
+}
+
+impl FilesMatcher {
+    /// Patterns at or past this count use one automaton pass instead of N `memmem` passes.
+    const AHO_MIN_PATTERNS: usize = 8;
+
+    fn build(patterns: &[CompactString]) -> Self {
+        let finders: Vec<memchr::memmem::Finder<'static>> = patterns
+            .iter()
+            .filter(|pat| !pat.is_empty())
+            .map(|pat| memchr::memmem::Finder::new(pat.as_bytes()).into_owned())
+            .collect();
+        if finders.len() < Self::AHO_MIN_PATTERNS {
+            return Self::Finders(finders);
+        }
+        // `AhoCorasick::new` copies the patterns; a build failure (pattern-set size limits) keeps
+        // the finder arm, so the filter stays total instead of panicking at construction.
+        match aho_corasick::AhoCorasick::new(
+            patterns
+                .iter()
+                .filter(|pat| !pat.is_empty())
+                .map(|pat| pat.as_bytes()),
+        ) {
+            Ok(ac) => Self::Automaton(Box::new(ac)),
+            Err(_) => Self::Finders(finders),
+        }
+    }
+
+    #[cfg(test)]
+    fn finders(patterns: &[&str]) -> Self {
+        Self::Finders(
+            patterns
+                .iter()
+                .map(|pat| memchr::memmem::Finder::new(pat.as_bytes()).into_owned())
+                .collect(),
+        )
+    }
+
+    #[cfg(test)]
+    fn automaton(patterns: &[&str]) -> Self {
+        Self::Automaton(Box::new(
+            aho_corasick::AhoCorasick::new(patterns.iter().copied()).expect("test patterns"),
+        ))
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Finders(finders) => finders.is_empty(),
+            Self::Automaton(_) => false,
+        }
+    }
+
+    fn is_match(&self, haystack: &[u8]) -> bool {
+        match self {
+            Self::Finders(finders) => finders.iter().any(|finder| finder.find(haystack).is_some()),
+            Self::Automaton(ac) => ac.is_match(haystack),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DiagFilter {
     /// Code filters as **interned table slots** for every pattern that names a
@@ -518,12 +592,11 @@ pub struct DiagFilter {
     /// `ErrorCategory` bits (see [`ErrorCategory::mask_bit`]): one AND instead of a
     /// hash-and-probe per diagnostic, matching the `SlotSet` treatment of codes.
     only_category_mask: u16,
-    /// Prebuilt SIMD substring searchers for `only_files`, and the *only* copy of
-    /// that filter: `str::contains` runs a two-way setup per call on the
-    /// per-diagnostic path, while `memmem::FinderOwned` pays it once at
-    /// construction.  A parallel `Vec<String>` was kept in lockstep here and then
-    /// never read, i.e. a second source of truth whose only future was to drift.
-    only_files_finders: Vec<memchr::memmem::Finder<'static>>,
+    /// Prebuilt substring matcher for `only_files`, and the *only* copy of that filter: `str::contains`
+    /// runs a two-way setup per call on the per-diagnostic path, while the matcher pays it once at
+    /// construction.  A parallel `Vec<String>` was kept in lockstep here and then never read, i.e. a
+    /// second source of truth whose only future was to drift.
+    only_files: FilesMatcher,
     /// Precomputed "no filter is set": the common unfiltered batch turns
     /// `matches` into one predictable branch instead of four `is_empty()`
     /// checks per diagnostic.
@@ -544,7 +617,7 @@ impl Default for DiagFilter {
             allow_verbatim_max_len: 0,
             only_verbatim_max_len: 0,
             only_category_mask: 0,
-            only_files_finders: Vec::new(),
+            only_files: FilesMatcher::default(),
             is_empty: true,
         };
         #[cfg(debug_assertions)]
@@ -566,7 +639,7 @@ impl DiagFilter {
                     && self.only_slots.is_empty()
                     && self.only_verbatim.is_empty()
                     && self.only_category_mask == 0
-                    && self.only_files_finders.is_empty()),
+                    && self.only_files.is_empty()),
             "DiagFilter::is_empty disagrees with the sets it summarises"
         );
     }
@@ -623,23 +696,16 @@ impl DiagFilter {
         // `--only-files ""` would silently become a no-op while `is_empty`
         // reported the filter active — ANDing a match-everything term against the
         // other filters instead of being rejected at the boundary.
-        // One SIMD `memmem` pass per pattern.  A single Aho-Corasick automaton would
-        // be one pass regardless of pattern count, but `memmem::Finder`'s SIMD
-        // constants win for the shapes this flag actually sees (`--only-files` lists
-        // are short); the crossover is around eight patterns, so the swap is recorded
-        // here as a measured-threshold decision rather than taken blind.
-        let only_files_finders: Vec<memchr::memmem::Finder<'static>> = opts
-            .only_files
-            .iter()
-            .filter(|pat| !pat.is_empty())
-            .map(|pat| memchr::memmem::Finder::new(pat.as_bytes()).into_owned())
-            .collect();
+        // One SIMD `memmem` pass per pattern for short lists; one Aho-Corasick pass for long ones
+        // (the measured crossover is ~8 patterns).  The choice is made once here, and the two
+        // arms are pinned equivalent by `files_matcher_arms_agree_across_the_crossover`.
+        let only_files = FilesMatcher::build(&opts.only_files);
         let is_empty = allow_slots.is_empty()
             && allow_verbatim.is_empty()
             && only_slots.is_empty()
             && only_verbatim.is_empty()
             && only_category_mask == 0
-            && only_files_finders.is_empty();
+            && only_files.is_empty();
         let allow_verbatim_max_len = allow_verbatim.iter().map(|p| p.len()).max().unwrap_or(0);
         let only_verbatim_max_len = only_verbatim.iter().map(|p| p.len()).max().unwrap_or(0);
         let filter = DiagFilter {
@@ -650,7 +716,7 @@ impl DiagFilter {
             allow_verbatim_max_len,
             only_verbatim_max_len,
             only_category_mask,
-            only_files_finders,
+            only_files,
             is_empty,
         };
         #[cfg(debug_assertions)]
@@ -779,13 +845,8 @@ impl DiagFilter {
                 _ => return false,
             }
         }
-        if !self.only_files_finders.is_empty() {
-            let file = diag.file_name().as_bytes();
-            if !self
-                .only_files_finders
-                .iter()
-                .any(|finder| finder.find(file).is_some())
-            {
+        if !self.only_files.is_empty() {
+            if !self.only_files.is_match(diag.file_name().as_bytes()) {
                 return false;
             }
         }
@@ -1538,7 +1599,10 @@ impl std::fmt::Debug for Diagnostic<'_> {
 /// level/code/span/label fields would improve locality for 200+ diagnostic batches, but they
 /// duplicate the type system's lifetime work, `Arc`-shared `kind`/`call_chain` fields resist SoA,
 /// and the emitter's chunking already bounds each worker's working set.  Rejected until a profile
-/// shows batch rendering bound by cache misses rather than by rendering logic.
+/// shows batch rendering bound by cache misses rather than by rendering logic.  **Reopening
+/// condition (recorded):** the same benchmark run that executes `perf_verdict_pass_batch_shapes`
+/// should report batch-render cache-miss counters at 10⁵; reopen only if misses — not render work —
+/// dominate, since the verdict pass shrinking 8× does not change this trade by itself.
 pub struct Diagnostic<'src> {
     level: DiagnosticLevel,
     message: Cow<'src, str>,
@@ -1659,6 +1723,13 @@ pub struct Diagnostic<'src> {
 // not at the type.  Pinning it here turns "Diagnostic is parallel-shareable" from a doc
 // claim into a build-failure point that points at the definition.
 static_assertions::assert_impl_all!(Diagnostic<'static>: Send, Sync);
+// `Diagnostic::kind()` and friends hand out references to these, and they are `Arc`-shared into
+// every diagnostic a worker renders.  Pinning only `Diagnostic` left the guarantee open one type
+// over: a future `Rc`/`RefCell` interior field in the kind or the call chain would break `Sync`
+// at some distant generic instantiation instead of here.
+static_assertions::assert_impl_all!(crate::diagnostics::kind::DiagnosticKind<'static>: Send, Sync);
+static_assertions::assert_impl_all!(crate::diagnostics::chain::CallChain<'static>: Send, Sync);
+static_assertions::assert_impl_all!(MultiSpan: Send, Sync);
 
 /// Stored language views = every language except the live one.
 ///
@@ -2504,10 +2575,11 @@ where
         //
         // **The effective serial cutoff is `2 * PARALLEL_STEAL_UNIT + 1` (97), not
         // `PARALLEL_HUMANIZE_MIN` (64):** `units / 2 == 1` for `len ∈ [64, 96]`, so `MIN` is only
-        // a *necessary* floor, not the point where parallelism begins.  The behavior is correct
-        // (spawning one worker for one unit is a loss, which the `threads == 1` branch below
-        // handles); this note exists so the next person tuning the constant does not "fix" the
-        // comparison and silently reintroduce the loss window.
+        // a *necessary* floor, not the point where parallelism begins.  That window is handled by
+        // the outer `else` below (the direct per-diagnostic serial loop); `threads > 1` here
+        // therefore implies `threads >= 2`, and there is no second serial path.  This note exists
+        // so the next person tuning the constant does not "fix" the comparison and silently
+        // reintroduce the loss window.
         let units = diags.len().div_ceil(PARALLEL_STEAL_UNIT);
         workers.min(units / 2).max(1)
     } else {
@@ -2524,24 +2596,9 @@ where
         // unit; the spawn count stays capped at `workers`/`threads`, and the lock is off every
         // per-diagnostic path (one pop per unit, at most `len / 32` of them).
         let units = steal_units_mut(diags);
-        // `threads` is already `min(units / 2)`, so it can never exceed `units.len()`; the old
-        // `.min(units.len())` was dead and made the tuning note read as if it mattered.
-        let threads = threads.max(1);
-        if threads == 1 {
-            // Too few units to split: run them serially rather than spawning one worker to do all
-            // of it.
-            let mut dropped_unhumanized = false;
-            for (base, slice) in units {
-                for (i, diag) in slice.iter_mut().enumerate() {
-                    if keep(diag, base + i) {
-                        diag.humanize_contained();
-                    } else if !diag.is_humanized() {
-                        dropped_unhumanized = true;
-                    }
-                }
-            }
-            return dropped_unhumanized;
-        }
+        // `threads` is already `min(units / 2)` with a floor of 1, and this arm only runs for
+        // `threads > 1`, so it is `>= 2` here and can never exceed `units.len()` (the old
+        // `.min(units.len())` and an inner serial branch were both dead).
         let chunks = std::sync::Mutex::new(units);
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
@@ -3218,7 +3275,18 @@ impl<'src> Diagnostic<'src> {
         // diagnostic, and the `drop(kind_arc)` this replaced was immediately after the reads — the
         // clone bought nothing.  The `RestoreKindOnDrop` guard that used to live here protected a
         // region that cannot panic from machinery (`humanize_into`) that is no longer on this path.
-        let message = kind.message();
+        // A `Comptime` with a traceback is the one kind whose `message()` materializes a `Joined`
+        // (a `Vec`, a boxed slice and a `Cow` shell per part) that this function immediately
+        // consumes; stream it straight into the reusable buffer instead.
+        let stream_comptime = matches!(
+            kind,
+            DiagnosticKind::Comptime { traceback, .. } if !traceback.is_empty()
+        );
+        let message = if stream_comptime {
+            None
+        } else {
+            Some(kind.message())
+        };
         let labels = kind.labels();
         // Skipped when the caller overrode the field: `help()` runs the payload cap,
         // `join_with_or` and the Fluent `did_you_mean` chain (several allocations) and
@@ -3242,10 +3310,10 @@ impl<'src> Diagnostic<'src> {
         // stays borrowed (zero allocation), an owned one is moved — only
         // the Fluent-slug path needs the render buffer.
         self.message = match message {
-            DiagMessage::Static(cow) => cow,
-            slug => {
+            Some(DiagMessage::Static(cow)) => cow,
+            slug_or_none => {
                 // Reuse the previous owned buffer: an LSP language switch
-                // re-humanizes every diagnostic, and each slug render used to
+                // re-humanizes every diagnostic, and each render used to
                 // allocate a fresh `String` and drop the old one.
                 let mut buf = match std::mem::take(&mut self.message) {
                     Cow::Owned(mut s) => {
@@ -3254,7 +3322,10 @@ impl<'src> Diagnostic<'src> {
                     }
                     Cow::Borrowed(_) => String::new(),
                 };
-                slug.render_into_owned(&mut buf);
+                match slug_or_none {
+                    Some(slug) => slug.render_into_owned(&mut buf),
+                    None => kind.render_message_into(&mut buf),
+                }
                 Cow::Owned(buf)
             }
         };
@@ -4720,9 +4791,9 @@ pub fn emit_collector(collector: &mut DiagCtxt<'_>, use_color: bool) {
 
 /// Emit an iterator of diagnostics through a fresh sink.
 ///
-/// Unlike [`emit_collector`], this avoids cloning each diagnostic into a
-/// `Vec` first.  The diagnostics must already be humanized (the emitter takes
-/// `&Diagnostic`); callers that own a `DiagCtxt` get that from
+/// Streams `&Diagnostic` straight into [`Emitter::emit_all_iter`], which does the (single)
+/// collection; no intermediate copy is made here.  The diagnostics must already be humanized
+/// (the emitter takes `&Diagnostic`); callers that own a `DiagCtxt` get that from
 /// [`DiagCtxt::humanize_pending`].
 ///
 /// No `DoubleEndedIterator` bound: the collection happens inside
@@ -6106,8 +6177,13 @@ fn scan_line_starts_and_ascii_capped(
         i += 1;
     }
     if tail_len != 0 {
-        // `i` is the tail's start, i.e. `len / 8 * 8`, so `i / 8` is the same word index
-        // `content_hash_of` uses for its remainder.
+        // After the tail loop `i == bytes.len()` (it advances once per byte).  The tail *begins*
+        // at `(len / 8) * 8`, whose word index is `len / 8` — and `i / 8 == len / 8` for
+        // `i == len`, which is exactly the remainder index `content_hash_of` uses.  Do not
+        // "simplify" this to the tail's start: the two are equal only because the tail loop
+        // consumed the whole remainder.
+        debug_assert_eq!(i, bytes.len());
+        debug_assert_eq!(i / 8, bytes.len() / 8);
         content_hash_word(&mut hash_lanes, i / 8, tail_word);
     }
     let hash = content_hash_finish(hash_lanes);
@@ -7231,7 +7307,6 @@ mod tests {
             ComptimeErrorKind, ComptimeReason, DiagnosticKind, Traceback,
         };
         let _lock = acquire_test_lang_lock();
-        let _en = LangGuard::new(Lang::En);
         let make = |frames: Vec<(ComptimeReason, Option<Span>)>| {
             Diagnostic::error_kind(DiagnosticKind::Comptime {
                 kind: ComptimeErrorKind::Overflow,
@@ -7246,18 +7321,27 @@ mod tests {
             ),
             (ComptimeReason::Assertion, None),
         ]);
-        d.humanize();
-        let en = d.stable_id();
-        Lang::set(Lang::Zh);
-        d.humanize();
-        assert_eq!(
-            d.stable_id(),
-            en,
-            "a language switch must not change a comptime finding's id"
-        );
-        Lang::set(Lang::En);
-        d.humanize();
-        assert_eq!(d.stable_id(), en);
+        // One guard per phase: a bare `Lang::set` between assertions leaked the language on
+        // failure, exactly the bug the sibling folding test documents and fixes.
+        let en = {
+            let _en = LangGuard::new(Lang::En);
+            d.humanize();
+            d.stable_id()
+        };
+        {
+            let _zh = LangGuard::new(Lang::Zh);
+            d.humanize();
+            assert_eq!(
+                d.stable_id(),
+                en,
+                "a language switch must not change a comptime finding's id"
+            );
+        }
+        {
+            let _en = LangGuard::new(Lang::En);
+            d.humanize();
+            assert_eq!(d.stable_id(), en);
+        }
         // A different frame list is a different finding.
         let mut other = make(vec![(ComptimeReason::ComptimeBlock, None)]);
         other.humanize();
@@ -8259,6 +8343,47 @@ mod tests {
         assert!(!filter.is_empty);
         assert!(filter.matches(&Diagnostic::error("x").with_file_name("src/lib.pn")));
         assert!(!filter.matches(&Diagnostic::error("x").with_file_name("src/main.pn")));
+    }
+
+    /// The two `only_files` matcher arms must agree exactly: the crossover is a performance
+    /// decision, never a semantic one (substring, no glob/word boundaries).
+    #[test]
+    fn files_matcher_arms_agree_across_the_crossover() {
+        let pattern_sets: [&[&str]; 5] = [
+            &["lib"],
+            &["a", "bc", "src/lib", "main"],
+            &["p1", "p2", "p3", "p4", "p5", "p6", "p7"], // 7: below the crossover
+            &["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"], // 8: at the crossover
+            &[
+                "x", "yy", "zzz", "src", "lib", "main", "tests", "mod", "snap", "doc", "benches",
+            ], // above
+        ];
+        let haystacks: &[&str] = &[
+            "",
+            "lib",
+            "src/lib.pn",
+            "src/main.pn",
+            "p8",
+            "docs/zzz.md",
+            "no-match",
+            "benches/x.rs",
+        ];
+        for patterns in pattern_sets {
+            let finders = super::FilesMatcher::finders(patterns);
+            let automaton = super::FilesMatcher::automaton(patterns);
+            assert!(!finders.is_empty() && !automaton.is_empty());
+            for hay in haystacks {
+                assert_eq!(
+                    finders.is_match(hay.as_bytes()),
+                    automaton.is_match(hay.as_bytes()),
+                    "patterns {patterns:?} haystack {hay:?}"
+                );
+            }
+        }
+        // The empty set is inert in both arms (the automaton arm cannot even be built empty).
+        let empty = super::FilesMatcher::finders(&[]);
+        assert!(empty.is_empty());
+        assert!(!empty.is_match(b"anything"));
     }
 
     /// A junk code's category falls back to the `Generic` registry entry, so

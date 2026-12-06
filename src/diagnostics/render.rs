@@ -595,6 +595,22 @@ impl<'a> RenderCtx<'a> {
     /// Extracted so [`Self::line_index`] can consult it *first* and the other tiers can share
     /// one implementation: the inline copy that lived after tier 0 was both unreachable for
     /// prebuilt sources and a second place for the tripwire to drift.
+    /// Debug tripwire for a cached table's content, checked where it *enters* the LRU.
+    ///
+    /// The hit path is once per diagnostic per render, and re-hashing there was an O(64-window) scan
+    /// per diagnostic in debug suites — the same per-call shape `debug_assert_prebuilt_sorted` moved
+    /// to its construction sites.  Every insertion below is content-verified (tier-0 fingerprint,
+    /// shared-tier check, stable-tier text compare, or `SharedSourceTables::of` from this source), so
+    /// one check at insertion covers every later hit.
+    #[cfg(debug_assertions)]
+    fn debug_assert_tables_match_source(tables: &SharedSourceTables, source: &str) {
+        debug_assert_eq!(
+            tables.fingerprint(),
+            source_fingerprint(source),
+            "(ptr,len) collision — line table belongs to a different source"
+        );
+    }
+
     fn lru_tables(&self, source: &str) -> Option<SharedSourceTables> {
         let ptr = source.as_ptr() as usize;
         let len = source.len();
@@ -602,18 +618,9 @@ impl<'a> RenderCtx<'a> {
         let pos = cache
             .iter()
             .position(|c| c.ptr == ptr && c.tables.len() == len)?;
-        // Debug ABA tripwire: a hit means the same `(ptr, len)`, but if the cached table
-        // belonged to a *different* source that reused the allocation, every line number would
-        // be silently wrong.  `0` is the "unknown" sentinel `preload` sets for tables built
-        // without source text; it is refused at every insertion site (`preload_line_index`,
-        // `from_entries`, and the content-verified tier-0 backfill), so a `0` here means the
-        // invariant was violated rather than "unverifiable".
-        #[cfg(debug_assertions)]
-        debug_assert_eq!(
-            cache[pos].tables.fingerprint(),
-            source_fingerprint(source),
-            "(ptr,len) collision — cached line table belongs to a different source"
-        );
+        // Debug ABA tripwire: see `debug_assert_tables_match_source` — the check runs at insertion,
+        // not once per hit (a hit is the hot path).  `0` is the "unknown" sentinel `preload` sets for
+        // tables built without source text; it is refused at every insertion site.
         // LRU: promote the hit to MRU so it survives eviction longest.  `rotate_right(1)` on
         // `[0..=pos]` is exactly "move `pos` to the front, shift `[0, pos)` right", i.e. what
         // `remove(pos) + insert(0, …)` did with half the moves: for the alternating-two-files
@@ -725,6 +732,8 @@ impl<'a> RenderCtx<'a> {
                 if cache.len() >= CACHE_SLOTS {
                     cache.pop();
                 }
+                #[cfg(debug_assertions)]
+                Self::debug_assert_tables_match_source(&e.tables, source);
                 cache.insert(
                     0,
                     CachedSourceIndex {
@@ -798,6 +807,8 @@ impl<'a> RenderCtx<'a> {
                     if cache.len() >= CACHE_SLOTS {
                         cache.pop();
                     }
+                    #[cfg(debug_assertions)]
+                    Self::debug_assert_tables_match_source(e, source);
                     // Insert first, then build the returned index from the cached entry.  Counting
                     // both orderings shows the same clone cost either way; the ordering is kept
                     // because building from the cache entry keeps the borrow scope in one place.
@@ -859,6 +870,8 @@ impl<'a> RenderCtx<'a> {
                         if lru.len() >= CACHE_SLOTS {
                             lru.pop();
                         }
+                        #[cfg(debug_assertions)]
+                        Self::debug_assert_tables_match_source(&tables, source);
                         lru.insert(
                             0,
                             CachedSourceIndex {
@@ -920,6 +933,8 @@ impl<'a> RenderCtx<'a> {
         if cache.len() >= CACHE_SLOTS {
             cache.pop();
         }
+        #[cfg(debug_assertions)]
+        Self::debug_assert_tables_match_source(&shared_entry, source);
         cache.insert(
             0,
             CachedSourceIndex {

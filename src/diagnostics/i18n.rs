@@ -865,7 +865,9 @@ fn detect_from_env() -> Lang {
 
 /// First tag of gettext's `:`-separated `LANGUAGE` preference list (`"ru:en"` → `ru`).
 fn first_language_tag(v: &str) -> &str {
-    v.split(':').next().unwrap_or(v)
+    // `split_once` states the "there is always a first tag" fact the old `unwrap_or(v)` masked:
+    // `str::split` always yields at least one item, so that fallback was dead.
+    v.split_once(':').map_or(v, |(head, _)| head)
 }
 
 fn detect_from_values(

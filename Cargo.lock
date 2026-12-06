@@ -1707,6 +1707,7 @@ dependencies = [
 name = "ponent"
 version = "0.0.0"
 dependencies = [
+ "aho-corasick",
  "arc-swap",
  "arrayvec",
  "as_variant",

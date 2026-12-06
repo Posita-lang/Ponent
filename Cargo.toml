@@ -43,6 +43,7 @@ bench-hooks = []
 ignored = ["z3"]
 
 [dependencies]
+aho-corasick = "1"
 memchr = "2"
 unicode-linebreak = "0.1"
 smallvec = "1.13"

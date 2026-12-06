@@ -158,7 +158,14 @@ pub struct SourcePos {
 /// capacity computation); everything else should format through this.
 impl std::fmt::Display for SourcePos {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.line + 1, self.col + 1)
+        // Line/column counts are bounded far below `usize::MAX`; wrap rather than panic inside
+        // `Display`, which must not throw (matching the clamping discipline elsewhere).
+        write!(
+            f,
+            "{}:{}",
+            self.line.wrapping_add(1),
+            self.col.wrapping_add(1)
+        )
     }
 }
 

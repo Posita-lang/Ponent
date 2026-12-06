@@ -153,12 +153,6 @@ impl DiagnosticLevel {
     /// hatch if nesting ever arrives).
     pub const ANSI_RESET: &str = "\x1b[0m";
 
-    /// Localized human-readable label for this level.
-    ///
-    /// Returns `&'static str` (not `Cow`): the label always comes from the
-    /// per-language cache, so the `Cow::Owned` branch would be dead and the
-    /// `Cow` shell pure overhead on the per-diagnostic hot path
-    /// (`prefix_cols` / `write_header` / `Display`).
     /// Table slot for this level, in the order the label tables are indexed.
     ///
     /// Explicit arms rather than `*self as usize`: a reordering of the enum
@@ -181,6 +175,12 @@ impl DiagnosticLevel {
         }
     }
 
+    /// Localized human-readable label for this level.
+    ///
+    /// Returns `&'static str` (not `Cow`): the label always comes from the
+    /// per-language cache, so the `Cow::Owned` branch would be dead and the
+    /// `Cow` shell pure overhead on the per-diagnostic hot path
+    /// (`prefix_cols` / `write_header` / `Display`).
     pub fn label(&self) -> &'static str {
         // The index comes from `cache_slot`, which is where the "explicit arms,
         // not `*self as usize`" rationale lives — restating it here gave the rule
@@ -308,7 +308,9 @@ mod tests {
     #[test]
     fn label_goldens_are_stable_english() {
         let _guard = crate::diagnostics::i18n::acquire_test_lang_lock();
-        crate::diagnostics::i18n::Lang::set(crate::diagnostics::i18n::Lang::En);
+        // Guard, not a bare `Lang::set`: a failed assertion must restore the previous value
+        // instead of leaking `En` to every later lock-holding test on this worker thread.
+        let _lang = crate::diagnostics::i18n::LangGuard::new(crate::diagnostics::i18n::Lang::En);
         for (level, want) in [
             (DiagnosticLevel::Info, "info"),
             (DiagnosticLevel::Note, "note"),
