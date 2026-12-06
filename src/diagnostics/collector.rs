@@ -1327,7 +1327,16 @@ impl<'src> DiagCtxt<'src> {
             emitter.admission_mask(&self.diags[emit_base..], &verdicts[off..])
         };
         match (filter_empty, admission.as_deref()) {
-            (true, None) => self.humanize_pending(),
+            // Same frontier as the other three arms: sweeping from `base` rather than from
+            // `humanized_len` is what stops an all-keep emit from re-rendering diagnostics that a
+            // previous filtered/budget emit dropped (they sit below `base` and can never render again).
+            (true, None) => self.humanize_pending_ranged(
+                base,
+                self.diags.len() - base,
+                |_| true,
+                None,
+                emit_base,
+            ),
             (true, Some(mask)) => self.humanize_pending_ranged(
                 base,
                 self.diags.len() - base,
@@ -2000,7 +2009,10 @@ impl<'src> DiagCtxt<'src> {
             return;
         };
         let msg = if total == 1 {
-            format!("diag #{} reached emission without a source", start + first)
+            format!(
+                "diag #{} (1-based) reached emission without a source",
+                start + first + 1
+            )
         } else {
             format!(
                 "{total} diagnostics reached emission without a source (first: #{})",
@@ -2864,6 +2876,44 @@ mod tests {
                 .as_ptr(),
             first_ptr,
             "the second emitter re-humanized a diagnostic the first had already materialized"
+        );
+    }
+
+    /// A filtered emit leaves a drop below the frontier. The next *unfiltered* emit must not re-render it:
+    /// all four humanize arms sweep from the same frontier, so "no filter" is not a licence to rewind to
+    /// `humanized_len` — those diagnostics sit in the never-re-emitted prefix.
+    #[test]
+    fn an_all_keep_emit_after_a_filtered_emit_does_not_rehumanize_the_drop() {
+        use crate::diagnostics::i18n::{Lang, acquire_test_lang_lock};
+        let _guard = acquire_test_lang_lock();
+        Lang::set(Lang::En);
+        let mut opts = crate::diagnostics::DiagOpts::default();
+        opts.only_files = vec!["keep.pn".into()];
+        let mut c = DiagCtxt::new();
+        c.push(Diagnostic::warning("dropped").with_file_name("drop.pn"));
+        c.push(Diagnostic::warning("kept").with_file_name("keep.pn"));
+
+        let mut filtered = Emitter::new(
+            crate::diagnostics::JsonRenderer::new(false),
+            crate::diagnostics::sink::string(),
+            opts,
+        );
+        c.emit(&mut filtered).expect("filtered emit");
+        assert!(
+            !c.iter().next().expect("drop").is_humanized(),
+            "the filtered-out diagnostic stays raw"
+        );
+        assert!(c.iter().nth(1).expect("kept").is_humanized());
+
+        let mut unfiltered = Emitter::new(
+            crate::diagnostics::JsonRenderer::new(false),
+            crate::diagnostics::sink::string(),
+            crate::diagnostics::DiagOpts::default(),
+        );
+        c.emit(&mut unfiltered).expect("unfiltered emit");
+        assert!(
+            !c.iter().next().expect("drop").is_humanized(),
+            "an unfiltered emit must not re-render a diagnostic the filter dropped"
         );
     }
 

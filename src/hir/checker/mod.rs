@@ -5993,12 +5993,22 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // ── Per-function state, as one explicit scope (nested `def` support) ──
         // The function's `@hint(assertion)` list — verified against loop candidates during body
         // checking (a user hint is an assertion, not decoration).
+        // guardrail (SYNTAX.md §Reference Coercion): the implicit freeze must NOT apply inside `@trusted`
+        // functions or in Strict Mode, even when `@auto_ro` is present.
+        let auto_ro_active = attributes.iter().any(|a| a.name.eq_str("auto_ro"))
+            && !self.strict_mode
+            && !attributes.iter().any(|a| a.name.eq_str("trusted"));
+        let auto_coerce_active = attributes.iter().any(|a| a.name.eq_str("auto_coerce"))
+            && !self.strict_mode
+            && !attributes.iter().any(|a| a.name.eq_str("trusted"));
         let body_scope = self.enter_function_body(
             attributes
                 .iter()
                 .filter(|a| a.name.eq_str("hint"))
                 .flat_map(|a| a.args.clone())
                 .collect(),
+            auto_ro_active,
+            auto_coerce_active,
         );
         // ── Salvage per-function trait_obligations ──
         // Each function body starts with a fresh accumulator.
@@ -6653,19 +6663,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // by default and the transition must be explicit (`&ro`).
         // Save/restore so nested function definitions nest
         // correctly.
-        let prev_auto_ro = guard.checker.ctx.auto_ro;
-        let prev_auto_coerce = guard.checker.ctx.auto_coerce;
-        // guardrail (SYNTAX.md §Reference Coercion): the
-        // implicit freeze must NOT apply inside `@trusted` functions
-        // or in Strict Mode, even when `@auto_ro` is present.
+        // The `@auto_ro` / `@auto_coerce` switches were installed by `enter_function_body` above; only the
+        // attributes themselves are needed here, for the strict-mode / `@trusted` diagnostics.
         let has_auto_ro = attributes.iter().any(|a| a.name.eq_str("auto_ro"));
         let has_auto_coerce = attributes.iter().any(|a| a.name.eq_str("auto_coerce"));
         let has_trusted = attributes.iter().any(|a| a.name.eq_str("trusted"));
         let has_runtime_check = attributes.iter().any(|a| a.name.eq_str("runtime_check"));
-        let auto_ro_active = has_auto_ro && !guard.checker.strict_mode && !has_trusted;
-        guard.checker.ctx.auto_ro = auto_ro_active;
-        let auto_coerce_active = has_auto_coerce && !guard.checker.strict_mode && !has_trusted;
-        guard.checker.ctx.auto_coerce = auto_coerce_active;
         // SYNTAX.md §Local Relaxation: `@auto_ro` is NOT permitted
         // inside `@trusted` functions or in Strict Mode — report it
         // rather than silently ignoring the attribute.
@@ -6723,8 +6726,6 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         } else {
             Ok(None)
         };
-        guard.checker.ctx.auto_ro = prev_auto_ro;
-        guard.checker.ctx.auto_coerce = prev_auto_coerce;
         // Restore per-function state (for nested `def` support):
         // the outer function's `seal_violations` must survive the
         // nested function's body checking (the loans bookkeeping is
@@ -7974,35 +7975,6 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         let Some(body) = &m.body else {
             return Ok(());
         };
-        // Method bodies are function bodies — the same per-function state
-        // management applies (frozen-vars scope, GADT-seal violation
-        // counter, `@must_handle` source tracking).  See `check_stmt`'s
-        // `Stmt::FunctionDef` arm.
-        let prev_must_handle = self.must_handle_sources.borrow().clone();
-        self.ctx.seal_violations = 0;
-        let has_auto_ro = m.attributes.iter().any(|a| a.name.eq_str("auto_ro"));
-        let has_auto_coerce = m.attributes.iter().any(|a| a.name.eq_str("auto_coerce"));
-        let has_trusted = m.attributes.iter().any(|a| a.name.eq_str("trusted"));
-        let prev_auto_ro = self.ctx.auto_ro;
-        let prev_auto_coerce = self.ctx.auto_coerce;
-        self.ctx.auto_ro = has_auto_ro && !self.strict_mode && !has_trusted;
-        self.ctx.auto_coerce = has_auto_coerce && !self.strict_mode && !has_trusted;
-        if has_auto_ro || has_auto_coerce {
-            if self.strict_mode {
-                self.diagnostics.push(
-                    Diagnostic::error("`@auto_ro`/`@auto_coerce` is not permitted in Strict Mode")
-                        .with_span(m.span),
-                );
-            } else if has_trusted {
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "`@auto_ro`/`@auto_coerce` is not permitted on `@trusted` functions",
-                    )
-                    .with_span(m.span),
-                );
-            }
-        }
-        self.push_ctx(CtxKind::Function, m.span, None);
         let _scope = self.enter_var_scope();
         let mut hir_params: Vec<HirParam<'input>> = Vec::new();
         for p in m.params {
@@ -8029,6 +8001,46 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             let resolved = self.resolve_self_ty(&m.return_type, self_ty);
             self.resolve_type(&resolved)?
         };
+        // Method bodies are function bodies — the same per-function state management applies
+        // (frozen-vars scope, GADT-seal violation counter, `@must_handle` source tracking).  See
+        // `check_stmt`'s `Stmt::FunctionDef` arm.
+        //
+        // Installed only *after* the fallible parameter/return-type resolution above: those `?` paths
+        // leave this function early, and any state installed before them would leak into the rest of the
+        // compilation (`@auto_ro`/`@auto_coerce` bleeding into later functions, a `@must_handle` source
+        // set from another body, and an unpaired region frame).
+        let prev_must_handle = self.must_handle_sources.borrow().clone();
+        self.ctx.seal_violations = 0;
+        let has_auto_ro = m.attributes.iter().any(|a| a.name.eq_str("auto_ro"));
+        let has_auto_coerce = m.attributes.iter().any(|a| a.name.eq_str("auto_coerce"));
+        let has_trusted = m.attributes.iter().any(|a| a.name.eq_str("trusted"));
+        // `@trusted` / `@pure` are per-function effect permissions, and a method body used to inherit
+        // whatever the previous item left behind — so the mutable-global and @pure call checks ran under
+        // the wrong function's attributes.
+        let prev_trusted = self.current_function_trusted;
+        let prev_pure = self.current_function_pure;
+        self.current_function_trusted = has_trusted;
+        self.current_function_pure = m.attributes.iter().any(|a| a.name.eq_str("pure"));
+        let prev_auto_ro = self.ctx.auto_ro;
+        let prev_auto_coerce = self.ctx.auto_coerce;
+        self.ctx.auto_ro = has_auto_ro && !self.strict_mode && !has_trusted;
+        self.ctx.auto_coerce = has_auto_coerce && !self.strict_mode && !has_trusted;
+        if has_auto_ro || has_auto_coerce {
+            if self.strict_mode {
+                self.diagnostics.push(
+                    Diagnostic::error("`@auto_ro`/`@auto_coerce` is not permitted in Strict Mode")
+                        .with_span(m.span),
+                );
+            } else if has_trusted {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "`@auto_ro`/`@auto_coerce` is not permitted on `@trusted` functions",
+                    )
+                    .with_span(m.span),
+                );
+            }
+        }
+        self.push_ctx(CtxKind::Function, m.span, None);
         let prev_return = self.enter_return_type(ret_ty);
         let prev_function = self.current_function;
         self.current_function = Some(DefId(0));
@@ -8133,6 +8145,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         self.pop_ctx();
         self.ctx.auto_ro = prev_auto_ro;
         self.ctx.auto_coerce = prev_auto_coerce;
+        self.current_function_trusted = prev_trusted;
+        self.current_function_pure = prev_pure;
         // Restore the `@must_handle` source tracking — a method body's
         // `@must_handle` assignments must not leak into sibling methods.
         *self.must_handle_sources.borrow_mut() = prev_must_handle;
@@ -10691,6 +10705,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
     fn enter_function_body(
         &mut self,
         hints: Vec<crate::ast::Expr<'input>>,
+        auto_ro: bool,
+        auto_coerce: bool,
     ) -> FunctionBodyScope<'input> {
         FunctionBodyScope {
             // The GADT-seal violation counter is function-scoped: a violation in one function must never
@@ -10699,6 +10715,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             return_type: self.current_return_type,
             must_handle: self.must_handle_sources.borrow().clone(),
             hints: std::mem::replace(&mut self.pending_function_hints, hints),
+            auto_ro: std::mem::replace(&mut self.ctx.auto_ro, auto_ro),
+            auto_coerce: std::mem::replace(&mut self.ctx.auto_coerce, auto_coerce),
         }
     }
 
@@ -10708,6 +10726,38 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         self.current_return_type = scope.return_type;
         *self.must_handle_sources.borrow_mut() = scope.must_handle;
         self.pending_function_hints = scope.hints;
+        self.ctx.auto_ro = scope.auto_ro;
+        self.ctx.auto_coerce = scope.auto_coerce;
+    }
+
+    /// The `(@trusted, @io)` pair declared for `name` on `ty`, resolved through inherent methods and
+    /// every impl candidate — the same two namespaces method resolution consults.
+    ///
+    /// `None` means *no declaration was found*, which callers must treat as "unverifiable" rather than as
+    /// "declares nothing": conflating the two is what silently disabled the `@trusted`/`@io` sandbox checks
+    /// for `x.foo()` calls, whose name is not registered as a free function.
+    pub(crate) fn method_attributes_of(&self, ty: TypeId, name: Symbol) -> Option<(bool, bool)> {
+        let ty = self.ctx.resolve_binding(ty);
+        let pair = |attributes: &[crate::ast::Attribute<'input>]| -> (bool, bool) {
+            (
+                attributes.iter().any(|a| a.name.eq_str("trusted")),
+                attributes.iter().any(|a| a.name.eq_str("io")),
+            )
+        };
+        if let Some(method) = self
+            .trait_env
+            .lookup_inherent_methods(ty, &self.ctx)
+            .iter()
+            .find(|method| method.name == name)
+        {
+            return Some(pair(&method.attributes));
+        }
+        for candidate in self.trait_env.lookup_impls_for_type(ty) {
+            if let Some(method) = candidate.methods.iter().find(|method| method.name == name) {
+                return Some(pair(&method.attributes));
+            }
+        }
+        None
     }
 
     /// Enter a region whose `return` statements check against `ret`; hand the result to
@@ -14488,4 +14538,9 @@ struct FunctionBodyScope<'input> {
     return_type: Option<TypeId>,
     must_handle: std::collections::HashSet<Symbol>,
     hints: Vec<crate::ast::Expr<'input>>,
+    /// `@auto_ro` / `@auto_coerce`: per-function reference-coercion switches. They belong to this state
+    /// machine, not to a separate manual pair — a missed restore would grant the implicit freeze to every
+    /// later function in the same compilation.
+    auto_ro: bool,
+    auto_coerce: bool,
 }

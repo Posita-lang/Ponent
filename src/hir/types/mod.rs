@@ -3369,6 +3369,23 @@ impl<'input> TypeContext<'input> {
     // discipline subst()/replace_generic() enforce. A raw TypeId replacement
     // planted under a binder it mentions free is silent capture (type
     // confusion); these arms currently do neither.
+    /// Whether any replacement would be *captured* by a binder at `index`: a raw `TypeId` swap that
+    /// plants a type mentioning a bound variable under its binder is type confusion, and it fails silently.
+    fn replacement_captures_binder(
+        &self,
+        replacements: &std::collections::HashMap<TypeId, TypeId>,
+        index: usize,
+    ) -> bool {
+        let captures = replacements
+            .values()
+            .any(|&value| self.mentions_generic_param(value, index));
+        debug_assert!(
+            !captures,
+            "replace_type_ids would capture bindable param index {index} under its binder"
+        );
+        captures
+    }
+
     #[allow(dead_code)]
     pub fn replace_type_ids(
         &mut self,
@@ -3478,6 +3495,12 @@ impl<'input> TypeContext<'input> {
                 param_name,
                 body,
             } => {
+                // Shadowing: a replacement naming this binder cannot be planted inside it. Refusing the
+                // subtree rewrite keeps the result type-correct; the rewrite itself needs the de Bruijn
+                // stack that lands with the match-arm wiring.
+                if self.replacement_captures_binder(replacements, *param_index) {
+                    return ty;
+                }
                 let b = self.replace_type_ids(*body, replacements);
                 self.alloc(TypeData::Forall {
                     param_index: *param_index,
@@ -3490,6 +3513,9 @@ impl<'input> TypeContext<'input> {
                 param_name,
                 body,
             } => {
+                if self.replacement_captures_binder(replacements, *param_index) {
+                    return ty;
+                }
                 let b = self.replace_type_ids(*body, replacements);
                 self.alloc(TypeData::Mu {
                     param_index: *param_index,
@@ -3502,6 +3528,9 @@ impl<'input> TypeContext<'input> {
                 param_name,
                 body,
             } => {
+                if self.replacement_captures_binder(replacements, *param_index) {
+                    return ty;
+                }
                 let b = self.replace_type_ids(*body, replacements);
                 self.alloc(TypeData::Nu {
                     param_index: *param_index,
@@ -3521,6 +3550,9 @@ impl<'input> TypeContext<'input> {
                 name,
                 base,
             } => {
+                if self.replacement_captures_binder(replacements, *param_index) {
+                    return ty;
+                }
                 let b = self.replace_type_ids(*base, replacements);
                 self.alloc(TypeData::Exists {
                     param_index: *param_index,

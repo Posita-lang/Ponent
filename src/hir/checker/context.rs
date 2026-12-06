@@ -19,6 +19,10 @@ pub(crate) struct ScopeGuard<'a, 'tcx, 'src, 'input> {
     pub(crate) old_function: Option<DefId>,
     pub(crate) old_return: Option<TypeId>,
     pub(crate) old_trusted: bool,
+    /// `@pure` is per-function state too: without it a nested `def` returns and leaves the *inner*
+    /// function's purity in place, so the outer function's remaining calls are checked under the wrong
+    /// effect permissions.
+    pub(crate) old_pure: bool,
     pub(crate) should_restore: bool,
     /// True after `exit_inference_scope` has been called (infer stack already popped).
     inference_popped: bool,
@@ -33,11 +37,13 @@ impl<'a, 'tcx, 'src, 'input> ScopeGuard<'a, 'tcx, 'src, 'input> {
         let old_function = checker.current_function;
         let old_return = checker.current_return_type;
         let old_trusted = checker.current_function_trusted;
+        let old_pure = checker.current_function_pure;
         ScopeGuard {
             checker,
             old_function,
             old_return,
             old_trusted,
+            old_pure,
             should_restore: true,
             inference_popped: false,
             saved_tree: None,
@@ -94,6 +100,7 @@ impl<'a, 'tcx, 'src, 'input> ScopeGuard<'a, 'tcx, 'src, 'input> {
         self.checker.current_function = self.old_function;
         self.checker.current_return_type = self.old_return;
         self.checker.current_function_trusted = self.old_trusted;
+        self.checker.current_function_pure = self.old_pure;
         self.should_restore = false;
         result
     }
@@ -122,6 +129,7 @@ impl<'a, 'tcx, 'src, 'input> Drop for ScopeGuard<'a, 'tcx, 'src, 'input> {
             self.checker.current_function = self.old_function;
             self.checker.current_return_type = self.old_return;
             self.checker.current_function_trusted = self.old_trusted;
+            self.checker.current_function_pure = self.old_pure;
         }
     }
 }

@@ -936,36 +936,36 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             .map(|s| s.as_str().to_string())
             .unwrap_or_else(|| "this function".to_string());
 
-        // Look up function attributes once for repeated checks.
-        // ⚠️ TODO(security): For `x.foo()` (FieldAccess) forms, `lookup_function`
-        //   looks up "foo" as a free function, which will likely return None
-        //   for methods (registered under trait/impl).  In those cases we fall
-        //   back to `(false, false)` — meaning @trusted and @io attribute checks
-        //   are silently skipped for method calls.  Proper fix requires looking
-        //   up method attributes through the receiver type's impl blocks.
-        let (has_trusted, has_io) = callee_name
-            .and_then(|name| self.checker.symbols.lookup_function(name))
-            .map(|f| {
-                let has_trusted = f.attributes.iter().any(|a| a.name.eq_str("trusted"));
-                let has_io = f.attributes.iter().any(|a| a.name.eq_str("io"));
-                (has_trusted, has_io)
-            })
-            .unwrap_or((false, false));
+        // Resolve the callee's attributes through the namespace that actually declares it: a free
+        // function for a path/identifier callee, and the receiver type's inherent plus trait-impl methods
+        // for `x.foo()`. Treating "no declaration found" as "declares neither attribute" is what used to
+        // silently disable the `@trusted`/`@io` sandbox checks for method calls.
+        let receiver_ty = match callee {
+            Expr::FieldAccess { base, .. } => match base {
+                Expr::Ident(receiver, _) => self.checker.local_variable_types.get(*receiver),
+                _ => None,
+            },
+            _ => None,
+        };
+        let resolved_attributes = match (callee_name, receiver_ty) {
+            (Some(name), Some(ty)) => self.checker.method_attributes_of(ty, name),
+            (Some(name), None) => self.checker.symbols.lookup_function(name).map(|f| {
+                (
+                    f.attributes.iter().any(|a| a.name.eq_str("trusted")),
+                    f.attributes.iter().any(|a| a.name.eq_str("io")),
+                )
+            }),
+            _ => None,
+        };
+        let (has_trusted, has_io) = resolved_attributes.unwrap_or((false, false));
 
-        // In strict mode, warn if we couldn't resolve the callee's attributes
-        // (e.g. method call on a FieldAccess target), as sandbox checks rely
-        // on knowing whether a function is @trusted or @io.
+        // Strict mode: report only the genuinely unverifiable shapes (e.g. a method on a receiver whose
+        // type is not known here), because sandbox checks depend on knowing `@trusted`/`@io`.
         if self.checker.strict_mode
             && callee_name.is_some()
-            && self
-                .checker
-                .symbols
-                .lookup_function(callee_name.unwrap())
-                .is_none()
+            && resolved_attributes.is_none()
             && matches!(callee, Expr::FieldAccess { .. })
         {
-            // Could also look up through the receiver type's inherent methods
-            // here; for now just warn that the check is incomplete.
             self.checker.diagnostics.push(
                         Diagnostic::warning(format!(
                             "cannot verify @trusted/@io attributes for method `{}` — \
@@ -974,7 +974,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         ))
                         .with_code_str(ErrCode::W092)
                         .with_span(*span)
-                        .with_help("method attributes are resolved through trait/impl lookup, which is not yet supported here"),
+                        .with_help("the receiver type is not known at this point, so the method's declared attributes cannot be resolved"),
                     );
         }
 
@@ -1730,10 +1730,18 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         };
         let (scrut_hir, scrut_ty) = self.infer_expr(scrutinee, None)?;
         let mut hir_arms = Vec::new();
+        // The cross-arm accumulator starts empty and takes the first *contributing* arm's type.
+        //
+        // Seeding it from the expected type — rustc's `CoerceMany::with_capacity(coerce_first, …)` — was
+        // implemented and measured against the suite, then reverted: unifying the expectation against the
+        // first arm discharges existential skolems directly, which bypasses this checker's closure rule for
+        // `exists` refinement (`test_exist_refine_when_open_rhs` moved from rejected to accepted, i.e. an
+        // arm type `&[X]` was silently served as `&[Int<32>]`). rustc can seed because a coercion/
+        // placeholder layer sits between the two; here the refinement check is the guard, so the
+        // expectation has to be applied *after* the arms, not as their starting point.
         let mut arm_ty = None;
-        // Span of the first non-discharging arm that accumulated into
-        // arm_ty — used as the error location for the retroactive
-        // expected-type check (more precise than the whole-match span).
+        // Span of the first non-discharging arm that accumulated into arm_ty — used as the error location
+        // for the retroactive expected-type check (more precise than the whole-match span).
         let mut first_pre_discharge_span = None;
         // ── Seal-the-wall ────────────────────────────
         // When this match has a known expected type (e.g.

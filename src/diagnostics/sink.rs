@@ -1457,6 +1457,14 @@ impl BufferPool {
         // A recycled buffer is already empty; the clear keeps the invariant
         // independent of the recycle path.
         buf.clear();
+        // A *shared* pool can hand back a buffer some other factory built with a smaller capacity. The
+        // requested capacity is part of this factory's contract, so satisfy it here: growing once on
+        // hand-out keeps the promise without giving each factory its own pool (which defeated pooling
+        // entirely whenever a factory was built per emitter or per batch).
+        let wanted = capacity.min(MAX_SINK_CAPACITY);
+        if buf.capacity() < wanted {
+            buf.reserve(wanted);
+        }
         buf
     }
 
@@ -1668,10 +1676,17 @@ pub fn pooled_string() -> impl MakeSink<Sink = PooledStringSink> {
 #[must_use]
 pub fn pooled_string_with_capacity(capacity: usize) -> impl MakeSink<Sink = PooledStringSink> {
     let capacity = clamp_capacity(capacity);
-    let pool = std::sync::Arc::new(BufferPool::new(MAX_POOLED_BUFFERS));
-    // Seed one buffer so the very first batch does not allocate; `recycle` applies
-    // the same guards as every later return, so a mis-seeded pool cannot happen.
-    pool.recycle(String::with_capacity(capacity));
+    // One pool for the process, not one per factory: `BufferPool`'s own contract says pooling is a
+    // process-wide concern, and a factory built per emitter (or per batch) otherwise pays a fresh
+    // allocation plus seed every time while its predecessor's buffers sit unreachable.
+    static POOL: std::sync::LazyLock<std::sync::Arc<BufferPool>> = std::sync::LazyLock::new(|| {
+        let pool = std::sync::Arc::new(BufferPool::new(MAX_POOLED_BUFFERS));
+        // Seed one buffer so the very first batch does not allocate; `recycle` applies the same guards
+        // as every later return, so a mis-seeded pool cannot happen.
+        pool.recycle(String::new());
+        pool
+    });
+    let pool = std::sync::Arc::clone(&POOL);
     move || PooledStringSink {
         buf: pool.take(capacity),
         pool: std::sync::Arc::clone(&pool),

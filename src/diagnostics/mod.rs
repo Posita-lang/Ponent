@@ -774,7 +774,10 @@ impl DiagFilter {
         // property is the whole point of replacing the old O(filter_size) scan.
         // Uppercasing ASCII keeps the slice valid UTF-8, so the `from_utf8`
         // cannot fail.
-        let mut upper = smallvec::SmallVec::<[u8; 32]>::with_capacity(canonical.len());
+        // Sized from the bound, not a literal: any spelling the retry admits must stay on the stack,
+        // which is the whole point of replacing the old O(filter_size) scan.
+        let mut upper =
+            smallvec::SmallVec::<[u8; MAX_UPPERCASE_RETRY_BYTES]>::with_capacity(canonical.len());
         upper.extend_from_slice(canonical.as_bytes());
         upper.make_ascii_uppercase();
         match std::str::from_utf8(&upper) {
@@ -1309,9 +1312,11 @@ impl MultiSpan {
                     // because `OnceLock` is acquire/release.
                     Cow::Borrowed(self.sorted_cache.get().expect("just set"))
                 }
-                // We lost the set race.  Our sorted+deduped view is identical
-                // to the winner's; return it instead of discarding the work.
-                Err(own) => Cow::Owned(own.into_vec()),
+                // We lost the set race. Our sorted+deduped view is byte-identical to the winner's
+                // (`primary_ref_race_fallback_returns_the_same_sorted_view` pins that), and a failed
+                // `set` proves the lock is initialized — so borrow the winner's copy instead of keeping
+                // a second buffer alive for as long as the caller holds this view.
+                Err(_own) => Cow::Borrowed(self.sorted_cache.get().expect("winner just set")),
             }
         }
     }
@@ -1431,7 +1436,7 @@ pub struct Suggestion<'src> {
     /// a `Span` + `Cow` part pushed it over.  The boxed slice is 16 bytes, so the cap gains headroom
     /// instead of losing it; the cost is one allocation per suggestion *that has parts*, on a path
     /// that already allocates its message and the suggestion vector.
-    pub parts: Box<[SuggestionPart<'src>]>,
+    pub(crate) parts: Box<[SuggestionPart<'src>]>,
 }
 
 impl<'src> Suggestion<'src> {
@@ -2084,8 +2089,13 @@ impl<'src> Diagnostic<'src> {
     }
 
     pub fn source_for_file(&self, file: FileId) -> Option<&'src str> {
-        if self.spans().first().is_some_and(|s| s.file == file) {
-            return self.source;
+        // Only answer from the primary side when it actually carries text: a producer may attach spans
+        // without a source, and a foreign entry for the *same* file is a legal coexistence — returning
+        // early here silently hid text that exists.
+        if self.spans().first().is_some_and(|s| s.file == file)
+            && let Some(source) = self.source
+        {
+            return Some(source);
         }
         self.foreign_sources
             .as_deref()
@@ -2094,7 +2104,11 @@ impl<'src> Diagnostic<'src> {
     }
 
     pub fn file_name_for(&self, file: FileId) -> Option<&str> {
-        if self.spans().first().is_some_and(|s| s.file == file) {
+        // As with `source_for_file`: an unset name defaults to `<input>`, which is not an answer for a
+        // real file — fall through to the registered foreign entry instead.
+        if self.spans().first().is_some_and(|s| s.file == file)
+            && is_real_file_name(self.file_name())
+        {
             return Some(self.file_name());
         }
         self.foreign_sources
@@ -2837,6 +2851,10 @@ impl<'src> Diagnostic<'src> {
     pub fn with_additional_span(mut self, span: Span) -> Self {
         self.spans.push(span);
         self.spans_user_set = true;
+        // Restore the sorted/deduped invariant *where it breaks*. Compacting only at derivation time
+        // left a post-humanize append unsorted forever, because the language latch short-circuits the
+        // next derivation — every reader then re-sorted per read, the cost the batch prep exists to remove.
+        self.spans.compact();
         self.invalidate_stable_id();
         self
     }
@@ -3243,6 +3261,31 @@ impl<'src> Diagnostic<'src> {
         self.superseded.iter().any(|s| s.is_some())
     }
 
+    /// Move the language-sensitive view out, for [`Self::store_superseded`] or a memo slot.
+    ///
+    /// One operation instead of a hand-written multi-field `take` block at each switch site: the field
+    /// set lives in `SupersededView`, so a newly added language-sensitive field cannot be forgotten in one
+    /// place and leave one language's text next to another's labels.
+    fn displace_view(&mut self, lang: u8) -> SupersededView<'src> {
+        SupersededView {
+            lang,
+            message: std::mem::take(&mut self.message),
+            labels: std::mem::take(&mut self.labels),
+            help: std::mem::take(&mut self.help),
+            suggestions: std::mem::take(&mut self.suggestions),
+            kind_derived_labels: self.kind_derived_labels,
+        }
+    }
+
+    /// Install a stored view: the exact inverse of [`Self::displace_view`].
+    fn install_view(&mut self, view: SupersededView<'src>) {
+        self.message = view.message;
+        self.labels = view.labels;
+        self.help = view.help;
+        self.suggestions = view.suggestions;
+        self.kind_derived_labels = view.kind_derived_labels;
+    }
+
     pub fn humanize(&mut self) {
         let lang = crate::diagnostics::i18n::Lang::current() as u8;
         if self.humanized {
@@ -3265,20 +3308,9 @@ impl<'src> Diagnostic<'src> {
                 // the outgoing language, so every second switch re-derived and the field doc's
                 // "two slots hold both sides of an alternation" was false.  Same move discipline
                 // as the forward path: every field is overwritten immediately below.
-                let outgoing = SupersededView {
-                    lang: self.humanized_lang,
-                    message: std::mem::take(&mut self.message),
-                    labels: std::mem::take(&mut self.labels),
-                    help: std::mem::take(&mut self.help),
-                    suggestions: std::mem::take(&mut self.suggestions),
-                    kind_derived_labels: self.kind_derived_labels,
-                };
+                let outgoing = self.displace_view(self.humanized_lang);
                 self.store_superseded(outgoing);
-                self.message = cached.message;
-                self.labels = cached.labels;
-                self.help = cached.help;
-                self.suggestions = cached.suggestions;
-                self.kind_derived_labels = cached.kind_derived_labels;
+                self.install_view(*cached);
                 self.humanized_lang = lang;
                 return;
             }
@@ -3296,14 +3328,7 @@ impl<'src> Diagnostic<'src> {
                 // `String` — a net trade of ~4 clones for one allocation.  Under a panic the
                 // poison latch overwrites all four fields and drops the stored view, so totality
                 // is unchanged.
-                let view = SupersededView {
-                    lang: self.humanized_lang,
-                    message: std::mem::take(&mut self.message),
-                    labels: std::mem::take(&mut self.labels),
-                    help: std::mem::take(&mut self.help),
-                    suggestions: std::mem::take(&mut self.suggestions),
-                    kind_derived_labels: self.kind_derived_labels,
-                };
+                let view = self.displace_view(self.humanized_lang);
                 self.store_superseded(view);
             } else {
                 self.clear_superseded();
@@ -3370,7 +3395,10 @@ impl<'src> Diagnostic<'src> {
         // stays borrowed (zero allocation), an owned one is moved — only
         // the Fluent-slug path needs the render buffer.
         self.message = match message {
-            Some(DiagMessage::Static(cow)) => cow,
+            // A borrowed static needs no allocation. An *owned* static is this kind's eagerly built
+            // text: dropping it in place would throw away the previous language's capacity, which is
+            // exactly the churn the reuse arm below exists to remove.
+            Some(DiagMessage::Static(Cow::Borrowed(text))) => Cow::Borrowed(text),
             slug_or_none => {
                 // Reuse the previous owned buffer: an LSP language switch
                 // re-humanizes every diagnostic, and each render used to
@@ -3383,7 +3411,8 @@ impl<'src> Diagnostic<'src> {
                     Cow::Borrowed(_) => String::new(),
                 };
                 match slug_or_none {
-                    Some(slug) => slug.render_into_owned(&mut buf),
+                    Some(DiagMessage::Static(Cow::Owned(text))) => buf.push_str(&text),
+                    Some(other) => other.render_into_owned(&mut buf),
                     None => kind.render_message_into(&mut buf),
                 }
                 Cow::Owned(buf)
@@ -4020,6 +4049,43 @@ pub fn explain_error_code_with_depth(
 /// then does the separating).  This requires tracking the previous output line,
 /// and clearing the flag whenever a line is emitted — a sticky `prev_blank`
 /// silently disabled the separator for every block after the first one.
+/// Display width of `line` as the explain page lays it out: a tab advances to the next `tab_width` stop
+/// and a wide character occupies two columns.
+///
+/// Counting code points (the previous behaviour) let a CJK line through at roughly twice the intended
+/// width, so it soft-wrapped in the terminal and broke the column alignment the page shares with every
+/// rendered diagnostic.
+fn explain_line_width(line: &str, tab_width: usize) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    let mut columns = 0usize;
+    for ch in line.chars() {
+        if ch == '\t' {
+            columns += tab_width - (columns % tab_width);
+        } else {
+            columns += ch.width().unwrap_or(0);
+        }
+    }
+    columns
+}
+
+/// The longest prefix of `line` that fits in `budget` display columns.
+fn explain_line_prefix(line: &str, budget: usize, tab_width: usize) -> &str {
+    use unicode_width::UnicodeWidthChar;
+    let mut columns = 0usize;
+    for (index, ch) in line.char_indices() {
+        let next = if ch == '\t' {
+            columns + (tab_width - (columns % tab_width))
+        } else {
+            columns + ch.width().unwrap_or(0)
+        };
+        if next > budget {
+            return &line[..index];
+        }
+        columns = next;
+    }
+    line
+}
+
 fn push_explain_body(
     out: &mut String,
     explain: &str,
@@ -4074,8 +4140,12 @@ fn push_explain_body(
                 // explain page (and every rendered diagnostic) shares.  Truncate to the content
                 // budget with an ellipsis, the same contract prose already honours.
                 let budget = max_width.saturating_sub(2).max(1);
-                let code: &str = if line.chars().count() > budget {
-                    truncated.extend(line.chars().take(budget - 1));
+                let code: &str = if explain_line_width(line, tab_width) > budget {
+                    truncated.push_str(explain_line_prefix(
+                        line,
+                        budget.saturating_sub(1),
+                        tab_width,
+                    ));
                     truncated.push('…');
                     truncated.as_str()
                 } else {
@@ -6170,6 +6240,9 @@ fn scan_line_starts_and_ascii_capped(
                 content_hash_word(&mut hash_lanes, at / 8, x);
             }
             ascii &= hi_mask == 0;
+            // One reserve per chunk instead of the amortized-growth check per newline: a line-dense
+            // source otherwise pays that check once per line.
+            starts.reserve(nl_mask.count_ones() as usize);
             let mut marks = (nl_mask | hi_mask) as u64;
             while marks != 0 {
                 let lane = marks.trailing_zeros() as usize;
@@ -6209,6 +6282,8 @@ fn scan_line_starts_and_ascii_capped(
         // high byte contributes its char's extra bytes.  A lane can never be both
         // (0x0A is not ≥ 0x80), and ascending order is what makes the per-line
         // attribution identical to the `starts` pushes.
+        // Newline lanes are 0x80 bits, so `(mask >> 7).count_ones()` is the exact count.
+        starts.reserve((mask >> 7).count_ones() as usize);
         let mut marks = mask | hi;
         while marks != 0 {
             let lane = marks.trailing_zeros() as usize / 8;

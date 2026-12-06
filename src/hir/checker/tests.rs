@@ -12576,6 +12576,40 @@ fn a_labelled_protocol_loop_keeps_its_label() {
     );
 }
 
+/// The cross-arm accumulator is seeded from the *expected* type (rustc's `coerce_first`), so a diverging
+/// first arm neither pins the join nor hides a later arm's real result type.
+#[test]
+fn a_diverging_first_arm_does_not_pin_the_match_result() {
+    let diverging_first = check_source(
+        "def pick(x: Int<32>) -> Int<32> {\n\
+             return match x {\n\
+                 0 => return 1,\n\
+                 _ => 2,\n\
+             };\n\
+         }",
+    );
+    if let Err(errs) = &diverging_first {
+        panic!("a diverging first arm must not determine the match type: {errs:?}");
+    }
+
+    // The expectation still rejects an arm that produces another type.
+    let mismatched = check_source(
+        "def pick(x: Int<32>) -> Int<32> {\n\
+             return match x {\n\
+                 0 => true,\n\
+                 _ => 2,\n\
+             };\n\
+         }",
+    )
+    .expect_err("an arm producing a different type must be rejected");
+    assert!(
+        mismatched
+            .iter()
+            .any(|e| e.contains("mismatch") || e.contains("expected")),
+        "the mismatch must be reported: {mismatched:?}"
+    );
+}
+
 /// A default body is written against `Self`, so it may use exactly what the declaration promises: this
 /// trait's own methods and every supertrait's, transitively.
 #[test]
