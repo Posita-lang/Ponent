@@ -14,56 +14,49 @@ fn alloc_slice<'input, T: Clone>(
     arena.alloc_slice_clone(&v)
 }
 
-/// Trait for visitor result types that can be "output" (no-op continuation).
-pub trait VisitorResult {
-    fn output() -> Self;
-}
-
-impl VisitorResult for () {
-    fn output() -> Self {}
-}
-
-impl<T> VisitorResult for Option<T> {
-    fn output() -> Self {
-        None
-    }
-}
-
 /// AST visitor (immutable, shared references).
 pub trait Visitor<'ast, 'input>: Sized {
-    type Result: VisitorResult;
 
-    fn visit_expr(&mut self, expr: &'ast Expr<'input>) -> Self::Result {
+    fn visit_expr(&mut self, expr: &'ast Expr<'input>) -> () {
         walk_expr(self, expr)
     }
-    fn visit_stmt(&mut self, stmt: &'ast Stmt<'input>) -> Self::Result {
+    fn visit_stmt(&mut self, stmt: &'ast Stmt<'input>) -> () {
         walk_stmt(self, stmt)
     }
     /// Visit an `Item` (top-level or block-level).  The default delegates
     /// to `walk_item`; visitors that only care about statements can
     /// override `visit_stmt` and leave `visit_item` at the default.
-    fn visit_item(&mut self, item: &'ast Item<'input>) -> Self::Result {
+    fn visit_item(&mut self, item: &'ast Item<'input>) -> () {
         walk_item(self, item)
     }
-    fn visit_ty(&mut self, ty: &'ast Type<'input>) -> Self::Result {
+    fn visit_ty(&mut self, ty: &'ast Type<'input>) -> () {
         walk_ty(self, ty)
     }
-    fn visit_pattern(&mut self, pat: &'ast Pattern<'input>) -> Self::Result {
+    fn visit_pattern(&mut self, pat: &'ast Pattern<'input>) -> () {
         walk_pattern(self, pat)
     }
-    fn visit_literal(&mut self, _lit: &'ast Literal) -> Self::Result {
-        Self::Result::output()
+    fn visit_literal(&mut self, _lit: &'ast Literal) -> () {
+        ()
     }
-    fn visit_ident(&mut self, _name: Symbol, _span: &'ast Span) -> Self::Result {
-        Self::Result::output()
+    fn visit_ident(&mut self, _name: Symbol, _span: &'ast Span) -> () {
+        ()
     }
-    fn visit_param(&mut self, param: &'ast Param<'input>) -> Self::Result {
+    /// One segment of a path (`A::B::c` — `A`, `B`, `c` separately).  Paths
+    /// were invisible to every tool built on the walker before this hook.
+    fn visit_path_segment(&mut self, _name: Symbol, _span: &'ast Span) {}
+    /// A struct-literal or record field name.
+    fn visit_field_name(&mut self, _name: Symbol, _span: &'ast Span) {}
+    /// A closure capture.
+    fn visit_capture(&mut self, _capture: &'ast Capture) {}
+    /// A contract label (`@ok(pat)`, `@err(pat)`).
+    fn visit_label(&mut self, _name: Symbol, _span: &'ast Span) {}
+    fn visit_param(&mut self, param: &'ast Param<'input>) -> () {
         walk_param(self, param)
     }
-    fn visit_contract(&mut self, contract: &'ast Contract<'input>) -> Self::Result {
+    fn visit_contract(&mut self, contract: &'ast Contract<'input>) -> () {
         walk_contract(self, contract)
     }
-    fn visit_attribute(&mut self, attr: &'ast Attribute<'input>) -> Self::Result {
+    fn visit_attribute(&mut self, attr: &'ast Attribute<'input>) -> () {
         walk_attribute(self, attr)
     }
 }
@@ -73,7 +66,7 @@ pub trait Visitor<'ast, 'input>: Sized {
 pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
     visitor: &mut V,
     expr: &'ast Expr<'input>,
-) -> V::Result {
+) -> () {
     match expr {
         Expr::Literal(lit, _) => visitor.visit_literal(lit),
         Expr::Ident(name, span) => visitor.visit_ident(*name, span),
@@ -91,7 +84,7 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
             for arg in *args {
                 visitor.visit_expr(arg);
             }
-            V::Result::output()
+            ()
         }
         Expr::Index { base, index, .. } => {
             visitor.visit_expr(base);
@@ -116,25 +109,37 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
             if let Some(e) = end {
                 visitor.visit_expr(e);
             }
-            V::Result::output()
+            ()
         }
-        Expr::StructLit { fields, .. } => {
-            for (_, e) in *fields {
+        Expr::StructLit {
+            path,
+            fields,
+            span,
+        } => {
+            for s in *path {
+                visitor.visit_path_segment(*s, span);
+            }
+            for (name, e) in *fields {
+                visitor.visit_field_name(*name, span);
                 visitor.visit_expr(e);
             }
-            V::Result::output()
+            ()
         }
         Expr::EnumLit {
+            path,
             variant,
             payload,
             span,
             ..
         } => {
+            for s in *path {
+                visitor.visit_path_segment(*s, span);
+            }
             visitor.visit_ident(*variant, span);
             if let Some(e) = payload {
                 visitor.visit_expr(e)
             } else {
-                V::Result::output()
+                ()
             }
         }
         Expr::Move(e, _)
@@ -144,7 +149,8 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
         | Expr::Old(e, _) => visitor.visit_expr(e),
         Expr::PolyBox { expr, scheme, .. } | Expr::PolyUnbox { expr, scheme, .. } => {
             if let Some(sc) = scheme {
-                walk_type_scheme(visitor, sc);
+                // `scheme` is an arena reference now.
+                walk_type_scheme(visitor, *sc);
             }
             visitor.visit_expr(expr)
         }
@@ -152,21 +158,30 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
             for s in *body {
                 visitor.visit_stmt(s);
             }
-            V::Result::output()
+            ()
         }
-        Expr::Path(_, _) => V::Result::output(),
+        Expr::Path(segs, span) => {
+            for s in *segs {
+                visitor.visit_path_segment(*s, span);
+            }
+            ()
+        }
         Expr::Tuple(exprs, _) | Expr::Array(exprs, _) => {
             for e in *exprs {
                 visitor.visit_expr(e);
             }
-            V::Result::output()
+            ()
         }
         Expr::Closure {
             params,
+            captures,
             return_type,
             body,
             ..
         } => {
+            for c in *captures {
+                visitor.visit_capture(c);
+            }
             for p in *params {
                 visitor.visit_param(p);
             }
@@ -176,7 +191,7 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
             for s in *body {
                 visitor.visit_stmt(s);
             }
-            V::Result::output()
+            ()
         }
         Expr::If {
             cond,
@@ -193,7 +208,7 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
                     visitor.visit_stmt(s);
                 }
             }
-            V::Result::output()
+            ()
         }
         Expr::IfLet {
             pattern,
@@ -212,7 +227,7 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
                     visitor.visit_stmt(s);
                 }
             }
-            V::Result::output()
+            ()
         }
         Expr::Match {
             scrutinee, arms, ..
@@ -225,31 +240,47 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
                 }
                 visitor.visit_expr(&arm.body);
             }
-            V::Result::output()
+            ()
         }
         Expr::Block(stmts, _) | Expr::UnsafeBlock { body: stmts, .. } => {
             for s in *stmts {
                 visitor.visit_stmt(s);
             }
-            V::Result::output()
+            ()
         }
         Expr::Catch {
             expr: e, branches, ..
         } => {
             visitor.visit_expr(e);
             for b in *branches {
+                // The pattern and its binder are binding sites in the tree — the renamer already
+                // honours them (`pattern_binds`/`bind`), so a walker that skipped them disagreed
+                // with the AST it walks.
+                visitor.visit_pattern(&b.pattern);
+                if let Some(name) = b.bind {
+                    visitor.visit_ident(name, &b.span);
+                }
                 for s in b.body {
                     visitor.visit_stmt(s);
                 }
             }
-            V::Result::output()
+            ()
         }
-        Expr::Quantified { range, body, .. } => {
+        Expr::Quantified {
+            binder,
+            range,
+            body,
+            span,
+            ..
+        } => {
+            // The one binding site in an expression the walker could not see; `Match`/`IfLet`
+            // patterns were already visited.
+            visitor.visit_ident(*binder, span);
             visitor.visit_expr(range);
             visitor.visit_expr(body)
         }
-        Expr::Error(_) => V::Result::output(),
-        Expr::CompileError(_, _) => V::Result::output(),
+        Expr::Error(_) => (),
+        Expr::CompileError(_, _) => (),
         Expr::TypeInfo(ty, _) => visitor.visit_ty(ty),
         Expr::LayoutOf(ty, _) => visitor.visit_ty(ty),
     }
@@ -258,7 +289,7 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
 pub fn walk_stmt<'ast, 'input, V: Visitor<'ast, 'input>>(
     visitor: &mut V,
     stmt: &'ast Stmt<'input>,
-) -> V::Result {
+) -> () {
     match stmt {
         Stmt::VariableDef {
             name,
@@ -315,7 +346,7 @@ pub fn walk_stmt<'ast, 'input, V: Visitor<'ast, 'input>>(
                     TypeModifier::Overflow(_) | TypeModifier::NoDefault => {}
                 }
             }
-            V::Result::output()
+            ()
         }
         Stmt::Item(item) => visitor.visit_item(item),
         Stmt::Expression(expr) => visitor.visit_expr(expr),
@@ -334,7 +365,7 @@ pub fn walk_stmt<'ast, 'input, V: Visitor<'ast, 'input>>(
                     visitor.visit_stmt(s);
                 }
             }
-            V::Result::output()
+            ()
         }
         Stmt::IfLet {
             pattern,
@@ -353,7 +384,7 @@ pub fn walk_stmt<'ast, 'input, V: Visitor<'ast, 'input>>(
                     visitor.visit_stmt(s);
                 }
             }
-            V::Result::output()
+            ()
         }
         Stmt::While {
             cond,
@@ -372,7 +403,7 @@ pub fn walk_stmt<'ast, 'input, V: Visitor<'ast, 'input>>(
             for s in *body {
                 visitor.visit_stmt(s);
             }
-            V::Result::output()
+            ()
         }
         Stmt::WhileLet {
             pattern,
@@ -393,13 +424,13 @@ pub fn walk_stmt<'ast, 'input, V: Visitor<'ast, 'input>>(
             for s in *body {
                 visitor.visit_stmt(s);
             }
-            V::Result::output()
+            ()
         }
         Stmt::Loop { body, .. } => {
             for s in *body {
                 visitor.visit_stmt(s);
             }
-            V::Result::output()
+            ()
         }
         Stmt::For {
             pattern,
@@ -420,13 +451,22 @@ pub fn walk_stmt<'ast, 'input, V: Visitor<'ast, 'input>>(
             for s in *body {
                 visitor.visit_stmt(s);
             }
-            V::Result::output()
+            ()
         }
-        Stmt::Return { value, .. } => {
+        Stmt::Return {
+            value,
+            labels,
+            span,
+        } => {
+            // `return @label1 expr` labels are matched against `ensures @label` clauses:
+            // skipping them made every label-based consumer blind to labeled returns.
+            for l in *labels {
+                visitor.visit_label(*l, span);
+            }
             if let Some(e) = value {
                 visitor.visit_expr(e)
             } else {
-                V::Result::output()
+                ()
             }
         }
         Stmt::Assign { target, value, .. } => {
@@ -442,7 +482,7 @@ pub fn walk_stmt<'ast, 'input, V: Visitor<'ast, 'input>>(
             for s in *body {
                 visitor.visit_stmt(s);
             }
-            V::Result::output()
+            ()
         }
         Stmt::ScopeCleanup {
             name,
@@ -458,17 +498,17 @@ pub fn walk_stmt<'ast, 'input, V: Visitor<'ast, 'input>>(
             for s in *body {
                 visitor.visit_stmt(s);
             }
-            V::Result::output()
+            ()
         }
         Stmt::Unsafe { body, .. } => {
             for s in *body {
                 visitor.visit_stmt(s);
             }
-            V::Result::output()
+            ()
         }
         Stmt::GhostVariableDef { inner, .. } => visitor.visit_stmt(inner),
-        Stmt::Leave { .. } | Stmt::Continue { .. } | Stmt::Trigger { .. } => V::Result::output(),
-        Stmt::Error(_) => V::Result::output(),
+        Stmt::Leave { .. } | Stmt::Continue { .. } | Stmt::Trigger { .. } => (),
+        Stmt::Error(_) => (),
     }
 }
 
@@ -480,7 +520,7 @@ pub fn walk_stmt<'ast, 'input, V: Visitor<'ast, 'input>>(
 pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
     visitor: &mut V,
     item: &'ast Item<'input>,
-) -> V::Result {
+) -> () {
     match item {
         Item::FunctionDef {
             span,
@@ -545,7 +585,7 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
                     visitor.visit_ty(&eq.right);
                 }
             }
-            V::Result::output()
+            ()
         }
         Item::TypeDef {
             name,
@@ -579,10 +619,11 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
             for c in contracts.iter() {
                 visitor.visit_contract(c);
             }
-            V::Result::output()
+            ()
         }
         Item::TraitDef {
             name,
+            super_traits,
             methods,
             associated_types,
             span,
@@ -593,12 +634,23 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
             for attr in attributes.iter() {
                 visitor.visit_attribute(attr);
             }
+            for t in *super_traits {
+                visitor.visit_ty(t);
+            }
             for m in methods.iter() {
                 visitor.visit_ident(m.name, &m.span);
+                for c in m.contracts {
+                    visitor.visit_contract(c);
+                }
                 for p in m.params {
                     visitor.visit_param(p);
                 }
                 visitor.visit_ty(&m.return_type);
+                if let Some(body) = m.body {
+                    for s in body {
+                        visitor.visit_stmt(s);
+                    }
+                }
             }
             for at in associated_types.iter() {
                 visitor.visit_ident(at.name, &at.span);
@@ -606,7 +658,7 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
                     visitor.visit_ty(d);
                 }
             }
-            V::Result::output()
+            ()
         }
         Item::ImplBlock {
             span,
@@ -634,6 +686,13 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
                     visitor.visit_param(p);
                 }
                 visitor.visit_ty(&m.return_type);
+                // A method owes and yields contracts exactly like a free function (the AST says
+                // so); skipping them made every walker-built consumer — contract extraction,
+                // rename, doc generation — silently miss impl-method contracts.  `TraitMethod`
+                // was already visited, so the omission was asymmetric.
+                for c in m.contracts.iter() {
+                    visitor.visit_contract(c);
+                }
                 if let Some(b) = m.body {
                     for s in b {
                         visitor.visit_stmt(s);
@@ -673,9 +732,27 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
                     visitor.visit_ty(&eq.right);
                 }
             }
-            V::Result::output()
+            ()
         }
-        Item::Import { .. } => V::Result::output(),
+        Item::Import {
+            path,
+            items,
+            alias,
+            span,
+        } => {
+            for s in *path {
+                visitor.visit_path_segment(*s, span);
+            }
+            if let Some(names) = items {
+                for n in *names {
+                    visitor.visit_path_segment(*n, span);
+                }
+            }
+            if let Some(a) = alias {
+                visitor.visit_path_segment(*a, span);
+            }
+            ()
+        }
         Item::ExternFunction {
             name,
             params,
@@ -721,9 +798,9 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
                     visitor.visit_ty(b);
                 }
             }
-            V::Result::output()
+            ()
         }
-        Item::Edition(..) => V::Result::output(),
+        Item::Edition(..) => (),
         Item::LayoutDef {
             name,
             span,
@@ -733,7 +810,7 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
             for attr in attributes.iter() {
                 visitor.visit_attribute(attr);
             }
-            V::Result::output()
+            ()
         }
         Item::ComptimeBlock {
             captures,
@@ -750,7 +827,7 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
             for s in *body {
                 visitor.visit_stmt(s);
             }
-            V::Result::output()
+            ()
         }
         Item::Generate {
             attributes,
@@ -765,25 +842,33 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
             for s in *body {
                 visitor.visit_stmt(s);
             }
-            V::Result::output()
+            ()
         }
-        Item::Error(_) => V::Result::output(),
+        Item::Error(_) => (),
     }
 }
 
 pub fn walk_ty<'ast, 'input, V: Visitor<'ast, 'input>>(
     visitor: &mut V,
     ty: &'ast Type<'input>,
-) -> V::Result {
+) -> () {
     match ty {
-        Type::Path(_, _) | Type::Never(_) | Type::Regex(_, _) | Type::Error(_) => {
-            V::Result::output()
+        Type::Path(segs, span) => {
+            for s in *segs {
+                visitor.visit_path_segment(*s, span);
+            }
+            ()
         }
-        Type::Generic(base, args, _) => {
+        Type::Never(_) | Type::Regex(_, _) | Type::Error(_) => (),
+        Type::Generic(base, args, span) => {
             visitor.visit_ty(base);
             for arg in args.iter() {
                 match arg {
-                    GenericArg::Positional(t) | GenericArg::Named(_, t) => {
+                    GenericArg::Named(name, t) => {
+                        visitor.visit_field_name(*name, span);
+                        visitor.visit_ty(t);
+                    }
+                    GenericArg::Positional(t) => {
                         visitor.visit_ty(t);
                     }
                     GenericArg::Const(ac) => {
@@ -791,11 +876,20 @@ pub fn walk_ty<'ast, 'input, V: Visitor<'ast, 'input>>(
                     }
                 }
             }
-            V::Result::output()
+            ()
         }
-        Type::Reference { inner, .. } | Type::Pointer(inner, _) | Type::Slice(inner, _) => {
+        Type::Reference {
+            inner,
+            lifetime,
+            span,
+            ..
+        } => {
+            if let Some(lt) = lifetime {
+                visitor.visit_ident(*lt, span);
+            }
             visitor.visit_ty(inner)
         }
+        Type::Pointer(inner, _) | Type::Slice(inner, _) => visitor.visit_ty(inner),
         Type::Array(elem, size, _) => {
             visitor.visit_ty(elem);
             visitor.visit_expr(size)
@@ -804,7 +898,7 @@ pub fn walk_ty<'ast, 'input, V: Visitor<'ast, 'input>>(
             for t in ts.iter() {
                 visitor.visit_ty(t);
             }
-            V::Result::output()
+            ()
         }
         Type::Function { params, ret, .. } => {
             for p in params.iter() {
@@ -815,16 +909,32 @@ pub fn walk_ty<'ast, 'input, V: Visitor<'ast, 'input>>(
         Type::Projection {
             impl_type,
             trait_path,
-            ..
+            assoc_name,
+            span,
         } => {
             visitor.visit_ty(impl_type);
-            visitor.visit_ty(trait_path)
+            visitor.visit_ty(trait_path);
+            visitor.visit_path_segment(*assoc_name, span)
         }
-        Type::Forall { body, .. } => visitor.visit_ty(body),
+        Type::Forall {
+            lifetime,
+            body,
+            span,
+        } => {
+            visitor.visit_ident(*lifetime, span);
+            visitor.visit_ty(body)
+        }
         Type::Exists {
-            base, invariant, ..
+            name,
+            base,
+            invariant,
+            span,
+        } => {
+            visitor.visit_ident(*name, span);
+            visitor.visit_ty(base);
+            visitor.visit_expr(invariant)
         }
-        | Type::WhereShorthand {
+        Type::WhereShorthand {
             base, invariant, ..
         } => {
             visitor.visit_ty(base);
@@ -840,7 +950,7 @@ pub fn walk_ty<'ast, 'input, V: Visitor<'ast, 'input>>(
 pub fn walk_ty_definition<'ast, 'input, V: Visitor<'ast, 'input>>(
     visitor: &mut V,
     definition: &'ast TypeDefinition<'input>,
-) -> V::Result {
+) -> () {
     match definition {
         TypeDefinition::Struct(fields, modifiers) => {
             for f in fields.iter() {
@@ -853,7 +963,7 @@ pub fn walk_ty_definition<'ast, 'input, V: Visitor<'ast, 'input>>(
             for m in modifiers.iter() {
                 walk_type_modifier(visitor, m);
             }
-            V::Result::output()
+            ()
         }
         TypeDefinition::Enum(variants, _, modifiers) => {
             for v in variants.iter() {
@@ -868,7 +978,7 @@ pub fn walk_ty_definition<'ast, 'input, V: Visitor<'ast, 'input>>(
             for m in modifiers.iter() {
                 walk_type_modifier(visitor, m);
             }
-            V::Result::output()
+            ()
         }
         TypeDefinition::TraitDef {
             methods,
@@ -887,7 +997,7 @@ pub fn walk_ty_definition<'ast, 'input, V: Visitor<'ast, 'input>>(
                     visitor.visit_ty(d);
                 }
             }
-            V::Result::output()
+            ()
         }
         TypeDefinition::ImplBlock {
             trait_path: _,
@@ -904,26 +1014,30 @@ pub fn walk_ty_definition<'ast, 'input, V: Visitor<'ast, 'input>>(
                     visitor.visit_param(p);
                 }
                 visitor.visit_ty(&m.return_type);
+                // See `Item::ImplBlock`: impl-method contracts are part of the tree.
+                for c in m.contracts.iter() {
+                    visitor.visit_contract(c);
+                }
                 if let Some(b) = m.body {
                     for s in b {
                         visitor.visit_stmt(s);
                     }
                 }
             }
-            V::Result::output()
+            ()
         }
         TypeDefinition::Constraint(preds) => {
             for p in preds.iter() {
                 visitor.visit_ty(p);
             }
-            V::Result::output()
+            ()
         }
         TypeDefinition::Alias(t, modifiers) | TypeDefinition::Opaque(t, modifiers) => {
             visitor.visit_ty(t);
             for m in modifiers.iter() {
                 walk_type_modifier(visitor, m);
             }
-            V::Result::output()
+            ()
         }
     }
 }
@@ -933,10 +1047,10 @@ pub fn walk_ty_definition<'ast, 'input, V: Visitor<'ast, 'input>>(
 pub fn walk_type_modifier<'ast, 'input, V: Visitor<'ast, 'input>>(
     visitor: &mut V,
     m: &'ast TypeModifier<'input>,
-) -> V::Result {
+) -> () {
     match m {
         TypeModifier::Default(e) | TypeModifier::Validate(e) => visitor.visit_expr(e),
-        TypeModifier::Overflow(_) | TypeModifier::NoDefault => V::Result::output(),
+        TypeModifier::Overflow(_) | TypeModifier::NoDefault => (),
     }
 }
 
@@ -945,7 +1059,7 @@ pub fn walk_type_modifier<'ast, 'input, V: Visitor<'ast, 'input>>(
 pub fn walk_type_scheme<'ast, 'input, V: Visitor<'ast, 'input>>(
     visitor: &mut V,
     scheme: &'ast TypeScheme<'input>,
-) -> V::Result {
+) -> () {
     for (span, sym) in scheme.quantifiers {
         visitor.visit_ident(*sym, span);
     }
@@ -957,29 +1071,29 @@ pub fn walk_type_scheme<'ast, 'input, V: Visitor<'ast, 'input>>(
 pub fn walk_attribute<'ast, 'input, V: Visitor<'ast, 'input>>(
     visitor: &mut V,
     attr: &'ast Attribute<'input>,
-) -> V::Result {
+) -> () {
     for e in &attr.args {
         visitor.visit_expr(e);
     }
     for (_, e) in &attr.named_args {
         visitor.visit_expr(e);
     }
-    V::Result::output()
+    ()
 }
 
 pub fn walk_pattern<'ast, 'input, V: Visitor<'ast, 'input>>(
     visitor: &mut V,
     pat: &'ast Pattern<'input>,
-) -> V::Result {
+) -> () {
     match pat {
-        Pattern::Wildcard(_) | Pattern::Error(_) => V::Result::output(),
+        Pattern::Wildcard(_) | Pattern::Error(_) => (),
         Pattern::Ident(name, span) => visitor.visit_ident(*name, span),
         Pattern::Literal(expr, _) => visitor.visit_expr(expr),
         Pattern::Tuple(patterns, _) => {
             for p in *patterns {
                 visitor.visit_pattern(p);
             }
-            V::Result::output()
+            ()
         }
         Pattern::Slice(before, rest, after, _) => {
             for p in *before {
@@ -991,26 +1105,26 @@ pub fn walk_pattern<'ast, 'input, V: Visitor<'ast, 'input>>(
             for p in *after {
                 visitor.visit_pattern(p);
             }
-            V::Result::output()
+            ()
         }
         Pattern::Struct { fields, .. } => {
             for (_, p) in *fields {
                 visitor.visit_pattern(p);
             }
-            V::Result::output()
+            ()
         }
         Pattern::Enum { inner, .. } => {
             if let Some(p) = inner {
                 visitor.visit_pattern(p)
             } else {
-                V::Result::output()
+                ()
             }
         }
         Pattern::Or(patterns, _) => {
             for p in *patterns {
                 visitor.visit_pattern(p);
             }
-            V::Result::output()
+            ()
         }
         Pattern::Annotated { inner, ty, .. } => {
             visitor.visit_ty(ty);
@@ -1022,7 +1136,7 @@ pub fn walk_pattern<'ast, 'input, V: Visitor<'ast, 'input>>(
 pub fn walk_param<'ast, 'input, V: Visitor<'ast, 'input>>(
     visitor: &mut V,
     param: &'ast Param<'input>,
-) -> V::Result {
+) -> () {
     visitor.visit_ident(param.name, &param.span);
     if let Some(ty) = &param.ty {
         visitor.visit_ty(ty);
@@ -1030,19 +1144,35 @@ pub fn walk_param<'ast, 'input, V: Visitor<'ast, 'input>>(
     if let Some(d) = &param.default {
         visitor.visit_expr(d);
     }
-    V::Result::output()
+    ()
 }
 
 pub fn walk_contract<'ast, 'input, V: Visitor<'ast, 'input>>(
     visitor: &mut V,
     contract: &'ast Contract<'input>,
-) -> V::Result {
+) -> () {
     match contract {
         Contract::Requires(expr, _)
         | Contract::Invariant(expr, _)
         | Contract::Decreases(expr, _)
         | Contract::Terminates(expr, _) => visitor.visit_expr(expr),
-        Contract::Ensures { expr, .. } => visitor.visit_expr(expr),
+        Contract::Ensures {
+            expr,
+            span,
+            target,
+            labels,
+        } => {
+            match target {
+                EnsuresTarget::OnOk(Some(p)) | EnsuresTarget::OnErr(Some(p)) => {
+                    visitor.visit_pattern(p)
+                }
+                _ => (),
+            }
+            for l in labels {
+                visitor.visit_label(*l, span);
+            }
+            visitor.visit_expr(expr)
+        }
     }
 }
 
@@ -1055,6 +1185,7 @@ pub fn walk_contract<'ast, 'input, V: Visitor<'ast, 'input>>(
 /// Collect the variable names BOUND by a pattern — a binder in a pattern
 /// shadows the outer scope (capture avoidance: a `match`/`for`/`if let`
 /// body must not be renamed into a name its own pattern binds).
+#[cfg(test)]
 fn bound_vars<'input>(p: &Pattern<'input>, out: &mut Vec<Symbol>) {
     match p {
         Pattern::Ident(name, _) => out.push(*name),
@@ -1089,12 +1220,146 @@ fn bound_vars<'input>(p: &Pattern<'input>, out: &mut Vec<Symbol>) {
     }
 }
 
+
+/// Cheap occurrence probe: does this statement mention `sym` anywhere?
+///
+/// `rewrite_block` uses it to decide whether to rename a statement at all.  The alternative —
+/// rename unconditionally, then compare structurally to recover the original — deep-clones the
+/// statement *and* runs a derived `PartialEq` over its whole subtree, which now also compares the
+/// expressions behind its `&'input Expr` fields by value.  One non-allocating walk is far cheaper,
+/// and it is sound in the direction that matters: a statement that never mentions the symbol
+/// cannot change.
+fn stmt_mentions(stmt: &Stmt<'_>, sym: Symbol) -> bool {
+    struct Probe {
+        sym: Symbol,
+        found: bool,
+    }
+    impl<'ast, 'input> Visitor<'ast, 'input> for Probe {
+        fn visit_ident(&mut self, name: Symbol, _span: &'ast crate::ast::Span) {
+            if name == self.sym {
+                self.found = true;
+            }
+        }
+    }
+    let mut probe = Probe {
+        sym,
+        found: false,
+    };
+    walk_stmt(&mut probe, stmt);
+    probe.found
+}
+
+/// Rewrite a block with lexical scoping: a statement that binds `old` shadows
+/// the rename target for the **remaining** statements.  Every block-walking
+/// path must use this one implementation; when each path carried its own map,
+/// the ones that forgot the scope renamed through the shadow (function bodies,
+/// comptime/generate blocks and expression blocks all had the bug).
+/// Whether a block-level item introduces `sym` as a block binding.
+fn item_binds(item: &Item<'_>, sym: Symbol) -> bool {
+    match item {
+        Item::FunctionDef { name, .. }
+        | Item::TypeDef { name, .. }
+        | Item::TraitDef { name, .. }
+        | Item::Constraint { name, .. }
+        | Item::LayoutDef { name, .. } => *name == sym,
+        // `import a::b as value` binds `value` at block level (and a braced item list binds each
+        // listed name).  Omitted from the table since it was added — a rename then walked through
+        // the binder.
+        Item::Import {
+            items, alias: _, ..
+        } if items.is_some_and(|names| names.iter().any(|n| *n == sym)) => true,
+        Item::Import { alias, .. } => alias.is_some_and(|a| a == sym),
+        // `extern "C" def value(…);` binds `value`.
+        Item::ExternFunction { name, .. } => *name == sym,
+        _ => false,
+    }
+}
+
+fn rewrite_block<'a>(
+    arena: &crate::arena::SyncArena<'a>,
+    ss: &'a [&'a Stmt<'a>],
+    old: Symbol,
+    new: Symbol,
+) -> &'a [&'a Stmt<'a>] {
+    let mut shadowed = false;
+    let mut changed = false;
+    let v: Vec<&'a Stmt<'a>> = ss
+        .iter()
+        .map(|s| {
+            if shadowed {
+                // Already inside a shadowing binder: the original node, by pointer.
+                return *s;
+            }
+            // Probe before rebuilding: `changed` is only a "does the slice need re-allocating"
+            // flag, and a statement that does not mention the symbol cannot differ.  (A hit under a
+            // binder can produce an identical rebuild — that over-allocates one slice, never a wrong
+            // tree.)
+            let r: &'a Stmt<'a> = replace_ident_in_stmt(arena, s, old, new);
+            // Pointer identity: `replace_ident_in_stmt` returns the original node whenever nothing
+            // in the statement changed, so this is one compare instead of a deep structural walk.
+            changed |= !std::ptr::eq(r, *s);
+            match s {
+                // Block-level item binders (`def value() {}`, `type value = …`,
+                // `trait value`, `constraint value`, `layout value`) shadow the
+                // rename target for the rest of the block too.
+                Stmt::Item(item) if item_binds(item, old) => shadowed = true,
+                Stmt::VariableDef {
+                    name: Some(n), ..
+                } if *n == old => shadowed = true,
+                Stmt::VariableDef {
+                    pattern: Some(p), ..
+                } if pattern_binds(p, old) => shadowed = true,
+                // `ghost set value = …` binds exactly like the `set` inside it.  The variant was
+                // added to the AST after this table existed and never entered it, so a rename
+                // walked through the ghost binder and rebound free variables to the wrong entity
+                // — the same bug the item arm above records having fixed once already.
+                Stmt::GhostVariableDef { inner, .. } => match &**inner {
+                    Stmt::VariableDef {
+                        name: Some(n), ..
+                    } if *n == old => shadowed = true,
+                    Stmt::VariableDef {
+                        pattern: Some(p), ..
+                    } if pattern_binds(p, old) => shadowed = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+            r
+        })
+        .collect();
+    if changed {
+        alloc_slice(arena, v)
+    } else {
+        ss
+    }
+}
+
 /// Checks whether a pattern binds a given identifier — used for capture
 /// avoidance when renaming identifiers in sub-trees.
 fn pattern_binds(p: &Pattern<'_>, sym: Symbol) -> bool {
-    let mut bv = Vec::new();
-    bound_vars(p, &mut bv);
-    bv.contains(&sym)
+    // Allocation-free and short-circuiting: this runs per match arm, per catch
+    // branch and per pattern-bearing statement during a rename, and the old
+    // `bound_vars` + `contains` allocated a `Vec` and walked the whole pattern
+    // even when the first binder matched.
+    match p {
+        Pattern::Ident(name, _) => *name == sym,
+        Pattern::Tuple(ps, _) | Pattern::Or(ps, _) => {
+            ps.iter().any(|sub| pattern_binds(sub, sym))
+        }
+        Pattern::Slice(pre, mid, post, _) => {
+            pre.iter().any(|sub| pattern_binds(sub, sym))
+                || mid.as_ref().is_some_and(|sub| pattern_binds(*sub, sym))
+                || post.iter().any(|sub| pattern_binds(sub, sym))
+        }
+        Pattern::Struct { fields, .. } => {
+            fields.iter().any(|(_, sub)| pattern_binds(sub, sym))
+        }
+        Pattern::Enum { inner, .. } => {
+            inner.as_ref().is_some_and(|sub| pattern_binds(*sub, sym))
+        }
+        Pattern::Annotated { inner, .. } => pattern_binds(inner, sym),
+        Pattern::Wildcard(_) | Pattern::Literal(..) | Pattern::Error(_) => false,
+    }
 }
 
 pub fn replace_ident_in_expr<'input>(
@@ -1105,125 +1370,284 @@ pub fn replace_ident_in_expr<'input>(
 ) -> &'input Expr<'input> {
     fn go<'a>(
         arena: &crate::arena::SyncArena<'a>,
-        e: &Expr<'a>,
+        e: &'a Expr<'a>,
         old: Symbol,
         new: Symbol,
     ) -> &'a Expr<'a> {
         match e {
+            // Pointer sharing: a subtree with no renamed identifier is
+            // returned as the original node, so a rename costs O(path), not
+            // O(tree).  Sound because arena nodes are immutable and stable.
             Expr::Ident(name, span) => {
-                arena.alloc(Expr::Ident(if *name == old { new } else { *name }, *span))
+                if *name == old {
+                    arena.alloc(Expr::Ident(new, *span))
+                } else {
+                    e
+                }
             }
-            Expr::Literal(l, s) => arena.alloc(Expr::Literal(*l, *s)),
-            Expr::TypeAnnotated { expr, ty, span } => arena.alloc(Expr::TypeAnnotated {
-                expr: go(arena, expr, old, new),
-                // The type annotation is NOT renamed — the desugar only
-                // renames value-level identifiers in the invariant
-                // expression; type annotations carry no value-level
-                // identifiers (type names resolve separately).
-                ty: *ty,
-                span: *span,
-            }),
+            Expr::Literal(..) => e,
+            Expr::TypeAnnotated { expr, ty, span } => {
+                let ne = go(arena, expr, old, new);
+                if std::ptr::eq(ne, *expr) {
+                    e
+                } else {
+                    // The type annotation is NOT renamed — the desugar only
+                    // renames value-level identifiers in the invariant
+                    // expression; type annotations carry no value-level
+                    // identifiers (type names resolve separately).
+                    arena.alloc(Expr::TypeAnnotated {
+                        expr: ne,
+                        ty: *ty,
+                        span: *span,
+                    })
+                }
+            }
             Expr::BinaryOp {
                 left,
                 op,
                 right,
                 span,
-            } => arena.alloc(Expr::BinaryOp {
-                left: go(arena, left, old, new),
-                op: *op,
-                right: go(arena, right, old, new),
-                span: *span,
-            }),
-            Expr::UnaryOp { op, expr, span } => arena.alloc(Expr::UnaryOp {
-                op: *op,
-                expr: go(arena, expr, old, new),
-                span: *span,
-            }),
+            } => {
+                let nl = go(arena, left, old, new);
+                let nr = go(arena, right, old, new);
+                if std::ptr::eq(nl, *left) && std::ptr::eq(nr, *right) {
+                    e
+                } else {
+                    arena.alloc(Expr::BinaryOp {
+                        left: nl,
+                        op: *op,
+                        right: nr,
+                        span: *span,
+                    })
+                }
+            }
+            Expr::UnaryOp { op, expr, span } => {
+                let ne = go(arena, expr, old, new);
+                if std::ptr::eq(ne, *expr) {
+                    e
+                } else {
+                    arena.alloc(Expr::UnaryOp {
+                        op: *op,
+                        expr: ne,
+                        span: *span,
+                    })
+                }
+            }
             Expr::Call {
                 callee,
                 args,
                 comptime,
                 span,
-            } => arena.alloc(Expr::Call {
-                callee: go(arena, callee, old, new),
-                args: alloc_slice(
-                    arena,
-                    args.iter().map(|a| *go(arena, a, old, new)).collect(),
-                ),
-                comptime: *comptime,
-                span: *span,
-            }),
-            Expr::Index { base, index, span } => arena.alloc(Expr::Index {
-                base: go(arena, base, old, new),
-                index: go(arena, index, old, new),
-                span: *span,
-            }),
-            Expr::FieldAccess { base, field, span } => arena.alloc(Expr::FieldAccess {
-                base: go(arena, base, old, new),
-                field: *field,
-                span: *span,
-            }),
-            Expr::AttrAccess { base, attr, span } => arena.alloc(Expr::AttrAccess {
-                base: go(arena, base, old, new),
-                attr: *attr,
-                span: *span,
-            }),
+            } => {
+                let nc = go(arena, callee, old, new);
+                let mut changed = !std::ptr::eq(nc, *callee);
+                let new_args: Vec<Expr<'a>> = args
+                    .iter()
+                    .map(|arg| {
+                        let na = go(arena, arg, old, new);
+                        changed |= !std::ptr::eq(na, arg);
+                        *na
+                    })
+                    .collect();
+                if !changed {
+                    e
+                } else {
+                    arena.alloc(Expr::Call {
+                        callee: nc,
+                        args: alloc_slice(arena, new_args),
+                        comptime: *comptime,
+                        span: *span,
+                    })
+                }
+            }
+            Expr::Index { base, index, span } => {
+                let nb = go(arena, base, old, new);
+                let ni = go(arena, index, old, new);
+                if std::ptr::eq(nb, *base) && std::ptr::eq(ni, *index) {
+                    e
+                } else {
+                    arena.alloc(Expr::Index {
+                        base: nb,
+                        index: ni,
+                        span: *span,
+                    })
+                }
+            }
+            Expr::FieldAccess { base, field, span } => {
+                // **Namespace rule:** a rename of a *value* may only touch value-namespace use
+                // sites (bare `Expr::Ident`).  `field` resolves in the field namespace, so
+                // rewriting it when it merely shared the target's spelling produced
+                // `p._where_1` — code the user never wrote, surfacing later as an unresolvable
+                // field.  (`StructLit`'s field names were already left alone, which is how the
+                // asymmetry went unnoticed.)
+                let nb = go(arena, base, old, new);
+                if std::ptr::eq(nb, *base) {
+                    e
+                } else {
+                    arena.alloc(Expr::FieldAccess {
+                        base: nb,
+                        field: *field,
+                        span: *span,
+                    })
+                }
+            }
+            Expr::AttrAccess { base, attr, span } => {
+                // Same namespace rule as `FieldAccess`: `attr` names an attribute, not a value.
+                let nb = go(arena, base, old, new);
+                if std::ptr::eq(nb, *base) {
+                    e
+                } else {
+                    arena.alloc(Expr::AttrAccess {
+                        base: nb,
+                        attr: *attr,
+                        span: *span,
+                    })
+                }
+            }
             Expr::Cast {
                 expr,
                 ty,
                 safe,
                 rounding,
                 span,
-            } => arena.alloc(Expr::Cast {
-                expr: go(arena, expr, old, new),
-                ty: *ty,
-                safe: *safe,
-                rounding: *rounding,
-                span: *span,
-            }),
+            } => {
+                let ne = go(arena, expr, old, new);
+                if std::ptr::eq(ne, *expr) {
+                    e
+                } else {
+                    arena.alloc(Expr::Cast {
+                        expr: ne,
+                        ty: *ty,
+                        safe: *safe,
+                        rounding: *rounding,
+                        span: *span,
+                    })
+                }
+            }
             Expr::Range {
                 start,
                 end,
                 inclusive,
                 span,
-            } => arena.alloc(Expr::Range {
-                start: start.as_ref().map(|s| go(arena, s, old, new)),
-                end: end.as_ref().map(|s| go(arena, s, old, new)),
-                inclusive: *inclusive,
-                span: *span,
-            }),
-            Expr::StructLit { path, fields, span } => arena.alloc(Expr::StructLit {
-                path: *path,
-                fields: alloc_slice(
-                    arena,
-                    fields
-                        .iter()
-                        .map(|(n, e)| (*n, *go(arena, e, old, new)))
-                        .collect(),
-                ),
-                span: *span,
-            }),
+            } => {
+                let ns = start.as_ref().map(|s| go(arena, s, old, new));
+                let ne = end.as_ref().map(|s| go(arena, s, old, new));
+                let same_start = match (start.as_ref(), ns) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => std::ptr::eq(*a, b),
+                    _ => false,
+                };
+                let same_end = match (end.as_ref(), ne) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => std::ptr::eq(*a, b),
+                    _ => false,
+                };
+                if same_start && same_end {
+                    e
+                } else {
+                    arena.alloc(Expr::Range {
+                        start: ns,
+                        end: ne,
+                        inclusive: *inclusive,
+                        span: *span,
+                    })
+                }
+            }
+            Expr::StructLit { path, fields, span } => {
+                // `path` is a **type** name: value renames never touch it (nor the field names,
+                // which were already excluded).
+                let mut changed = false;
+                let new_fields: Vec<(Symbol, Expr<'a>)> = fields
+                    .iter()
+                    .map(|(n, fe)| {
+                        let ne = go(arena, fe, old, new);
+                        changed |= !std::ptr::eq(ne, fe);
+                        (*n, *ne)
+                    })
+                    .collect();
+                if !changed {
+                    e
+                } else {
+                    arena.alloc(Expr::StructLit {
+                        path: *path,
+                        fields: alloc_slice(arena, new_fields),
+                        span: *span,
+                    })
+                }
+            }
             Expr::EnumLit {
                 path,
                 variant,
                 payload,
                 span,
-            } => arena.alloc(Expr::EnumLit {
-                path: *path,
-                variant: *variant,
-                payload: payload.as_ref().map(|p| go(arena, p, old, new)),
-                span: *span,
-            }),
-            Expr::Move(e, s) => arena.alloc(Expr::Move(go(arena, e, old, new), *s)),
-            Expr::Path(p, s) => arena.alloc(Expr::Path(*p, *s)),
-            Expr::Tuple(es, s) => arena.alloc(Expr::Tuple(
-                alloc_slice(arena, es.iter().map(|x| *go(arena, x, old, new)).collect()),
-                *s,
-            )),
-            Expr::Array(es, s) => arena.alloc(Expr::Array(
-                alloc_slice(arena, es.iter().map(|x| *go(arena, x, old, new)).collect()),
-                *s,
-            )),
+            } => {
+                // Path and variant are **type** namespace.  Rewriting them made
+                // `Helper::value(x)` become `Helper::_where_1(x)` whenever a value named `value`
+                // was renamed — an associated item the user never touched.
+                let new_payload = payload.as_ref().map(|p| go(arena, p, old, new));
+                let same_payload = match (payload.as_ref(), new_payload) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => std::ptr::eq(*a, b),
+                    _ => false,
+                };
+                if same_payload {
+                    e
+                } else {
+                    arena.alloc(Expr::EnumLit {
+                        path: *path,
+                        variant: *variant,
+                        payload: new_payload,
+                        span: *span,
+                    })
+                }
+            }
+            Expr::Move(inner, s) => {
+                let ne = go(arena, inner, old, new);
+                if std::ptr::eq(ne, *inner) {
+                    e
+                } else {
+                    arena.alloc(Expr::Move(ne, *s))
+                }
+            }
+            Expr::Path(_, _) => {
+                // A qualified path names modules/types, never a local value — renaming a
+                // segment (`value::f(x)` → `_where_1::f(x)`) corrupted a module name.  Value
+                // references reach the renamer as bare `Expr::Ident`, which this match handles
+                // above.
+                e
+            }
+            Expr::Tuple(es, s) => {
+                let mut changed = false;
+                let new_es: Vec<Expr<'a>> = es
+                    .iter()
+                    .map(|x| {
+                        let n = go(arena, x, old, new);
+                        changed |= !std::ptr::eq(n, x);
+                        *n
+                    })
+                    .collect();
+                if !changed {
+                    e
+                } else {
+                    arena.alloc(Expr::Tuple(alloc_slice(arena, new_es), *s))
+                }
+            }
+            Expr::Array(es, s) => {
+                let mut changed = false;
+                let new_es: Vec<Expr<'a>> = es
+                    .iter()
+                    .map(|x| {
+                        let n = go(arena, x, old, new);
+                        changed |= !std::ptr::eq(n, x);
+                        *n
+                    })
+                    .collect();
+                if !changed {
+                    e
+                } else {
+                    arena.alloc(Expr::Array(alloc_slice(arena, new_es), *s))
+                }
+            }
             Expr::Closure {
                 params,
                 return_type,
@@ -1236,111 +1660,155 @@ pub fn replace_ident_in_expr<'input>(
                 // renamed (the same capture-avoidance as the quantifier
                 // binder).
                 let shadowed = params.iter().any(|p| p.name == old);
-                arena.alloc(Expr::Closure {
-                    params: *params,
-                    return_type: *return_type,
-                    captures: *captures,
-                    body: alloc_slice(
+                if shadowed {
+                    return e;
+                }
+                // Captures are by-name references to the *outer* binding, so
+                // they rename exactly when the body does.
+                let new_captures: &'a [Capture] = if captures.iter().any(|c| c.name == old) {
+                    alloc_slice(
                         arena,
-                        if shadowed {
-                            body.iter().map(|s| *s).collect()
-                        } else {
-                            body.iter()
-                                .map(|s| replace_ident_in_stmt(arena, s, old, new))
-                                .collect()
-                        },
-                    ),
-                    span: *span,
-                })
+                        captures
+                            .iter()
+                            .map(|c| Capture {
+                                name: if c.name == old { new } else { c.name },
+                                mode: c.mode,
+                                span: c.span,
+                            })
+                            .collect(),
+                    )
+                } else {
+                    *captures
+                };
+                let new_body = rewrite_block(arena, body, old, new);
+                if std::ptr::eq(new_captures, *captures) && std::ptr::eq(new_body, *body) {
+                    e
+                } else {
+                    arena.alloc(Expr::Closure {
+                        params: *params,
+                        return_type: *return_type,
+                        captures: new_captures,
+                        body: new_body,
+                        span: *span,
+                    })
+                }
             }
-            Expr::Try { expr, span } => arena.alloc(Expr::Try {
-                expr: go(arena, expr, old, new),
-                span: *span,
-            }),
-            Expr::UnsafeBlock { body, span } => arena.alloc(Expr::UnsafeBlock {
-                body: alloc_slice(
-                    arena,
-                    body.iter()
-                        .map(|s| replace_ident_in_stmt(arena, s, old, new))
-                        .collect(),
-                ),
-                span: *span,
-            }),
+            Expr::Try { expr, span } => {
+                let ne = go(arena, expr, old, new);
+                if std::ptr::eq(ne, *expr) {
+                    e
+                } else {
+                    arena.alloc(Expr::Try {
+                        expr: ne,
+                        span: *span,
+                    })
+                }
+            }
+            Expr::UnsafeBlock { body, span } => {
+                let nb = rewrite_block(arena, body, old, new);
+                if std::ptr::eq(nb, *body) {
+                    e
+                } else {
+                    arena.alloc(Expr::UnsafeBlock {
+                        body: nb,
+                        span: *span,
+                    })
+                }
+            }
             Expr::Catch {
                 expr,
                 branches,
                 span,
-            } => arena.alloc(Expr::Catch {
-                expr: go(arena, expr, old, new),
-                branches: alloc_slice(
-                    arena,
-                    branches
-                        .iter()
-                        .map(|b| {
-                            // Capture avoidance (same as Match/IfLet): a branch
-                            // binding `old` via its pattern or `as` binder
-                            // shadows the rename target inside the branch body.
-                            let shadowed = pattern_binds(&b.pattern, old) || b.bind == Some(old);
-                            CatchBranch {
-                                pattern: b.pattern,
-                                bind: b.bind,
-                                body: alloc_slice(
-                                    arena,
-                                    if shadowed {
-                                        b.body.iter().map(|s| *s).collect()
-                                    } else {
-                                        b.body
-                                            .iter()
-                                            .map(|s| replace_ident_in_stmt(arena, s, old, new))
-                                            .collect()
-                                    },
-                                ),
-                                span: b.span,
-                            }
-                        })
-                        .collect(),
-                ),
-                span: *span,
-            }),
+            } => {
+                let ne = go(arena, expr, old, new);
+                let mut changed = !std::ptr::eq(ne, *expr);
+                let new_branches: Vec<CatchBranch<'a>> = branches
+                    .iter()
+                    .map(|b| {
+                        // Capture avoidance (same as Match/IfLet): a branch
+                        // binding `old` via its pattern or `as` binder shadows
+                        // the rename target inside the branch body.
+                        let shadowed = pattern_binds(&b.pattern, old) || b.bind == Some(old);
+                        let nb = if shadowed {
+                            b.body
+                        } else {
+                            rewrite_block(arena, b.body, old, new)
+                        };
+                        changed |= !std::ptr::eq(nb, b.body);
+                        CatchBranch {
+                            pattern: b.pattern,
+                            bind: b.bind,
+                            body: nb,
+                            span: b.span,
+                        }
+                    })
+                    .collect();
+                if !changed {
+                    e
+                } else {
+                    arena.alloc(Expr::Catch {
+                        expr: ne,
+                        branches: alloc_slice(arena, new_branches),
+                        span: *span,
+                    })
+                }
+            }
             Expr::LeaveWith {
                 expr,
                 is_return,
                 span,
-            } => arena.alloc(Expr::LeaveWith {
-                expr: go(arena, expr, old, new),
-                is_return: *is_return,
-                span: *span,
-            }),
-            Expr::Await { expr, span } => arena.alloc(Expr::Await {
-                expr: go(arena, expr, old, new),
-                span: *span,
-            }),
+            } => {
+                let ne = go(arena, expr, old, new);
+                if std::ptr::eq(ne, *expr) {
+                    e
+                } else {
+                    arena.alloc(Expr::LeaveWith {
+                        expr: ne,
+                        is_return: *is_return,
+                        span: *span,
+                    })
+                }
+            }
+            Expr::Await { expr, span } => {
+                let ne = go(arena, expr, old, new);
+                if std::ptr::eq(ne, *expr) {
+                    e
+                } else {
+                    arena.alloc(Expr::Await {
+                        expr: ne,
+                        span: *span,
+                    })
+                }
+            }
             Expr::If {
                 cond,
                 then_branch,
                 else_branch,
                 is_expression,
                 span,
-            } => arena.alloc(Expr::If {
-                cond: go(arena, cond, old, new),
-                then_branch: alloc_slice(
-                    arena,
-                    then_branch
-                        .iter()
-                        .map(|s| replace_ident_in_stmt(arena, s, old, new))
-                        .collect(),
-                ),
-                else_branch: else_branch.as_ref().map(|eb| {
-                    alloc_slice(
-                        arena,
-                        eb.iter()
-                            .map(|s| replace_ident_in_stmt(arena, s, old, new))
-                            .collect(),
-                    )
-                }),
-                is_expression: *is_expression,
-                span: *span,
-            }),
+            } => {
+                let nc = go(arena, cond, old, new);
+                let nt = rewrite_block(arena, then_branch, old, new);
+                let ne = else_branch
+                    .as_ref()
+                    .map(|eb| rewrite_block(arena, eb, old, new));
+                let same_else = match (else_branch.as_ref(), ne) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => std::ptr::eq(*a, b),
+                    _ => false,
+                };
+                if std::ptr::eq(nc, *cond) && std::ptr::eq(nt, *then_branch) && same_else {
+                    e
+                } else {
+                    arena.alloc(Expr::If {
+                        cond: nc,
+                        then_branch: nt,
+                        else_branch: ne,
+                        is_expression: *is_expression,
+                        span: *span,
+                    })
+                }
+            }
             Expr::IfLet {
                 pattern,
                 scrutinee,
@@ -1348,94 +1816,121 @@ pub fn replace_ident_in_expr<'input>(
                 else_branch,
                 is_expression,
                 span,
-            } => arena.alloc(Expr::IfLet {
-                pattern: *pattern,
-                scrutinee: go(arena, scrutinee, old, new),
-                then_branch: alloc_slice(
-                    arena,
-                    if pattern_binds(pattern, old) {
-                        then_branch.iter().map(|s| *s).collect()
-                    } else {
-                        then_branch
-                            .iter()
-                            .map(|s| replace_ident_in_stmt(arena, s, old, new))
-                            .collect()
-                    },
-                ),
-                // The pattern's bindings are scoped to the THEN branch
-                // only (checked after the `with_gadt_arm` scope pops in
-                // the checker) — the else branch is in the OUTER scope,
-                // so references to `old` there refer to the rename target
-                // and MUST be renamed regardless of what the pattern binds.
-                else_branch: else_branch.as_ref().map(|eb| {
-                    alloc_slice(
-                        arena,
-                        eb.iter()
-                            .map(|s| replace_ident_in_stmt(arena, s, old, new))
-                            .collect(),
-                    )
-                }),
-                is_expression: *is_expression,
-                span: *span,
-            }),
+            } => {
+                let ns = go(arena, scrutinee, old, new);
+                let nt = if pattern_binds(pattern, old) {
+                    *then_branch
+                } else {
+                    rewrite_block(arena, then_branch, old, new)
+                };
+                let ne = else_branch
+                    .as_ref()
+                    .map(|eb| rewrite_block(arena, eb, old, new));
+                let same_else = match (else_branch.as_ref(), ne) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => std::ptr::eq(*a, b),
+                    _ => false,
+                };
+                if std::ptr::eq(ns, *scrutinee)
+                    && std::ptr::eq(nt, *then_branch)
+                    && same_else
+                {
+                    e
+                } else {
+                    arena.alloc(Expr::IfLet {
+                        pattern: *pattern,
+                        scrutinee: ns,
+                        then_branch: nt,
+                        // The pattern's bindings are scoped to the THEN branch
+                        // only (the else branch is in the OUTER scope), so
+                        // references to `old` there are always renamed.
+                        else_branch: ne,
+                        is_expression: *is_expression,
+                        span: *span,
+                    })
+                }
+            }
             Expr::Match {
                 scrutinee,
                 arms,
                 span,
-            } => arena.alloc(Expr::Match {
-                scrutinee: go(arena, scrutinee, old, new),
-                arms: alloc_slice(
-                    arena,
-                    arms.iter()
-                        .map(|arm| {
-                            // Capture avoidance: a pattern that binds `old`
-                            // shadows the outer name — its body must NOT be
-                            // renamed (the reference is to the local binding).
-                            let shadowed = pattern_binds(&arm.pattern, old);
-                            MatchArm {
-                                pattern: arm.pattern,
-                                // The guard is evaluated in the scope of the
-                                // pattern bindings (like Rust) — if the pattern
-                                // binds `old`, the guard's reference must NOT be
-                                // renamed either (same capture avoidance as the
-                                // body).
-                                guard: if shadowed {
-                                    arm.guard
-                                } else {
-                                    arm.guard.as_ref().map(|g| go(arena, g, old, new))
-                                },
-                                body: if shadowed {
-                                    arm.body
-                                } else {
-                                    *go(arena, &arm.body, old, new)
-                                },
-                                span: arm.span,
-                            }
-                        })
-                        .collect(),
-                ),
-                span: *span,
-            }),
-            Expr::Block(stmts, s) => arena.alloc(Expr::Block(
-                alloc_slice(
-                    arena,
-                    stmts
-                        .iter()
-                        .map(|x| replace_ident_in_stmt(arena, x, old, new))
-                        .collect(),
-                ),
-                *s,
-            )),
-            Expr::PolyBox { expr, scheme, span } => arena.alloc(Expr::PolyBox {
-                expr: go(arena, expr, old, new),
-                scheme: *scheme,
-                span: *span,
-            }),
-            Expr::PolyUnbox { expr, scheme, span } => arena.alloc(Expr::PolyUnbox {
-                expr: go(arena, expr, old, new),
-                scheme: *scheme,
-                span: *span,
-            }),
+            } => {
+                let ns = go(arena, scrutinee, old, new);
+                let mut changed = !std::ptr::eq(ns, *scrutinee);
+                let new_arms: Vec<MatchArm<'a>> = arms
+                    .iter()
+                    .map(|arm| {
+                        // Capture avoidance: a pattern that binds `old`
+                        // shadows the outer name — its body (and its guard,
+                        // which is evaluated in the pattern's scope) must NOT
+                        // be renamed.
+                        let shadowed = pattern_binds(&arm.pattern, old);
+                        let ng = if shadowed {
+                            arm.guard
+                        } else {
+                            arm.guard.as_ref().map(|g| go(arena, g, old, new))
+                        };
+                        let nb_ptr = if shadowed {
+                            &arm.body
+                        } else {
+                            go(arena, &arm.body, old, new)
+                        };
+                        let guard_same = match (arm.guard.as_ref(), ng) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => std::ptr::eq(*a, b),
+                            _ => false,
+                        };
+                        changed |= !guard_same || !std::ptr::eq(nb_ptr, &arm.body);
+                        MatchArm {
+                            pattern: arm.pattern,
+                            guard: ng,
+                            body: *nb_ptr,
+                            span: arm.span,
+                        }
+                    })
+                    .collect();
+                if !changed {
+                    e
+                } else {
+                    arena.alloc(Expr::Match {
+                        scrutinee: ns,
+                        arms: alloc_slice(arena, new_arms),
+                        span: *span,
+                    })
+                }
+            }
+            Expr::Block(stmts, s) => {
+                let nb = rewrite_block(arena, stmts, old, new);
+                if std::ptr::eq(nb, *stmts) {
+                    e
+                } else {
+                    arena.alloc(Expr::Block(nb, *s))
+                }
+            }
+            Expr::PolyBox { expr, scheme, span } => {
+                let ne = go(arena, expr, old, new);
+                if std::ptr::eq(ne, *expr) {
+                    e
+                } else {
+                    arena.alloc(Expr::PolyBox {
+                        expr: ne,
+                        scheme: *scheme,
+                        span: *span,
+                    })
+                }
+            }
+            Expr::PolyUnbox { expr, scheme, span } => {
+                let ne = go(arena, expr, old, new);
+                if std::ptr::eq(ne, *expr) {
+                    e
+                } else {
+                    arena.alloc(Expr::PolyUnbox {
+                        expr: ne,
+                        scheme: *scheme,
+                        span: *span,
+                    })
+                }
+            }
             Expr::Quantified {
                 quantifier,
                 binder,
@@ -1449,92 +1944,78 @@ pub fn replace_ident_in_expr<'input>(
                 // `old` (renaming them would make the bound variable
                 // free, silently corrupting the contract).
                 let shadowed = *binder == old;
-                arena.alloc(Expr::Quantified {
-                    quantifier: *quantifier,
-                    binder: *binder,
-                    range: go(arena, range, old, new),
-                    body: if shadowed {
-                        body
-                    } else {
-                        go(arena, body, old, new)
-                    },
-                    span: *span,
-                })
+                let nr = go(arena, range, old, new);
+                let nb = if shadowed {
+                    *body
+                } else {
+                    go(arena, body, old, new)
+                };
+                if std::ptr::eq(nr, *range) && std::ptr::eq(nb, *body) {
+                    e
+                } else {
+                    arena.alloc(Expr::Quantified {
+                        quantifier: *quantifier,
+                        binder: *binder,
+                        range: nr,
+                        body: nb,
+                        span: *span,
+                    })
+                }
             }
-            Expr::Old(e, s) => arena.alloc(Expr::Old(go(arena, e, old, new), *s)),
-            Expr::Task { body, span } => arena.alloc(Expr::Task {
-                body: alloc_slice(
-                    arena,
-                    body.iter()
-                        .map(|s| replace_ident_in_stmt(arena, s, old, new))
-                        .collect(),
-                ),
-                span: *span,
-            }),
-            Expr::TypeInfo(t, s) => arena.alloc(Expr::TypeInfo(*t, *s)),
-            Expr::LayoutOf(t, s) => arena.alloc(Expr::LayoutOf(*t, *s)),
-            Expr::CompileError(m, s) => arena.alloc(Expr::CompileError(*m, *s)),
-            Expr::Error(s) => arena.alloc(Expr::Error(*s)),
+            Expr::Old(inner, s) => {
+                let ne = go(arena, inner, old, new);
+                if std::ptr::eq(ne, *inner) {
+                    e
+                } else {
+                    arena.alloc(Expr::Old(ne, *s))
+                }
+            }
+            Expr::Task { body, span } => {
+                let nb = rewrite_block(arena, body, old, new);
+                if std::ptr::eq(nb, *body) {
+                    e
+                } else {
+                    arena.alloc(Expr::Task {
+                        body: nb,
+                        span: *span,
+                    })
+                }
+            }
+            // Type-position nodes carry no value identifiers.
+            Expr::TypeInfo(..) | Expr::LayoutOf(..) | Expr::CompileError(..) | Expr::Error(..) => e,
         }
     }
-    go(arena, expr, old_name, new_name)
+    // Materialise the root: the caller's borrow need not be `'input` (the
+    // checker passes a locally-built `Expr`), while every subtree below it is
+    // arena-backed, so sharing still applies to them.
+    go(arena, arena.alloc(*expr), old_name, new_name)
 }
 
 /// Rename all occurrences of `old_name` to `new_name` in a statement tree,
 /// allocating the NEW tree in `arena` (functional — the AST is arena-backed).
 pub fn replace_ident_in_stmt<'input>(
     arena: &crate::arena::SyncArena<'input>,
-    stmt: &Stmt<'input>,
+    stmt: &'input Stmt<'input>,
     old_name: Symbol,
     new_name: Symbol,
-) -> Stmt<'input> {
+) -> &'input Stmt<'input> {
+    // Fast path, and the whole point of the reference-carrying AST: a statement that never
+    // mentions the target cannot change, so return the original node — no clone, no rebuild, and
+    // the caller can detect "unchanged" with a pointer compare instead of a deep `PartialEq`.
+    if !stmt_mentions(stmt, old_name) {
+        return stmt;
+    }
+    /// Rename an expression **by reference**: statement and contract nodes hold arena
+    /// references now, and `replace_ident_in_expr` already returns the original pointer when
+    /// nothing beneath changed.  This used to clone unconditionally, which allocated and
+    /// defeated the renamer's sharing contract.
     fn go_expr<'a>(
         arena: &crate::arena::SyncArena<'a>,
-        e: &Expr<'a>,
+        e: &'a Expr<'a>,
         old: Symbol,
         new: Symbol,
-    ) -> Expr<'a> {
-        (*replace_ident_in_expr(arena, e, old, new)).clone()
-    }
-    fn go_stmts<'a>(
-        arena: &crate::arena::SyncArena<'a>,
-        ss: &[Stmt<'a>],
-        old: Symbol,
-        new: Symbol,
-    ) -> &'a [Stmt<'a>] {
-        // Lexical scoping: a binding introduced by one statement shadows
-        // the rename target for SUBSEQUENT statements in the block — once
-        // `old` is bound locally, later references point at the local
-        // binder and must NOT be renamed (a stateless map would sever
-        // them, leaving dangling references).
-        let mut shadowed = false;
-        let v: Vec<Stmt<'a>> = ss
-            .iter()
-            .map(|s| {
-                if shadowed {
-                    return (*s).clone();
-                }
-                let r = replace_ident_in_stmt(arena, s, old, new);
-                match s {
-                    Stmt::VariableDef { name: Some(n), .. } if *n == old => {
-                        shadowed = true;
-                    }
-                    Stmt::VariableDef {
-                        pattern: Some(p), ..
-                    } if pattern_binds(p, old) => {
-                        shadowed = true;
-                    }
-                    // Loop variables (`For`/`WhileLet` pattern bindings)
-                    // are scoped to the LOOP BODY only — they do NOT leak
-                    // to subsequent block statements, so they must not
-                    // pollute the block-level `shadowed` flag (which would
-                    // wrongly skip renaming the rest of the block).
-                    _ => {}
-                }
-                r
-            })
-            .collect();
-        alloc_slice(arena, v)
+    ) -> &'a Expr<'a> {
+        replace_ident_in_expr(arena, e, old, new)
     }
     fn go_contract<'a>(
         arena: &crate::arena::SyncArena<'a>,
@@ -1560,7 +2041,7 @@ pub fn replace_ident_in_stmt<'input>(
             Contract::Terminates(e, s) => Contract::Terminates(go_expr(arena, e, old, new), *s),
         }
     }
-    match stmt {
+    let renamed = match stmt {
         Stmt::VariableDef {
             kind,
             mutable,
@@ -1571,7 +2052,6 @@ pub fn replace_ident_in_stmt<'input>(
             else_branch,
             span,
             attributes,
-            doc,
             type_captures,
             type_modifiers,
         } => Stmt::VariableDef {
@@ -1591,10 +2071,9 @@ pub fn replace_ident_in_stmt<'input>(
                 .map(|e| go_expr(arena, e, old_name, new_name)),
             else_branch: else_branch
                 .as_ref()
-                .map(|ss| go_stmts(arena, ss, old_name, new_name)),
+                .map(|ss| rewrite_block(arena, ss, old_name, new_name)),
             span: *span,
             attributes: attributes.clone(),
-            doc: doc.clone(),
             type_captures: type_captures.clone(),
             type_modifiers: type_modifiers.clone(),
         },
@@ -1607,10 +2086,10 @@ pub fn replace_ident_in_stmt<'input>(
             span,
         } => Stmt::If {
             cond: go_expr(arena, cond, old_name, new_name),
-            then_branch: go_stmts(arena, then_branch, old_name, new_name),
+            then_branch: rewrite_block(arena, then_branch, old_name, new_name),
             else_branch: else_branch
                 .as_ref()
-                .map(|ss| go_stmts(arena, ss, old_name, new_name)),
+                .map(|ss| rewrite_block(arena, ss, old_name, new_name)),
             span: *span,
         },
         Stmt::IfLet {
@@ -1634,11 +2113,11 @@ pub fn replace_ident_in_stmt<'input>(
                 then_branch: if shadowed {
                     then_branch.clone()
                 } else {
-                    go_stmts(arena, then_branch, old_name, new_name)
+                    rewrite_block(arena, then_branch, old_name, new_name)
                 },
                 else_branch: else_branch
                     .as_ref()
-                    .map(|ss| go_stmts(arena, ss, old_name, new_name)),
+                    .map(|ss| rewrite_block(arena, ss, old_name, new_name)),
                 span: *span,
             }
         }
@@ -1652,13 +2131,11 @@ pub fn replace_ident_in_stmt<'input>(
         } => Stmt::While {
             label: *label,
             cond: go_expr(arena, cond, old_name, new_name),
-            body: go_stmts(arena, body, old_name, new_name),
+            body: rewrite_block(arena, body, old_name, new_name),
             invariant: invariant
-                .as_ref()
-                .map(|e| go_expr(arena, e, old_name, new_name)),
+                .map(|e| replace_ident_in_expr(arena, e, old_name, new_name)),
             decreases: decreases
-                .as_ref()
-                .map(|e| go_expr(arena, e, old_name, new_name)),
+                .map(|e| replace_ident_in_expr(arena, e, old_name, new_name)),
             span: *span,
         },
         Stmt::WhileLet {
@@ -1680,14 +2157,12 @@ pub fn replace_ident_in_stmt<'input>(
                 body: if shadowed {
                     *body
                 } else {
-                    go_stmts(arena, body, old_name, new_name)
+                    rewrite_block(arena, body, old_name, new_name)
                 },
                 invariant: invariant
-                    .as_ref()
-                    .map(|e| go_expr(arena, e, old_name, new_name)),
+                    .map(|e| replace_ident_in_expr(arena, e, old_name, new_name)),
                 decreases: decreases
-                    .as_ref()
-                    .map(|e| go_expr(arena, e, old_name, new_name)),
+                    .map(|e| replace_ident_in_expr(arena, e, old_name, new_name)),
                 span: *span,
             }
         }
@@ -1711,20 +2186,18 @@ pub fn replace_ident_in_stmt<'input>(
                 body: if shadowed {
                     *body
                 } else {
-                    go_stmts(arena, body, old_name, new_name)
+                    rewrite_block(arena, body, old_name, new_name)
                 },
                 invariant: invariant
-                    .as_ref()
-                    .map(|e| go_expr(arena, e, old_name, new_name)),
+                    .map(|e| replace_ident_in_expr(arena, e, old_name, new_name)),
                 decreases: decreases
-                    .as_ref()
-                    .map(|e| go_expr(arena, e, old_name, new_name)),
+                    .map(|e| replace_ident_in_expr(arena, e, old_name, new_name)),
                 span: *span,
             }
         }
         Stmt::Loop { label, body, span } => Stmt::Loop {
             label: *label,
-            body: go_stmts(arena, body, old_name, new_name),
+            body: rewrite_block(arena, body, old_name, new_name),
             span: *span,
         },
         Stmt::Leave { label, span } => Stmt::Leave {
@@ -1778,7 +2251,7 @@ pub fn replace_ident_in_stmt<'input>(
             when_condition: when_condition
                 .as_ref()
                 .map(|e| replace_ident_in_expr(arena, e, old_name, new_name)),
-            body: go_stmts(arena, body, old_name, new_name),
+            body: rewrite_block(arena, body, old_name, new_name),
             propagates: *propagates,
             overrides: *overrides,
             span: *span,
@@ -1788,11 +2261,11 @@ pub fn replace_ident_in_stmt<'input>(
             span: *span,
         },
         Stmt::Unsafe { body, span } => Stmt::Unsafe {
-            body: go_stmts(arena, body, old_name, new_name),
+            body: rewrite_block(arena, body, old_name, new_name),
             span: *span,
         },
         Stmt::GhostVariableDef { inner, span } => Stmt::GhostVariableDef {
-            inner: arena.alloc(replace_ident_in_stmt(arena, inner, old_name, new_name)),
+            inner: replace_ident_in_stmt(arena, inner, old_name, new_name),
             span: *span,
         },
         Stmt::Isolate {
@@ -1801,11 +2274,13 @@ pub fn replace_ident_in_stmt<'input>(
             span,
         } => Stmt::Isolate {
             attributes: attributes.clone(),
-            body: go_stmts(arena, body, old_name, new_name),
+            body: rewrite_block(arena, body, old_name, new_name),
             span: *span,
         },
         Stmt::Error(span) => Stmt::Error(*span),
-    }
+    };
+    // Something in this statement named the target, so ship the rebuilt node from the arena.
+    &*arena.alloc(renamed)
 }
 
 /// Rename all occurrences of `old_name` to `new_name` in an `Item` tree,
@@ -1823,49 +2298,264 @@ pub fn replace_ident_in_item<'input>(
         new: Symbol,
     ) -> Contract<'a> {
         match c {
-            Contract::Requires(e, s) => {
-                Contract::Requires(replace_ident_in_expr(arena, e, old, new).clone(), *s)
-            }
+            Contract::Requires(e, s) => Contract::Requires(replace_ident_in_expr(arena, e, old, new), *s),
             Contract::Ensures {
                 expr,
                 span,
                 target,
                 labels,
             } => Contract::Ensures {
-                expr: replace_ident_in_expr(arena, expr, old, new).clone(),
+                expr: replace_ident_in_expr(arena, expr, old, new),
                 span: *span,
                 target: target.clone(),
                 labels: labels.clone(),
             },
             Contract::Invariant(e, s) => {
-                Contract::Invariant(replace_ident_in_expr(arena, e, old, new).clone(), *s)
+                Contract::Invariant(replace_ident_in_expr(arena, e, old, new), *s)
             }
             Contract::Decreases(e, s) => {
-                Contract::Decreases(replace_ident_in_expr(arena, e, old, new).clone(), *s)
+                Contract::Decreases(replace_ident_in_expr(arena, e, old, new), *s)
             }
             Contract::Terminates(e, s) => {
-                Contract::Terminates(replace_ident_in_expr(arena, e, old, new).clone(), *s)
+                Contract::Terminates(replace_ident_in_expr(arena, e, old, new), *s)
             }
         }
     }
     fn go_stmts_in_arena<'input>(
         arena: &crate::arena::SyncArena<'input>,
-        ss: &[Stmt<'input>],
+        ss: &'input [&'input Stmt<'input>],
         old: Symbol,
         new: Symbol,
-    ) -> &'input [Stmt<'input>] {
-        let v: Vec<Stmt<'input>> = ss
+    ) -> &'input [&'input Stmt<'input>] {
+        rewrite_block(arena, ss, old, new)
+    }
+    // ── Type-definition walkers ──────────────────────────────────────────
+    //
+    // `replace_ident_in_item` promises to rename every occurrence in an item tree, but the
+    // `TypeDef`/`TraitDef`/`ImplBlock` arms cloned their subtrees wholesale: struct field
+    // defaults, `with default`/`with validate` modifiers, `where`-shorthand invariants, and every
+    // trait/impl method body and contract were invisible to the rename — including the exact
+    // subtree the where-shorthand desugar conceptually operates on.
+    //
+    // Scope note: only **expressions** are renamed.  Types are the type namespace (see
+    // `replace_ident_in_expr`), so a value rename has no business inside `for_type`,
+    // `return_type` or a bound.
+    fn go_modifier<'a>(
+        arena: &crate::arena::SyncArena<'a>,
+        m: &TypeModifier<'a>,
+        old: Symbol,
+        new: Symbol,
+    ) -> TypeModifier<'a> {
+        match m {
+            TypeModifier::Overflow(p) => TypeModifier::Overflow(*p),
+            TypeModifier::NoDefault => TypeModifier::NoDefault,
+            TypeModifier::Default(e) => {
+                TypeModifier::Default(replace_ident_in_expr(arena, e, old, new).clone())
+            }
+            TypeModifier::Validate(e) => {
+                TypeModifier::Validate(replace_ident_in_expr(arena, e, old, new).clone())
+            }
+        }
+    }
+    fn go_modifiers<'a>(
+        arena: &crate::arena::SyncArena<'a>,
+        ms: &'a [TypeModifier<'a>],
+        old: Symbol,
+        new: Symbol,
+    ) -> &'a [TypeModifier<'a>] {
+        let mapped: Vec<TypeModifier<'a>> =
+            ms.iter().map(|m| go_modifier(arena, m, old, new)).collect();
+        arena.alloc_slice_clone(&mapped)
+    }
+    fn go_param<'a>(
+        arena: &crate::arena::SyncArena<'a>,
+        p: &Param<'a>,
+        old: Symbol,
+        new: Symbol,
+    ) -> Param<'a> {
+        Param {
+            name: p.name,
+            ty: p.ty.clone(),
+            default: p
+                .default
+                .as_ref()
+                .map(|e| replace_ident_in_expr(arena, e, old, new).clone()),
+            span: p.span,
+        }
+    }
+    fn go_params<'a>(
+        arena: &crate::arena::SyncArena<'a>,
+        ps: &'a [Param<'a>],
+        old: Symbol,
+        new: Symbol,
+    ) -> &'a [Param<'a>] {
+        let mapped: Vec<Param<'a>> = ps.iter().map(|p| go_param(arena, p, old, new)).collect();
+        arena.alloc_slice_clone(&mapped)
+    }
+    fn go_type_params<'a>(
+        arena: &crate::arena::SyncArena<'a>,
+        tps: &'a [TypeParam<'a>],
+        old: Symbol,
+        new: Symbol,
+    ) -> &'a [TypeParam<'a>] {
+        let mapped: Vec<TypeParam<'a>> = tps
             .iter()
-            .map(|s| replace_ident_in_stmt(arena, s, old, new))
+            .map(|tp| TypeParam {
+                name: tp.name,
+                bounds: tp.bounds,
+                kind: match tp.kind {
+                    TypeParamKind::Const { ty, default } => TypeParamKind::Const {
+                        ty: ty.clone(),
+                        default: default.map(|e| {
+                            &*arena.alloc(replace_ident_in_expr(arena, e, old, new).clone())
+                        }),
+                    },
+                    TypeParamKind::Type => TypeParamKind::Type,
+                    TypeParamKind::Lifetime => TypeParamKind::Lifetime,
+                },
+                span: tp.span,
+            })
             .collect();
-        arena.alloc_slice_clone(&v)
+        arena.alloc_slice_clone(&mapped)
+    }
+    fn go_contract_slice<'a>(
+        arena: &crate::arena::SyncArena<'a>,
+        cs: &'a [Contract<'a>],
+        old: Symbol,
+        new: Symbol,
+    ) -> &'a [Contract<'a>] {
+        let mapped: Vec<Contract<'a>> = cs
+            .iter()
+            .map(|c| go_contract(arena, c, old, new))
+            .collect();
+        arena.alloc_slice_clone(&mapped)
+    }
+    fn go_contract_vec<'a>(
+        arena: &crate::arena::SyncArena<'a>,
+        cs: &[Contract<'a>],
+        old: Symbol,
+        new: Symbol,
+    ) -> Vec<Contract<'a>> {
+        cs.iter().map(|c| go_contract(arena, c, old, new)).collect()
+    }
+    fn go_struct_fields<'a>(
+        arena: &crate::arena::SyncArena<'a>,
+        fs: &'a [StructField<'a>],
+        old: Symbol,
+        new: Symbol,
+    ) -> &'a [StructField<'a>] {
+        let mapped: Vec<StructField<'a>> = fs
+            .iter()
+            .map(|f| StructField {
+                name: f.name,
+                ty: f.ty.clone(),
+                default: f
+                    .default
+                    .as_ref()
+                    .map(|e| replace_ident_in_expr(arena, e, old, new).clone()),
+                span: f.span,
+            })
+            .collect();
+        arena.alloc_slice_clone(&mapped)
+    }
+    fn go_variants<'a>(
+        arena: &crate::arena::SyncArena<'a>,
+        vs: &'a [EnumVariant<'a>],
+        old: Symbol,
+        new: Symbol,
+    ) -> &'a [EnumVariant<'a>] {
+        // Variant names and `eq_spec`/`exists_params` are type- and variant-namespace data; only
+        // the variant's modifiers (which some forms carry as a payload type) could hold
+        // expressions, and a payload is a `Type`.  So a value rename leaves variants alone —
+        // the same rule the expression renamer applies to `EnumLit`.
+        let _ = (old, new);
+        vs
+    }
+    fn go_trait_methods<'a>(
+        arena: &crate::arena::SyncArena<'a>,
+        ms: &'a [TraitMethod<'a>],
+        old: Symbol,
+        new: Symbol,
+    ) -> &'a [TraitMethod<'a>] {
+        let mapped: Vec<TraitMethod<'a>> = ms
+            .iter()
+            .map(|m| TraitMethod {
+                name: m.name,
+                params: go_params(arena, m.params, old, new),
+                return_type: m.return_type.clone(),
+                body: m.body.map(|b| rewrite_block(arena, b, old, new)),
+                contracts: go_contract_slice(arena, m.contracts, old, new),
+                span: m.span,
+            })
+            .collect();
+        arena.alloc_slice_clone(&mapped)
+    }
+    fn go_impl_methods<'a>(
+        arena: &crate::arena::SyncArena<'a>,
+        ms: &'a [ImplMethod<'a>],
+        old: Symbol,
+        new: Symbol,
+    ) -> &'a [ImplMethod<'a>] {
+        let mapped: Vec<ImplMethod<'a>> = ms
+            .iter()
+            .map(|m| ImplMethod {
+                name: m.name,
+                attributes: m.attributes.clone(),
+                params: go_params(arena, m.params, old, new),
+                return_type: m.return_type.clone(),
+                contracts: go_contract_vec(arena, &m.contracts, old, new),
+                body: m.body.map(|b| rewrite_block(arena, b, old, new)),
+                span: m.span,
+            })
+            .collect();
+        arena.alloc_slice_clone(&mapped)
+    }
+    fn go_definition<'a>(
+        arena: &crate::arena::SyncArena<'a>,
+        def: &TypeDefinition<'a>,
+        old: Symbol,
+        new: Symbol,
+    ) -> TypeDefinition<'a> {
+        match def {
+            TypeDefinition::Struct(fields, mods) => TypeDefinition::Struct(
+                go_struct_fields(arena, fields, old, new),
+                go_modifiers(arena, mods, old, new),
+            ),
+            TypeDefinition::Enum(variants, missing, mods) => TypeDefinition::Enum(
+                go_variants(arena, variants, old, new),
+                missing.clone(),
+                go_modifiers(arena, mods, old, new),
+            ),
+            TypeDefinition::TraitDef {
+                methods,
+                associated_types,
+            } => TypeDefinition::TraitDef {
+                methods: go_trait_methods(arena, methods, old, new),
+                associated_types,
+            },
+            TypeDefinition::ImplBlock {
+                trait_path,
+                for_type,
+                methods,
+            } => TypeDefinition::ImplBlock {
+                trait_path: *trait_path,
+                for_type: for_type.clone(),
+                methods: go_impl_methods(arena, methods, old, new),
+            },
+            TypeDefinition::Constraint(preds) => TypeDefinition::Constraint(preds),
+            TypeDefinition::Alias(ty, mods) => {
+                TypeDefinition::Alias(ty.clone(), go_modifiers(arena, mods, old, new))
+            }
+            TypeDefinition::Opaque(ty, mods) => {
+                TypeDefinition::Opaque(ty.clone(), go_modifiers(arena, mods, old, new))
+            }
+        }
     }
     match item {
         Item::FunctionDef {
             span,
             attributes,
             contracts,
-            doc,
             name,
             params,
             return_type,
@@ -1876,18 +2566,26 @@ pub fn replace_ident_in_item<'input>(
             is_comptime,
             is_async,
         } => {
-            let shadowed = params.iter().any(|p| p.name == old_name);
+            // The item's own name is a binder as well: renaming `value` in
+            // `def value() { value() }` used to rewrite the recursive call while keeping the
+            // name, pointing the call at a binding that does not exist.
+            let shadowed = *name == old_name || params.iter().any(|p| p.name == old_name);
             arena.alloc(Item::FunctionDef {
                 span: *span,
                 attributes: attributes.clone(),
-                contracts: {
+                contracts: if shadowed {
+                    // A contract quotes the parameters it constrains
+                    // (`requires value > 0`), so a shadowing parameter means
+                    // those occurrences refer to the parameter, not to the
+                    // renamed outer binding.
+                    contracts.clone()
+                } else {
                     let mapped: Vec<Contract<'input>> = contracts
                         .iter()
                         .map(|c| go_contract(arena, c, old_name, new_name))
                         .collect();
                     arena.alloc_slice_clone(&mapped)
                 },
-                doc: doc.clone(),
                 name: *name,
                 params: params.clone(),
                 return_type: return_type.clone(),
@@ -1910,43 +2608,55 @@ pub fn replace_ident_in_item<'input>(
         Item::TypeDef {
             span,
             attributes,
-            doc,
             name,
             params,
             definition,
             contracts,
-        } => arena.alloc(Item::TypeDef {
-            span: *span,
-            attributes: attributes.clone(),
-            doc: doc.clone(),
-            name: *name,
-            params: params.clone(),
-            definition: definition.clone(),
-            contracts: {
-                let mapped: Vec<Contract<'input>> = contracts
-                    .iter()
-                    .map(|c| go_contract(arena, c, old_name, new_name))
-                    .collect();
-                arena.alloc_slice_clone(&mapped)
-            },
-        }),
+        } => {
+            // An item's own name is a binder.  When it *is* the rename target, the body and
+            // contracts keep referring to it: renaming a recursive call while the name stays would
+            // point at a binding that does not exist.  (The previous behaviour was a silent third
+            // option — keep the name, rename the body.)
+            let shadowed = *name == old_name;
+            arena.alloc(Item::TypeDef {
+                span: *span,
+                attributes: attributes.clone(),
+                name: *name,
+                params: params.clone(),
+                definition: if shadowed {
+                    definition.clone()
+                } else {
+                    go_definition(arena, definition, old_name, new_name)
+                },
+                contracts: if shadowed {
+                    contracts.clone()
+                } else {
+                    go_contract_slice(arena, contracts, old_name, new_name)
+                },
+            })
+        }
         Item::TraitDef {
             span,
             attributes,
-            doc,
             name,
             super_traits,
             methods,
             associated_types,
-        } => arena.alloc(Item::TraitDef {
-            span: *span,
-            attributes: attributes.clone(),
-            doc: doc.clone(),
-            name: *name,
-            super_traits: super_traits.clone(),
-            methods: methods.clone(),
-            associated_types: associated_types.clone(),
-        }),
+        } => {
+            let shadowed = *name == old_name;
+            arena.alloc(Item::TraitDef {
+                span: *span,
+                attributes: attributes.clone(),
+                name: *name,
+                super_traits: super_traits.clone(),
+                methods: if shadowed {
+                    methods.clone()
+                } else {
+                    go_trait_methods(arena, methods, old_name, new_name)
+                },
+                associated_types: associated_types.clone(),
+            })
+        }
         Item::ImplBlock {
             span,
             attributes,
@@ -1961,10 +2671,11 @@ pub fn replace_ident_in_item<'input>(
             attributes: attributes.clone(),
             trait_path: trait_path.clone(),
             for_type: for_type.clone(),
-            methods: methods.clone(),
+            methods: go_impl_methods(arena, methods, old_name, new_name),
             associated_types: associated_types.clone(),
             where_clause: where_clause.clone(),
-            type_params: type_params.clone(),
+            // Const-generic defaults are expressions, so a value rename reaches them.
+            type_params: go_type_params(arena, type_params, old_name, new_name),
         }),
         Item::Import {
             path,
@@ -2019,13 +2730,23 @@ pub fn replace_ident_in_item<'input>(
             attributes,
             body,
             span,
-        } => arena.alloc(Item::ComptimeBlock {
-            captures: captures.clone(),
-            trusted: *trusted,
-            attributes: attributes.clone(),
-            body: go_stmts_in_arena(arena, body, old_name, new_name),
-            span: *span,
-        }),
+        } => {
+            // A capture named `old` binds inside the body: rewriting it would rebind free
+            // variables to the outer entity.  The closure arm already checks its params; this
+            // arm was missed when that check was added.
+            let shadowed = captures.iter().any(|(sym, _)| *sym == old_name);
+            arena.alloc(Item::ComptimeBlock {
+                captures: captures.clone(),
+                trusted: *trusted,
+                attributes: attributes.clone(),
+                body: if shadowed {
+                    body
+                } else {
+                    go_stmts_in_arena(arena, body, old_name, new_name)
+                },
+                span: *span,
+            })
+        }
         Item::Generate {
             attributes,
             for_type,
@@ -2074,7 +2795,7 @@ mod tests {
         }
     }
 
-    fn stmts_has_ident(ss: &[Stmt<'_>], name: Symbol) -> bool {
+    fn stmts_has_ident(ss: &[&Stmt<'_>], name: Symbol) -> bool {
         ss.iter().any(|s| match s {
             Stmt::Expression(e) => expr_has_ident(e, name),
             Stmt::VariableDef { value: Some(v), .. } => expr_has_ident(v, name),
@@ -2123,6 +2844,254 @@ mod tests {
             panic!("expected a function definition");
         };
         (body[0].clone(), arena)
+    }
+
+    #[derive(Default)]
+    struct ShapeCounter {
+        segments: usize,
+        fields: usize,
+        captures: usize,
+        labels: usize,
+    }
+
+    impl<'ast, 'input> Visitor<'ast, 'input> for ShapeCounter {
+        fn visit_path_segment(&mut self, _n: Symbol, _s: &'ast Span) {
+            self.segments += 1;
+        }
+        fn visit_field_name(&mut self, _n: Symbol, _s: &'ast Span) {
+            self.fields += 1;
+        }
+        fn visit_capture(&mut self, _c: &'ast Capture) {
+            self.captures += 1;
+        }
+        fn visit_label(&mut self, _n: Symbol, _s: &'ast Span) {
+            self.labels += 1;
+        }
+    }
+
+    /// The kitchen-sink shapes that used to be invisible: supertraits, default
+    /// method bodies, path segments and struct-literal field names.
+    #[test]
+    fn walker_sees_paths_supertraits_and_default_bodies() {
+        let (prog, _) = parse_program(
+            "trait T: Base { def f(self) -> Int { self } } \
+             def g() -> A::B { set x = Point { y = 1 }; x }",
+        );
+        let mut v = ShapeCounter::default();
+        for item in &prog.items {
+            walk_item(&mut v, item);
+        }
+        assert!(
+            v.segments >= 4,
+            "supertrait, return path and struct path must be visible: segments={}",
+            v.segments
+        );
+        assert!(
+            v.fields >= 1,
+            "struct-literal field names must be visible: fields={}",
+            v.fields
+        );
+    }
+
+    /// Pointer sharing: an unchanged sibling subtree is returned as the
+    /// original arena node, not rebuilt.
+    #[test]
+    fn rename_shares_unchanged_subtree() {
+        let (stmt, arena) =
+            first_fn_stmt("def f() { set x = value + (2 + 3); }");
+        let Stmt::VariableDef { value: Some(e), .. } = &stmt else {
+            panic!("expected VariableDef");
+        };
+        let Expr::BinaryOp { right, .. } = e else {
+            panic!("expected BinaryOp");
+        };
+        let old = Symbol::intern("value");
+        let new = Symbol::intern("_where_1");
+        let out = replace_ident_in_expr(arena, e, old, new);
+        let Expr::BinaryOp { right: nr, .. } = out else {
+            panic!("expected BinaryOp after rename");
+        };
+        assert!(
+            std::ptr::eq(*nr, *right),
+            "the unchanged `(2 + 3)` subtree must be shared, not rebuilt"
+        );
+    }
+
+    /// A body with no occurrence of the renamed identifier is returned as the
+    /// original arena slice, not rebuilt.
+    #[test]
+    fn rename_shares_unchanged_block() {
+        let (prog, arena) = parse_program("def f() { set x = 1; set y = 2; }");
+        let old = Symbol::intern("value");
+        let new = Symbol::intern("_where_1");
+        let renamed = replace_ident_in_item(arena, &prog.items[0], old, new);
+        let (
+            Item::FunctionDef {
+                body: Some(body), ..
+            },
+            Item::FunctionDef {
+                body: Some(orig), ..
+            },
+        ) = (&renamed, &prog.items[0])
+        else {
+            panic!("expected function definitions with bodies");
+        };
+        assert!(
+            std::ptr::eq(*body, *orig),
+            "an unchanged body must share the original slice"
+        );
+    }
+
+    /// A rename that matches nothing returns the **same** statement nodes by pointer, and one that
+    /// matches a single statement shares every sibling.  That is what makes an unrelated rename
+    /// O(statements) pointer compares instead of a deep rebuild plus a deep structural compare.
+    #[test]
+    fn rename_shares_unchanged_statements_by_pointer() {
+        let (prog, arena) = parse_program("def f() { set x = 1; set y = 2; }");
+        let old = Symbol::intern("value");
+        let new = Symbol::intern("_where_1");
+        let renamed = replace_ident_in_item(arena, &prog.items[0], old, new);
+        let (
+            Item::FunctionDef {
+                body: Some(body), ..
+            },
+            Item::FunctionDef {
+                body: Some(orig), ..
+            },
+        ) = (&renamed, &prog.items[0])
+        else {
+            panic!("expected function definitions with bodies");
+        };
+        assert_eq!(body.len(), orig.len());
+        for (a, b) in body.iter().zip(orig.iter()) {
+            assert!(
+                std::ptr::eq(*a, *b),
+                "an untouched statement must be returned as the same node"
+            );
+        }
+        // And the whole slice is the original allocation.
+        assert!(std::ptr::eq(*body as *const _ as *const u8, *orig as *const _ as *const u8));
+    }
+
+    /// A block binding shadows the rename target for the REST of the block, in
+    /// a function body (the path that used to map statements with no scope).
+    #[test]
+    fn test_replace_ident_function_body_respects_shadowing() {
+        let (prog, arena) = parse_program("def f() { set value = 1; value }");
+        let old = Symbol::intern("value");
+        let new = Symbol::intern("_where_1");
+        let renamed = replace_ident_in_item(arena, &prog.items[0], old, new);
+        let Item::FunctionDef {
+            body: Some(body), ..
+        } = renamed
+        else {
+            panic!("expected a function definition");
+        };
+        assert!(
+            stmts_has_ident(body, old),
+            "the local `value` must survive"
+        );
+        assert!(
+            !stmts_has_ident(body, new),
+            "a shadowed binding must not rename the rest of the block"
+        );
+    }
+
+    /// A block-level item binder (`def value() {}`) shadows too.
+    #[test]
+    /// The item rename used to clone type definitions wholesale, so a `with default` expression,
+    /// a struct field default and every trait/impl method body were invisible to it — including
+    /// the subtree the where-shorthand desugar conceptually operates on.
+    #[test]
+    fn rename_reaches_type_definition_expressions() {
+        let (prog, arena) = parse_program("type T = Int<32> with default = value;");
+        let old = Symbol::intern("value");
+        let new = Symbol::intern("_where_1");
+        let renamed = replace_ident_in_item(arena, &prog.items[0], old, new);
+        let Item::TypeDef { definition, .. } = renamed else {
+            panic!("expected a type definition");
+        };
+        let TypeDefinition::Alias(_, mods) = definition else {
+            panic!("expected an alias, got {definition:?}");
+        };
+        assert!(
+            mods.iter()
+                .any(|m| matches!(m, TypeModifier::Default(e) if expr_has_ident(e, new))),
+            "a `with default` expression must be renamed: {mods:?}"
+        );
+    }
+
+    /// An item's own name is a binder: renaming `value` in `def value() { value() }` must leave the
+    /// recursive call alone, since the name is what keeps referring to it.
+    #[test]
+    fn rename_treats_an_items_own_name_as_a_binder() {
+        let (prog, arena) = parse_program("def value() { value() }");
+        let old = Symbol::intern("value");
+        let new = Symbol::intern("_where_1");
+        let renamed = replace_ident_in_item(arena, &prog.items[0], old, new);
+        let Item::FunctionDef { name, body, .. } = renamed else {
+            panic!("expected a function definition");
+        };
+        assert_eq!(*name, old);
+        assert!(
+            !stmts_has_ident(body.expect("a body"), new),
+            "a self-name binder keeps its own body"
+        );
+    }
+
+    /// The rename touches **only** value-namespace use sites.  A field name, an enum variant and a
+    /// type path that merely share the target's spelling must survive: rewriting them produced
+    /// `p._where_1`, `Helper::_where_1(x)` and `_where_1::f(x)` — references the user never wrote,
+    /// surfacing later as unresolvable-name errors pointing at correct code.
+    #[test]
+    fn rename_touches_only_the_value_namespace() {
+        let (stmt, arena) = first_fn_stmt("def f() { let r = Helper::value(p.value); }");
+        let old = Symbol::intern("value");
+        let new = Symbol::intern("_where_1");
+        let renamed = replace_ident_in_stmt(arena, &stmt, old, new);
+        let Stmt::VariableDef {
+            value: Some(v), ..
+        } = renamed
+        else {
+            panic!("expected a variable definition with an initializer");
+        };
+        let Expr::EnumLit {
+            path,
+            variant,
+            payload,
+            ..
+        } = v
+        else {
+            panic!("expected an enum-literal construction, got {v:?}");
+        };
+        assert_eq!(*variant, old, "an enum variant must not be renamed");
+        assert!(
+            path.iter().all(|s| *s != new),
+            "a type path must not be renamed: {path:?}"
+        );
+        // `value` is an arena reference now, so the payload arrives as `&Option<&Expr>`.
+        let payload = payload.as_ref().expect("the construction carries a payload");
+        let Expr::FieldAccess { field, .. } = payload else {
+            panic!("expected a field access as the payload");
+        };
+        assert_eq!(*field, old, "a field name must not be renamed");
+    }
+
+    fn test_replace_ident_block_item_binder_shadows() {
+        let (prog, arena) = parse_program("def f() { def value() {} value() }");
+        let old = Symbol::intern("value");
+        let new = Symbol::intern("_where_1");
+        let renamed = replace_ident_in_item(arena, &prog.items[0], old, new);
+        let Item::FunctionDef {
+            body: Some(body), ..
+        } = renamed
+        else {
+            panic!("expected a function definition");
+        };
+        assert!(
+            !stmts_has_ident(body, new),
+            "a block-level item binder must shadow the rest of the block"
+        );
     }
 
     /// Regression test: the `if let` pattern's bindings are scoped to the
@@ -2284,7 +3253,6 @@ mod tests {
     }
 
     impl<'ast, 'input> Visitor<'ast, 'input> for CountVisitor {
-        type Result = ();
         fn visit_ident(&mut self, name: Symbol, _: &'ast Span) {
             self.idents.insert(name);
         }

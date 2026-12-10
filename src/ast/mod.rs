@@ -1,6 +1,6 @@
 pub mod doc_map;
 pub mod visit;
-pub use doc_map::{ByteOffset, DocEntry, DocMap, TokenIndex, TriviaEntry, TriviaKind};
+pub use doc_map::{DocEntry, DocMap, TokenIndex, TriviaEntry, TriviaKind};
 
 use num_bigint::{BigInt, Sign};
 use std::num::NonZeroU32;
@@ -33,6 +33,13 @@ impl FileId {
     /// Construct from a raw registry index. Only [`SourceMap`](crate::sourcemap::SourceMap)
     /// should do this — everyone else gets ids from `SourceMap::add_file`.
     pub(crate) const fn from_raw(raw: u32) -> Self {
+        // `u32::MAX` *is* `DUMMY`'s representation: accepting it here would make a real file
+        // indistinguishable from the synthetic id, so the value is reserved and rejected loudly
+        // instead of silently aliasing.
+        assert!(
+            raw != u32::MAX,
+            "FileId::from_raw(u32::MAX): reserved for FileId::DUMMY"
+        );
         match NonZeroU32::new(raw) {
             Some(id) => FileId(id),
             None => panic!("FileId::from_raw(0): zero is reserved for Option<FileId>"),
@@ -125,8 +132,11 @@ const _: () = {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum IntLit<'input> {
     Small(i128),
-    /// Values above `i128::MAX` (up to `u128::MAX`, the widest integer
-    /// type).  Arena-allocated so the whole AST stays `Copy`.
+    /// Values outside the `i128` range.  The **lexer** only produces positive
+    /// values here (it parses digit strings), but comptime arithmetic may
+    /// normalize a negative result below `i128::MIN`, so sign is a real field of
+    /// this variant, not an invariant: `fits_*`/`negated_fits` are sign-aware.
+    /// Arena-allocated so the whole AST stays `Copy`.
     Large(&'input BigInt),
 }
 
@@ -159,6 +169,12 @@ impl<'input> IntLit<'input> {
                 }
             },
             IntLit::Large(b) => {
+                // `bits == 0` underflowed `bits - 1` (debug panic, release
+                // `usize::MAX` shift → OOM); no value fits a zero-bit integer.
+                if bits == 0 {
+                    return false;
+                }
+                debug_assert!(bits <= 128, "fits_signed: {bits} exceeds u128's width");
                 let half = BigInt::from(1) << ((bits - 1) as usize); // 2^(N-1)
                 **b >= -&half && **b < half
             }
@@ -190,6 +206,11 @@ impl<'input> IntLit<'input> {
     /// positive, so their negation is negative and can only ever fit a
     /// signed type (fails closed on unsigned).  `bits` must be ≥ 1.
     pub fn negated_fits(&self, bits: u64, unsigned: bool) -> bool {
+        // Hoisted: `bits == 0` has no values, and only the `Large` arm used to fail closed on it —
+        // the `Small` arm answered `Small(0)` (i.e. "0 fits a zero-bit type") for the same input.
+        if bits == 0 {
+            return false;
+        }
         match self {
             IntLit::Small(n) => match n.checked_neg() {
                 // `i128::MIN` negation overflows — cannot fit any type.
@@ -204,12 +225,22 @@ impl<'input> IntLit<'input> {
                 }
             },
             IntLit::Large(b) => {
-                if unsigned {
+                if bits == 0 {
                     return false;
                 }
-                // `-b >= -2^(N-1)`  ⇔  `b <= 2^(N-1)`.
-                let half = BigInt::from(1) << ((bits - 1) as usize);
-                **b <= half
+                debug_assert!(bits <= 128, "negated_fits: {bits} exceeds u128's width");
+                // Both branches are sign-aware: `-b` fits unsigned N ⇔
+                // `-2^N < b <= 0`; signed N ⇔ `-2^(N-1) < b <= 2^(N-1)`.
+                // For the lexer's positive values this reduces to the old
+                // `b <= limit`; for a negative Large from comptime it is the
+                // correct (previously impossible) case.
+                if unsigned {
+                    let limit = BigInt::from(1) << bits as usize;
+                    **b > -&limit && **b <= BigInt::from(0)
+                } else {
+                    let half = BigInt::from(1) << ((bits - 1) as usize);
+                    **b > -&half && **b <= half
+                }
             }
         }
     }
@@ -252,7 +283,10 @@ impl<'input> std::ops::Neg for &'input IntLit<'input> {
     type Output = i128;
     fn neg(self) -> i128 {
         match self {
-            IntLit::Small(n) => -n,
+            // `Small(i128::MIN)` negation overflows: `-n` panicked in debug and
+            // silently wrapped in release, while the Large arm already failed
+            // closed.  Both arms now honour the documented contract.
+            IntLit::Small(n) => n.checked_neg().unwrap_or(i128::MIN),
             IntLit::Large(_) => i128::MIN,
         }
     }
@@ -481,9 +515,11 @@ pub enum Expr<'input> {
     Array(&'input [Expr<'input>], Span),
     Closure {
         params: &'input [Param<'input>],
-        return_type: Option<Type<'input>>,
+        // Arena reference, not an inline `Type`: `Option<Type>` is 48 bytes and made `Closure` the
+        // widest variant, so every expression node in the program paid for a closure's return type.
+        return_type: Option<&'input Type<'input>>,
         captures: &'input [Capture],
-        body: &'input [Stmt<'input>],
+        body: &'input [&'input Stmt<'input>],
         span: Span,
     },
     Try {
@@ -491,7 +527,7 @@ pub enum Expr<'input> {
         span: Span,
     },
     UnsafeBlock {
-        body: &'input [Stmt<'input>],
+        body: &'input [&'input Stmt<'input>],
         span: Span,
     },
     Catch {
@@ -512,16 +548,26 @@ pub enum Expr<'input> {
     },
     If {
         cond: &'input Expr<'input>,
-        then_branch: &'input [Stmt<'input>],
-        else_branch: Option<&'input [Stmt<'input>]>,
+        then_branch: &'input [&'input Stmt<'input>],
+        else_branch: Option<&'input [&'input Stmt<'input>]>,
+        /// True in expression position.  The checker branches on this (a
+        /// statement-position `if` has type `()` and `if let` may omit its
+        /// else), so it is semantic state every canonical form must keep
+        /// rather than re-derive from context.
         is_expression: bool,
         span: Span,
     },
     IfLet {
-        pattern: Pattern<'input>,
+        // Arena reference: an inline `Pattern` (56 B) was the widest field in `Expr`, and the same
+        // applies to the statement form.
+        pattern: &'input Pattern<'input>,
         scrutinee: &'input Expr<'input>,
-        then_branch: &'input [Stmt<'input>],
-        else_branch: Option<&'input [Stmt<'input>]>,
+        then_branch: &'input [&'input Stmt<'input>],
+        else_branch: Option<&'input [&'input Stmt<'input>]>,
+        /// True in expression position.  The checker branches on this (a
+        /// statement-position `if` has type `()` and `if let` may omit its
+        /// else), so it is semantic state every canonical form must keep
+        /// rather than re-derive from context.
         is_expression: bool,
         span: Span,
     },
@@ -530,19 +576,21 @@ pub enum Expr<'input> {
         arms: &'input [MatchArm<'input>],
         span: Span,
     },
-    Block(&'input [Stmt<'input>], Span),
+    Block(&'input [&'input Stmt<'input>], Span),
     /// `poly(expr)` — implicit poly box, or `poly : Scheme(expr)` — explicit.
     PolyBox {
         expr: &'input Expr<'input>,
-        /// Optional scheme: `forall T1, T2, ... . body`
-        scheme: Option<TypeScheme<'input>>,
+        /// Optional scheme: `forall T1, T2, ... . body`.  Arena-allocated for the same reason as
+        /// `Closure::return_type`: an inline scheme widened the enum for every expression.
+        scheme: Option<&'input TypeScheme<'input>>,
         span: Span,
     },
     /// `unbox(expr)` — implicit poly unbox, or `unbox : Scheme(expr)` — explicit.
     PolyUnbox {
         expr: &'input Expr<'input>,
-        /// Optional expected result scheme type.
-        scheme: Option<TypeScheme<'input>>,
+        /// Optional expected result scheme type.  Arena-allocated like `PolyBox::scheme` — the two
+        /// are matched in one or-pattern, so their field types must agree.
+        scheme: Option<&'input TypeScheme<'input>>,
         span: Span,
     },
     /// Quantified expression: `forall i in 0..n: body` or `exists i in range: body`.
@@ -559,7 +607,7 @@ pub enum Expr<'input> {
     Old(&'input Expr<'input>, Span),
     /// Spawn a task: `task { body }`
     Task {
-        body: &'input [Stmt<'input>],
+        body: &'input [&'input Stmt<'input>],
         span: Span,
     },
     /// Compile-time type reflection: `@typeInfo!(Type)` — returns a
@@ -582,7 +630,7 @@ pub enum Expr<'input> {
 pub struct CatchBranch<'input> {
     pub pattern: Pattern<'input>,
     pub bind: Option<Symbol>,
-    pub body: &'input [Stmt<'input>],
+    pub body: &'input [&'input Stmt<'input>],
     pub span: Span,
 }
 
@@ -629,14 +677,13 @@ pub enum Item<'input> {
         span: Span,
         attributes: &'input [Attribute<'input>],
         contracts: &'input [Contract<'input>],
-        doc: Option<String>,
         name: Symbol,
         params: &'input [Param<'input>],
         return_type: Option<Type<'input>>,
-        body: Option<&'input [Stmt<'input>]>,
+        body: Option<&'input [&'input Stmt<'input>]>,
         type_params: &'input [TypeParam<'input>],
         where_clause: Option<WhereClause<'input>>,
-        finally: Option<&'input [Stmt<'input>]>,
+        finally: Option<&'input [&'input Stmt<'input>]>,
         is_comptime: bool,
         is_async: bool,
     },
@@ -645,7 +692,6 @@ pub enum Item<'input> {
     TypeDef {
         span: Span,
         attributes: &'input [Attribute<'input>],
-        doc: Option<String>,
         name: Symbol,
         params: &'input [TypeParam<'input>],
         definition: TypeDefinition<'input>,
@@ -655,7 +701,6 @@ pub enum Item<'input> {
     TraitDef {
         span: Span,
         attributes: &'input [Attribute<'input>],
-        doc: Option<String>,
         name: Symbol,
         /// `trait Derived: Base + Other { … }` — the traits this one extends. Every implementation of
         /// `Derived` also owes each supertrait's declared contract.
@@ -713,7 +758,7 @@ pub enum Item<'input> {
         captures: &'input [(Symbol, Span)],
         trusted: bool,
         attributes: &'input [Attribute<'input>],
-        body: &'input [Stmt<'input>],
+        body: &'input [&'input Stmt<'input>],
         span: Span,
     },
     /// `generate for Type { ... }` — a declarative code-generation
@@ -721,7 +766,7 @@ pub enum Item<'input> {
     Generate {
         attributes: &'input [Attribute<'input>],
         for_type: &'input Type<'input>,
-        body: &'input [Stmt<'input>],
+        body: &'input [&'input Stmt<'input>],
         span: Span,
     },
     /// Parse error sentinel — a top-level item that failed to parse.
@@ -756,13 +801,12 @@ pub enum Stmt<'input> {
         kind: VariableKind,
         mutable: bool,
         name: Option<Symbol>,
-        pattern: Option<Pattern<'input>>,
-        ty: Option<Type<'input>>,
-        value: Option<Expr<'input>>,
-        else_branch: Option<&'input [Stmt<'input>]>,
+        pattern: Option<&'input Pattern<'input>>,
+        ty: Option<&'input Type<'input>>,
+        value: Option<&'input Expr<'input>>,
+        else_branch: Option<&'input [&'input Stmt<'input>]>,
         span: Span,
         attributes: &'input [Attribute<'input>],
-        doc: Option<&'input str>,
         /// Type/const captures: `set auto<T, N, L> = expr`.
         /// Bound at comptime after inferring `expr`'s type.
         type_captures: &'input [TypeParam<'input>],
@@ -778,49 +822,60 @@ pub enum Stmt<'input> {
     /// pointer payload for items.  Top-level items appear in
     /// [`Program::items`] instead of being wrapped.
     Item(&'input Item<'input>),
-    Expression(Expr<'input>),
+    Expression(&'input Expr<'input>),
     If {
-        cond: Expr<'input>,
-        then_branch: &'input [Stmt<'input>],
-        else_branch: Option<&'input [Stmt<'input>]>,
+        cond: &'input Expr<'input>,
+        then_branch: &'input [&'input Stmt<'input>],
+        else_branch: Option<&'input [&'input Stmt<'input>]>,
         span: Span,
     },
     IfLet {
-        pattern: Pattern<'input>,
-        scrutinee: Expr<'input>,
-        then_branch: &'input [Stmt<'input>],
-        else_branch: Option<&'input [Stmt<'input>]>,
+        // Arena reference: an inline `Pattern` (56 B) was the widest field in `Expr`, and the same
+        // applies to the statement form.
+        pattern: &'input Pattern<'input>,
+        scrutinee: &'input Expr<'input>,
+        then_branch: &'input [&'input Stmt<'input>],
+        else_branch: Option<&'input [&'input Stmt<'input>]>,
         span: Span,
     },
     While {
         label: Option<Symbol>,
-        cond: Expr<'input>,
-        body: &'input [Stmt<'input>],
-        invariant: Option<Expr<'input>>,
-        decreases: Option<Expr<'input>>,
+        cond: &'input Expr<'input>,
+        body: &'input [&'input Stmt<'input>],
+        /// Loop contracts are **arena references**, not owned expressions: two owned `Expr`s per
+        /// loop node were the whole reason `Stmt` weighed 432 bytes (the parser already allocates
+        /// every expression in the arena, so the owned copy was pure duplication).
+        invariant: Option<&'input Expr<'input>>,
+        decreases: Option<&'input Expr<'input>>,
         span: Span,
     },
     WhileLet {
         label: Option<Symbol>,
-        pattern: Pattern<'input>,
-        scrutinee: Expr<'input>,
-        body: &'input [Stmt<'input>],
-        invariant: Option<Expr<'input>>,
-        decreases: Option<Expr<'input>>,
+        pattern: &'input Pattern<'input>,
+        scrutinee: &'input Expr<'input>,
+        body: &'input [&'input Stmt<'input>],
+        /// Loop contracts are **arena references**, not owned expressions: two owned `Expr`s per
+        /// loop node were the whole reason `Stmt` weighed 432 bytes (the parser already allocates
+        /// every expression in the arena, so the owned copy was pure duplication).
+        invariant: Option<&'input Expr<'input>>,
+        decreases: Option<&'input Expr<'input>>,
         span: Span,
     },
     For {
         label: Option<Symbol>,
-        pattern: Pattern<'input>,
-        iterable: Expr<'input>,
-        body: &'input [Stmt<'input>],
-        invariant: Option<Expr<'input>>,
-        decreases: Option<Expr<'input>>,
+        pattern: &'input Pattern<'input>,
+        iterable: &'input Expr<'input>,
+        body: &'input [&'input Stmt<'input>],
+        /// Loop contracts are **arena references**, not owned expressions: two owned `Expr`s per
+        /// loop node were the whole reason `Stmt` weighed 432 bytes (the parser already allocates
+        /// every expression in the arena, so the owned copy was pure duplication).
+        invariant: Option<&'input Expr<'input>>,
+        decreases: Option<&'input Expr<'input>>,
         span: Span,
     },
     Loop {
         label: Option<Symbol>,
-        body: &'input [Stmt<'input>],
+        body: &'input [&'input Stmt<'input>],
         span: Span,
     },
     Leave {
@@ -832,7 +887,7 @@ pub enum Stmt<'input> {
         span: Span,
     },
     Return {
-        value: Option<Expr<'input>>,
+        value: Option<&'input Expr<'input>>,
         /// Path labels attached to this return: `return @label1 @label2 expr`.
         /// Used to match specific return paths to `ensures @label` clauses.
         labels: &'input [Symbol],
@@ -841,13 +896,13 @@ pub enum Stmt<'input> {
     Assign {
         target: LValue<'input>,
         op: Option<BinOp>,
-        value: Expr<'input>,
+        value: &'input Expr<'input>,
         span: Span,
     },
     ScopeCleanup {
         name: Symbol,
         when_condition: Option<&'input Expr<'input>>,
-        body: &'input [Stmt<'input>],
+        body: &'input [&'input Stmt<'input>],
         propagates: bool,
         overrides: bool,
         span: Span,
@@ -857,7 +912,7 @@ pub enum Stmt<'input> {
         span: Span,
     },
     Unsafe {
-        body: &'input [Stmt<'input>],
+        body: &'input [&'input Stmt<'input>],
         span: Span,
     },
     GhostVariableDef {
@@ -866,7 +921,7 @@ pub enum Stmt<'input> {
     },
     Isolate {
         attributes: &'input [Attribute<'input>],
-        body: &'input [Stmt<'input>],
+        body: &'input [&'input Stmt<'input>],
         span: Span,
     },
     Error(Span),
@@ -962,6 +1017,9 @@ pub enum TypeDefinition<'input> {
         &'input [StructField<'input>],
         &'input [TypeModifier<'input>],
     ),
+    /// `type T = enum { ... }`: the variant list, the optional `missing_match`
+    /// message supplied by `@missing_match("...")` (what an exhaustive enum
+    /// reports when no variant matches), and the modifiers.
     Enum(
         &'input [EnumVariant<'input>],
         Option<String>,
@@ -972,6 +1030,9 @@ pub enum TypeDefinition<'input> {
         associated_types: &'input [AssociatedType<'input>],
     },
     ImplBlock {
+        /// The trait path as bare symbols — the **span-less** mirror of
+        /// `Item::ImplBlock.trait_path` (which carries a `Type`).  Tooling that
+        /// needs spans or generic arguments must read the `Item` form.
         trait_path: Option<&'input [Symbol]>,
         for_type: Type<'input>,
         methods: &'input [ImplMethod<'input>],
@@ -1090,10 +1151,10 @@ pub struct TraitMethod<'input> {
     ///
     /// The declaration alone binds callers; the body is what an implementation that omits the method
     /// inherits, so the parser must keep it rather than reject it.
-    pub body: Option<&'input [Stmt<'input>]>,
+    pub body: Option<&'input [&'input Stmt<'input>]>,
     /// The contract the trait *declares*: every implementation inherits the obligation, and every caller
     /// owes it. Parsed by the same parser the function and impl-method forms use.
-    pub contracts: Vec<Contract<'input>>,
+    pub contracts: &'input [Contract<'input>],
     pub span: Span,
 }
 
@@ -1120,7 +1181,7 @@ pub struct ImplMethod<'input> {
     /// A method owes and yields contracts exactly like a free function — a chained call is still a call —
     /// so the clauses are parsed by the same parser and checked by the same machinery.
     pub contracts: Vec<Contract<'input>>,
-    pub body: Option<&'input [Stmt<'input>]>,
+    pub body: Option<&'input [&'input Stmt<'input>]>,
     pub span: Span,
 }
 
@@ -1263,9 +1324,9 @@ pub enum EnsuresTarget<'input> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Contract<'input> {
-    Requires(Expr<'input>, Span),
+    Requires(&'input Expr<'input>, Span),
     Ensures {
-        expr: Expr<'input>,
+        expr: &'input Expr<'input>,
         span: Span,
         target: EnsuresTarget<'input>,
         /// Path labels referenced in this ensures clause: `ensures @label expr`.
@@ -1273,9 +1334,9 @@ pub enum Contract<'input> {
         /// marked with that label.
         labels: Vec<Symbol>,
     },
-    Invariant(Expr<'input>, Span),
-    Decreases(Expr<'input>, Span),
-    Terminates(Expr<'input>, Span),
+    Invariant(&'input Expr<'input>, Span),
+    Decreases(&'input Expr<'input>, Span),
+    Terminates(&'input Expr<'input>, Span),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1405,12 +1466,17 @@ where
     Self::Item: AsRef<str>,
 {
     fn join_exact(self, sep: &str) -> String {
-        let (total_len, count) = self.clone().fold((0usize, 0usize), |(len, n), s| {
-            (len + s.as_ref().len(), n + 1)
-        });
-        let capacity = total_len.saturating_add(sep.len().saturating_mul(count.saturating_sub(1)));
+        // Materialize **once**.  The two-pass form folded a *clone of the iterator*, which for
+        // `args.iter().map(ast_expr_display)` re-ran the whole recursive, allocation-heavy
+        // formatting pass to measure lengths and then ran it again to write — trading one
+        // possible realloc for a 100% recompute of the expensive part.  Measuring the
+        // materialized items keeps the exact-capacity guarantee with a single evaluation.
+        let items: Vec<Self::Item> = self.collect();
+        let total_len = items.iter().map(|s| s.as_ref().len()).sum::<usize>();
+        let capacity =
+            total_len.saturating_add(sep.len().saturating_mul(items.len().saturating_sub(1)));
         let mut out = String::with_capacity(capacity);
-        for (i, s) in self.enumerate() {
+        for (i, s) in items.iter().enumerate() {
             if i > 0 {
                 out.push_str(sep);
             }
@@ -1430,6 +1496,145 @@ where
 /// Display an AST type as a human-readable string (path/generic/literal
 /// recursion).  Single source of truth — previously duplicated verbatim in
 /// `checker::fn_ctxt::ast_type_display` and `resolver::ast_type_display`.
+/// Render a literal in source form (never `Debug`).
+fn ast_literal_display(lit: &Literal<'_>) -> String {
+    match lit {
+        Literal::Int(n) => n.to_string(),
+        Literal::Float(v) => {
+            let s = v.to_string();
+            // `f64::to_string` drops the fraction for `1.0`; keep the literal
+            // recognisable as a float.
+            if s.contains('.') || s.contains('e') || s.contains("inf") || s.contains("NaN") {
+                s
+            } else {
+                format!("{s}.0")
+            }
+        }
+        Literal::Char(c) => match char::from_u32(*c) {
+            Some(ch) => format!("'{}'", ch.escape_default()),
+            None => format!("'\\u{{{c:x}}}'"),
+        },
+        Literal::Byte(b) => {
+            if b.is_ascii_graphic() || *b == b' ' {
+                format!("b'{}'", (*b as char).escape_default())
+            } else {
+                format!("b'\\x{b:02x}'")
+            }
+        }
+        Literal::String(s) => format!("\"{}\"", s.escape_default()),
+        Literal::ByteString(bs) => {
+            let mut out = String::from("b\"");
+            for b in *bs {
+                out.extend((*b as char).escape_default());
+            }
+            out.push('"');
+            out
+        }
+        Literal::Bool(b) => b.to_string(),
+    }
+}
+
+fn ast_bin_op_str(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        BinOp::AddWrap => "+%",
+        BinOp::SubWrap => "-%",
+        BinOp::MulWrap => "*%",
+        BinOp::AddSaturate => "+?",
+        BinOp::SubSaturate => "-?",
+        BinOp::MulSaturate => "*?",
+        BinOp::AddTrap => "+!",
+        BinOp::SubTrap => "-!",
+        BinOp::MulTrap => "*!",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
+        BinOp::Eq => "==",
+        BinOp::Neq => "!=",
+        BinOp::Lt => "<",
+        BinOp::Gt => ">",
+        BinOp::Le => "<=",
+        BinOp::Ge => ">=",
+        BinOp::And => "and",
+        BinOp::Or => "or",
+    }
+}
+
+fn ast_unary_op_str(op: UnaryOp) -> &'static str {
+    match op {
+        UnaryOp::Neg => "-",
+        UnaryOp::Not => "not ",
+        UnaryOp::BitNot => "~",
+        UnaryOp::Deref => "*",
+        UnaryOp::Ref => "&",
+        UnaryOp::RefMut => "&mut ",
+        UnaryOp::Ro => "&ro ",
+    }
+}
+
+/// Source-level rendering of the expression subset reachable from type and
+/// const-arg positions.  Anything outside that subset prints `<expr>` rather
+/// than a `Debug` dump (which leaked spans and internal node names).
+fn ast_expr_display(e: &Expr<'_>) -> String {
+    match e {
+        Expr::Literal(l, _) => ast_literal_display(l),
+        Expr::Ident(s, _) => s.to_string(),
+        Expr::Path(p, _) => p.iter().map(|s| s.as_str()).join_exact("::"),
+        Expr::UnaryOp { op, expr, .. } => {
+            format!("{}{}", ast_unary_op_str(*op), ast_expr_display(expr))
+        }
+        Expr::BinaryOp { left, op, right, .. } => format!(
+            "({} {} {})",
+            ast_expr_display(left),
+            ast_bin_op_str(*op),
+            ast_expr_display(right)
+        ),
+        Expr::Cast { expr, ty, .. } => {
+            format!("{} as {}", ast_expr_display(expr), ast_type_display(ty))
+        }
+        Expr::Index { base, index, .. } => {
+            format!("{}[{}]", ast_expr_display(base), ast_expr_display(index))
+        }
+        Expr::FieldAccess { base, field, .. } => {
+            format!("{}.{}", ast_expr_display(base), field)
+        }
+        Expr::Call {
+            callee,
+            args,
+            comptime,
+            ..
+        } => format!(
+            "{}{}({})",
+            ast_expr_display(callee),
+            if *comptime { "!" } else { "" },
+            args.iter().map(ast_expr_display).join_exact(", ")
+        ),
+        // Forms whose rendering is one line: printing `<expr>` here lost real text in diagnostics
+        // (`[Int; old(n)]` used to render as `<expr>`), which is the reason this renderer exists.
+        Expr::Tuple(es, _) => {
+            format!("({})", es.iter().map(ast_expr_display).join_exact(", "))
+        }
+        Expr::Array(es, _) => {
+            format!("[{}]", es.iter().map(ast_expr_display).join_exact(", "))
+        }
+        Expr::Range { start, end, .. } => format!(
+            "{}..{}",
+            start.map_or(String::new(), |e| ast_expr_display(e)),
+            end.map_or(String::new(), |e| ast_expr_display(e))
+        ),
+        Expr::Old(inner, _) => format!("old({})", ast_expr_display(inner)),
+        Expr::Await { expr, .. } => format!("{}.await", ast_expr_display(expr)),
+        Expr::Move(inner, _) => format!("move {}", ast_expr_display(inner)),
+        _ => "<expr>".to_string(),
+    }
+}
+
 pub(crate) fn ast_type_display(ty: &Type) -> String {
     match ty {
         Type::Path(p, _) => p.iter().map(|s| s.as_str()).join_exact("::"),
@@ -1438,21 +1643,160 @@ pub(crate) fn ast_type_display(ty: &Type) -> String {
                 .iter()
                 .map(|a| match a {
                     GenericArg::Positional(t) => ast_type_display(t),
-                    GenericArg::Named(n, t) => {
-                        format!("{}: {}", n, ast_type_display(t))
-                    }
-                    GenericArg::Const(ac) => match ac.value {
-                        Expr::Literal(l, _) => format!("{:?}", l),
-                        e => format!("{:?}", e),
-                    },
+                    GenericArg::Named(n, t) => format!("{}: {}", n, ast_type_display(t)),
+                    GenericArg::Const(ac) => ast_expr_display(ac.value),
                 })
                 .join_exact(", ");
             format!("{}<{}>", ast_type_display(base), args)
         }
-        Type::Literal(e, _) => match e {
-            Expr::Literal(l, _) => format!("{:?}", l),
-            _ => format!("{:?}", e),
-        },
-        _ => format!("{:?}", ty),
+        Type::Reference {
+            inner,
+            mutable,
+            lifetime,
+            ..
+        } => {
+            let lt = lifetime.as_ref().map(|l| format!("'{l} ")).unwrap_or_default();
+            let m = if *mutable { "mut " } else { "" };
+            format!("&{lt}{m}{}", ast_type_display(inner))
+        }
+        Type::Pointer(inner, _) => format!("*{}", ast_type_display(inner)),
+        Type::Slice(inner, _) => format!("[{}]", ast_type_display(inner)),
+        Type::Array(inner, len, _) => {
+            format!("[{}; {}]", ast_type_display(inner), ast_expr_display(len))
+        }
+        Type::Tuple(ts, _) => {
+            if ts.len() == 1 {
+                format!("({},)", ast_type_display(&ts[0]))
+            } else {
+                format!("({})", ts.iter().map(ast_type_display).join_exact(", "))
+            }
+        }
+        Type::Function { params, ret, .. } => format!(
+            "fn({}) -> {}",
+            params.iter().map(ast_type_display).join_exact(", "),
+            ast_type_display(ret)
+        ),
+        Type::Projection {
+            impl_type,
+            trait_path,
+            assoc_name,
+            ..
+        } => format!(
+            "<{} as {}>::{}",
+            ast_type_display(impl_type),
+            ast_type_display(trait_path),
+            assoc_name
+        ),
+        Type::DynTrait(ts, _) => {
+            format!("dyn {}", ts.iter().map(ast_type_display).join_exact(" + "))
+        }
+        Type::Forall { lifetime, body, .. } => {
+            format!("for<'{lifetime}> {}", ast_type_display(body))
+        }
+        Type::Exists {
+            name,
+            base,
+            invariant,
+            ..
+        } => format!(
+            "exists {name}: {} invariant {}",
+            ast_type_display(base),
+            ast_expr_display(invariant)
+        ),
+        Type::WhereShorthand { base, invariant, .. } => {
+            format!("{} where {}", ast_type_display(base), ast_expr_display(invariant))
+        }
+        Type::Literal(e, _) | Type::Expr(e, _) => ast_expr_display(e),
+        Type::Never(_) => "!".to_string(),
+        Type::Union(ts, _) => ts.iter().map(ast_type_display).join_exact(" | "),
+        Type::Regex(s, _) => format!("Regex<\"{}\">", s.escape_default()),
+        Type::Error(_) => "<error>".to_string(),
     }
 }
+
+// Gated like every other test module that interns symbols: under `--features shuttle` the interner
+// is a `shuttle_std` RwLock, whose lock panics outside a Shuttle execution (`ExecutionState::NotSet`).
+// These are display/parse assertions with no concurrency content, so they belong to the ordinary
+// test build only.
+#[cfg(all(test, not(feature = "shuttle")))]
+mod int_lit_edge_tests {
+    use super::*;
+
+    #[test]
+    fn int_lit_edge_contracts_fail_closed() {
+        // `fits_signed(0)` used to compute `bits - 1` on both arms: the Small
+        // arm guarded it, the Large arm shifted by `usize::MAX`.
+        assert!(!IntLit::Small(1).fits_signed(0));
+        let bump = bumpalo::Bump::new();
+        let large = IntLit::Large(bump.alloc(BigInt::from(1) << 200usize));
+        assert!(!large.fits_signed(0));
+        assert!(!large.negated_fits(128, false));
+
+        // `Small(i128::MIN)` negation fails closed instead of wrapping.
+        assert_eq!(-&IntLit::Small(i128::MIN), i128::MIN);
+        // 2^127 is the one Large whose negation still fits a signed 128-bit type.
+        let half = IntLit::Large(bump.alloc(BigInt::from(1) << 127usize));
+        assert!(half.negated_fits(128, false));
+
+        // A negative Large (comptime normalization) is sign-aware, not "always
+        // positive": its negation is a huge positive and fits nothing.
+        let neg = IntLit::Large(bump.alloc(-(BigInt::from(1) << 200usize)));
+        assert!(!neg.negated_fits(128, false));
+        assert!(IntLit::Small(-1).negated_fits(8, false));
+    }
+
+    #[test]
+    fn ast_enum_sizes_are_pinned() {
+        // C3: measured layout.  Growth beyond these bounds is a regression
+        // (box the rare fat variant rather than widen the enum).
+        // C4 removed `Item`'s inline `doc: Option<String>` (232 → 208).
+        //
+        // The `Stmt`/`Contract` drop is the arena-reference sweep: every owned `Expr` inside a
+        // statement or contract became `&'input Expr` (432 → 192, 224 → 112), which also made
+        // blocks slices of statement *references*, so a rename can share unchanged nodes.
+        //
+        // The second drop boxes the remaining inline fat payloads: `Option<Type>` (40 B) in
+        // `Closure::return_type`, `Option<TypeScheme>` (40 B) in the poly operators, and `Pattern`
+        // (56 B) in if-let/while-let/for/`set` (Expr 112 → 80, Stmt 192 → 112).  Measured, not
+        // estimated — the pin below is the enforcement mechanism.
+        assert_eq!(std::mem::size_of::<Item<'static>>(), 208);
+        assert_eq!(std::mem::size_of::<Stmt<'static>>(), 112);
+        assert_eq!(std::mem::size_of::<Expr<'static>>(), 80);
+        assert_eq!(std::mem::size_of::<Type<'static>>(), 40);
+        assert_eq!(std::mem::size_of::<Contract<'static>>(), 112);
+    }
+
+    #[test]
+    fn ast_type_display_renders_source_forms() {
+        let bump = bumpalo::Bump::new();
+        let sp = Span::new(crate::ast::FileId::DUMMY, 0, 0);
+        let path = bump.alloc_slice_copy(&[Symbol::intern("Int")]);
+        assert_eq!(ast_type_display(&Type::Path(path, sp)), "Int");
+
+        // The confirmed defect: `Int<32>` used to render as
+        // `Int<Int(Small(32))>`, and a non-literal const arg as a `Debug` dump
+        // with byte offsets.
+        let base = bump.alloc(Type::Path(path, sp));
+        let args: &[GenericArg] = bump.alloc_slice_clone(&[GenericArg::Const(AnonConst {
+            value: bump.alloc(Expr::Literal(Literal::Int(IntLit::Small(32)), sp)),
+            span: sp,
+        })]);
+        assert_eq!(ast_type_display(&Type::Generic(base, args, sp)), "Int<32>");
+
+        assert_eq!(ast_type_display(&Type::Never(sp)), "!");
+        assert_eq!(
+            ast_type_display(&Type::Reference {
+                inner: bump.alloc(Type::Path(path, sp)),
+                mutable: true,
+                lifetime: Some(Symbol::intern("a")),
+                span: sp,
+            }),
+            "&'a mut Int"
+        );
+    }
+}
+
+
+
+
+

@@ -105,6 +105,10 @@ fn stress_random_concurrent_graph_oracle() {
         static STOP: AtomicBool = AtomicBool::new(false);
         OP_COUNTER.store(0, Ordering::SeqCst);
         PANIC_FLAG.store(false, Ordering::SeqCst);
+        // `STOP` is set at the end of a seed; without this reset the sweep's
+        // seeds 2..=8 start with the churn thread already exited, silently
+        // gutting the randomized interleaving coverage.
+        STOP.store(false, Ordering::SeqCst);
         for s in &SRC {
             s.store(0, Ordering::SeqCst);
         }
@@ -277,12 +281,19 @@ fn stress_random_concurrent_graph_oracle() {
         // IS the expected outcome is noise.  The guard restores the hook
         // on every exit path, including an assertion failure.
         let _quiet = QuietPanics::install();
-        for _ in 0..40 {
+        // Three iterations suffice: the first panics and poisons, the rest
+        // re-enter the poison fast path (no recompute, no panic).  Each get
+        // is step-metered under shuttle, so 40 bought nothing.
+        for _ in 0..3 {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 system.get::<SrcQ>(DKey(PANIC_SLOT), provider)
             }));
             match r {
-                Ok(Ok(_)) => {}
+                Ok(Ok(_)) => panic!(
+                    "poisoned slot served a value during the panic phase — the compute \
+                     panicked, so a serve means either PANIC_FLAG was observed false or \
+                     the panic did not poison the key"
+                ),
                 Ok(Err(e)) => {
                     assert!(
                         matches!(e, QueryError::Poisoned { .. }),

@@ -92,87 +92,64 @@ impl Drop for BatchPermit<'_> {
 
 pub mod stylesheet;
 
-/// Distinct-file set used by the batch summary, shaped for the access
-/// pattern: the overwhelmingly common batch draws from 1–2 files, where a
-/// handful of `eq` checks against a `SmallVec` beat hashing a `CompactString`
-/// and maintaining a bucket array.  Once the distinct-file count crosses the
-/// inline capacity the set spills to an `FxHashSet`, preserving the O(1)
-/// amortized dedup that large multi-file batches need.
+/// Distinct-file set used by the batch summary, shaped for the access pattern:
+/// the overwhelmingly common batch draws from 1–2 files, where a handful of
+/// `eq` checks against a `SmallVec` beat hashing a `CompactString`.
 ///
-/// A `last` memo rides on top of both shapes: diagnostics from one
-/// compilation unit arrive grouped by file, so most `insert` calls repeat the
-/// previous name and exit on a single string compare — before the linear
-/// scan, and before any hashing once spilled.
-/// Stable identity of a file in the summary's distinct-file count.
-///
-/// `FileId` is the real identity: two diagnostics can carry the same display
-/// name but different `FileId`s (or the same `FileId` under a renamed view),
-/// and the old `CompactString` key conflated the former while allocating for
-/// long paths.  A diagnostic with no primary span has no `FileId`, so it falls
-/// back to its display name.
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum FileKey {
-    Id(crate::ast::FileId),
-    Name(CompactString),
-}
-
+/// The set is stored as its **ground truth** — an id set plus an anonymous-name
+/// set with the invariant `anon ∩ claimed = ∅` — and `len()` is their sum.  The
+/// previous shape additionally maintained a materialized key set that was a
+/// derived cache of exactly that sum, kept coherent with three hash containers by
+/// hand and rebuilt after every parallel union.  Deleting it removes the
+/// stale-rebuild window and the claim/alias bookkeeping the file-count bugs kept
+/// landing in.
 struct FilesSeen {
-    /// Index of the previous key in `seen` — no second ownership of a
-    /// `FileKey::Name` (and no `CompactString` clone) on repeat-heavy batches.
-    last: Option<usize>,
-    /// The `(FileId, display name)` pair recorded most recently.  Repeat-heavy
-    /// batches re-mention one file; the memo turns the common case into a pair
-    /// of comparisons instead of a linear scan over every distinct pair (that
-    /// scan is `O(diagnostics x files)` across a batch).
-    ///
-    /// It is **not** invalidated by `claim_anonymous`.  A stale pair is safe for a different and
-    /// weaker reason: `last_pair` is written only by `add_id_name`, which records the pair in
-    /// `seen`/`claimed` first, so a stale entry already names a recorded file; `claim_anonymous` may
-    /// leave the entry stale, which is harmless (a miss falls through to the scan, never a wrong
-    /// pair), and `insert`'s `name_seen` guard stops a recorded name from being re-added anonymously.
+    /// The last key inserted or claimed.  Diagnostics arrive grouped by file, so
+    /// most `insert` calls repeat the previous key and exit on one compare.
+    last: Option<LastKey>,
+    /// The `(FileId, display name)` pair recorded most recently.  Independent of
+    /// `last`; a hit skips the alias-bucket probe.  A stale entry is harmless (a
+    /// miss falls through to the probe, never a wrong pair).
     last_pair: Option<(crate::ast::FileId, CompactString)>,
     seen: FilesSeenInner,
 }
 
-/// Inline capacity of [`FilesSeenInner::Small`].  Used in both the array type
-/// and the spill check below so the two cannot silently drift apart (changing
-/// one without the other would move the spill point).
+/// The previous key, as an id or an anonymous name.
+enum LastKey {
+    Id(crate::ast::FileId),
+    Name(CompactString),
+}
+
+/// Inline capacity of [`FilesSeenInner::Small`].  Used in both the array types
+/// and the spill check so the two cannot silently drift apart (changing one
+/// without the other would move the spill point).
 ///
 /// **Measurement-gated, deliberately not raised.**  A 5-file batch pays the
-/// `IndexSet` spill, and the common batch is 1–2 files, so 4 is tighter than ideal;
+/// hash-set spill, and the common batch is 1–2 files, so 4 is tighter than ideal;
 /// 8 costs ~500 B of stack per `FilesSeen` and only wins for batches of 5–8.  The
 /// decision needs a benchmark over batch shapes (1/2/4/8/16 distinct files), not an
-/// argument — raising it also changes `FilesSeen`'s size, which the emitter holds per
-/// batch.
+/// argument.
 const INLINE_FILES: usize = 4;
 
 enum FilesSeenInner {
     Small {
-        seen: SmallVec<[FileKey; INLINE_FILES]>,
-        /// Display names of `FileKey::Id` entries while still inline.
+        /// Distinct `FileId`s.  `len` counts these plus `anon`.
+        ids: SmallVec<[crate::ast::FileId; INLINE_FILES]>,
+        /// Anonymous display names **not** claimed by any id.
+        anon: SmallVec<[CompactString; INLINE_FILES]>,
+        /// `FileId` → its display aliases.  Also the Small representation's set of
+        /// claimed names (a name appearing here is claimed).
         id_names: SmallVec<[(crate::ast::FileId, CompactString); INLINE_FILES]>,
     },
     Large {
-        seen: indexmap::IndexSet<FileKey, rustc_hash::FxBuildHasher>,
-        /// Present by construction in Large mode; no `Option` invariant.
-        names: NameIndex,
+        ids: rustc_hash::FxHashSet<crate::ast::FileId>,
+        anon: rustc_hash::FxHashSet<CompactString>,
+        /// Names claimed by at least one id (disjoint from `anon`).
+        claimed: rustc_hash::FxHashSet<CompactString>,
+        /// `FileId` → its display aliases.  Keyed by the integer id so the
+        /// membership probe is one hash plus an empty-or-small bucket.
+        id_names: rustc_hash::FxHashMap<crate::ast::FileId, SmallVec<[CompactString; 2]>>,
     },
-}
-
-struct NameIndex {
-    /// Names currently present as anonymous `FileKey::Name` entries.
-    anon: rustc_hash::FxHashSet<CompactString>,
-    /// Names claimed by at least one `FileKey::Id`.
-    claimed: rustc_hash::FxHashSet<CompactString>,
-    /// `FileId` → its display aliases.
-    ///
-    /// Keyed by the integer id so the membership probe is one hash plus (in the
-    /// common no-alias case) an empty bucket: the previous
-    /// `FxHashSet<(FileId, CompactString)>` had no borrowed-key projection, so it was
-    /// probed **linearly** — O(diagnostics × distinct files) tuple compares in exactly
-    /// the mode `INLINE_FILES` exists to hand over to, i.e. batches spanning hundreds
-    /// of files.
-    id_names: rustc_hash::FxHashMap<crate::ast::FileId, SmallVec<[CompactString; 2]>>,
 }
 
 /// Test-only count of `last_pair` buffer allocations, per thread.
@@ -191,218 +168,183 @@ impl FilesSeen {
             last: None,
             last_pair: None,
             seen: FilesSeenInner::Small {
-                seen: SmallVec::new(),
+                ids: SmallVec::new(),
+                anon: SmallVec::new(),
                 id_names: SmallVec::new(),
             },
         }
     }
 
-    fn key_at(&self, index: usize) -> Option<&FileKey> {
-        match &self.seen {
-            FilesSeenInner::Small { seen, .. } => seen.get(index),
-            FilesSeenInner::Large { seen, .. } => seen.get_index(index),
-        }
-    }
-
     fn last_id(&self) -> Option<crate::ast::FileId> {
-        match self.last.and_then(|i| self.key_at(i)) {
-            Some(FileKey::Id(id)) => Some(*id),
+        match &self.last {
+            Some(LastKey::Id(id)) => Some(*id),
             _ => None,
         }
     }
 
     fn last_name(&self) -> Option<&str> {
-        match self.last.and_then(|i| self.key_at(i)) {
-            Some(FileKey::Name(name)) => Some(name.as_str()),
+        match &self.last {
+            Some(LastKey::Name(name)) => Some(name.as_str()),
             _ => None,
         }
     }
 
+    /// Register `id`, claim `name` if it was anonymous, and record `name` as one of
+    /// `id`'s aliases.
+    ///
+    /// One set operation instead of the old swap-then-rescan: the count is
+    /// `ids.len() + anon.len()`, so removing the anonymous spelling and adding the id
+    /// is exactly the net the summary needs.
+    fn claim_or_alias(&mut self, id: crate::ast::FileId, name: &str) {
+        self.remove_anonymous(name);
+        self.ensure_id(id);
+        self.add_id_name(id, name);
+        self.last = Some(LastKey::Id(id));
+    }
+
+    /// Remove `name` from the anonymous set, returning whether it was present.
+    fn remove_anonymous(&mut self, name: &str) -> bool {
+        match &mut self.seen {
+            FilesSeenInner::Small { anon, .. } => {
+                if let Some(pos) = anon.iter().position(|known| known == name) {
+                    anon.swap_remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            FilesSeenInner::Large { anon, .. } => anon.remove(name),
+        }
+    }
+
+    /// Insert `id` into the id set, spilling the inline representation when full.
+    fn ensure_id(&mut self, id: crate::ast::FileId) {
+        let spill = match &mut self.seen {
+            FilesSeenInner::Small { ids, .. } => {
+                if ids.contains(&id) {
+                    return;
+                }
+                if ids.len() < INLINE_FILES {
+                    ids.push(id);
+                    return;
+                }
+                true
+            }
+            FilesSeenInner::Large { ids, .. } => {
+                ids.insert(id);
+                return;
+            }
+        };
+        if spill {
+            self.promote_to_large();
+            if let FilesSeenInner::Large { ids, .. } = &mut self.seen {
+                ids.insert(id);
+            }
+        }
+    }
+
+    /// Move the inline containers into their hash-set forms.
+    ///
+    /// `Small`'s `id_names` doubles as its claimed-name set, so the promotion derives
+    /// `claimed` from it in the same pass.  The result is the single representation the
+    /// union and the large-batch paths work in.
+    fn promote_to_large(&mut self) {
+        let (ids, anon, claimed, id_names) = {
+            let FilesSeenInner::Small {
+                ids,
+                anon,
+                id_names,
+            } = &self.seen
+            else {
+                return;
+            };
+            let ids: rustc_hash::FxHashSet<crate::ast::FileId> =
+                ids.iter().copied().collect();
+            let anon: rustc_hash::FxHashSet<CompactString> = anon.iter().cloned().collect();
+            let mut claimed = rustc_hash::FxHashSet::default();
+            let mut buckets: rustc_hash::FxHashMap<
+                crate::ast::FileId,
+                SmallVec<[CompactString; 2]>,
+            > = rustc_hash::FxHashMap::default();
+            for (id, name) in id_names.iter() {
+                claimed.insert(name.clone());
+                let bucket = buckets.entry(*id).or_default();
+                if !bucket.iter().any(|known| known == name) {
+                    bucket.push(name.clone());
+                }
+            }
+            (ids, anon, claimed, buckets)
+        };
+        self.seen = FilesSeenInner::Large {
+            ids,
+            anon,
+            claimed,
+            id_names,
+        };
+    }
+
     fn insert(&mut self, name: &str, id: Option<crate::ast::FileId>) {
-        // Grouped batches repeat the same file: check the last index before
-        // constructing `FileKey::Name`, which would allocate for long paths.
-        //
-        // The memo hit must still consult `anonymous_name_seen`: it used to
-        // return immediately, so `anon("a.rs") → id(X,"b.rs") → id(X,"a.rs")`
-        // left `Name("a.rs")` in `seen` (and, in Large mode, in `names.anon`)
-        // while `Id(X)` was registered too — the summary then counted two
-        // distinct files for one, and a later span-less repeat of `"a.rs"` took
-        // the anonymous path instead of the claimed one.  `claim_anonymous` is
-        // idempotent, so the probe costs nothing when there is nothing to claim.
+        // Grouped batches repeat the same file: check the last key before any
+        // probe that could allocate.
         if let Some(id) = id {
             if self.last_id() == Some(id) {
-                // Exact-pair memo: when `(id, name)` is already the memo, `add_id_name` would
-                // return without doing anything, and by the `anon ∩ claimed = ∅` invariant
-                // `anonymous_name_seen(name)` is false (a claimed name is removed from `anon`), so
-                // this whole branch is a no-op.  Returning here skips the anonymous hash probe
-                // (Large) / linear `seen` scan (Small) on the hottest repeat-file path.
-                //
-                // Placed **inside** the `last_id` arm deliberately: `last_id` reads the seen-key
-                // index while `last_pair` is an independent memo, so a pair hit alone does not
-                // imply the seen-key memo points at this id.
+                // Exact-pair memo: `(id, name)` already recorded means there is
+                // nothing to claim or alias.
                 if let Some((pair_id, pair_name)) = &self.last_pair
                     && *pair_id == id
                     && pair_name.as_str() == name
                 {
                     return;
                 }
-                if let Some(pos) = self.anonymous_name_pos(name) {
-                    self.claim_anonymous(name, id, Some(pos));
-                } else if self.anonymous_name_seen(name) {
-                    // Large representation: the claim is a hash removal, no position to reuse.
-                    self.claim_anonymous(name, id, None);
-                } else {
-                    self.add_id_name(id, name);
-                }
+                self.claim_or_alias(id, name);
                 return;
             }
-        } else {
-            if self.last_name() == Some(name) {
-                return;
-            }
+        } else if self.last_name() == Some(name) {
+            return;
         }
-        // A span-less diagnostic falls back to the display name; if a
-        // spanned diagnostic already registered that name, this is the same
-        // file for summary purposes.  Check before constructing
-        // `FileKey::Name`, which would allocate for long paths.
+        // A span-less diagnostic falls back to the display name; a name already
+        // recorded (anonymous or claimed) is the same file for summary purposes.
         if id.is_none() && self.name_seen(name) {
             return;
         }
-        let key = match id {
-            Some(id) => FileKey::Id(id),
-            None => FileKey::Name(CompactString::from(name)),
-        };
-        // A span-less name was seen first, then a spanned diagnostic with the
-        // same display name arrives: claim the anonymous entry in place.  This
-        // is essential: leaving `Name` in `seen` would make a later, distinct
-        // `FileId` merge into the same anonymous name again.
-        if let Some(id) = id {
-            let pos = self.anonymous_name_pos(name);
-            if pos.is_some() || self.anonymous_name_seen(name) {
-                self.claim_anonymous(name, id, pos);
-                return;
-            }
+        match id {
+            Some(id) => self.claim_or_alias(id, name),
+            None => self.add_anonymous(name),
         }
-        let last = self.insert_seen_key(key);
-        if let Some(id) = id {
-            self.add_id_name(id, name);
-        } else {
-            self.add_anonymous_name(name);
-        }
-        self.last = Some(last);
     }
 
-    /// Insert `key` and return its index in the active store.  Moving the key
-    /// into the store is what removes the old `last` clone in Small mode.
-    fn insert_seen_key(&mut self, key: FileKey) -> usize {
-        let mut spill = None;
-        let index = match &mut self.seen {
-            FilesSeenInner::Small { seen, id_names } => {
-                if let Some(pos) = seen.iter().position(|known| *known == key) {
-                    pos
-                } else if seen.len() < INLINE_FILES {
-                    let pos = seen.len();
-                    seen.push(key);
-                    pos
-                } else {
-                    let mut set: indexmap::IndexSet<FileKey, rustc_hash::FxBuildHasher> =
-                        seen.drain(..).collect();
-                    let (index, _) = set.insert_full(key);
-                    let names = NameIndex::from_seen(&set, id_names);
-                    spill = Some((set, names));
-                    index
-                }
-            }
-            FilesSeenInner::Large { seen, .. } => seen.insert_full(key).0,
-        };
-        if let Some((seen, names)) = spill {
-            self.seen = FilesSeenInner::Large { seen, names };
+    /// Record `name` as an anonymous file (no `FileId`).
+    fn add_anonymous(&mut self, name: &str) {
+        debug_assert!(
+            !self.name_seen(name),
+            "add_anonymous must only see genuinely new names — a claimed or duplicate \
+             name belongs to claim_or_alias"
+        );
+        // Spill by **container**, not only by `ids`: the Small representation's premise is
+        // that every container fits `INLINE_FILES`, and its lookups are linear scans.  A
+        // batch of anonymous-only files (or one id with many aliases) previously kept the
+        // inline repr at unbounded length, so K registrations paid K² comparisons — the
+        // quadratic cliff the representation claims not to have.
+        if let FilesSeenInner::Small { anon, .. } = &self.seen
+            && anon.len() >= INLINE_FILES
+        {
+            self.promote_to_large();
         }
-        index
-    }
-
-    /// Replace an anonymous `Name(name)` entry with `Id(id)` without changing
-    /// the summary length, and update the name indexes.
-    /// `found` is the caller's already-located anonymous-key position in the Small representation
-    /// (see [`Self::anonymous_name_pos`]): the memoized claim path asked that question one line ago,
-    /// and rescanning the same vector for the same predicate was a second linear pass per claim.
-    /// `None` (Large, or a caller without a position) falls back to locating it here.
-    fn claim_anonymous(&mut self, name: &str, id: crate::ast::FileId, found: Option<usize>) {
-        let last_index;
         match &mut self.seen {
-            FilesSeenInner::Small { seen, id_names } => {
-                // Compare by name: the owned `FileKey::Name` this used to build unconditionally was
-                // only ever compared, so every claim in a repeat-heavy inline batch paid a
-                // construct+drop for nothing (`FileKey` cannot implement `Borrow<str>`, so the
-                // owned key cannot be avoided in the Large arm below).
-                let Some(pos) = found.or_else(|| {
-                    seen.iter()
-                        .position(|key| matches!(key, FileKey::Name(k) if k.as_str() == name))
-                }) else {
-                    unreachable!("claim_anonymous called without an anonymous entry")
-                };
-                // Remove first, then insert with de-duplication — exactly what the
-                // Large arm gets from `IndexSet::insert_full`.  Overwriting in
-                // place counted one file twice when the claiming `FileId` was
-                // already present under another display name (the "renamed view"
-                // alias case), so the batch summary said "2 files" for one file.
-                seen.swap_remove(pos);
-                last_index = match seen
-                    .iter()
-                    .position(|key| matches!(key, FileKey::Id(existing) if *existing == id))
-                {
-                    Some(existing) => existing,
-                    None => {
-                        seen.push(FileKey::Id(id));
-                        seen.len() - 1
-                    }
-                };
-                if !id_names
-                    .iter()
-                    .any(|(known_id, known_name)| *known_id == id && known_name == name)
-                {
-                    id_names.push((id, CompactString::from(name)));
-                }
+            FilesSeenInner::Small { anon, .. } => {
+                anon.push(CompactString::from(name));
             }
-            FilesSeenInner::Large { seen, names } => {
-                // `swap_remove` needs an owned key here (see the Small arm's note).
-                let old = FileKey::Name(CompactString::from(name));
-                // Order is irrelevant: `last` is reassigned from `insert_full` and
-                // no consumer iterates `seen` in order (only `len`/`get_index`).
-                // `swap_remove` may move the tail into `old`'s slot, so
-                // `self.last` is untrustworthy between here and the final
-                // reassignment.  Do not read last_id/last_name inside this
-                // function.
-                let _ = seen.swap_remove(&old);
-                last_index = seen.insert_full(FileKey::Id(id)).0;
-                names.anon.remove(name);
-                // Probe before allocating, as `add_id_name` does: a repeated claim of an
-                // already-claimed name (the common shape in a repeat-heavy batch) used to
-                // build and immediately drop a `CompactString`.
-                if !names.claimed.contains(name) {
-                    names.claimed.insert(CompactString::from(name));
-                }
-                // Same probe-before-allocate rule as `add_id_name`: a repeated
-                // file must not cost a `CompactString` allocation per
-                // diagnostic.
-                // Bucket probe first, so the common (already-seen) case allocates
-                // nothing: `get` is an integer hash, and the bucket is empty or holds
-                // this file's aliases.
-                if !names
-                    .id_names
-                    .get(&id)
-                    .is_some_and(|bucket| bucket.iter().any(|known| known == name))
-                {
-                    names
-                        .id_names
-                        .entry(id)
-                        .or_default()
-                        .push(CompactString::from(name));
+            FilesSeenInner::Large { anon, claimed, .. } => {
+                if !claimed.contains(name) {
+                    anon.insert(CompactString::from(name));
                 }
             }
         }
-        self.last = Some(last_index);
+        self.last = Some(LastKey::Name(CompactString::from(name)));
     }
+
+    // `claim_anonymous` is gone: `claim_or_alias` performs the same net set
+    // operation (drop the anonymous spelling, ensure the id, record the alias).
 
     fn add_id_name(&mut self, id: crate::ast::FileId, name: &str) {
         if let Some((last_id, last_name)) = &self.last_pair
@@ -417,30 +359,43 @@ impl FilesSeen {
                     .iter()
                     .any(|(known_id, known_name)| *known_id == id && known_name == name)
                 {
+                    // Spill by container (see `add_anonymous`): one id with many display
+                    // names must not keep the linear-scan representation unbounded.
+                    if id_names.len() >= INLINE_FILES {
+                        self.promote_to_large();
+                        if let FilesSeenInner::Large {
+                            claimed, id_names, ..
+                        } = &mut self.seen
+                        {
+                            claimed.insert(CompactString::from(name));
+                            id_names
+                                .entry(id)
+                                .or_default()
+                                .push(CompactString::from(name));
+                        }
+                        return;
+                    }
                     id_names.push((id, CompactString::from(name)));
                 }
             }
-            FilesSeenInner::Large { names, .. } => {
+            FilesSeenInner::Large {
+                claimed, id_names, ..
+            } => {
                 // Probe before allocating: `CompactString::from` heap-allocates
                 // once a name outgrows the inline store, and a batch that keeps
                 // re-seeing the same files paid that allocation only for
-                // `insert` to drop it.  `claimed` is probed borrow-free
-                // (`CompactString: Borrow<str>`).
-                if !names.claimed.contains(name) {
-                    names.claimed.insert(CompactString::from(name));
+                // `insert` to drop it.  `claimed` is probed borrow-free.
+                if !claimed.contains(name) {
+                    claimed.insert(CompactString::from(name));
                 }
                 // Bucket probe first, so the common (already-seen) case allocates
                 // nothing: `get` is an integer hash, and the bucket is empty or holds
-                // this file's aliases.  (This paragraph used to describe the retired
-                // `FxHashSet<(FileId, CompactString)>`: the probe is a hash lookup now, not a
-                // linear scan.)
-                if !names
-                    .id_names
+                // this file's aliases.
+                if !id_names
                     .get(&id)
                     .is_some_and(|bucket| bucket.iter().any(|known| known == name))
                 {
-                    names
-                        .id_names
+                    id_names
                         .entry(id)
                         .or_default()
                         .push(CompactString::from(name));
@@ -469,215 +424,140 @@ impl FilesSeen {
         }
     }
 
-    fn add_anonymous_name(&mut self, name: &str) {
-        if let FilesSeenInner::Large { names, .. } = &mut self.seen {
-            names.anon.insert(CompactString::from(name));
-        }
-    }
-
     fn anonymous_name_seen(&self, name: &str) -> bool {
         match &self.seen {
-            FilesSeenInner::Small { seen, .. } => seen
-                .iter()
-                .any(|key| matches!(key, FileKey::Name(known) if known == name)),
-            FilesSeenInner::Large { names, .. } => names.anon.contains(name),
-        }
-    }
-
-    /// Position of the anonymous `Name` key in the Small representation.
-    ///
-    /// The memoized claim path already asks [`Self::anonymous_name_seen`] (a linear scan in Small
-    /// mode) and then `claim_anonymous` scanned the same vector again for the same predicate.  This
-    /// returns the position once so the claim can use it directly.  `None` for Large (whose claim is
-    /// a hash removal, not a scan) and for "not present".
-    fn anonymous_name_pos(&self, name: &str) -> Option<usize> {
-        match &self.seen {
-            FilesSeenInner::Small { seen, .. } => seen
-                .iter()
-                .position(|key| matches!(key, FileKey::Name(known) if known == name)),
-            FilesSeenInner::Large { .. } => None,
+            FilesSeenInner::Small { anon, .. } => anon.iter().any(|known| known == name),
+            FilesSeenInner::Large { anon, .. } => anon.contains(name),
         }
     }
 
     fn name_seen(&self, name: &str) -> bool {
         match &self.seen {
-            FilesSeenInner::Small { seen, id_names } => {
-                id_names.iter().any(|(_, known)| known == name)
-                    || seen
-                        .iter()
-                        .any(|key| matches!(key, FileKey::Name(known) if known == name))
+            FilesSeenInner::Small { anon, id_names, .. } => {
+                anon.iter().any(|known| known == name)
+                    || id_names.iter().any(|(_, known)| known == name)
             }
-            FilesSeenInner::Large { names, .. } => {
-                names.claimed.contains(name) || names.anon.contains(name)
+            FilesSeenInner::Large { anon, claimed, .. } => {
+                claimed.contains(name) || anon.contains(name)
             }
         }
     }
 
     fn len(&self) -> usize {
         match &self.seen {
-            FilesSeenInner::Small { seen, .. } => seen.len(),
-            FilesSeenInner::Large { seen, .. } => seen.len(),
+            FilesSeenInner::Small { ids, anon, .. } => ids.len() + anon.len(),
+            FilesSeenInner::Large { ids, anon, .. } => ids.len() + anon.len(),
         }
     }
 
     /// Merge `other`'s file set into `self`.
     ///
-    /// The summary consumes only `len()`, and the claiming rules are idempotent and confluent (a name
-    /// is anonymous until some `FileId` claims it; `claim_anonymous` is idempotent), so the merged
-    /// count does not depend on the order the chunks were produced in.  The implementation is the
-    /// algebra the parallel-Phase-1 record spells out: union of `id -> alias-set`, union of anonymous
-    /// names, then drop anonymous names claimed by any id — realised by replaying ids (with every
-    /// alias) **before** anonymous names, so an id claiming a name from another chunk wins over that
-    /// chunk's anonymous entry.
+    /// **Test-only.**  Production (`phase1`) unions per chunk with [`Self::union_from`];
+    /// `merge` is the same operation under its confluence-test name.
+    ///
+    /// The summary consumes only `len()`, and the claiming rules are idempotent and
+    /// confluent (a name is anonymous until some `FileId` claims it), so the merged count
+    /// does not depend on the order the chunks were produced in.
+    #[cfg(test)]
     fn merge(&mut self, other: &FilesSeen) {
         self.union_from(other);
-        self.rebuild_seen();
     }
 
-    /// Union `other`'s ids/aliases and anonymous names into `self`, leaving the key set **stale**
-    /// (call [`Self::rebuild_seen`] before reading `len()`).
+    /// Union `other`'s ids/aliases and anonymous names into `self`.
     ///
-    /// Merging an empty set is identity and returns *before* the representation promotion: that
-    /// promotion builds an `IndexSet` plus three hash containers and clones every name, so the old
-    /// "an empty merge is a no-op" claim was false — and the serial path (one chunk, whose
-    /// `pass.files` was already moved out) hit exactly that case on every sub-`PARALLEL_PHASE1_MIN`
-    /// batch.
+    /// Both operands are united in the `Large` representation (a superset of `Small`;
+    /// nothing requires the merged set to stay inline).  `len()` reads the id and
+    /// anonymous sets directly, so there is no key-set rebuild and no stale window:
+    /// every step is a set operation.
+    ///
+    /// Merging an empty set is identity and returns *before* the representation
+    /// promotion: that promotion builds the hash containers and clones every name, and the
+    /// serial path (one chunk, whose `pass.files` was already moved out) hits exactly that
+    /// case on every sub-`PARALLEL_PHASE1_MIN` batch.
     fn union_from(&mut self, other: &FilesSeen) {
         if other.len() == 0 {
             return;
         }
-        // One set union, not a replay through `insert`: the replay paid the whole `insert` state
-        // machine (memo check, `name_seen` probe, anonymous probe, key insert, `claimed` probe,
-        // bucket probe — about six hashes) for every pair, and `merge` only runs on the parallel
-        // path, where both operands are already materialised.  Both sides are united in the `Large`
-        // representation (a superset of `Small`; nothing requires the merged set to stay inline) and
-        // the key set is rebuilt once from the union instead of being maintained per pair.  The
-        // confluence property is unchanged and still pinned by
-        // `phase1_matches_between_serial_and_chunked`.
-        //
-        // Promote `self` first: `Small` keeps anonymous names inside `seen` rather than in
-        // `NameIndex`, and the union mutates hash sets.
-        if matches!(self.seen, FilesSeenInner::Small { .. }) {
-            let (set, names) = match &self.seen {
-                FilesSeenInner::Small { seen, id_names } => {
-                    // The index is derived from the *promoted* set, not from the inline vector:
-                    // `from_seen` keys off an `IndexSet` (the same shape `insert_seen_key`'s spill
-                    // path builds).
-                    let set: indexmap::IndexSet<FileKey, rustc_hash::FxBuildHasher> =
-                        seen.iter().cloned().collect();
-                    let names = NameIndex::from_seen(&set, id_names);
-                    (set, names)
-                }
-                FilesSeenInner::Large { .. } => unreachable!("checked by the guard above"),
-            };
-            self.seen = FilesSeenInner::Large { seen: set, names };
-        }
-        let FilesSeenInner::Large { seen, names } = &mut self.seen else {
+        self.promote_to_large();
+        let FilesSeenInner::Large {
+            ids,
+            anon,
+            claimed,
+            id_names,
+        } = &mut self.seen
+        else {
             unreachable!("promoted above")
         };
-        // 1. Every id and every alias it was seen under.
         match &other.seen {
-            FilesSeenInner::Small { id_names, .. } => {
-                for (id, name) in id_names {
-                    Self::union_id_alias(names, *id, name);
+            FilesSeenInner::Small {
+                ids: their_ids,
+                anon: their_anon,
+                id_names: their_names,
+            } => {
+                ids.extend(their_ids.iter().copied());
+                for (id, name) in their_names {
+                    union_id_alias(ids, claimed, id_names, *id, name);
+                }
+                for name in their_anon {
+                    if !claimed.contains(name.as_str()) {
+                        anon.insert(name.clone());
+                    }
                 }
             }
-            FilesSeenInner::Large { names: theirs, .. } => {
-                for (id, aliases) in &theirs.id_names {
+            FilesSeenInner::Large {
+                ids: their_ids,
+                anon: their_anon,
+                claimed: their_claimed,
+                id_names: their_names,
+            } => {
+                ids.extend(their_ids.iter().copied());
+                for name in their_claimed {
+                    if !claimed.contains(name.as_str()) {
+                        claimed.insert(name.clone());
+                    }
+                }
+                for (id, aliases) in their_names {
                     for name in aliases {
-                        Self::union_id_alias(names, *id, name);
+                        union_id_alias(ids, claimed, id_names, *id, name);
+                    }
+                }
+                for name in their_anon {
+                    if !claimed.contains(name.as_str()) {
+                        anon.insert(name.clone());
                     }
                 }
             }
         }
-        // 2. Anonymous names no id claims — which also converts `self`'s own anonymous entries that
-        // step 1 just claimed, exactly what the replay did through `claim_anonymous`.
-        match &other.seen {
-            FilesSeenInner::Small { seen: theirs, .. } => {
-                for key in theirs {
-                    if let FileKey::Name(name) = key
-                        && !names.claimed.contains(name.as_str())
-                    {
-                        names.anon.insert(name.clone());
-                    }
-                }
-            }
-            FilesSeenInner::Large { names: theirs, .. } => {
-                for name in &theirs.anon {
-                    if !names.claimed.contains(name.as_str()) {
-                        names.anon.insert(name.clone());
-                    }
-                }
-            }
+        // An id claim dominates any anonymous entry.
+        {
+            let claimed = &*claimed;
+            anon.retain(|name| !claimed.contains(name.as_str()));
         }
-        // 3. An id claim dominates any anonymous entry (the replay's ids-before-anonymous order).
-        let claimed = &names.claimed;
-        names.anon.retain(|name| !claimed.contains(name.as_str()));
-        // `last`/`last_pair` described the *old* store: a stale index could let the memo answer for a
-        // different file, and a stale pair could early-return an alias the union just added.
+        // `last`/`last_pair` described the old store.
         self.last = None;
         self.last_pair = None;
     }
 
-    /// Rebuild the key set from the united name indexes ([`Self::union_from`] leaves it stale).
-    ///
-    /// One `Id` key per id, one `Name` key per surviving anonymous name.  `IndexSet` order is not
-    /// load-bearing (`len` and `get_index` are its only readers).  `Small` needs nothing: there
-    /// `seen` *is* the store, and every mutation path keeps it current.
-    fn rebuild_seen(&mut self) {
-        let FilesSeenInner::Large { seen, names } = &mut self.seen else {
-            return;
-        };
-        *seen = names
-            .id_names
-            .keys()
-            .map(|id| FileKey::Id(*id))
-            .chain(names.anon.iter().cloned().map(FileKey::Name))
-            .collect();
-    }
-
-    /// Union one `(FileId, alias)` pair into `names`, with `add_id_name`'s probe-before-allocate rule.
-    fn union_id_alias(names: &mut NameIndex, id: crate::ast::FileId, name: &str) {
-        if !names.claimed.contains(name) {
-            names.claimed.insert(CompactString::from(name));
-        }
-        if !names
-            .id_names
-            .get(&id)
-            .is_some_and(|bucket| bucket.iter().any(|known| known == name))
-        {
-            names
-                .id_names
-                .entry(id)
-                .or_default()
-                .push(CompactString::from(name));
-        }
-    }
+    // `rebuild_seen` is gone: `len()` reads `ids` and `anon` directly, so a union
+    // leaves no stale key set to rebuild.
 }
 
-impl NameIndex {
-    fn from_seen(
-        seen: &indexmap::IndexSet<FileKey, rustc_hash::FxBuildHasher>,
-        id_names: &SmallVec<[(crate::ast::FileId, CompactString); INLINE_FILES]>,
-    ) -> Self {
-        let mut index = NameIndex {
-            anon: rustc_hash::FxHashSet::default(),
-            claimed: rustc_hash::FxHashSet::default(),
-            id_names: rustc_hash::FxHashMap::default(),
-        };
-        for key in seen {
-            if let FileKey::Name(name) = key {
-                index.anon.insert(name.clone());
-            }
-        }
-        for (id, name) in id_names {
-            index.claimed.insert(name.clone());
-            let bucket = index.id_names.entry(*id).or_default();
-            if !bucket.iter().any(|known| known == name) {
-                bucket.push(name.clone());
-            }
-        }
-        index
+/// Union one `(FileId, alias)` pair into the large containers, with
+/// `add_id_name`'s probe-before-allocate rule.
+fn union_id_alias(
+    ids: &mut rustc_hash::FxHashSet<crate::ast::FileId>,
+    claimed: &mut rustc_hash::FxHashSet<CompactString>,
+    id_names: &mut rustc_hash::FxHashMap<crate::ast::FileId, SmallVec<[CompactString; 2]>>,
+    id: crate::ast::FileId,
+    name: &str,
+) {
+    ids.insert(id);
+    if !claimed.contains(name) {
+        claimed.insert(CompactString::from(name));
+    }
+    let bucket = id_names.entry(id).or_default();
+    if !bucket.iter().any(|known| known == name) {
+        bucket.push(CompactString::from(name));
     }
 }
 
@@ -1005,7 +885,7 @@ struct BatchShared<'a, 'src, R: Renderer> {
 ///   format) re-humanize.  They cannot, on two independent grounds: the batch entry points take
 ///   `&[Diagnostic]`/`&Diagnostic`, so a second emitter has no way to mutate one; and the single
 ///   `emit(&mut …)` path goes through `Diagnostic::humanize`, which returns **before any Fluent work**
-///   when `humanized && humanized_lang == Lang::current()` — i.e. the view is already keyed by
+///   when `Derivation` is already `Live` in `Lang::current()` — i.e. the view is already keyed by
 ///   `(lang, *_user_set)` and the second caller pays a byte compare.  Both facts are pinned by
 ///   `diagnostics::tests::humanize_view_is_free_within_one_language_and_rederives_on_a_switch`
 ///   (pointer identity of the materialized message across a second `humanize`).
@@ -1285,6 +1165,15 @@ fn worker_render_dynamic<R: Renderer>(
             .buf
             .as_mut()
             .expect("armed guard owns the pooled buffer");
+        // Cross-file contract: every renderer asserts `out` is empty on entry, and every
+        // path that *returns* a buffer hands it back with content.  `BufferPool::take`
+        // clears (see its contract), so this holds — but this call site is where the
+        // dependency lands, and a regression in the pool would otherwise silently degrade
+        // each parallel render into the panic placeholder instead of two spliced objects.
+        debug_assert!(
+            buf.is_empty(),
+            "BufferPool::take must hand back a cleared buffer"
+        );
         match &cx {
             Some(cx) => {
                 let diag: &Diagnostic<'_> = shared.cells[orig];
@@ -1339,14 +1228,68 @@ fn worker_render_dynamic<R: Renderer>(
 
 /// Restores the previous thread-local parallelism override on drop.
 #[must_use = "the guard restores the previous override on drop"]
+/// The emitter's count-derived pool state.
+///
+/// Bundled so "reset every knob together" is one assignment: these five fields
+/// are written as a set (`with_parallelism`) and restored as a set
+/// (`scoped_parallelism`), and the coupling used to be enforced by comments —
+/// a mutator that reset only the string pools left the resident pool at the old
+/// worker count and submitted jobs derived from the new one.
+struct PoolRuntime {
+    /// Host parallelism, resolved once in [`Emitter::new`].  `available_parallelism`
+    /// is a syscall and host affinity effectively does not change over a
+    /// compiler process's lifetime, so a per-batch query is pure overhead.
+    parallelism: usize,
+    /// Resident render pool.  Lazily built on the first parallel batch, so a
+    /// CLI run that never reaches the threshold pays no threads.
+    pool: std::sync::OnceLock<crate::pool::WorkerPool>,
+    /// One-batch-at-a-time permit for `pool`.  `submit` demands it by value, so a
+    /// second submit before `wait` is a compile error rather than a release-mode
+    /// UB path (see `pool::BatchToken`).
+    pool_token: std::sync::Mutex<Option<crate::pool::BatchToken>>,
+    /// Set when a panic unwound through a batch *after* the permit was handed to
+    /// the pool: its in-flight state is then unknown, so parallel rendering is
+    /// retired for the rest of this emitter's life and every later batch renders
+    /// serially.  A recoverable panic must not become a panic on every subsequent
+    /// batch, which is what `expect`ing a swallowed permit produced.
+    pool_retired: std::sync::atomic::AtomicBool,
+    /// One reusable `String` pool per resident worker.  Workers only ever push
+    /// into and pop from their own pool, so the old single hot mutex is gone.
+    ///
+    /// **Lazily built.**  `Emitter::new` used to seed one `String` per worker
+    /// unconditionally — ~512 KiB at 8 workers, ~1 MiB at 128 — even though the
+    /// convenience paths construct a fresh emitter per call and a serial/single-emit
+    /// batch never touches the parallel pools.  The `OnceLock` also makes the
+    /// "`string_pools.len() == worker count`" invariant structural: the vector is
+    /// built once from `parallelism` and never mutated afterwards.
+    string_pools: std::sync::OnceLock<Vec<crate::diagnostics::sink::BufferPool>>,
+}
+
+impl PoolRuntime {
+    fn new(parallelism: usize) -> Self {
+        Self {
+            parallelism,
+            pool: std::sync::OnceLock::new(),
+            pool_token: std::sync::Mutex::new(None),
+            pool_retired: std::sync::atomic::AtomicBool::new(false),
+            string_pools: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl Default for PoolRuntime {
+    fn default() -> Self {
+        // `scoped_parallelism` takes the old value out with `mem::take`; a
+        // one-worker default is the harmless placeholder until the new value is
+        // assigned on the next line.
+        Self::new(1)
+    }
+}
+
 pub struct ParallelismGuard<'a, R: Renderer, M: MakeSink> {
     emitter: &'a mut Emitter<R, M>,
     previous_override: Option<usize>,
-    previous_parallelism: usize,
-    previous_pools: std::sync::OnceLock<Vec<crate::diagnostics::sink::BufferPool>>,
-    previous_pool: std::sync::OnceLock<crate::pool::WorkerPool>,
-    previous_token: std::sync::Mutex<Option<crate::pool::BatchToken>>,
-    previous_retired: bool,
+    previous_runtime: PoolRuntime,
 }
 
 impl<R: Renderer, M: MakeSink> std::ops::Deref for ParallelismGuard<'_, R, M> {
@@ -1367,15 +1310,9 @@ impl<R: Renderer, M: MakeSink> Drop for ParallelismGuard<'_, R, M> {
         crate::diagnostics::set_host_parallelism_override(self.previous_override);
         // Restore the emitter's own count-derived state too: without this "scoped" only undid the
         // thread-local, leaving every later batch on this emitter at the temporary worker count
-        // while the global knob said otherwise — the name's promise, unkept.
-        self.emitter.parallelism = self.previous_parallelism;
-        self.emitter.string_pools = std::mem::take(&mut self.previous_pools);
-        self.emitter.pool = std::mem::take(&mut self.previous_pool);
-        self.emitter.pool_token =
-            std::mem::replace(&mut self.previous_token, std::sync::Mutex::new(None));
-        self.emitter
-            .pool_retired
-            .store(self.previous_retired, std::sync::atomic::Ordering::Relaxed);
+        // while the global knob said otherwise — the name's promise, unkept.  One assignment now
+        // restores every knob, so a field cannot be forgotten.
+        self.emitter.runtime = std::mem::take(&mut self.previous_runtime);
     }
 }
 
@@ -1398,37 +1335,10 @@ pub struct Emitter<R, M> {
     /// Identity of this emitter's filter instance (see [`FILTER_EPOCH`]); the collector
     /// compares it against the epoch its drop-cache was built under.
     filter_epoch: u64,
-    /// Host parallelism, resolved once in [`Emitter::new`].  `available_parallelism`
-    /// is a syscall and host affinity effectively does not change over a
-    /// compiler process's lifetime, so a per-batch query is pure overhead.
-    parallelism: usize,
-    /// Resident render pool.  Lazily built on the first parallel batch, so a
-    /// CLI run that never reaches the threshold pays no threads.
-    pool: std::sync::OnceLock<crate::pool::WorkerPool>,
-    /// One-batch-at-a-time permit for `pool`.  `submit` demands it by value, so a
-    /// second submit before `wait` is a compile error rather than a release-mode
-    /// UB path (see `pool::BatchToken`).
-    pool_token: std::sync::Mutex<Option<crate::pool::BatchToken>>,
-    /// Set when a panic unwound through a batch *after* the permit was handed to
-    /// the pool: its in-flight state is then unknown, so parallel rendering is
-    /// retired for the rest of this emitter's life and every later batch renders
-    /// serially.  A recoverable panic must not become a panic on every subsequent
-    /// batch, which is what `expect`ing a swallowed permit produced.
-    pool_retired: std::sync::atomic::AtomicBool,
+    /// Count-derived pool state, bundled so it is reset/restored as one value.
+    runtime: PoolRuntime,
     /// Reused across batch emits: weights and claim order.
     batch: BatchScratch,
-    /// One reusable `String` pool per resident worker.  Workers only ever push
-    /// into and pop from their own pool, so the old single hot mutex is gone.
-    ///
-    /// **Lazily built.**  `Emitter::new` used to seed one `String` per worker
-    /// unconditionally — ~512 KiB at 8 workers, ~1 MiB at 128 — even though the
-    /// convenience paths (`emit_diagnostics`, `emit_collector`) construct a fresh
-    /// emitter per call and a serial/single-emit batch never touches the parallel
-    /// pools.  The seed now happens inside the first parallel batch, where the
-    /// spawn cost it amortizes is already being paid.  The `OnceLock` also makes
-    /// the "`string_pools.len() == worker count`" invariant structural: the vector
-    /// is built once from `parallelism` and never mutated afterwards.
-    string_pools: std::sync::OnceLock<Vec<crate::diagnostics::sink::BufferPool>>,
     /// Cross-batch line tables keyed by `(FileId, full-content hash)`, newest
     /// at the front with FIFO eviction past 8 entries (a recent-files window,
     /// not a timestamp LRU — the per-batch `line_cache` is that).
@@ -1536,13 +1446,6 @@ fn phase1_chunk<'r, 'src>(
         if verdict.keeps() && admitted.is_some_and(|m| !m[i]) {
             let is_warning = diag.is_warning();
             let is_error = diag.is_error();
-            // **Same identity key as the unmasked path** (`classify`'s `first_file`): the primary
-            // span's file, read from pre-humanize span data so no Fluent work is reintroduced.  Using
-            // `None` here made the two paths dedupe differently — two `FileId`s under one display
-            // name collapsed into one entry, and an aliased file (one id, two names) was counted
-            // twice — so the printed file count could differ between a masked and an unmasked run.
-            // A kind-built diagnostic has no spans before humanization, so it stays `None`: the one
-            // residual asymmetry, and it only affects the alias/two-id edge shapes.
             // **Same identity key as the unmasked path** (`classify`'s `first_file`): the primary
             // span's file.  A kind-built diagnostic has no `spans` before humanization — but the
             // *kind already carries* its primary span, so read that instead of accepting a
@@ -1682,14 +1585,24 @@ fn phase1<'r, 'src>(
             let Some(class) = class else {
                 continue;
             };
-            if class.is_error || class.promoted {
+            let budgeted = class.is_error || class.promoted;
+            if budgeted {
                 out.errors += 1;
-                if let Some(limit) = max_errors
-                    && emitted >= limit
-                {
-                    out.suppressed += 1;
-                    continue;
-                }
+            }
+            let budget_dropped =
+                budgeted && matches!(max_errors, Some(limit) if emitted >= limit);
+            // The mask is authoritative for **rendering**, not just for admission: a
+            // mask-false entry was never humanized (`humanize_and_emit_to`'s
+            // keep-predicate), so it must never reach the renderer.  The mask aligns
+            // with `items`, so the global index is `base + i` (the chunk is a slice of
+            // `items`).  For the emitter's own agreeing mask this is byte-identical to
+            // the old budget path; for a stricter caller-built mask it turns a
+            // garbage render into honest suppression.
+            if admitted.is_some_and(|m| !m[base + i]) || budget_dropped {
+                out.suppressed += 1;
+                continue;
+            }
+            if budgeted {
                 emitted += 1;
             }
             if class.is_warning && !class.promoted {
@@ -1706,17 +1619,22 @@ fn phase1<'r, 'src>(
         out.files.union_from(&pass.files);
         base += items_chunk.len();
     }
-    // One key-set rebuild for the whole batch, not one per chunk.
-    out.files.rebuild_seen();
+    // No key-set rebuild: `len()` reads the id and anonymous sets directly, so the
+    // per-chunk unions above leave nothing stale.
     // `emitted` is the loop's own admission counter — exactly the budget consumed.  Re-deriving it
     // as `min(errors, limit)` is equivalent today but one edit away from divergence (e.g. if a
     // warning class ever became budget-eligible); take what the loop counted and pin the
     // equivalence in debug builds.
     out.emitted_errors = emitted;
-    debug_assert_eq!(
-        emitted,
-        max_errors.map_or(out.errors, |limit| out.errors.min(limit)),
-        "the admission counter and the `min(errors, limit)` derivation must agree"
+    // The old form asserted `emitted == min(errors, limit)`, which holds only for the emitter's
+    // own budget mask.  The `admitted` parameter's own doc promises that a *stricter*
+    // caller-built mask is legal — it suppresses budgeted entries beyond what `max_errors`
+    // requires — and on such a mask `emitted < min(errors, limit)` by design, so the assert fired
+    // in debug on an input the function documents as supported.  The invariant true in both
+    // cases is the one-way bound: the counter never exceeds the budget it was derived from.
+    debug_assert!(
+        emitted <= max_errors.map_or(out.errors, |limit| out.errors.min(limit)),
+        "the admission counter ran ahead of `min(errors, limit)`"
     );
     out
 }
@@ -1736,12 +1654,8 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             filter,
             filter_epoch: FILTER_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             shared: SharedRenderState::new(),
-            parallelism,
-            pool: std::sync::OnceLock::new(),
-            pool_token: std::sync::Mutex::new(None),
-            pool_retired: std::sync::atomic::AtomicBool::new(false),
+            runtime: PoolRuntime::new(parallelism),
             batch: BatchScratch::default(),
-            string_pools: std::sync::OnceLock::new(),
             file_index_cache: std::cell::RefCell::new(crate::smallvec::SmallVec::new()),
         }
     }
@@ -1767,33 +1681,22 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     ///
     /// This **also** sets the thread-local `host_parallelism` override and does **not** restore it:
     /// the batch paths (`humanize_slice_parallel`, `prebuild_chunk_len`) read that knob, so setting
-    /// only `self.parallelism` would leave a "single-threaded" batch spawning humanize threads.  The
+    /// only `self.runtime.parallelism` would leave a "single-threaded" batch spawning humanize threads.  The
     /// consequence is that the override outlives the emitter — a caller that pins a count must reset
     /// it (`crate::diagnostics::set_host_parallelism_override(None)`) or every later batch on that
     /// thread inherits the pin.  Scoping it properly means threading the count through those two
     /// functions instead of a global; that is the right design and the reason this note exists.
     pub(crate) fn with_parallelism(mut self, workers: usize) -> Self {
         let workers = workers.max(1);
-        self.parallelism = workers;
         // Actually set the override the doc above promises.  Without this the body only pinned
         // the emitter's own phases, so a batch "forced to one worker" still spawned the host
         // count of humanize threads — the doc's stated invariant was false.
         crate::diagnostics::set_host_parallelism_override(Some(workers));
-        // Reset **all three** count-derived knobs together.  Resetting only the string pools
-        // (as this first did) left `pool` resident at the old count, so the promised rebuild
-        // never happened and `render_dynamic` submitted jobs derived from the new count to a
-        // pool sized for the old one.  The token must go with the pool: `pool.get_or_init`
-        // stores a fresh token *before* `BatchPermit::take`, so resetting the pool alone would
-        // hand the old token to a new pool.  No batch can be in flight across a builder call.
-        self.string_pools = std::sync::OnceLock::new();
-        self.pool = std::sync::OnceLock::new();
-        self.pool_token = std::sync::Mutex::new(None);
-        // Retirement exists only because a swallowed permit leaves the OLD pool's in-flight state
-        // unknown.  This call replaces the pool and the token wholesale, so the evidence is gone;
-        // keeping the flag made one recoverable panic disable parallelism for the process
-        // lifetime while the code paid to build a pool it would never submit to.
-        self.pool_retired
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        // One assignment resets every count-derived knob together (count, resident pool,
+        // token, retirement, string pools).  The bundle makes "forgot one" a compile error
+        // rather than the release bugs this comment used to describe; no batch can be in
+        // flight across a builder call.
+        self.runtime = PoolRuntime::new(workers);
         self
     }
 
@@ -1805,24 +1708,14 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     /// pool, token and retirement flag possible — nested scopes therefore compose in LIFO order.
     pub fn scoped_parallelism(&mut self, workers: usize) -> ParallelismGuard<'_, R, M> {
         let previous_override = crate::diagnostics::host_parallelism_override();
-        let previous_parallelism = self.parallelism;
-        let previous_pools = std::mem::take(&mut self.string_pools);
-        let previous_pool = std::mem::take(&mut self.pool);
-        let previous_token = std::mem::replace(&mut self.pool_token, std::sync::Mutex::new(None));
-        let previous_retired = self
-            .pool_retired
-            .swap(false, std::sync::atomic::Ordering::Relaxed);
+        let previous_runtime = std::mem::take(&mut self.runtime);
         let workers = workers.max(1);
-        self.parallelism = workers;
+        self.runtime = PoolRuntime::new(workers);
         crate::diagnostics::set_host_parallelism_override(Some(workers));
         ParallelismGuard {
             emitter: self,
             previous_override,
-            previous_parallelism,
-            previous_pools,
-            previous_pool,
-            previous_token,
-            previous_retired,
+            previous_runtime,
         }
     }
 
@@ -1830,8 +1723,9 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     ///
     /// See the field doc for why this is not seeded in [`Self::new`].
     fn string_pools(&self) -> &[crate::diagnostics::sink::BufferPool] {
-        self.string_pools
-            .get_or_init(|| build_string_pools(self.parallelism))
+        self.runtime
+            .string_pools
+            .get_or_init(|| build_string_pools(self.runtime.parallelism))
     }
 
     /// Line table for one source, reusing the cross-batch `(FileId, content
@@ -1915,7 +1809,13 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         } else {
             let h = source_content_hash(src);
             hash = Some(h);
-            match candidates.into_iter().find(|(_, ch, _)| *ch == h) {
+            // Require the fingerprint on the *winning* entry, not merely on some
+            // candidate: a same-length hash collision whose fingerprint differs
+            // must miss and fall through to the fused build.
+            match candidates
+                .into_iter()
+                .find(|(_, ch, fp)| *ch == h && *fp == fingerprint)
+            {
                 Some((idx, _, _)) => {
                     // Promote the hit to the front.  The window is documented as "recent
                     // files", but a FIFO never reordered on a hit, so an LSP session touching
@@ -2366,7 +2266,10 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             // assert makes that contract local instead of depending on a guarantee two functions
             // away, where a future caller could mis-index the mask into suppressed-but-rendered
             // output.
-            debug_assert!(
+            // Release-enforced: the mask is forward-ordered and cannot cross
+            // `.rev()`.  A forward-suppressed entry was not humanized, so
+            // forwarding the mask (or dropping it) would render it un-humanized.
+            assert!(
                 admitted.is_none(),
                 "the max_errors pre-pass mask is forward-ordered and cannot be forwarded across `.rev()`"
             );
@@ -2590,7 +2493,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 Some(mask) => mask[i],
                 None => verdicts[i].keeps(),
             },
-            self.parallelism,
+            self.runtime.parallelism,
         );
         let iter = diags.iter().zip(verdicts.iter().copied());
         let result = self.emit_ordered(iter, sink, streaming, admitted.as_deref());
@@ -2756,7 +2659,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
             track_files,
             admitted,
             self.opts.max_errors,
-            self.parallelism,
+            self.runtime.parallelism,
             &mut batch.weights,
         );
         let num_renderable = filtered.len();
@@ -2774,13 +2677,13 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // Keep the worker count bounded so each worker handles at least this many
         // diagnostics on average; dynamic claiming eliminates fixed chunks.
         const MIN_CHUNK: usize = 16;
-        let num_threads = self.parallelism;
+        let num_threads = self.runtime.parallelism;
         // Cap the spawn count: at the 64-diagnostic threshold this yields
         // 4 threads (≥16 diags each).  Without the cap, a 128-core host
         // would spawn 64 threads for one diagnostic each — ~3 ms of
         // `spawn`/`join` for work that barely amortises.
         let num_threads = num_threads.min((num_renderable / MIN_CHUNK).max(1));
-        let pool_usable = !self.pool_retired.load(std::sync::atomic::Ordering::Relaxed);
+        let pool_usable = !self.runtime.pool_retired.load(std::sync::atomic::Ordering::Relaxed);
         // A third-party sink or renderer can panic mid-render.  Catching and re-raising here restores
         // the pooled scratch first — the same shape `render_streaming` already uses around its
         // consumer loop — so the one remaining take/restore in this file is no longer the only
@@ -3000,7 +2903,11 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         let cached = file_id
             .and_then(|id| {
                 snapshot.iter().find_map(|(f, h, n, p)| {
-                    (*f == id && *h == content_hash && *n == key.1).then(|| p.clone())
+                    (*f == id
+                        && *h == content_hash
+                        && *n == key.1
+                        && p.tables.fingerprint() == fingerprint)
+                        .then(|| p.clone())
                 })
             })
             .or_else(|| {
@@ -3121,7 +3028,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
 
         let total_bytes: usize = pending.iter().map(|(_, _, src)| src.len()).sum();
         let built: Vec<(Option<crate::ast::FileId>, (usize, usize), u64, Prebuilt)> =
-            match Self::prebuild_chunk_len(pending.len(), total_bytes, self.parallelism) {
+            match Self::prebuild_chunk_len(pending.len(), total_bytes, self.runtime.parallelism) {
                 Some(chunk_len) => {
                     // Snapshot only on the fan-out path: `file_index_cache` is a `RefCell`, so the
                     // workers cannot consult it, and a mid-batch mutation would make the warm/cold
@@ -3337,12 +3244,12 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // resize + the survived-a-claim tripwire, so this site cannot drift from it.
         scratch.prepare_slots(n);
         let slots = &mut scratch.slots;
-        let pool = self.pool.get_or_init(|| {
-            let (pool, token) = crate::pool::WorkerPool::new(self.parallelism);
-            *self.pool_token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
+        let pool = self.runtime.pool.get_or_init(|| {
+            let (pool, token) = crate::pool::WorkerPool::new(self.runtime.parallelism);
+            *self.runtime.pool_token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
             pool
         });
-        let mut permit = BatchPermit::take(&self.pool_token, &self.pool_retired);
+        let mut permit = BatchPermit::take(&self.runtime.pool_token, &self.runtime.pool_retired);
         let token = permit
             .token
             .take()
@@ -3466,12 +3373,12 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         scratch.prepare_slots(n);
         let shared =
             self.make_batch_shared(filtered, &prebuilt, &preload, &scratch.slots[..n], true);
-        let pool = self.pool.get_or_init(|| {
-            let (pool, token) = crate::pool::WorkerPool::new(self.parallelism);
-            *self.pool_token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
+        let pool = self.runtime.pool.get_or_init(|| {
+            let (pool, token) = crate::pool::WorkerPool::new(self.runtime.parallelism);
+            *self.runtime.pool_token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token);
             pool
         });
-        let mut permit = BatchPermit::take(&self.pool_token, &self.pool_retired);
+        let mut permit = BatchPermit::take(&self.runtime.pool_token, &self.runtime.pool_retired);
         let token = permit
             .token
             .take()
@@ -3722,16 +3629,16 @@ mod tests {
     fn scoped_parallelism_guard_emits_inside_the_scope() {
         let mut diags = [warn_diag(), warn_diag()];
         let mut emitter = Emitter::new(JsonRenderer::new(false), string(), DiagOpts::default());
-        let before = emitter.parallelism;
+        let before = emitter.runtime.parallelism;
         let mut out = StringSink::new();
         {
             let mut guard = emitter.scoped_parallelism(2);
-            assert_eq!(guard.parallelism, 2, "the guard pins the worker count");
+            assert_eq!(guard.runtime.parallelism, 2, "the guard pins the worker count");
             // Through `DerefMut`: this call is the whole point of the fix.
             guard.emit_all_to(&mut diags, &mut out).unwrap();
         }
         assert_eq!(
-            emitter.parallelism, before,
+            emitter.runtime.parallelism, before,
             "dropping the guard must restore the emitter's own worker count"
         );
         assert!(
@@ -3799,7 +3706,7 @@ mod tests {
         LAST_PAIR_ALLOCS.with(|c| c.set(0));
         let mut seen = FilesSeen::new();
         for i in 0..64 {
-            seen.add_id_name(FileId::DUMMY, if i % 2 == 0 { "a.pn" } else { "b.pn" });
+            seen.add_id_name(FileId::DUMMY, if i % 2 == 0 { "a.ps" } else { "b.ps" });
         }
         assert_eq!(
             LAST_PAIR_ALLOCS.with(std::cell::Cell::get),
@@ -4004,8 +3911,7 @@ mod tests {
             "the streaming path must actually have run"
         );
         assert!(
-            !emitter
-                .pool_retired
+            !emitter.runtime.pool_retired
                 .load(std::sync::atomic::Ordering::Relaxed),
             "a sink failure must not retire the pool for the emitter's lifetime"
         );
@@ -4054,8 +3960,7 @@ mod tests {
             "the streaming path must actually have run"
         );
         assert!(
-            !emitter
-                .pool_retired
+            !emitter.runtime.pool_retired
                 .load(std::sync::atomic::Ordering::Relaxed),
             "a consumer panic must not retire the pool for the emitter's lifetime"
         );
@@ -4120,7 +4025,7 @@ mod tests {
         };
         let opts = DiagOpts::default();
         let mut emitter = Emitter::new(JsonRenderer::new(false), string(), opts);
-        emitter.parallelism = 4;
+        emitter.runtime.parallelism = 4;
 
         let mut first = mk(src1);
         let mut sink1 = StringSink::new();
@@ -4322,8 +4227,8 @@ mod tests {
     #[test]
     fn merging_an_empty_file_set_is_identity() {
         let mut seen = FilesSeen::new();
-        seen.insert("a.pn", Some(crate::ast::FileId::from_raw(31)));
-        seen.insert("b.pn", Some(crate::ast::FileId::from_raw(32)));
+        seen.insert("a.ps", Some(crate::ast::FileId::from_raw(31)));
+        seen.insert("b.ps", Some(crate::ast::FileId::from_raw(32)));
         let before = seen.len();
         assert!(
             matches!(seen.seen, FilesSeenInner::Small { .. }),
@@ -4336,7 +4241,7 @@ mod tests {
             "an empty merge promoted the receiver to Large"
         );
         // The alias bookkeeping survived the skipped merge: re-seeing an aliased id adds nothing.
-        seen.insert("a.pn", Some(crate::ast::FileId::from_raw(31)));
+        seen.insert("a.ps", Some(crate::ast::FileId::from_raw(31)));
         assert_eq!(
             seen.len(),
             before,
@@ -4473,7 +4378,7 @@ mod tests {
             string(),
             opts.clone(),
         );
-        emitter.parallelism = 4;
+        emitter.runtime.parallelism = 4;
         let before = PARALLEL_CALLS.load(std::sync::atomic::Ordering::Relaxed);
 
         let mut parallel_diags = mk();
@@ -4482,7 +4387,7 @@ mod tests {
             .emit_all_to(&mut parallel_diags, &mut parallel_sink)
             .unwrap();
         let parallel = parallel_sink.into_string();
-        if emitter.parallelism > 1 {
+        if emitter.runtime.parallelism > 1 {
             assert!(
                 PARALLEL_CALLS.load(std::sync::atomic::Ordering::Relaxed) > before,
                 "the assertion must exercise the parallel glyph path"
@@ -4515,7 +4420,7 @@ mod tests {
         emitter.emit_all_to(&mut parallel_diags, &mut sink).unwrap();
         let parallel = sink.into_string();
 
-        if emitter.parallelism > 1 {
+        if emitter.runtime.parallelism > 1 {
             assert!(
                 PARALLEL_CALLS.load(std::sync::atomic::Ordering::Relaxed) > before,
                 "test must exercise the parallel path, not the serial fallback"
@@ -4614,7 +4519,7 @@ mod tests {
         })];
         assert!(!diags[0].is_humanized(), "fixture must start un-humanized");
         let mut opts = DiagOpts::default();
-        opts.only_files = vec!["never-matches.pn".into()];
+        opts.only_files = vec!["never-matches.ps".into()];
         // `emit_all` is the borrow-only entry: unlike `emit_all_to`/`emit_all_mut_humanized` it
         // does NOT humanize for the caller, so the un-humanized state really reaches the tripwire.
         Emitter::new(crate::diagnostics::HumanRenderer::plain(), string(), opts)
@@ -4650,7 +4555,7 @@ mod tests {
         let mut emitter = Emitter::new(PanicOnBoom, string(), opts);
         // Forced: on a 1-core runner this used to `return`, so the only coverage of the
         // parallel path's invariants never ran.
-        let mut emitter = if emitter.parallelism <= 1 {
+        let mut emitter = if emitter.runtime.parallelism <= 1 {
             emitter.with_parallelism(4)
         } else {
             emitter
@@ -4746,7 +4651,7 @@ mod tests {
         // Below the parallel threshold the pools are never touched.
         // Forced: on a 1-core runner this used to `return`, so the only coverage of the
         // parallel path's invariants never ran.
-        let mut emitter = if emitter.parallelism <= 1 {
+        let mut emitter = if emitter.runtime.parallelism <= 1 {
             emitter.with_parallelism(4)
         } else {
             emitter
@@ -5003,7 +4908,7 @@ mod tests {
             .emit_all_streaming_to(&mut diags, &mut sink)
             .unwrap();
         let streaming = sink.into_string();
-        if emitter.parallelism > 1 {
+        if emitter.runtime.parallelism > 1 {
             assert!(
                 PARALLEL_CALLS.load(std::sync::atomic::Ordering::Relaxed) > before,
                 "streaming test must exercise the parallel path"

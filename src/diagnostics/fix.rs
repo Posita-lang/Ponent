@@ -450,15 +450,25 @@ impl<'src> FixSet<'src> {
             for id in ids {
                 let parts: Vec<&FixEdit<'src>> =
                     candidates.iter().filter(|e| e.group == id).collect();
-                // Closed-point conflict rule, same as the interval resolver: a zero-length part
-                // conflicts only with an interval that strictly contains it, so an insertion at a
-                // boundary composes with the neighbouring edit.
-                let fits = parts.iter().all(|p| {
-                    let (s, e) = (p.span.start_as_usize(), p.span.end_as_usize());
-                    !occupied
-                        .iter()
-                        .any(|&(f, os, oe)| f == p.span.file && s < oe && os < e)
-                });
+                // Closed-point conflict rule, same as the interval resolver, applied against
+                // everything already accepted **and** this group's own parts: a grouped
+                // suggestion whose parts overlap each other is malformed and is rejected
+                // wholesale rather than admitted and half-applied.
+                let fits = {
+                    let mut local: Vec<(FileId, usize, usize)> =
+                        Vec::with_capacity(parts.len());
+                    parts.iter().all(|p| {
+                        let (s, e) = (p.span.start_as_usize(), p.span.end_as_usize());
+                        let ok = !occupied
+                            .iter()
+                            .chain(local.iter())
+                            .any(|&(f, os, oe)| Self::spans_conflict(f, os, oe, p.span.file, s, e));
+                        if ok {
+                            local.push((p.span.file, s, e));
+                        }
+                        ok
+                    })
+                };
                 if fits {
                     for p in parts {
                         occupied.push((
@@ -478,15 +488,39 @@ impl<'src> FixSet<'src> {
             .filter(|e| e.group == UNGROUPED)
             .filter(|e| {
                 let (s, en) = (e.span.start_as_usize(), e.span.end_as_usize());
-                !occupied
-                    .iter()
-                    .any(|&(f, os, oe)| f == e.span.file && s < oe && os < en)
+                !occupied.iter().any(|&(f, os, oe)| {
+                    Self::spans_conflict(f, os, oe, e.span.file, s, en)
+                })
             })
             .collect();
         kept.extend(Self::resolve_overlaps(singles));
         // Group parts and DP survivors occupy disjoint positions, so restore the type's documented
         // `(file, start, end)` order once, here.
         kept.sort_by_key(|e| (e.span.file, e.span.start_as_usize(), e.span.end_as_usize()));
+        // The type's headline invariant, pinned at its constructor: adjacent pairs suffice in
+        // `(file, start, end)` order — any conflict implies an overlapping pair, and
+        // overlapping intervals are adjacent under start order (duplicate points likewise).
+        debug_assert!(
+            kept.windows(2).all(|w| !Self::spans_conflict(
+                w[0].span.file,
+                w[0].span.start_as_usize(),
+                w[0].span.end_as_usize(),
+                w[1].span.file,
+                w[1].span.start_as_usize(),
+                w[1].span.end_as_usize(),
+            )),
+            "collect must emit pairwise-disjoint edits, got {:?}",
+            kept.windows(2)
+                .find(|w| Self::spans_conflict(
+                    w[0].span.file,
+                    w[0].span.start_as_usize(),
+                    w[0].span.end_as_usize(),
+                    w[1].span.file,
+                    w[1].span.start_as_usize(),
+                    w[1].span.end_as_usize(),
+                ))
+                .map(|w| (w[0].span, w[1].span)),
+        );
         // The resolver only ever *removes*, so the difference is the discarded count; the assert turns
         // a future resolver that started *adding* candidates into a loud debug failure instead of a
         // surprising count or an underflow.
@@ -770,6 +804,29 @@ impl<'src> FixSet<'src> {
     /// **File-aware:** the batch-level fast path can hand the whole deduped vector here, where a
     /// consecutive pair may straddle a file boundary — such a pair is trivially disjoint (different
     /// buffers) and must not be compared as a same-buffer pair.
+    /// The closed-point conflict relation — the **single home** for the rule.
+    ///
+    /// Intervals are half-open `[start, end)`; a zero-length edit is a closed point that
+    /// conflicts with an interval strictly containing it (so a boundary insertion composes),
+    /// and two zero-length edits at one offset conflict with each other (they would splice at
+    /// the same cursor and the second would be dropped at apply time).  The point-vs-point arm
+    /// is what the group path lost when the predicate was inlined: the batch dedup, both
+    /// brute-force oracles and the DP all encode it, but `collect`'s group/target test did not,
+    /// so two groups could each insert at one offset and the later group applied *partially* —
+    /// the one outcome the atomic-group model exists to forbid.
+    #[inline]
+    fn spans_conflict(f1: FileId, s1: usize, e1: usize, f2: FileId, s2: usize, e2: usize) -> bool {
+        if f1 != f2 {
+            return false;
+        }
+        match (s1 == e1, s2 == e2) {
+            (true, true) => s1 == s2,
+            (true, false) => s2 < s1 && s1 < e2,
+            (false, true) => s1 < s2 && s2 < e1,
+            (false, false) => s1 < e2 && s2 < e1,
+        }
+    }
+
     fn debug_assert_disjoint(edits: &[FixEdit<'_>]) {
         for pair in edits.windows(2) {
             debug_assert!(
@@ -1252,7 +1309,18 @@ pub fn apply_verified_with<'s, 'src>(
             }
         }
         edits.sort_by_key(|e| (e.span.start_as_usize(), e.span.end_as_usize()));
-        set.apply_slice_count_into(source, &edits, out).1
+        let (spliced, applied) = set.apply_slice_count_into(source, &edits, out);
+        // `apply_slice_count_into` leaves `out` **empty** when nothing spliced (its
+        // borrow-when-clean contract).  Verifying that empty buffer verified the wrong text:
+        // with every unit rejected, or every edit filtered at apply time (mid-character span,
+        // past-end), the candidate file is the source itself.  A real verifier rejects `""`,
+        // which turned the common single-culprit case into an unattributable revert-all and
+        // overwrote `last_err` with the empty-file error.
+        if !spliced {
+            out.clear();
+            out.push_str(source);
+        }
+        applied
     };
     let mut keep = vec![true; units.len()];
     let mut buf = String::new();
@@ -1285,6 +1353,13 @@ pub fn apply_verified_with<'s, 'src>(
                     unattributable: false,
                     _src: std::marker::PhantomData,
                 });
+                // The set with `i` removed *is* the text just verified, so every remaining unit
+                // ships inside a verified file — the promise that matters.  Continuing tested
+                // removals from a known-valid set and cascaded: each innocuous unit whose
+                // removal also verified was rejected too, so a culprit-first batch lost its
+                // good fixes and reported them as culprits.  1-minimality holds up to this
+                // point; units after it are part of the first verified set.
+                break;
             }
             Err(e) => {
                 // Removing this unit alone does not help: it is not the culprit.
@@ -1537,6 +1612,10 @@ impl<'src> FixSet<'src> {
             lf > 0 && lf == memchr::memmem::find_iter(bytes, b"\r\n").count()
         };
         /// Whether the source byte immediately before `start` is a CR.
+        ///
+        /// Used only by the reservation pre-pass: the write pass reads the **output**
+        /// predecessor (see the `prev_cr` binding there), because an adjacent replacement's
+        /// tail, not the source, decides it.
         let prev_is_cr =
             |start: usize| start > 0 && source.as_bytes().get(start - 1) == Some(&b'\r');
         // Two passes: an O(n) excess pre-pass sizes the single allocation, and
@@ -1569,21 +1648,27 @@ impl<'src> FixSet<'src> {
         // corrupted-set backstop (no public path can put overlapping same-file edits in a set), so a
         // set that trips it has already broken an invariant, and its edits are unpredictable by
         // construction.
-        let delta: i64 = edits
-            .iter()
-            .filter(|e| {
-                let (start, end) = (e.span.start_as_usize(), e.span.end_as_usize());
-                start <= end
-                    && end <= source.len()
-                    && (ascii_source
-                        || (source.is_char_boundary(start) && source.is_char_boundary(end)))
-            })
-            .map(|e| {
-                let (start, end) = (e.span.start_as_usize(), e.span.end_as_usize());
-                eol_len(&e.replacement, crlf_file, prev_is_cr(start)) as i64
-                    - end.saturating_sub(start) as i64
-            })
-            .sum();
+        let mut delta: i64 = 0;
+        let mut prepass_last = 0usize;
+        for e in edits.iter().filter(|e| {
+            let (start, end) = (e.span.start_as_usize(), e.span.end_as_usize());
+            start <= end
+                && end <= source.len()
+                && (ascii_source
+                    || (source.is_char_boundary(start) && source.is_char_boundary(end)))
+        }) {
+            let (start, end) = (e.span.start_as_usize(), e.span.end_as_usize());
+            // The predecessor byte is *output* state.  When the previous accepted edit ends
+            // exactly here, the previous replacement's tail governs it — which this pre-pass
+            // cannot see, so assume no CR there: `eol_len` then counts the extra byte, an
+            // over-reserve of ≤1 (the safe direction).  Otherwise the emitted text between the
+            // edits is `source[prepass_last..start]`, so `source[start-1]` *is* the predecessor.
+            let prev_cr =
+                start > prepass_last && start > 0 && source.as_bytes()[start - 1] == b'\r';
+            delta += eol_len(&e.replacement, crlf_file, prev_cr) as i64
+                - end.saturating_sub(start) as i64;
+            prepass_last = end;
+        }
         let excess: usize = delta.max(0) as usize;
         let mut spliced = false;
         let mut last = 0usize;
@@ -1635,7 +1720,12 @@ impl<'src> FixSet<'src> {
                 spliced = true;
             }
             out.push_str(&source[last..start]);
-            push_eol(out, &edit.replacement, crlf_file, prev_is_cr(start));
+            // **Output** state, not source state: with adjacent edits (`last == start`) the
+            // previous replacement's last byte decides whether an authored `\n` already has its
+            // CR.  Reading `source[start-1]` there sheared the pair into `\r\r\n` — exactly the
+            // hazard `push_eol`'s doc names — on the composition rule the module documents.
+            let prev_cr = out.as_bytes().last() == Some(&b'\r');
+            push_eol(out, &edit.replacement, crlf_file, prev_cr);
             last = end;
             applied += 1;
         }

@@ -904,14 +904,14 @@ mod tests {
             diags[0]
                 .labels()
                 .iter()
-                .all(|l| l.message.contains("imports")),
+                .all(|l| l.message.resolve().contains("imports")),
             "labels must name both ends: {:?}",
             diags[0].labels()
         );
         let expected = ["`a` imports `b`", "`b` imports `a`"];
         for want in expected {
             assert!(
-                diags[0].labels().iter().any(|l| l.message.contains(want)),
+                diags[0].labels().iter().any(|l| l.message.resolve().contains(want)),
                 "missing {want:?} in {:?}",
                 diags[0].labels()
             );

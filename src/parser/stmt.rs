@@ -15,7 +15,7 @@ impl<'src, 'input> Parser<'src, 'input> {
     pub(super) fn parse_block(
         &mut self,
         bump: &'input bumpalo::Bump,
-    ) -> Result<&'input [Stmt<'input>], Diagnostic<'src>> {
+    ) -> Result<&'input [&'input Stmt<'input>], Diagnostic<'src>> {
         self.recursion_depth += 1;
         if self.recursion_depth > self.max_recursion_depth {
             self.recursion_depth -= 1;
@@ -33,24 +33,28 @@ impl<'src, 'input> Parser<'src, 'input> {
     fn parse_block_inner(
         &mut self,
         bump: &'input bumpalo::Bump,
-    ) -> Result<&'input [Stmt<'input>], Diagnostic<'src>> {
+    ) -> Result<&'input [&'input Stmt<'input>], Diagnostic<'src>> {
         self.without_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
             // Build the statement list directly in the arena (zero-copy):
             // `into_bump_slice` hands out the buffer without a clone/drop.
-            let mut stmts = bumpalo::collections::Vec::with_capacity_in(8, bump);
+            // Each statement is arena-allocated and the block is a slice of *references*.  That
+            // is what lets a rename return the original node (pointer compare) instead of cloning
+            // the whole statement to prove nothing changed.
+            let mut stmts: bumpalo::collections::Vec<'_, &'input Stmt<'input>> =
+                bumpalo::collections::Vec::with_capacity_in(8, bump);
             loop {
                 match this.peek() {
                     Some(Token::RBrace) | None => break,
                     _ => match this.parse_stmt(bump) {
-                        Ok(stmt) => stmts.push(stmt),
+                        Ok(stmt) => stmts.push(&*bump.alloc(stmt)),
                         Err(diag) => {
                             this.diagnostics.push(diag);
                             this.synchronize();
-                            stmts.push(Stmt::Error(Span::new(
+                            stmts.push(&*bump.alloc(Stmt::Error(Span::new(
                                 this.file_id,
                                 this.span().start,
                                 this.span().start,
-                            )));
+                            ))));
                         }
                     },
                 }
@@ -100,9 +104,15 @@ impl<'src, 'input> Parser<'src, 'input> {
                     _ => break,
                 }
             }
-            if !matches!(self.peek(), Some(Token::Comptime)) {
-                // Not followed by comptime — restore cursor so the `@`
-                // can be parsed as part of an expression (e.g. @compile_error).
+            if !matches!(
+                self.peek(),
+                Some(Token::Comptime | Token::Def | Token::Trait | Token::Impl | Token::Type)
+            ) {
+                // Not followed by an attribute-consuming statement — restore the cursor so the
+                // `@` can be parsed as part of an expression (e.g. `@compile_error(...)`).
+                // The gate used to list only `Comptime`, while the `Trait`/`Impl`/`Set`/`Let` arms
+                // consume `attributes`: `@deprecated("x") def f() {…}` therefore restored, lost the
+                // attribute, and left a stray `@deprecated("x")` expression statement behind.
                 self.restore(cp);
                 attributes = Vec::new();
             }
@@ -149,9 +159,9 @@ impl<'src, 'input> Parser<'src, 'input> {
                 let body = self.parse_block(bump)?;
                 self.expect(Token::RBrace)?;
                 let end = self.span().end;
-                Ok(Stmt::Expression(Expr::Block(
-                    body,
-                    Span::new(self.file_id, start, end),
+                Ok(Stmt::Expression(Self::alloc_shared(
+                    bump,
+                    Expr::Block(body, Span::new(self.file_id, start, end)),
                 )))
             }
             Some(Token::Comptime) => self.parse_comptime_block_stmt(attributes, bump),
@@ -164,9 +174,14 @@ impl<'src, 'input> Parser<'src, 'input> {
             Some(Token::Match) => {
                 let start = self.span().start;
                 let expr = self.parse_match_expr(bump)?;
-                self.expect(Token::Semicolon)?;
+                // Same leniency the expression fallback applies: a block-final expression needs
+                // no `;`, and `match` at the end of a block is a very common shape.  The peek
+                // never consumes, so the enclosing `}` is still the block's.
+                if !matches!(self.peek(), Some(Token::RBrace) | None) {
+                    self.expect(Token::Semicolon)?;
+                }
                 let end = self.span().end;
-                Ok(Stmt::Expression(expr))
+                Ok(Stmt::Expression(Self::alloc_shared(bump, expr)))
             }
             Some(Token::Def) => {
                 // Nested function definitions: parse them as function
@@ -175,12 +190,12 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.advance();
                 let item = self
                     .with_restrictions(ParseRestrictions::ALLOW_TYPE_PARAMS, |this| {
-                        this.parse_function_def(Vec::new(), None, false, false, bump)
+                        this.parse_function_def(attributes, false, false, bump)
                     })?;
                 Ok(Stmt::Item(Self::alloc_shared(bump, item)))
             }
             Some(Token::Trait) => {
-                let item = self.parse_trait_def(attributes, None, bump)?;
+                let item = self.parse_trait_def(attributes, bump)?;
                 Ok(Stmt::Item(Self::alloc_shared(bump, item)))
             }
             Some(Token::Impl) => {
@@ -208,7 +223,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 // itself.
                 let item = self
                     .with_restrictions(ParseRestrictions::ALLOW_TYPE_PARAMS, |this| {
-                        this.parse_type_def(Vec::new(), None, bump)
+                        this.parse_type_def(attributes, bump)
                     })?;
                 // The Alias / Opaque branches of parse_type_def consume an
                 // optional trailing `;`, but the Struct / Enum branches do
@@ -267,18 +282,18 @@ impl<'src, 'input> Parser<'src, 'input> {
                     Ok(Stmt::Assign {
                         target,
                         op,
-                        value,
+                        value: Self::alloc_shared(bump, value),
                         span: Span::new(self.file_id, start, end),
                     })
                 } else {
                     let at_end = matches!(self.peek(), Some(Token::RBrace) | None);
                     if at_end {
-                        Ok(Stmt::Expression(lhs))
+                        Ok(Stmt::Expression(Self::alloc_shared(bump, lhs)))
                     } else {
                         if self.restrictions.contains(ParseRestrictions::STMT_EXPR) {
                             self.expect(Token::Semicolon)?;
                         }
-                        Ok(Stmt::Expression(lhs))
+                        Ok(Stmt::Expression(Self::alloc_shared(bump, lhs)))
                     }
                 }
             }
@@ -303,7 +318,14 @@ impl<'src, 'input> Parser<'src, 'input> {
         })? {
             Token::Set => VariableKind::Set,
             Token::Let => VariableKind::Let,
-            _ => unreachable!(),
+            // Total by construction: `parse_ghost_variable` guards its call and every other
+            // caller dispatches on the token itself.  A defensive `Err` keeps the parser's
+            // "no reachable panic" invariant structural rather than audit-dependent.
+            _ => {
+                return Err(Diagnostic::error("expected `set` or `let` to begin a variable definition")
+                    .with_code_str(ErrCode::E003)
+                    .with_span(self.span()))
+            }
         };
         let mutable = if kind == VariableKind::Set && matches!(self.peek(), Some(Token::Mut)) {
             self.advance();
@@ -399,13 +421,12 @@ impl<'src, 'input> Parser<'src, 'input> {
             kind,
             mutable,
             name,
-            pattern,
-            ty,
-            value,
+            pattern: pattern.map(|p| &*bump.alloc(p)),
+            ty: ty.map(|t| &*bump.alloc(t)),
+            value: value.map(|e| Self::alloc_shared(bump, e)),
             else_branch,
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
-            doc: None,
             type_captures: bump.alloc_slice_clone(&type_captures),
             type_modifiers: bump.alloc_slice_clone(&type_modifiers),
         })
@@ -552,67 +573,117 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
-        self.advance();
-        if matches!(self.peek(), Some(Token::Let)) {
-            self.advance();
-            let pattern = self.parse_or_pattern(bump)?;
-            self.expect(Token::Assign)?;
-            let scrutinee = self
-                .with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
+        /// One link in an `else if` chain.  The chain is assembled
+        /// iteratively — never recursively — so a 100 000-branch
+        /// `else if` chain costs O(1) native stack instead of O(n)
+        /// frames that bypass the parser's E006 limit.
+        enum Link<'i> {
+            Plain {
+                cond: Expr<'i>,
+                then_branch: &'i [&'i Stmt<'i>],
+                span_start: u32,
+            },
+            IfLet {
+                pattern: Pattern<'i>,
+                scrutinee: Expr<'i>,
+                then_branch: &'i [&'i Stmt<'i>],
+                span_start: u32,
+            },
+        }
+
+        let mut links: Vec<Link<'input>> = Vec::new();
+        let mut else_block: Option<&'input [&'input Stmt<'input>]> = None;
+        loop {
+            let span_start = self.span().start;
+            self.advance(); // consume `if`
+            if matches!(self.peek(), Some(Token::Let)) {
+                self.advance();
+                let pattern = self.parse_or_pattern(bump)?;
+                self.expect(Token::Assign)?;
+                let scrutinee = self
+                    .with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
+                        this.parse_expr(bump)
+                    })?;
+                self.expect(Token::LBrace)?;
+                let then_branch = self.parse_block(bump)?;
+                self.expect(Token::RBrace)?;
+                links.push(Link::IfLet {
+                    pattern,
+                    scrutinee,
+                    then_branch,
+                    span_start,
+                });
+            } else {
+                let cond = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
                     this.parse_expr(bump)
                 })?;
-            self.expect(Token::LBrace)?;
-            let then_branch = self.parse_block(bump)?;
-            self.expect(Token::RBrace)?;
-            let else_branch = if matches!(self.peek(), Some(Token::Else)) {
-                self.advance();
-                if matches!(self.peek(), Some(Token::If)) {
-                    Some(Self::alloc_slice(bump, &[self.parse_if_stmt(bump)?]))
-                } else {
-                    self.expect(Token::LBrace)?;
-                    let block = self.parse_block(bump)?;
-                    self.expect(Token::RBrace)?;
-                    Some(block)
-                }
-            } else {
-                None
-            };
-            let end = self.span().end;
-            return Ok(Stmt::IfLet {
-                pattern,
-                scrutinee,
-                then_branch,
-                else_branch,
-                span: Span::new(self.file_id, start, end),
-            });
-        }
-        let cond = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
-            this.parse_expr(bump)
-        })?;
-        self.expect(Token::LBrace)?;
-        let then_branch = self.parse_block(bump)?;
-        self.expect(Token::RBrace)?;
-        let else_branch = if matches!(self.peek(), Some(Token::Else)) {
-            self.advance();
-            if matches!(self.peek(), Some(Token::If)) {
-                Some(Self::alloc_slice(bump, &[self.parse_if_stmt(bump)?]))
-            } else {
                 self.expect(Token::LBrace)?;
-                let block = self.parse_block(bump)?;
+                let then_branch = self.parse_block(bump)?;
                 self.expect(Token::RBrace)?;
-                Some(block)
+                links.push(Link::Plain {
+                    cond,
+                    then_branch,
+                    span_start,
+                });
             }
-        } else {
-            None
-        };
-        let end = self.span().end;
-        Ok(Stmt::If {
-            cond,
-            then_branch,
-            else_branch,
-            span: Span::new(self.file_id, start, end),
-        })
+            if !matches!(self.peek(), Some(Token::Else)) {
+                break;
+            }
+            self.advance(); // consume `else`
+            if matches!(self.peek(), Some(Token::If)) {
+                continue;
+            }
+            self.expect(Token::LBrace)?;
+            let block = self.parse_block(bump)?;
+            self.expect(Token::RBrace)?;
+            else_block = Some(block);
+            break;
+        }
+
+        let overall_end = self.span().end;
+        let mut tail = else_block;
+        let mut result: Option<Stmt<'input>> = None;
+        for (index, link) in links.into_iter().enumerate().rev() {
+            let else_branch = tail.take();
+            let stmt = match link {
+                Link::Plain {
+                    cond,
+                    then_branch,
+                    span_start,
+                } => {
+                    // As in the recursive form, every link's extent reaches
+                    // the end of the whole chain: its `else` branch is the
+                    // remainder of that chain.
+                    Stmt::If {
+                        cond: Self::alloc_shared(bump, cond),
+                        then_branch,
+                        else_branch,
+                        span: Span::new(self.file_id, span_start, overall_end),
+                    }
+                }
+                Link::IfLet {
+                    pattern,
+                    scrutinee,
+                    then_branch,
+                    span_start,
+                } => {
+                    let end = overall_end;
+                    Stmt::IfLet {
+                        pattern: &*bump.alloc(pattern),
+                        scrutinee: Self::alloc_shared(bump, scrutinee),
+                        then_branch,
+                        else_branch,
+                        span: Span::new(self.file_id, span_start, end),
+                    }
+                }
+            };
+            if index == 0 {
+                result = Some(stmt);
+            } else {
+                tail = Some(Self::alloc_slice(bump, &[&*bump.alloc(stmt)]));
+            }
+        }
+        Ok(result.expect("an `if` chain always has at least one link"))
     }
 
     // -------------------------------------------------------------------------
@@ -641,10 +712,23 @@ impl<'src, 'input> Parser<'src, 'input> {
                 match this.peek() {
                     Some(Token::Invariant) => {
                         this.advance();
+                        // See the `while`/`for` arms: one clause each, never a silent overwrite.
+                        if invariant.is_some() {
+                            return Err(Diagnostic::error("duplicate `invariant` clause")
+                                .with_code_str(ErrCode::E004)
+                                .with_span(this.span())
+                                .with_help("a loop carries at most one `invariant`"));
+                        }
                         invariant = Some(this.parse_expr(bump)?);
                     }
                     Some(Token::Decreases) => {
                         this.advance();
+                        if decreases.is_some() {
+                            return Err(Diagnostic::error("duplicate `decreases` clause")
+                                .with_code_str(ErrCode::E004)
+                                .with_span(this.span())
+                                .with_help("a loop carries at most one `decreases`"));
+                        }
                         decreases = Some(this.parse_expr(bump)?);
                     }
                     _ => break,
@@ -657,11 +741,13 @@ impl<'src, 'input> Parser<'src, 'input> {
             let end = self.span().end;
             return Ok(Stmt::WhileLet {
                 label,
-                pattern,
-                scrutinee,
+                pattern: &*bump.alloc(pattern),
+                scrutinee: Self::alloc_shared(bump, scrutinee),
                 body,
-                invariant,
-                decreases,
+                // Contracts live in the arena: an owned `Expr` here is what made every `Stmt`
+                // 432 bytes wide.
+                invariant: invariant.map(|e| Self::alloc_shared(bump, e)),
+                decreases: decreases.map(|e| Self::alloc_shared(bump, e)),
                 span: Span::new(self.file_id, start, end),
             });
         }
@@ -674,6 +760,14 @@ impl<'src, 'input> Parser<'src, 'input> {
             match self.peek() {
                 Some(Token::Invariant) => {
                     self.advance();
+                    // At most one of each: a second clause used to overwrite the first, silently
+                    // discarding a proof obligation the user wrote.
+                    if invariant.is_some() {
+                        return Err(Diagnostic::error("duplicate `invariant` clause")
+                            .with_code_str(ErrCode::E004)
+                            .with_span(self.span())
+                            .with_help("a loop carries at most one `invariant`"));
+                    }
                     let inv = self
                         .with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
                             this.parse_expr(bump)
@@ -682,6 +776,12 @@ impl<'src, 'input> Parser<'src, 'input> {
                 }
                 Some(Token::Decreases) => {
                     self.advance();
+                    if decreases.is_some() {
+                        return Err(Diagnostic::error("duplicate `decreases` clause")
+                            .with_code_str(ErrCode::E004)
+                            .with_span(self.span())
+                            .with_help("a loop carries at most one `decreases`"));
+                    }
                     let dec = self
                         .with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
                             this.parse_expr(bump)
@@ -697,10 +797,10 @@ impl<'src, 'input> Parser<'src, 'input> {
         let end = self.span().end;
         Ok(Stmt::While {
             label,
-            cond,
+            cond: Self::alloc_shared(bump, cond),
             body,
-            invariant,
-            decreases,
+            invariant: invariant.map(|e| Self::alloc_shared(bump, e)),
+            decreases: decreases.map(|e| Self::alloc_shared(bump, e)),
             span: Span::new(self.file_id, start, end),
         })
     }
@@ -727,6 +827,14 @@ impl<'src, 'input> Parser<'src, 'input> {
             match self.peek() {
                 Some(Token::Invariant) => {
                     self.advance();
+                    // At most one of each: a second clause used to overwrite the first, silently
+                    // discarding a proof obligation the user wrote.
+                    if invariant.is_some() {
+                        return Err(Diagnostic::error("duplicate `invariant` clause")
+                            .with_code_str(ErrCode::E004)
+                            .with_span(self.span())
+                            .with_help("a loop carries at most one `invariant`"));
+                    }
                     let inv = self
                         .with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
                             this.parse_expr(bump)
@@ -735,6 +843,12 @@ impl<'src, 'input> Parser<'src, 'input> {
                 }
                 Some(Token::Decreases) => {
                     self.advance();
+                    if decreases.is_some() {
+                        return Err(Diagnostic::error("duplicate `decreases` clause")
+                            .with_code_str(ErrCode::E004)
+                            .with_span(self.span())
+                            .with_help("a loop carries at most one `decreases`"));
+                    }
                     let dec = self
                         .with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
                             this.parse_expr(bump)
@@ -750,11 +864,11 @@ impl<'src, 'input> Parser<'src, 'input> {
         let end = self.span().end;
         Ok(Stmt::For {
             label,
-            pattern,
-            iterable,
+            pattern: &*bump.alloc(pattern),
+            iterable: Self::alloc_shared(bump, iterable),
             body,
-            invariant,
-            decreases,
+            invariant: invariant.map(|e| Self::alloc_shared(bump, e)),
+            decreases: decreases.map(|e| Self::alloc_shared(bump, e)),
             span: Span::new(self.file_id, start, end),
         })
     }
@@ -796,11 +910,11 @@ impl<'src, 'input> Parser<'src, 'input> {
             let expr = self.parse_expr(bump)?;
             self.expect(Token::Semicolon)?;
             let end = self.span().end;
-            Ok(Stmt::Expression(Expr::LeaveWith {
+            Ok(Stmt::Expression(Self::alloc_shared(bump, Expr::LeaveWith {
                 expr: Self::alloc_shared(bump, expr),
                 is_return: false,
                 span: Span::new(self.file_id, start, end),
-            }))
+            })))
         } else {
             let label = match self.peek().clone() {
                 Some(Token::Apostrophe) => {
@@ -898,7 +1012,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         self.expect(Token::Semicolon)?;
         let end = self.span().end;
         Ok(Stmt::Return {
-            value,
+            value: value.map(|e| Self::alloc_shared(bump, e)),
             labels: bump.alloc_slice_clone(&labels),
             span: Span::new(self.file_id, start, end),
         })
@@ -1019,6 +1133,20 @@ impl<'src, 'input> Parser<'src, 'input> {
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
         let start = self.span().start;
         self.advance();
+        // `parse_variable_def` matches `Set`/`Let` and had an `unreachable!()` for everything
+        // else, which `ghost x = 1;` reached from ordinary source text — a parser panic on
+        // untrusted input.  The intended diagnostic existed as dead code just below.
+        if !matches!(self.peek(), Some(Token::Set) | Some(Token::Let)) {
+            return Err(
+                Diagnostic::error("expected variable definition after ghost")
+                    .with_code_str(ErrCode::E004)
+                    .with_span(self.span())
+                    .with_help(
+                        "`ghost` must be followed by a variable definition — e.g. `ghost set x = 0;`",
+                    )
+                    .with_suggestion("add a variable definition: `ghost set <name> = <value>;`"),
+            );
+        }
         let mut stmt = self.parse_variable_def(Vec::new(), bump)?;
         if let Stmt::VariableDef { .. } = &mut stmt {
             let end = self.span().end;

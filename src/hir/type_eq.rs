@@ -2974,7 +2974,9 @@ mod tests {
         // as possibly free — the guard must NOT allow the rename.
         let if_expr = arena.alloc(crate::ast::Expr::If {
             cond: gt0,
-            then_branch: arena.alloc_slice_clone(&[crate::ast::Stmt::Expression(inv5.clone())]),
+            then_branch: arena.alloc_slice_clone(&[&*arena.alloc(crate::ast::Stmt::Expression(
+                &*arena.alloc(inv5.clone()),
+            ))]),
             else_branch: None,
             is_expression: true,
             span,

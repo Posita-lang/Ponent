@@ -60,6 +60,7 @@ impl<'src> Token<'src> {
             Token::Loop => "`loop`".into(),
             Token::Let => "`let`".into(),
             Token::Type => "`type`".into(),
+            Token::Static => "`static`".into(),
             Token::Trait => "`trait`".into(),
             Token::Impl => "`impl`".into(),
             Token::Import => "`import`".into(),
@@ -174,22 +175,26 @@ impl<'src> Token<'src> {
             Token::StarSaturate => "`*?`".into(),
             Token::StarTrap => "`*!`".into(),
             Token::StarWrap => "`*%`".into(),
-            Token::IntSuffix(_) => "integer with suffix".into(),
-            Token::BinIntSuffix(_) => "binary integer with suffix".into(),
-            Token::HexIntSuffix(_) => "hex integer with suffix".into(),
-            Token::UIntSuffix(_) => "unsigned integer with suffix".into(),
-            Token::BinUIntSuffix(_) => "binary unsigned integer with suffix".into(),
-            Token::HexUIntSuffix(_) => "hex unsigned integer with suffix".into(),
+            // The payload is the *spelling* (`42i999`, `0xFFu8`) — `to_user_string` exists only
+            // to render diagnostics, and "integer with suffix" tells the reader neither which
+            // token nor what is wrong with it.  Radix/unsigned are named so the message stays
+            // readable without re-parsing.
+            Token::IntSuffix(s) => Cow::Owned(format!("`{}`", s)),
+            Token::BinIntSuffix(s) => Cow::Owned(format!("`{}` (binary)", s)),
+            Token::HexIntSuffix(s) => Cow::Owned(format!("`{}` (hex)", s)),
+            Token::UIntSuffix(s) => Cow::Owned(format!("`{}` (unsigned)", s)),
+            Token::BinUIntSuffix(s) => Cow::Owned(format!("`{}` (binary, unsigned)", s)),
+            Token::HexUIntSuffix(s) => Cow::Owned(format!("`{}` (hex, unsigned)", s)),
             Token::BinLiteral(s) => {
                 let bump = bumpalo::Bump::new();
-                match parse_int_literal(&bump, &s[2..], 2, "binary literal overflow") {
+                match parse_int_literal(&bump, s.get(2..).unwrap_or(""), 2, "binary literal overflow") {
                     Ok(n) => Cow::Owned(format!("the number `{}`", n)),
                     Err(e) => Cow::Owned(format!("invalid binary literal: {}", e)),
                 }
             }
             Token::HexLiteral(s) => {
                 let bump = bumpalo::Bump::new();
-                match parse_int_literal(&bump, &s[2..], 16, "hex literal overflow") {
+                match parse_int_literal(&bump, s.get(2..).unwrap_or(""), 16, "hex literal overflow") {
                     Ok(n) => Cow::Owned(format!("the number `{}`", n)),
                     Err(e) => Cow::Owned(format!("invalid hex literal: {}", e)),
                 }
@@ -227,14 +232,6 @@ impl<'src> Token<'src> {
             Token::Channel => "`channel`".into(),
             Token::NoDefault => "`no_default`".into(),
             Token::Edition => "`edition`".into(),
-            Token::WhitespaceOrComment => "whitespace or comment".into(),
-            // Never emitted (skipped at file start / lex error elsewhere);
-            // arm exists because the Token match must be exhaustive.
-            Token::Bom => "byte order mark (U+FEFF)".into(),
-            Token::DocComment(s) => Cow::Owned(format!("documentation comment `///{}`", s)),
-            Token::ModuleDocComment(s) => {
-                Cow::Owned(format!("module documentation comment `//!{}`", s))
-            }
             Token::Trusted => "`trusted`".into(),
         }
     }

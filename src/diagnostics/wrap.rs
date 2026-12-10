@@ -590,7 +590,7 @@ fn wrap_optimal_with<'a>(
 /// other line keeps the full measure.
 ///
 /// This is what `chain.rs` renders: a call-chain entry is a wrapped message
-/// plus a locator (`main.pn:12:3`, or a kind label) that rides the last line
+/// plus a locator (`main.ps:12:3`, or a kind label) that rides the last line
 /// only.  Wrapping twice — once at the full measure, then re-wrapping the
 /// overflowing tail at the narrowed one — is the two-phase algorithm Φ of
 /// `research/locator-wrap/`.  Each phase is optimal for its own budget, yet the

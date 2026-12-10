@@ -10,11 +10,12 @@ impl<'src, 'input> Parser<'src, 'input> {
         let span = self.span();
         let found = self.peek().clone();
         let found_str = match &found {
-            Some(tok) => format!("{:?}", tok),
+            // Source spelling, matching `Parser::expect` and `parse_item`'s fallback.
+            Some(tok) => tok.to_user_string().into_owned(),
             None => "end of file".to_string(),
         };
         let expected_str = if let Some(tok) = expected {
-            format!("{:?}", tok)
+            tok.to_user_string().into_owned()
         } else {
             "something".to_string()
         };
@@ -104,8 +105,11 @@ impl<'src, 'input> Parser<'src, 'input> {
 
     /// Skip tokens that are ONLY valid inside a function body (Return,
     /// While, For, If, etc.) and stop at genuine top-level keywords or EOF.
-    /// Set/Let ARE valid at top level (global variable declarations), so
-    /// they stop the skip (i.e. are NOT swallowed).
+    ///
+    /// `set`/`let` are **not** top-level starts: `parse_item` rejects them with E003 and
+    /// `doc_map`'s tests pin that ("top-level `let` is rejected").  The old comment here claimed
+    /// the opposite, so recovery stopped before a statement `parse_item` was about to reject —
+    /// one offence reported twice.
     pub(super) fn skip_to_next_top_level(&mut self) {
         loop {
             match self.peek() {
@@ -125,6 +129,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         matches!(
             tok,
             Token::Def
+                | Token::Generate
                 | Token::Type
                 | Token::Trait
                 | Token::Impl
@@ -135,8 +140,6 @@ impl<'src, 'input> Parser<'src, 'input> {
                 | Token::Comptime
                 | Token::Async
                 | Token::At
-                | Token::Set
-                | Token::Let
                 | Token::Layout
         )
     }
@@ -239,7 +242,6 @@ pub mod keyword_sets {
             "type",
             "trait",
             "import",
-            "from",
             "edition",
             "constraint",
             "extern",
@@ -293,7 +295,6 @@ pub mod keyword_sets {
             "type",
             "trait",
             "import",
-            "from",
             "edition",
             "constraint",
             "extern",
@@ -495,11 +496,15 @@ pub fn did_you_mean_keyword_for_with_buffers<K: KeywordSet>(
     // `Vec<char>` per candidate keyword was O(k · input_len) of repeated work.
     input_chars.clear();
     input_chars.extend(input_lower.chars());
-    let first = input_chars.first().copied();
+    // Fold the pre-filter on **both** sides: the input arrives lowercased while `TypeKeywords`
+    // holds `Int`, `UInt`, `Float`, … — comparing `i` against `I` skipped every type keyword, so
+    // the most common misspelling (`"int"`) got no suggestion at all.  The DP itself stays
+    // case-sensitive; only this cheap gate folds.
+    let first = input_chars.first().map(|c| c.to_ascii_lowercase());
     let mut best = None;
 
     for &kw in keywords {
-        if first != kw.chars().next() {
+        if first != kw.chars().next().map(|c| c.to_ascii_lowercase()) {
             continue;
         }
         keyword_chars.clear();

@@ -68,14 +68,14 @@ impl Default for Stylesheet {
 /// Three outputs from one source:
 /// * [`DARK_HTML_CSS`] — `:root` plus the `html.light` override (HTML renderer);
 /// * [`LIGHT_HTML_CSS`] — `:root` only (a light page has no toggle copy);
-/// * a `const` assert per entry that the literal equals the matching
-///   [`Stylesheet`] field, so the palette and the CSS **cannot** drift: a colour
-///   edited in one place and not the other is a build error.
+/// * both [`Stylesheet`] constructors, generated from the same palette, so
+///   palette↔CSS drift is unrepresentable and `Stylesheet` completeness is a
+///   compile error (E0063).
 ///
-/// `concat!` requires literals, which is why the values appear both here and in
-/// [`Stylesheet::dark`]/[`Stylesheet::light`].  The assert is what makes that
-/// duplication safe, and it is why this can be a `&'static str` at all — there is
-/// no runtime build, no `OnceLock`, and no minify pass.
+/// There is no per-entry assert because there is no second copy to assert
+/// against: the constructors and both CSS strings are generated from the one
+/// literal list.  `concat!` still requires literals, which is why this can be a
+/// `&'static str` — no runtime build, no `OnceLock`, no minify pass.
 macro_rules! theme_css {
     ($($name:literal => $field:ident => $dark:literal => $light:literal),+ $(,)?) => {
         /// Dark theme with the `.light` override — the HTML renderer's stylesheet.
@@ -97,6 +97,16 @@ macro_rules! theme_css {
 
         /// Every CSS variable this palette defines, in declaration order.
         pub const THEME_VARS: &[&str] = &[$($name),+];
+
+        /// The `Stylesheet` field generated for each entry of [`THEME_VARS`], same order.
+        ///
+        /// Exists so the `$name => $field` pairing can be *tested*.  Every other direction is
+        /// already guarded (count, distinctness, `root == override_body`, completeness via
+        /// E0063), but a swapped field on two palette lines type-checks, keeps the generated CSS
+        /// byte-identical (the CSS side uses `$name`/`$dark`), passes every pin in this file —
+        /// and silently paints, say, the foreground colour as the background in every non-HTML
+        /// emitter.
+        pub const THEME_FIELDS: &[&str] = &[$(stringify!($field)),+];
 
         // The two constructors are **generated from the palette above**, so the
         // palette has exactly one home.  They used to be hand-written literals
@@ -152,6 +162,41 @@ theme_css!(
 // variable count fails right here on every `cargo check` — the "palette size changed — update the
 // pin" contract, enforced in place instead of only when the suite runs unfiltered.
 static_assertions::const_assert_eq!(THEME_VARS.len(), 19);
+
+// The count pin covers the size direction; this covers distinctness.  Two
+// palette entries with the same `$name` compile (the constructors stay valid,
+// the count still passes) and ship duplicate declarations that browsers
+// resolve by taking the last one — a silently inconsistent theme.  `str`
+// equality is not const, hence the byte loop.
+const _: () = {
+    const fn bytes_eq(a: &str, b: &str) -> bool {
+        let a = a.as_bytes();
+        let b = b.as_bytes();
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    let mut i = 0;
+    while i < THEME_VARS.len() {
+        let mut j = i + 1;
+        while j < THEME_VARS.len() {
+            assert!(
+                !bytes_eq(THEME_VARS[i], THEME_VARS[j]),
+                "duplicate palette variable name"
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+};
 
 /// The dark-theme stylesheet, as a compile-time constant.
 pub fn dark_css() -> &'static str {
@@ -300,8 +345,81 @@ mod tests {
                         "{var} value {value:?} in the {label} stylesheet would terminate the \
                          declaration or the rule early"
                     );
+                    // A value carrying `:` or a custom-property reference is the other silent
+                    // break: `--bg:--accent:#000` ships an invalid declaration, and it *also*
+                    // mis-slices `declaration_values`, so every counting pin built on that helper
+                    // sees phantom declarations while each name/value pin still passes.
+                    assert!(
+                        !value.contains(':') && !value.contains("--"),
+                        "{var} value {value:?} in the {label} stylesheet contains a colon or a \
+                         custom-property reference; it ships as an invalid declaration and breaks \
+                         the substring-count pins"
+                    );
+                    // Every palette value is a hex literal today.  Pinning the format makes a
+                    // typo'd digit (`#f38ba8x`, 5 digits) fail here instead of shipping an
+                    // unstyled variable behind a valid CSP hash.  A future non-hex colour is a
+                    // deliberate, visible edit to this assertion.
+                    let hex = value
+                        .strip_prefix('#')
+                        .filter(|digits| {
+                            (digits.len() == 6 || digits.len() == 8)
+                                && digits.bytes().all(|b| b.is_ascii_hexdigit())
+                        });
+                    assert!(
+                        hex.is_some(),
+                        "{var} value {value:?} in the {label} stylesheet is not `#RRGGBB` or \
+                         `#RRGGBBAA`"
+                    );
                 }
             }
+        }
+    }
+
+    /// The one association no other pin can see: which `Stylesheet` field each palette line
+    /// fills.  Swapping two fields type-checks, keeps every count/distinctness/override pin
+    /// green, and leaves the generated CSS byte-identical (it uses `$name`/`$dark`), while
+    /// every non-HTML emitter paints the wrong colour.  `THEME_FIELDS` is generated from the
+    /// same lines, so this match is the only place the field names are spelled as strings.
+    #[test]
+    fn theme_field_pairing_matches_the_variable_order() {
+        static_assertions::const_assert_eq!(THEME_VARS.len(), THEME_FIELDS.len());
+        let dark = Stylesheet::dark();
+        let light = Stylesheet::light();
+        for (i, var) in THEME_VARS.iter().enumerate() {
+            let (dark_val, light_val) = match THEME_FIELDS[i] {
+                "bg" => (dark.bg, light.bg),
+                "fg" => (dark.fg, light.fg),
+                "diag_bg" => (dark.diag_bg, light.diag_bg),
+                "border" => (dark.border, light.border),
+                "error_border" => (dark.error_border, light.error_border),
+                "error_bg" => (dark.error_bg, light.error_bg),
+                "warning_border" => (dark.warning_border, light.warning_border),
+                "warning_bg" => (dark.warning_bg, light.warning_bg),
+                "help_border" => (dark.help_border, light.help_border),
+                "help_bg" => (dark.help_bg, light.help_bg),
+                "accent" => (dark.accent, light.accent),
+                "muted" => (dark.muted, light.muted),
+                "source_fg" => (dark.source_fg, light.source_fg),
+                "suggestion" => (dark.suggestion, light.suggestion),
+                "help_text" => (dark.help_text, light.help_text),
+                "highlight_bg" => (dark.highlight_bg, light.highlight_bg),
+                "underline" => (dark.underline, light.underline),
+                "explain_fg" => (dark.explain_fg, light.explain_fg),
+                "toggle_bg" => (dark.toggle_bg, light.toggle_bg),
+                other => panic!("unmapped stylesheet field {other:?} for {var}"),
+            };
+            let css_dark = declaration_values(DARK_HTML_CSS, var);
+            let css_light = declaration_values(LIGHT_HTML_CSS, var);
+            assert_eq!(
+                css_dark[0], dark_val,
+                "{var} is paired with the wrong `Stylesheet` field ({})",
+                THEME_FIELDS[i]
+            );
+            assert_eq!(
+                css_light[0], light_val,
+                "{var} is paired with the wrong light `Stylesheet` field ({})",
+                THEME_FIELDS[i]
+            );
         }
     }
 
@@ -341,6 +459,17 @@ mod tests {
         assert!(!dark.contains('\n'), "no layout to strip: {dark:?}");
         assert!(!dark.contains("/*"), "no comments in served CSS");
         assert!(dark.starts_with(":root{"), "{dark:?}");
+        // `color-scheme` is the one declaration that must be present in both
+        // blocks; the light override's copy is transitively pinned by
+        // `root == override_body`, the dark `:root`'s was not.
+        assert!(
+            dark.contains(":root{color-scheme:dark;"),
+            "dark `:root` must declare `color-scheme:dark` (painted scrollbars): {dark:?}"
+        );
+        assert!(
+            dark.contains("html.light{color-scheme:light;"),
+            "the light override must declare `color-scheme:light`: {dark:?}"
+        );
         assert!(dark.contains("}html.light{"), "both themes in one string");
         assert!(dark.contains("--error-border:"), "{dark:?}");
         assert!(dark.ends_with('}'), "{dark:?}");

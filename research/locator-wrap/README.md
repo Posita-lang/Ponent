@@ -1,6 +1,6 @@
 # Line breaking with an indivisible locator
 
-`chain.rs` renders a call-chain entry as a wrapped message with an indivisible locator suffix (`main.pn:12:3`, or the kind label) riding the **last** line only. Every other line has the full measure $A$; the last line's body has $A - s$, where $s$ is the suffix width. That asymmetry is the whole problem.
+`chain.rs` renders a call-chain entry as a wrapped message with an indivisible locator suffix (`main.ps:12:3`, or the kind label) riding the **last** line only. Every other line has the full measure $A$; the last line's body has $A - s$, where $s$ is the suffix width. That asymmetry is the whole problem.
 
 - [`spec.md`](spec.md) — the problem as posed (definitions, $\Phi$, the four questions).
 - [`solution.md`](solution.md) — the full answers with proofs.

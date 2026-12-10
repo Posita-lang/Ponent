@@ -1681,9 +1681,9 @@ pub fn pooled_string_with_capacity(capacity: usize) -> impl MakeSink<Sink = Pool
     // allocation plus seed every time while its predecessor's buffers sit unreachable.
     static POOL: std::sync::LazyLock<std::sync::Arc<BufferPool>> = std::sync::LazyLock::new(|| {
         let pool = std::sync::Arc::new(BufferPool::new(MAX_POOLED_BUFFERS));
-        // Seed one buffer so the very first batch does not allocate; `recycle` applies the same guards
-        // as every later return, so a mis-seeded pool cannot happen.
-        pool.recycle(String::new());
+        // No seed: `recycle` rejects a `capacity() == 0` shell, so the old
+        // `pool.recycle(String::new())` was a silent no-op whose comment claimed the
+        // guard prevented mis-seeding.  The first batch simply allocates.
         pool
     });
     let pool = std::sync::Arc::clone(&POOL);

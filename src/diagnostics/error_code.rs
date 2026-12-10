@@ -63,7 +63,8 @@
 //!   case-variant class per slot is a *single* alternative spelling, and its payload is a pure
 //!   function of the slot.  A second direct-address table
 //!   (`OTHER_LOWER_INTERN: [OnceLock<Arc<OtherCode>>; SLOT_CACHE_SLOTS]`), filled only when
-//!   `canonical.is_some() && !canonical_spelling`, is the shape the same structural argument that
+//!   `canonical.is_some()` (i.e. the spelling is non-canonical), is the shape the same
+//!   structural argument that
 //!   justified `OTHER_INTERN` supports.  Scope: unregistered lowercase stays slot-less (making it
 //!   slot-ful would collide with `E999` in the slot-keyed URL caches); junk stays per-call.  Held
 //!   at the benchmark gate — realistic frequency may be near zero (in-tree emitters use the
@@ -239,7 +240,7 @@ const fn build_code_index(inners: &'static [ErrCodeInner]) -> [u16; CODE_INDEX_S
             // unreachable through `lookup`.  Fail the build instead of corrupting the registry.
             assert!(
                 idx[slot] == CODE_INDEX_ABSENT,
-                "duplicate code in CODE_TABLE"
+                "duplicate code in CODE_INNER"
             );
             // `CODE_INNER.len() < u16::MAX` is pinned below, so the position is exact — and the
             // sentinel therefore cannot collide with a real position.
@@ -845,12 +846,19 @@ static_assertions::assert_eq_size!(Option<ErrCode>, ErrCode);
 ///   `err_code_stays_two_words` is the guard: if it fails, the fallback cost is one
 ///   extra word on every `Option<ErrCode>` (e.g. `Diagnostic::code`), nothing worse.
 /// * `url()`'s `DOC_URL_CACHE` arm deliberately omits the `cacheable` guard that
-///   `url_ansi` has.  That is *structurally* sound, not an oversight: the arm is
-///   reached only when `inner()` is `None`, and a slot-ful code always has an inner, so
-///   the spelling is canonical by construction (`other_repr` is the only constructor
-///   that stores no slot).  A future caller of `other_repr` that passed a registry
-///   payload with no slot would invalidate it — which is why the argument lives here
-///   and not in a comment at the call site.
+///   `url_ansi` has.  An earlier version of this comment justified that with "the arm is
+///   reached only when `inner()` is `None`, and a slot-ful code always has an inner" —
+///   which is **false**: `unknown("E999")` is slot-ful (`code_slot` accepts the shape)
+///   with no registry payload, and that is precisely the state that reaches this arm, so
+///   a slot never implies an inner.  The conclusion holds by a different invariant, which
+///   is the one `other_repr` guarantees: it stores a slot from exactly two sources —
+///   a registry payload's `inner.slot` (so `inner()` is `Some`) or `code_slot(raw)`, which
+///   is **case-sensitive**, so a slot from that path means the raw spelling is already
+///   uppercase-shaped; and a *registered* uppercase spelling takes `Known` in `unknown`'s
+///   match, so it never reaches `other_repr` at all.  Hence `Other ∧ slot.is_some()` leaves
+///   `canonical == None` with the raw spelling itself canonical, and either route implies
+///   the spelling is canonical — which is what omitting the guard needs.
+///   `unknown_slotful_code_url_uses_the_canonical_doc_url` pins the conclusion directly.
 #[derive(Clone)]
 pub struct ErrCode(ErrCodeRepr);
 
@@ -868,27 +876,6 @@ enum ErrCodeRepr {
     Other(std::sync::Arc<OtherCode>),
 }
 
-impl ErrCodeRepr {
-    /// `true` when the visible spelling *is* the canonical one, i.e. the
-    /// precomputed link text (and doc URL) applies verbatim.
-    fn is_canonical_spelling(&self) -> bool {
-        match self {
-            ErrCodeRepr::Known(_) => true,
-            // `None` (unregistered but shape-valid, e.g. `E999`) keeps the
-            // slot-cache behaviour; only a non-canonical spelling of a
-            // registered code must bypass it, because the cached string embeds
-            // the visible text.
-            //
-            // A field read (see `OtherCode::canonical_spelling`), where the rule —
-            // "an exact spelling of a registered code is canonical" — is stated and
-            // maintained at construction.  (This comment used to narrate an
-            // `e.code == o.raw` arm that no longer exists, directly above the field
-            // read that replaced it.)
-            ErrCodeRepr::Other(o) => o.canonical_spelling,
-        }
-    }
-}
-
 /// One registry payload, generated at build time.
 ///
 /// `doc_url` / `doc_url_ansi` are pure functions of the code, so they are baked
@@ -901,9 +888,9 @@ impl ErrCodeRepr {
 /// port-override half.)  The type is fully immutable, which is what lets the
 /// generated slice be a `const`.
 ///
-/// Payload for a registry entry.  `resolve`/`lookup` only ever return `CODE_TABLE` entries, so an
-/// index taken from `CODE_INDEX` is valid by construction; a compile-time assertion pins the
-/// invariant that `CODE_INNER` and `CODE_TABLE` are parallel (both are generated in document order).
+/// `resolve`/`lookup` only ever return `CODE_TABLE` entries, so an index taken from `CODE_INDEX`
+/// is valid by construction; a compile-time assertion pins the invariant that `CODE_INNER` and
+/// `CODE_TABLE` are parallel (both are generated in document order).
 pub(crate) struct ErrCodeInner {
     /// Verbatim spelling (`unknown("e030")` echoes `e030`).
     pub(crate) display: &'static str,
@@ -943,14 +930,6 @@ struct OtherCode {
     /// ("a field read, not an entry→slot two-hop"); the `Other` payload was the
     /// one representation left behind.
     slot: Option<u16>,
-    /// Whether this spelling is the canonical one (see `is_canonical_spelling`).
-    /// Precomputed for the same reason as `slot`.
-    ///
-    /// `true` also for slot-less junk (vacuously, via `is_none_or`).  That is sound only because
-    /// every cache consults `slot` first; a future consumer reading this flag without a slot gate
-    /// reintroduces the visible-text-poisoning class
-    /// `url_ansi_keeps_visible_spelling_per_instance` guards.
-    canonical_spelling: bool,
     /// The three derived render surfaces, computed in one `OnceLock`.
     ///
     /// Merged from three independent locks: a `Display` → hyperlink → URL sequence on one junk
@@ -1016,6 +995,13 @@ const MAX_CODE_CHARS: usize = 128;
 /// O(len) `Hash`/`Eq`, which `Diagnostic::with_code_str`/`unknown` otherwise let an LSP client drive
 /// unbounded (1 MB per diagnostic, hashed in full by any dedup set).  Far above any real code, so
 /// echo fidelity is unchanged in practice; the absurd class gets a `…` marker instead of a megabyte.
+///
+/// **Identity consequence (deliberate):** for junk, `canonical()` returns this capped storage, so
+/// two distinct over-cap spellings that agree on their first `MAX_STORED_CODE_BYTES` bytes are the
+/// same `Eq`/`Hash` key and dedup to one entry in a `HashSet<ErrCode>`.  That is the storage-side
+/// twin of the render-side collapse `MAX_CODE_CHARS` documents (two over-cap spellings render
+/// identically); it is acceptable for the absurd class and is stated here rather than left
+/// implicit.  `over_cap_spellings_that_cap_together_compare_equal` pins it.
 const MAX_STORED_CODE_BYTES: usize = 512;
 
 // The storage budget must never be the tighter of the two: a spelling that renders **whole**
@@ -1264,7 +1250,6 @@ fn other_repr(raw: CompactString, canonical: Option<&'static ErrCodeInner>) -> E
     let slot = canonical
         .map(|inner| inner.slot)
         .or_else(|| code_slot(raw.as_str()).map(|s| s as u16));
-    let canonical_spelling = canonical.is_none_or(|inner| inner.canonical == raw.as_str());
     // The one class whose payload is fully determined by its slot: shape-valid, unregistered, and
     // therefore a single possible spelling per slot.  Share it instead of rebuilding the payload and
     // its memos per diagnostic.  `get_or_init` parks a losing racer, the same protocol as the URL
@@ -1302,7 +1287,6 @@ fn other_repr(raw: CompactString, canonical: Option<&'static ErrCodeInner>) -> E
                     raw: spelling.into(),
                     canonical,
                     slot,
-                    canonical_spelling,
                     memos: std::sync::OnceLock::new(),
                 })
             });
@@ -1312,7 +1296,6 @@ fn other_repr(raw: CompactString, canonical: Option<&'static ErrCodeInner>) -> E
         raw,
         canonical,
         slot,
-        canonical_spelling,
         memos: std::sync::OnceLock::new(),
     })))
 }
@@ -1778,15 +1761,21 @@ impl ErrCode {
     /// false, so the caches are not bypassed).  Production behavior is unchanged: `url_ansi`
     /// delegates with exactly the argument it used to read inline.
     fn url_ansi_with_port(&self, port: Option<u16>) -> std::borrow::Cow<'static, str> {
-        // One match on the representation instead of two dispatches.  `ansi_cacheable()` *is*
-        // `is_canonical_spelling()` (a match on the same enum) and `slot()` is another match, so the
-        // header path used to peel the same tag twice before reaching a field; the answers are a field
-        // read each once the enum is matched.  This is the `parts()` fusion the ledger records as
+        // One match on the representation instead of two dispatches.  The canonical-spelling
+        // test and `slot()` are both matches on the same enum, so the header path used to peel
+        // the same tag twice before reaching a field; the answers are a field read each once the
+        // enum is matched.  This is the `parts()` fusion the ledger records as
         // measurement-gated — the byte-for-byte differential test
         // (`ansi_hyperlink_matches_url_ansi_byte_for_byte`) is what makes it safe to take.
+        // The canonical-spelling test and `slot()` are both field reads on the matched
+        // variant.  Cacheability is `canonical.is_none()`: `other_repr` is reached with
+        // `Some(inner)` only from `resolve`'s arm that already failed
+        // `inner.canonical == raw`, so "no canonical link" *is* "the visible spelling is
+        // canonical".  Storing that equivalence as a bool was dead weight and re-evaluated
+        // the comparison the caller had just made.
         let (cacheable, slot) = match &self.0 {
             ErrCodeRepr::Known(inner) => (true, Some(inner.slot)),
-            ErrCodeRepr::Other(other) => (other.canonical_spelling, other.slot),
+            ErrCodeRepr::Other(other) => (other.canonical.is_none(), other.slot),
         };
         let Some(port) = port else {
             // Same as `url`, with one extra condition: the wrapper embeds the
@@ -2654,6 +2643,43 @@ mod tests {
         }
     }
 
+    /// `unknown("E999")` is slot-ful with **no** registry payload — the concrete counterexample
+    /// to the old DOC-arm proof's premise ("a slot-ful code always has an inner").  Pinning it
+    /// keeps the corrected argument honest and records that the slot-ful non-canonical path still
+    /// yields the canonical doc URL (which is what lets that arm omit the `cacheable` guard).
+    #[test]
+    fn slot_ful_unknown_code_has_no_registry_payload() {
+        let _port = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let code = ErrCode::unknown("E999");
+        assert!(!code.is_known(), "E999 must be unregistered");
+        assert_eq!(
+            code.slot(),
+            Some(999),
+            "E999 is shape-valid, hence slot-ful without an inner"
+        );
+        let url = with_explain_port(None, || code.url().into_owned());
+        assert!(url.contains("E999"), "doc URL must name the spelling: {url}");
+    }
+
+    /// Identity for junk is the **capped** storage, so two distinct over-cap spellings that agree
+    /// on their first `MAX_STORED_CODE_BYTES` bytes are one `Eq`/`Hash` key.  Deliberate (the
+    /// storage-side twin of the render-side collapse), and pinned so a future cap change is a
+    /// visible decision instead of a silent one.
+    #[test]
+    fn over_cap_spellings_that_cap_together_compare_equal() {
+        use std::hash::{Hash, Hasher};
+        let prefix = "x".repeat(600);
+        let a = ErrCode::unknown(format!("{prefix}A"));
+        let b = ErrCode::unknown(format!("{prefix}B"));
+        assert_eq!(a, b);
+        let hash = |c: &ErrCode| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            c.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash(&a), hash(&b), "Eq-consistent hash expected");
+    }
+
     /// The plain URL is a pure function of the **canonical** spelling, so a resolved spelling must
     /// produce the registry code's URL byte for byte.
     ///
@@ -2953,6 +2979,11 @@ mod tests {
     /// checks the three properties the security argument rests on.
     #[test]
     fn encoder_and_osc_framing_hold_over_arbitrary_spellings() {
+        // The sweep reads `url()`/`url_ansi()`, which populate the port-sensitive slot
+        // caches for whatever shape-valid slots the corpus happens to mint (`E999` is
+        // reachable from the alphabet).  Serializing against the override tests is the
+        // documented policy even though the assertions here are port-independent.
+        let _port = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         fn decode(segment: &str) -> Vec<u8> {
             let b = segment.as_bytes();
             let mut out = Vec::with_capacity(b.len());

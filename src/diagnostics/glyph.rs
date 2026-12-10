@@ -1248,7 +1248,7 @@ impl GlyphRenderer {
                     }
                     None => lbl.span.to_string(),
                 };
-                self.write_note_line_with(out, lbl.message.as_ref(), Some(&suffix));
+                self.write_note_line_with(out, &lbl.message.resolve(), Some(&suffix));
             }
 
             // Multi-file guard: primary spans from other files cannot be
@@ -1311,7 +1311,8 @@ impl GlyphRenderer {
                 if lbl.message.is_empty() {
                     continue;
                 }
-                let sanitized = super::sanitize_for_terminal_multiline(&lbl.message);
+                let text = lbl.message.resolve();
+                let sanitized = super::sanitize_for_terminal_multiline(&text);
                 // Per-label file name: with no source attached, labels can
                 // come from several files, and each must keep its own name.
                 let loc = match diag.file_name_for(lbl.span.file) {
@@ -2317,8 +2318,12 @@ impl GlyphRenderer {
                     // synthetic primary has `None` and an empty message).
                     .filter(|(_, _, _, li)| li.is_some_and(|i| !all_labels[i].message.is_empty()))
                 {
+                    let resolved;
                     let msg: &str = match label_idx {
-                        Some(i) => all_labels[i].message.as_ref(),
+                        Some(i) => {
+                            resolved = all_labels[i].message.resolve();
+                            resolved.as_ref()
+                        }
                         None => "",
                     };
                     // For a multi-line label, render its message only on the

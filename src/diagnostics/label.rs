@@ -2,6 +2,123 @@ use crate::ast::Span;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
+/// The text of a [`Label`], resolved at the render boundary.
+///
+/// `Text` is already-materialized text (user labels, static strings).  The `Slug*`
+/// variants carry a Fluent slug and its arguments, so a **kind-derived** label is
+/// language-independent: it resolves through [`crate::diagnostics::i18n::Lang::current`]
+/// when a renderer asks for it, instead of being rendered eagerly during `humanize`.
+///
+/// **Compact by construction.**  `DiagMessage` is 192 bytes (its `Slug` variant inlines
+/// four `(name, Cow)` pairs), so embedding it here would push `Label` from 40 to ~200
+/// bytes and blow `Diagnostic`'s hard 416-byte guard (392 used).  This type keeps the
+/// common shapes inline — no argument, or one argument — and boxes the rare
+/// multi-argument label, so the enum stays at 48 bytes and `Diagnostic` lands at 416.
+#[derive(Debug, Clone)]
+pub enum LabelText<'a> {
+    /// Already-materialized text.
+    Text(Cow<'a, str>),
+    /// A zero-argument Fluent label slug.
+    Slug(&'static str),
+    /// A one-argument Fluent label; the argument name is a function of the slug.
+    Slug1(&'static str, Cow<'a, str>),
+    /// A multi-argument Fluent label (rare), boxed to keep the enum small.
+    SlugN(&'static str, Box<[(&'static str, Cow<'a, str>)]>),
+}
+
+impl<'a> LabelText<'a> {
+    /// A zero-argument Fluent label.
+    #[must_use]
+    pub fn slug(slug: &'static str) -> Self {
+        LabelText::Slug(slug)
+    }
+
+    /// A one-argument Fluent label (the argument name is derived from the slug).
+    #[must_use]
+    pub fn slug1(slug: &'static str, arg: impl Into<Cow<'a, str>>) -> Self {
+        LabelText::Slug1(slug, arg.into())
+    }
+
+    /// A multi-argument Fluent label.
+    #[must_use]
+    pub fn slug_n(slug: &'static str, pairs: Vec<(&'static str, Cow<'a, str>)>) -> Self {
+        LabelText::SlugN(slug, pairs.into_boxed_slice())
+    }
+
+    /// Resolve to text in the language current at this call.
+    ///
+    /// `Text` borrows; a slug renders into an owned buffer.  Callers that read the text
+    /// more than once per render should bind this once (resolving eagerly re-runs the
+    /// Fluent render).
+    #[must_use]
+    pub fn resolve(&self) -> Cow<'_, str> {
+        match self {
+            LabelText::Text(text) => Cow::Borrowed(text.as_ref()),
+            LabelText::Slug(slug) => resolve_slug(slug, &[]),
+            LabelText::Slug1(slug, arg) => {
+                resolve_slug(slug, &[(single_arg_key(slug), Cow::Borrowed(arg.as_ref()))])
+            }
+            LabelText::SlugN(slug, pairs) => resolve_slug(slug, pairs),
+        }
+    }
+
+    /// Whether this text is empty without rendering a slug (a slug always renders to
+    /// at least its own name).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            LabelText::Text(text) => text.is_empty(),
+            _ => false,
+        }
+    }
+}
+
+impl<'a> From<Cow<'a, str>> for LabelText<'a> {
+    fn from(text: Cow<'a, str>) -> Self {
+        LabelText::Text(text)
+    }
+}
+
+impl<'a> From<&'a str> for LabelText<'a> {
+    fn from(text: &'a str) -> Self {
+        LabelText::Text(Cow::Borrowed(text))
+    }
+}
+
+impl<'a> From<String> for LabelText<'a> {
+    fn from(text: String) -> Self {
+        LabelText::Text(Cow::Owned(text))
+    }
+}
+
+/// Render a label slug into an owned `Cow` in the current language.
+fn resolve_slug(slug: &'static str, pairs: &[(&'static str, Cow<'_, str>)]) -> Cow<'static, str> {
+    let mut out = String::new();
+    crate::diagnostics::i18n::render_slug_ref_with(
+        crate::diagnostics::i18n::Lang::current().index(),
+        slug,
+        pairs,
+        &mut out,
+    );
+    Cow::Owned(out)
+}
+
+/// The argument name for the one-argument label slugs.
+fn single_arg_key(slug: &'static str) -> &'static str {
+    match slug {
+        // The only one-argument label slugs the kinds derive today.
+        "label-expected" | "label-declared-here" => "expected",
+        other => {
+            debug_assert!(false, "unknown one-argument label slug {other:?}");
+            // Return the slug itself, never a plausible guess.  `"expected"` could match a
+            // future translation's placeholder by accident and render cleanly-wrong; the slug
+            // guarantees a Fluent lookup failure and the documented raw-slug degrade, which the
+            // user can see and report.
+            other
+        }
+    }
+}
+
 /// Kind of annotation underline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnnotationKind {
@@ -17,16 +134,49 @@ pub enum AnnotationKind {
 
 /// A labeled annotation pointing to a span of source code.
 ///
-/// The message is [`Cow<'a, str>`]: static text (`"duplicate definition"`)
-/// borrows a `&'static str` with no allocation, while computed text (e.g.
-/// `format!("expected {ty}")`) owns a `String`.  When `'a` is tied to a
-/// source buffer's lifetime the borrow checker guarantees a source-slice
+/// The message is [`LabelText`]: already-materialized text borrows a `&'static str`
+/// or owns a `String`, while a kind-derived label carries its Fluent slug and
+/// arguments and is resolved at the render boundary (see [`LabelText`]).  When `'a`
+/// is tied to a source buffer's lifetime the borrow checker guarantees a source-slice
 /// label cannot outlive the buffer it was cut from.
 #[derive(Debug, Clone)]
 pub struct Label<'a> {
     pub span: Span,
-    pub message: Cow<'a, str>,
+    pub message: LabelText<'a>,
     pub kind: AnnotationKind,
+}
+
+/// Structural identity of a label's message — the slug (and its argument *values*), never the
+/// rendered text.
+///
+/// The merge path used to key on `message.resolve()`, which runs a full Fluent render per label
+/// per comparison and makes identity language-dependent: the same derived label merged under
+/// `En` and under `Ru` produced different keys, so a cross-language merge duplicated every label
+/// — the wart `Diagnostic::augment`'s doc recorded as accepted.  It is the same
+/// locale-dependent-identity defect class `stable_id` was fixed for.
+///
+/// One deliberate semantic change: a hand-written [`LabelText::Text`] that happens to render
+/// identically to a derived [`LabelText::Slug`] no longer merges with it.  Provenance-distinct
+/// annotations stay distinct, which is the more defensible rule.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LabelIdentity<'a> {
+    Text(&'a str),
+    Slug(&'static str),
+    Slug1(&'static str, Cow<'a, str>),
+    SlugN(&'static str, &'a [(&'static str, Cow<'a, str>)]),
+}
+
+impl<'a> LabelText<'a> {
+    /// The structural identity — no Fluent render, no allocation.
+    #[must_use]
+    pub fn identity(&self) -> LabelIdentity<'_> {
+        match self {
+            LabelText::Text(text) => LabelIdentity::Text(text.as_ref()),
+            LabelText::Slug(slug) => LabelIdentity::Slug(slug),
+            LabelText::Slug1(slug, arg) => LabelIdentity::Slug1(slug, arg.clone()),
+            LabelText::SlugN(slug, pairs) => LabelIdentity::SlugN(slug, pairs),
+        }
+    }
 }
 
 impl<'a> Label<'a> {
@@ -38,18 +188,21 @@ impl<'a> Label<'a> {
     /// rather than a derived `PartialEq` (which would include `kind`) so "label
     /// identity" has exactly one definition instead of being re-derived in the
     /// scan and the keyed-set paths.
+    ///
+    /// The message component is [`LabelIdentity`] — structural, so this is a variant match
+    /// rather than a Fluent render, and the identity does not change with `Lang::set`.
     #[must_use]
-    pub fn dedup_key(&self) -> (crate::ast::FileId, u32, u32, &str) {
+    pub fn dedup_key(&self) -> (crate::ast::FileId, u32, u32, LabelIdentity<'_>) {
         (
             self.span.file,
             self.span.start,
             self.span.end,
-            &self.message,
+            self.message.identity(),
         )
     }
 
     #[must_use]
-    pub fn new(span: Span, message: impl Into<Cow<'a, str>>) -> Self {
+    pub fn new(span: Span, message: impl Into<LabelText<'a>>) -> Self {
         Label {
             span,
             message: message.into(),
@@ -58,7 +211,7 @@ impl<'a> Label<'a> {
     }
 
     #[must_use]
-    pub fn secondary(span: Span, message: impl Into<Cow<'a, str>>) -> Self {
+    pub fn secondary(span: Span, message: impl Into<LabelText<'a>>) -> Self {
         Label {
             span,
             message: message.into(),
@@ -67,7 +220,7 @@ impl<'a> Label<'a> {
     }
 
     #[must_use]
-    pub fn note(span: Span, message: impl Into<Cow<'a, str>>) -> Self {
+    pub fn note(span: Span, message: impl Into<LabelText<'a>>) -> Self {
         Label {
             span,
             message: message.into(),
@@ -85,7 +238,7 @@ impl<'a> Label<'a> {
     /// that belongs in `Diagnostic::labels`.  A help *text* string placed here
     /// renders as a plausible-but-wrong source annotation.
     #[must_use]
-    pub fn help(span: Span, message: impl Into<Cow<'a, str>>) -> Self {
+    pub fn help(span: Span, message: impl Into<LabelText<'a>>) -> Self {
         Label {
             span,
             message: message.into(),
@@ -184,7 +337,7 @@ impl std::fmt::Display for SourcePos {
 /// compilation rewrites the buffer.
 #[derive(Debug, Clone)]
 pub struct Snippet<'a> {
-    /// Display name / file path of the source (e.g. `"src/main.pn"`).
+    /// Display name / file path of the source (e.g. `"src/main.ps"`).
     pub origin: Cow<'a, str>,
     /// **1-based** line number of the first line in `source` — deliberately the
     /// opposite convention from [`SourcePos::line`], which is 0-based.  The two
@@ -318,7 +471,10 @@ mod tests {
         // silently called `to_string()` would allocate on every static label.
         let borrowed: Cow<'static, str> = Cow::Borrowed("static text");
         let label = Label::new(span(0, 1), borrowed.clone());
-        assert!(matches!(label.message, Cow::Borrowed(_)), "{label:?}");
+        assert!(
+            matches!(label.message, LabelText::Text(Cow::Borrowed(_))),
+            "{label:?}"
+        );
         assert_eq!(label.kind, AnnotationKind::Primary);
         assert_eq!(
             Label::secondary(span(0, 1), borrowed.clone()).kind,
@@ -337,20 +493,20 @@ mod tests {
     #[test]
     #[should_panic(expected = "line")]
     fn snippet_line_start_zero_trips_the_assert() {
-        swallow_it::swallow!(Snippet::new("f.pn", "fn main() {}\n").with_line_start(0));
+        swallow_it::swallow!(Snippet::new("f.ps", "fn main() {}\n").with_line_start(0));
     }
 
     #[test]
     fn snippet_line_start_is_one_based() {
         let src = "fn main() {}\n";
         assert_eq!(
-            Snippet::new("f.pn", src).line_start,
+            Snippet::new("f.ps", src).line_start,
             1,
             "default is 1-based"
         );
-        assert_eq!(Snippet::new("f.pn", src).with_line_start(5).line_start, 5);
+        assert_eq!(Snippet::new("f.ps", src).with_line_start(5).line_start, 5);
         assert_eq!(
-            Snippet::new("f.pn", src)
+            Snippet::new("f.ps", src)
                 .with_line_start(1)
                 .with_annotations([Label::new(span(0, 2), "a"), Label::note(span(3, 4), "b")])
                 .annotations

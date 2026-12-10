@@ -3226,6 +3226,9 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                             .with_help("isolate blocks must not access external mutable state"),
                         );
                     }
+                    if let Some(ident) = self.checker.local_variable_types.binding_id(*name) {
+                        self.checker.binding_uses.push((*span, *name, ident));
+                    }
                     Ok((HirExpr::Ident(*name, ty, *span), ty))
                 } else if let Some(binding) = self.checker.symbols.lookup_variable(*name, *span) {
                     Ok((HirExpr::Ident(*name, binding.ty, *span), binding.ty))
@@ -6125,7 +6128,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
     #[must_use]
     pub fn check_block(
         &mut self,
-        stmts: &[Stmt<'input>],
+        stmts: &[&'input Stmt<'input>],
     ) -> Result<Vec<HirStmt<'input>>, Diagnostic<'src>> {
         self.checker.push_literal_scope();
         // Index facts live exactly as long as their bindings: a literal proven inside a nested block must

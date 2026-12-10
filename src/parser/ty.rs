@@ -326,7 +326,18 @@ impl<'src, 'input> Parser<'src, 'input> {
                             };
                             args.push(arg);
                             match self.peek() {
-                                Some(Token::Comma) => { self.advance(); }
+                                Some(Token::Comma) => {
+                                    self.advance();
+                                    // Trailing comma: `Vec<A, B,>`.  Without this the next
+                                    // iteration fell into the `_` arm at `>` and reported
+                                    // "expected ',' or '>' in type parameters" — the def-site
+                                    // loop already had the equivalent loop-top check, so the two
+                                    // sites disagreed on the same grammar.
+                                    if matches!(self.peek(), Some(Token::Gt) | Some(Token::Shr)) {
+                                        self.expect_gt()?;
+                                        break;
+                                    }
+                                }
                                 Some(Token::Gt) | Some(Token::Shr) => { self.expect_gt()?; break; }
                                 Some(Token::Assign) => {
                                     self.advance();

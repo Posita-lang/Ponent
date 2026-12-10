@@ -369,9 +369,9 @@ mod tests {
             assert_eq!(level.ansi_color(), color, "{level:?}");
         }
         // Bold Fatal is `1;41;97` — bold *plus* a step to bright-white (SGR 97),
-        // not `1;41;37`.  The docstring says "just bold", which reads as the
-        // latter, so pin the decision: a change here is a policy change, not a
-        // refactor.
+        // not `1;41;37`.  The accessor's doc names `1;41;37` only as the
+        // rejected literal reading of "keep `ansi_color`'s white, just bold",
+        // so pin the decision: a change here is a policy change, not a refactor.
         assert_eq!(DiagnosticLevel::Fatal.ansi_color(), "\x1b[41;37m");
         assert_eq!(DiagnosticLevel::Fatal.ansi_bold_color(), "\x1b[1;41;97m");
         assert_eq!(DiagnosticLevel::Error.ansi_bold_color(), "\x1b[31;1m");

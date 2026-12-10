@@ -257,9 +257,16 @@ impl<'src, 'input> Parser<'src, 'input> {
                 } else if matches!(self.peek(), Some(Token::Comma)) {
                     let mut exprs = bumpalo::collections::Vec::with_capacity_in(4, bump);
                     exprs.push(expr);
-                    while matches!(self.peek(), Some(Token::Comma)) {
+                    loop {
                         self.advance();
+                        // Trailing comma: `(a,)` is the one-element tuple, `(a, b,)` ordinary.
+                        if matches!(self.peek(), Some(Token::RParen)) {
+                            break;
+                        }
                         exprs.push(self.parse_expr(bump)?);
+                        if !matches!(self.peek(), Some(Token::Comma)) {
+                            break;
+                        }
                     }
                     self.expect(Token::RParen)?;
                     let end = self.span().end;
@@ -328,12 +335,15 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_span(Span::new(self.file_id, 0, 0)))?
                     {
                         Token::Minus => {
-                            let expr = self.parse_prefix(bump)?;
+                            // Postfix binds tighter than unary minus:
+                            // `-rect.width` = `-(rect.width)`, `-x[0]` =
+                            // `-(x[0])` — the same rule the `&` arm states.
+                            let expr = self.parse_expr_bp(18, bump)?;
                             let end = self.span().end;
                             Ok(Expr::UnaryOp { op: UnaryOp::Neg, expr: Self::alloc_shared(bump, expr), span: Span::new(self.file_id, start, end) })
                         }
                         Token::Star => {
-                            let expr = self.parse_prefix(bump)?;
+                            let expr = self.parse_expr_bp(18, bump)?;
                             let end = self.span().end;
                             Ok(Expr::UnaryOp { op: UnaryOp::Deref, expr: Self::alloc_shared(bump, expr), span: Span::new(self.file_id, start, end) })
                         }
@@ -455,7 +465,11 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
             Some(Token::Not) => {
                 self.advance();
-                let expr = self.parse_expr_bp(1, bump)?;
+                // SYNTAX.md: `not` (10) binds tighter than range (11) but
+                // looser than `or` (9).  min_bp 2 admits `or` (lbp 6) and
+                // stops before range/catch (lbp 1): `not a or b` is
+                // `not (a or b)`, `not a .. b` is `(not a) .. b`.
+                let expr = self.parse_expr_bp(2, bump)?;
                 let end = self.span().end;
                 Ok(Expr::UnaryOp {
                     op: UnaryOp::Not,
@@ -465,7 +479,8 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
             Some(Token::Tilde) => {
                 self.advance();
-                let expr = self.parse_prefix(bump)?;
+                // Same postfix-inclusive operand as `&`, `-` and `*`.
+                let expr = self.parse_expr_bp(18, bump)?;
                 let end = self.span().end;
                 Ok(Expr::UnaryOp {
                     op: UnaryOp::BitNot,
@@ -511,7 +526,8 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
             Some(Token::Move) => {
                 self.advance();
-                let expr = self.parse_prefix(bump)?;
+                // `move x.f` moves `x.f`, not `(move x).f`.
+                let expr = self.parse_expr_bp(18, bump)?;
                 let end = self.span().end;
                 Ok(Expr::Move(
                     Self::alloc_shared(bump, expr),
@@ -837,12 +853,16 @@ impl<'src, 'input> Parser<'src, 'input> {
             stmts
         } else {
             let expr = self.parse_expr(bump)?;
-            Self::alloc_slice(bump, &[Stmt::Expression(expr)])
+            Self::alloc_slice(
+                bump,
+                &[&*bump.alloc(Stmt::Expression(Self::alloc_shared(bump, expr)))],
+            )
         };
         let end = self.span().end;
         Ok(Expr::Closure {
             params: params.into_bump_slice(),
-            return_type,
+            // A closure is rare; keeping its return type inline widened every expression node.
+            return_type: return_type.map(|t| &*bump.alloc(t)),
             captures: Self::alloc_slice(bump, &[]),
             body,
             span: Span::new(self.file_id, start, end),
@@ -1039,14 +1059,27 @@ impl<'src, 'input> Parser<'src, 'input> {
         if matches!(self.peek(), Some(Token::Comma)) {
             let mut args = bumpalo::collections::Vec::with_capacity_in(4, bump);
             args.push(payload);
-            while matches!(self.peek(), Some(Token::Comma)) {
+            loop {
                 self.advance();
+                // Trailing comma (`V(a, b,)`) is ordinary multi-line code.
+                if matches!(self.peek(), Some(Token::RParen)) {
+                    break;
+                }
                 args.push(self.parse_expr(bump)?);
+                if !matches!(self.peek(), Some(Token::Comma)) {
+                    break;
+                }
             }
             self.expect(Token::RParen)?;
             let end = self.span().end;
+            // The callee is the **whole** path: `A::B(x, y)` used to build
+            // `Call { callee: Path([A]) }`, silently dropping `B` and pointing the checker at the
+            // wrong symbol.  `path` here is every segment before the variant.
+            let mut full = bumpalo::collections::Vec::with_capacity_in(path.len() + 1, bump);
+            full.extend_from_slice(&path);
+            full.push(variant);
             let callee = Expr::Path(
-                bump.alloc_slice_clone(&path),
+                full.into_bump_slice(),
                 Span::new(self.file_id, start, end),
             );
             return Ok(Expr::Call {
@@ -1079,6 +1112,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                 args.push(self.parse_expr(bump)?);
                 if matches!(self.peek(), Some(Token::Comma)) {
                     self.advance();
+                    // Trailing comma: `f(a, b,)` — the loop used to re-enter `parse_expr` at
+                    // `)` and error, which is the wrong answer for ubiquitous multi-line code.
+                    if matches!(self.peek(), Some(Token::RParen)) {
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -1544,7 +1582,10 @@ impl<'src, 'input> Parser<'src, 'input> {
                     let body = if matches!(self.peek(), Some(Token::FatArrow)) {
                         self.advance();
                         let expr = self.parse_expr(bump)?;
-                        Self::alloc_slice(bump, &[Stmt::Expression(expr)])
+                        Self::alloc_slice(
+                            bump,
+                            &[&*bump.alloc(Stmt::Expression(Self::alloc_shared(bump, expr)))],
+                        )
                     } else {
                         self.expect(Token::LBrace)?;
                         let block = self
@@ -1596,83 +1637,125 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Expr<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
-        self.advance();
-        if matches!(self.peek(), Some(Token::Let)) {
-            self.advance();
-            let pattern = self.parse_or_pattern(bump)?;
-            self.expect(Token::Assign)?;
-            let scrutinee = self
-                .with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
-                    this.parse_expr(bump)
-                })?;
-            self.expect(Token::LBrace)?;
-            let then_branch = self.with_restrictions(ParseRestrictions::VALUE_BLOCK, |this| {
-                this.parse_block(bump)
-            })?;
-            self.expect(Token::RBrace)?;
-            let else_branch = if matches!(self.peek(), Some(Token::Else)) {
-                self.advance();
-                if matches!(self.peek(), Some(Token::If)) {
-                    Some(Self::alloc_slice(
-                        bump,
-                        &[Stmt::Expression(self.parse_if_expr(bump)?)],
-                    ))
-                } else {
-                    self.expect(Token::LBrace)?;
-                    let block = self.with_restrictions(ParseRestrictions::VALUE_BLOCK, |this| {
-                        this.parse_block(bump)
-                    })?;
-                    self.expect(Token::RBrace)?;
-                    Some(block)
-                }
-            } else {
-                None
-            };
-            let end = self.span().end;
-            return Ok(Expr::IfLet {
-                pattern,
-                scrutinee: Self::alloc_shared(bump, scrutinee),
-                then_branch,
-                else_branch,
-                is_expression: true,
-                span: Span::new(self.file_id, start, end),
-            });
+        /// One link in an `else if` chain, assembled iteratively so the
+        /// chain's depth costs no native stack (see `parse_if_stmt`).
+        enum Link<'i> {
+            Plain {
+                cond: &'i Expr<'i>,
+                then_branch: &'i [&'i Stmt<'i>],
+                span_start: u32,
+            },
+            IfLet {
+                pattern: Pattern<'i>,
+                scrutinee: &'i Expr<'i>,
+                then_branch: &'i [&'i Stmt<'i>],
+                span_start: u32,
+            },
         }
-        let cond = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
-            this.parse_expr(bump)
-        })?;
-        self.expect(Token::LBrace)?;
-        let then_branch = self.with_restrictions(ParseRestrictions::VALUE_BLOCK, |this| {
-            this.parse_block(bump)
-        })?;
-        self.expect(Token::RBrace)?;
-        let else_branch = if matches!(self.peek(), Some(Token::Else)) {
-            self.advance();
-            if matches!(self.peek(), Some(Token::If)) {
-                Some(Self::alloc_slice(
-                    bump,
-                    &[Stmt::Expression(self.parse_if_expr(bump)?)],
-                ))
-            } else {
+
+        let mut links: Vec<Link<'input>> = Vec::new();
+        let mut else_block: Option<&'input [&'input Stmt<'input>]> = None;
+        loop {
+            let span_start = self.span().start;
+            self.advance(); // consume `if`
+            if matches!(self.peek(), Some(Token::Let)) {
+                self.advance();
+                let pattern = self.parse_or_pattern(bump)?;
+                self.expect(Token::Assign)?;
+                let scrutinee = self
+                    .with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
+                        this.parse_expr(bump)
+                    })?;
                 self.expect(Token::LBrace)?;
-                let block = self.with_restrictions(ParseRestrictions::VALUE_BLOCK, |this| {
+                let then_branch = self.with_restrictions(ParseRestrictions::VALUE_BLOCK, |this| {
                     this.parse_block(bump)
                 })?;
                 self.expect(Token::RBrace)?;
-                Some(block)
+                links.push(Link::IfLet {
+                    pattern,
+                    scrutinee: Self::alloc_shared(bump, scrutinee),
+                    then_branch,
+                    span_start,
+                });
+            } else {
+                let cond = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
+                    this.parse_expr(bump)
+                })?;
+                self.expect(Token::LBrace)?;
+                let then_branch = self.with_restrictions(ParseRestrictions::VALUE_BLOCK, |this| {
+                    this.parse_block(bump)
+                })?;
+                self.expect(Token::RBrace)?;
+                links.push(Link::Plain {
+                    cond: Self::alloc_shared(bump, cond),
+                    then_branch,
+                    span_start,
+                });
             }
-        } else {
-            None
-        };
-        let end = self.span().end;
-        Ok(Expr::If {
-            cond: Self::alloc_shared(bump, cond),
-            then_branch,
-            else_branch,
-            is_expression: true,
-            span: Span::new(self.file_id, start, end),
-        })
+            if !matches!(self.peek(), Some(Token::Else)) {
+                break;
+            }
+            self.advance(); // consume `else`
+            if matches!(self.peek(), Some(Token::If)) {
+                continue;
+            }
+            self.expect(Token::LBrace)?;
+            let block = self.with_restrictions(ParseRestrictions::VALUE_BLOCK, |this| {
+                this.parse_block(bump)
+            })?;
+            self.expect(Token::RBrace)?;
+            else_block = Some(block);
+            break;
+        }
+
+        let overall_end = self.span().end;
+        let mut tail = else_block;
+        let mut result: Option<Expr<'input>> = None;
+        for (index, link) in links.into_iter().enumerate().rev() {
+            let else_branch = tail.take();
+            let expr = match link {
+                Link::Plain {
+                    cond,
+                    then_branch,
+                    span_start,
+                } => {
+                    // Every link's extent reaches the end of the whole
+                    // chain: its `else` branch is the remainder.
+                    Expr::If {
+                        cond,
+                        then_branch,
+                        else_branch,
+                        is_expression: true,
+                        span: Span::new(self.file_id, span_start, overall_end),
+                    }
+                }
+                Link::IfLet {
+                    pattern,
+                    scrutinee,
+                    then_branch,
+                    span_start,
+                } => {
+                    let end = overall_end;
+                    Expr::IfLet {
+                        pattern: &*bump.alloc(pattern),
+                        scrutinee,
+                        then_branch,
+                        else_branch,
+                        is_expression: true,
+                        span: Span::new(self.file_id, span_start, end),
+                    }
+                }
+            };
+            if index == 0 {
+                result = Some(expr);
+            } else {
+                tail = Some(Self::alloc_slice(
+                    bump,
+                    &[&*bump.alloc(Stmt::Expression(Self::alloc_shared(bump, expr)))],
+                ));
+            }
+        }
+        Ok(result.expect("an `if` chain always has at least one link"))
     }
 
     // -------------------------------------------------------------------------

@@ -153,7 +153,7 @@ impl<'a, 'input> GenerateExpander<'a, 'input> {
     fn expand_generate_block(
         &mut self,
         for_type: &Type<'input>,
-        body: &[Stmt<'input>],
+        body: &[&'input Stmt<'input>],
         _span: Span,
         result: &mut Vec<Item<'input>>,
     ) {
@@ -184,10 +184,10 @@ impl<'a, 'input> GenerateExpander<'a, 'input> {
     /// evaluating `if` conditions, and expanding name-mapped templates.
     fn expand_generate_body(
         &mut self,
-        stmts: &[Stmt<'input>],
+        stmts: &[&'input Stmt<'input>],
         for_type_id: Option<TypeId>,
         symbols: &SymbolTable<'input>,
-    ) -> Vec<Stmt<'input>> {
+    ) -> Vec<&'input Stmt<'input>> {
         let mut result = Vec::new();
         for stmt in stmts {
             match stmt {
@@ -211,8 +211,9 @@ impl<'a, 'input> GenerateExpander<'a, 'input> {
                     // If condition is false and no else branch, emit nothing.
                 }
                 _ => {
-                    // For non-conditional statements, emit them as-is.
-                    result.push(stmt.clone());
+                    // For non-conditional statements, emit them as-is (statements are arena
+                    // references now, so this is a pointer copy, not a deep clone).
+                    result.push(*stmt);
                 }
             }
         }

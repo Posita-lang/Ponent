@@ -16,7 +16,6 @@ impl<'src, 'input> Parser<'src, 'input> {
     pub(super) fn parse_type_def(
         &mut self,
         attributes: Vec<Attribute<'input>>,
-        doc: Option<String>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
         let start = self.span().start;
@@ -44,13 +43,13 @@ impl<'src, 'input> Parser<'src, 'input> {
         let mut ty = if let Some(Token::Ident(s)) = self.peek().clone() {
             if s.eq_str("struct") {
                 self.advance();
-                return self.parse_struct_def(start, name, params, attributes, doc, bump);
+                return self.parse_struct_def(start, name, params, attributes, bump);
             } else if s.eq_str("impl") {
                 self.advance();
-                return self.parse_opaque_def(start, name, params, attributes, doc, bump);
+                return self.parse_opaque_def(start, name, params, attributes, bump);
             } else if s.eq_str("enum") {
                 self.advance();
-                return self.parse_enum_def(start, name, params, attributes, doc, bump);
+                return self.parse_enum_def(start, name, params, attributes, bump);
             } else {
                 self.parse_type(bump)?
             }
@@ -88,7 +87,6 @@ impl<'src, 'input> Parser<'src, 'input> {
         Ok(Item::TypeDef {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
-            doc,
             name,
             params: bump.alloc_slice_clone(&params),
             definition: TypeDefinition::Alias(ty, bump.alloc_slice_clone(&modifiers)),
@@ -106,7 +104,6 @@ impl<'src, 'input> Parser<'src, 'input> {
         name: Symbol,
         params: Vec<TypeParam<'input>>,
         attributes: Vec<Attribute<'input>>,
-        doc: Option<String>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
         self.expect(Token::LBrace)?;
@@ -152,7 +149,6 @@ impl<'src, 'input> Parser<'src, 'input> {
         Ok(Item::TypeDef {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
-            doc,
             name,
             params: bump.alloc_slice_clone(&params),
             definition: TypeDefinition::Struct(
@@ -173,7 +169,6 @@ impl<'src, 'input> Parser<'src, 'input> {
         name: Symbol,
         params: Vec<TypeParam<'input>>,
         attributes: Vec<Attribute<'input>>,
-        doc: Option<String>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
         let trait_ty = self.parse_type(bump)?;
@@ -185,7 +180,6 @@ impl<'src, 'input> Parser<'src, 'input> {
         Ok(Item::TypeDef {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
-            doc,
             name,
             params: bump.alloc_slice_clone(&params),
             definition: TypeDefinition::Opaque(trait_ty, bump.alloc_slice_clone(&modifiers)),
@@ -203,7 +197,6 @@ impl<'src, 'input> Parser<'src, 'input> {
         name: Symbol,
         params: Vec<TypeParam<'input>>,
         attributes: Vec<Attribute<'input>>,
-        doc: Option<String>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
         self.expect(Token::LBrace)?;
@@ -338,7 +331,6 @@ impl<'src, 'input> Parser<'src, 'input> {
         Ok(Item::TypeDef {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
-            doc,
             name,
             params: bump.alloc_slice_clone(&params),
             definition: TypeDefinition::Enum(
@@ -494,9 +486,15 @@ impl<'src, 'input> Parser<'src, 'input> {
         let start = self.span().start;
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
-            Some(tok) => self
-                .keyword_to_ident(&tok)
-                .unwrap_or_else(|| Symbol::intern(&format!("{:?}", tok))),
+            Some(tok) => match self.keyword_to_ident(&tok) {
+                Some(sym) => sym,
+                None => {
+                    return Err(Diagnostic::error("expected a layout alias name")
+                        .with_code_str(ErrCode::E004)
+                        .with_help("`layout` must be followed by an identifier, e.g. `layout MmioLayout { ... }`")
+                        .with_span(self.span()));
+                }
+            },
             None => {
                 return Err(
                     Diagnostic::error("unexpected end of file in layout definition")
@@ -515,24 +513,67 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.advance();
                 break;
             }
+            // SYNTAX.md: the layout attribute list is terminated by a
+            // semicolon.  Without this arm the loop reads `}` as an
+            // attribute name and runs away through the rest of the file.
+            if matches!(self.peek(), Some(Token::RBrace)) {
+                return Err(Diagnostic::error("layout attribute list must be terminated by `;`")
+                    .with_code_str(ErrCode::E004)
+                    .with_help("SYNTAX.md terminates the layout attribute list with a semicolon before `}`")
+                    .with_suggestion("add `;` before `}`")
+                    .with_span(self.span()));
+            }
             let attr_name = match self.advance() {
                 Some(Token::Ident(name)) => name,
-                Some(tok) => self
-                    .keyword_to_ident(&tok)
-                    .unwrap_or_else(|| Symbol::intern(&format!("{:?}", tok))),
+                Some(tok) => match self.keyword_to_ident(&tok) {
+                    Some(sym) => sym,
+                    None => {
+                        return Err(Diagnostic::error("expected a layout attribute name")
+                            .with_code_str(ErrCode::E004)
+                            .with_help("layout attributes are built-in names such as `packed`, `align(N)`, or `C`")
+                            .with_span(self.span()));
+                    }
+                },
                 None => break,
             };
             let mut args = Vec::new();
             if matches!(self.peek(), Some(Token::LParen)) {
                 self.advance();
-                let arg_name = match self.advance() {
-                    Some(Token::Ident(name)) => name,
-                    Some(tok) => self
-                        .keyword_to_ident(&tok)
-                        .unwrap_or_else(|| Symbol::intern(&format!("{:?}", tok))),
-                    None => Symbol::INVALID,
+                // `align(N)` / `pad(N)` must reach the resolver as
+                // `Expr::Literal(Int)`.  The old code interned the argument as
+                // an identifier, so `align(8)` became `Ident("IntLiteral(8)")`
+                // and the resolver rejected the spec-valid alias with
+                // "`@align` requires an integer argument".
+                let arg = match *self.peek() {
+                    Some(Token::Ident(name)) => {
+                        self.advance();
+                        crate::ast::Expr::Ident(name, self.span())
+                    }
+                    Some(Token::IntLiteral(_) | Token::HexLiteral(_) | Token::BinLiteral(_)) => {
+                        self.parse_literal(bump)?
+                    }
+                    Some(tok) => match self.keyword_to_ident(&tok) {
+                        Some(sym) => {
+                            self.advance();
+                            crate::ast::Expr::Ident(sym, self.span())
+                        }
+                        None => {
+                            return Err(Diagnostic::error("expected a layout attribute argument")
+                                .with_code_str(ErrCode::E004)
+                                .with_help(
+                                    "layout attribute arguments are names (e.g. `lsb_to_msb`) \
+                                     or integers (e.g. `align(8)`)",
+                                )
+                                .with_span(self.span()));
+                        }
+                    },
+                    None => {
+                        return Err(Diagnostic::error("expected a layout attribute argument")
+                            .with_code_str(ErrCode::E004)
+                            .with_span(self.span()));
+                    }
                 };
-                args.push(crate::ast::Expr::Ident(arg_name, self.span()));
+                args.push(arg);
                 self.expect(Token::RParen)?;
             }
             attributes.push(Attribute {

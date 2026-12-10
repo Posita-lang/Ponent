@@ -512,12 +512,13 @@ fn run_lex(file: &str) -> Result<(), Vec<Diagnostic<'static>>> {
     let mut out = std::io::BufWriter::new(stdout.lock());
     for result in lexer {
         match result {
+            // Every token in this stream is a grammar token: comments and whitespace live on the
+            // lexer's trivia/doc channels, so the dump used to filter `WhitespaceOrComment` for a
+            // variant that no longer exists.
             Ok(token) => {
-                if token != lexer::Token::WhitespaceOrComment {
-                    let _ = writeln!(out, "{:?}", token);
-                }
+                let _ = writeln!(out, "{:?}", token);
             }
-            Err(()) => errors.push(Diagnostic::error("invalid token")),
+            Err(_) => errors.push(Diagnostic::error("invalid token")),
         }
     }
     let _ = std::io::Write::flush(&mut out);

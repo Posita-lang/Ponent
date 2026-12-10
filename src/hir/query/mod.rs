@@ -2597,9 +2597,15 @@ where
                     }
                     if was_staged {
                         // Re-stage over a staged value (a red node's suspect
-                        // entry replaced by the recompute): already chained —
-                        // just promote.
+                        // entry replaced by the recompute): already chained.
+                        // Grant the same CLOCK second chance a fresh stage
+                        // gets — this value was just requested, and a sweep
+                        // rotating through the chain must not evict it
+                        // (`move_to_head` preserves the consumed bit).
                         Self::move_to_head(&mut shard, idx);
+                        shard.slots[idx as usize]
+                            .referenced
+                            .store(true, Ordering::Relaxed);
                     } else {
                         // Fresh registration, unstaged, or evicted entry:
                         // (re-)join the chain with its second chance already
@@ -5765,10 +5771,11 @@ impl<'q, 'src: 'q, 'a, S: Scheduler> InFlightGuard<'q, 'a, 'src, S> {
         // the lock sits before `acquire_key_slot` — and every job latch
         // we could later wait on is owned by a thread holding its own
         // read guard, so the wait-for chain terminates at computing
-        // threads that publish and release.  parking_lot's
-        // write-preferring policy bounds invalidation latency under a
-        // compute stream; strict fairness (and thus formal
-        // starvation-freedom for readers) is not guaranteed.
+        // threads that publish and release.  The custom `QuiesceGate` has no
+        // writer queue: a mutating writer stores `mutating` and drains pins,
+        // so readers step aside and park.  There is no formal reader
+        // starvation-freedom; a pathological mutation stream can delay a
+        // reader's re-take after `unpark`, bounded only by mutation rarity.
         InFlightGuard {
             _pin: Some(system.quiesce.read()),
             parked: false,
@@ -6799,18 +6806,18 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
         // where the foreign system has nothing parked and never enters
         // this batch.)  In release builds the tripwire must not vanish:
         // one TLS set probe (the same cost as the DrainGuard's own
-        // presence marker below) catches a foreign system's drain
-        // already running on this thread — the two-system ABBA shape —
-        // which would otherwise deadlock silently on the two quiesce
-        // write locks.  Same-system re-entrancy is fine and intercepted
-        // by mutate_world's IN_DRAIN branch, so this fires only for a
-        // genuinely foreign id.
-        if !IN_DRAIN.with(|d| d.borrow().iter().all(|&id| id == self.id)) {
+        // presence marker below) catches any drain already running on this
+        // thread.  This function always acquires the quiesce write lock from
+        // scratch, so *any* present id — including our own — would
+        // self-deadlock on a non-reentrant write lock.  Same-system inline
+        // execution is `run_deferred_batch_locked` (reached from
+        // mutate_world's IN_DRAIN branch), never this function.
+        if !IN_DRAIN.with(|d| d.borrow().is_empty()) {
             panic!(
-                "run_deferred_batch: a deferred batch is already running for a \
-                 DIFFERENT system on this thread — a closure mutating that \
-                 foreign system under our quiesce write lock closes a \
-                 two-system ABBA"
+                "run_deferred_batch: a deferred batch is already running on this \
+                 thread; taking a second quiesce write lock would deadlock \
+                 (same-system re-entry must go through mutate_world's inline \
+                 branch; a different system is a two-system ABBA)"
             );
         }
         // Take the write lock FIRST.  The `IN_DRAIN` marker is only
@@ -8611,11 +8618,11 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
             }));
         }
         // ── Re-resolve against the current world ────────
-        // `park_wait` released the quiesce read lock, and parking_lot is
-        // write-preferring: a `clear_all` requested while we were parked is
-        // granted the instant the owner releases its read lock — before our
-        // `unpark` re-acquires the read lock. Everything captured before the
-        // wait is now stale:
+        // `park_wait` released the quiesce read pin.  The gate stores
+        // `mutating` before draining pins, so a `clear_all` that arrived while
+        // we were parked is served before any reader that subsequently
+        // observes the flag: our `unpark` sees it, steps aside, and re-parks.
+        // Everything captured before the wait is now stale:
         // * `vtable` may be an ORPHANED Arc: the registry has been cleared,
         //   so its cache is invisible to the fresh world; a lookup would
         //   serve the owner's pre-clear value, which the fresh registry never

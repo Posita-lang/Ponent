@@ -290,6 +290,7 @@ pub fn log_borrow_data(
         Point,
         crate::ast::Span,
         bool,
+        bool,
     )],
     events: &[(FrozenPlace, Point, bool, crate::ast::Span)],
 ) {
@@ -297,7 +298,7 @@ pub fn log_borrow_data(
         return;
     }
     eprintln!("── borrow data ──");
-    for (i, (place, var, kind, pt, _, _)) in loans.iter().enumerate() {
+    for (i, (place, var, kind, pt, _, _, _)) in loans.iter().enumerate() {
         eprintln!("  loan {i}: place {place:?}, var {var:?}, kind {kind:?}, point {pt:?}");
     }
     for (i, (place, pt, is_read, _)) in events.iter().enumerate() {

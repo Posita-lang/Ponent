@@ -226,7 +226,6 @@ impl<'src, 'input> Parser<'src, 'input> {
         let mut tokens = Vec::with_capacity(token_cap);
         let mut doc_map = DocMap::default();
         doc_map.file = file_id;
-        doc_map.token_offsets.reserve(token_cap);
         // Single usize→u32 conversion point for lexer byte ranges: spans store
         // u32 offsets, saturating at the 4 GiB per-file limit.
         let mk_span = |start: usize, end: usize| {
@@ -240,72 +239,93 @@ impl<'src, 'input> Parser<'src, 'input> {
         let mut diagnostics = Vec::new();
         loop {
             let (token, span_range) = match lexer.next() {
-                Some(Ok(Token::WhitespaceOrComment)) => {
-                    // Defensive: logos skips trivia via `logos::skip`, so
-                    // this arm should be unreachable; keep it harmless.
-                    continue;
-                }
-                Some(Ok(Token::DocComment(body))) | Some(Ok(Token::ModuleDocComment(body))) => {
-                    let span_range = lexer.span();
-                    let is_module = matches!(
-                        source.get(span_range.start..span_range.start + 3),
-                        Some("//!")
-                    );
-                    // Doc channel: record and REMOVE from the grammar
-                    // stream — docs never enter the semantic stream; the
-                    // item parser pulls them back via the anchor.
-                    doc_map.docs.push(DocEntry {
-                        text: body,
-                        // Anchor: the next semantic token to be pushed —
-                        // the item this doc documents.
-                        anchor: TokenIndex::new(tokens.len()),
-                        is_module,
-                        span: mk_span(span_range.start, span_range.end),
-                    });
-                    continue;
-                }
+                // No comment arms: whitespace, line comments, block comments and doc comments are
+                // trivia/doc-channel data only, so every token the lexer yields is a grammar token.
+                // (This loop used to carry three arms — one documented as "LOAD-BEARING, not dead",
+                // which is exactly the kind of convention the channel split removes.)
                 Some(Ok(token)) => (token, lexer.span()),
-                Some(Err(())) => {
+                Some(Err(kind)) => {
                     let bad_span = lexer.span();
+                    // The lexer widens an unrecognized character's span to its
+                    // whole scalar, so this is char-aligned for valid UTF-8;
+                    // a malformed byte run can still split a scalar, so fall
+                    // back to a lossy view rather than panicking on the slice.
+                    let mut bad_end = bad_span.end.min(source.len());
+                    // A malformed byte run can split a scalar; snap the
+                    // diagnostic span OUTWARD to scalar boundaries so later
+                    // char-boundary slicing of the span is representable.
+                    while bad_end < source.len() && !source.is_char_boundary(bad_end) {
+                        bad_end += 1;
+                    }
+                    let mut bad_start = bad_span.start.min(bad_end);
+                    while bad_start > 0 && !source.is_char_boundary(bad_start) {
+                        bad_start -= 1;
+                    }
+                    let text = match source.get(bad_start..bad_end) {
+                        Some(s) => s.to_string(),
+                        None => String::from_utf8_lossy(&source.as_bytes()[bad_start..bad_end])
+                            .into_owned(),
+                    };
+                    let message = match kind {
+                        crate::lexer::LexError::UnrecognizedChar => {
+                            format!("unexpected character '{text}'")
+                        }
+                        crate::lexer::LexError::NulByte => "NUL byte in source".to_string(),
+                        crate::lexer::LexError::MisplacedBom => {
+                            "a byte-order mark is only allowed at the start of the file"
+                                .to_string()
+                        }
+                        crate::lexer::LexError::UnterminatedBlockComment => {
+                            "unterminated block comment".to_string()
+                        }
+                        crate::lexer::LexError::UnterminatedString => {
+                            "unterminated string literal".to_string()
+                        }
+                        crate::lexer::LexError::NewlineInString => {
+                            "raw newline in a string literal (use the `\\n` escape)".to_string()
+                        }
+                    };
                     diagnostics.push(
-                        Diagnostic::error(format!(
-                            "unexpected character '{}'",
-                            &source[bad_span.start..bad_span.end.min(source.len())]
-                        ))
-                        .with_span(mk_span(bad_span.start, bad_span.end)),
+                        Diagnostic::error(message)
+                            .with_span(mk_span(bad_start, bad_end)),
                     );
                     continue;
                 }
                 None => break,
             };
-            // Second channel: everything skipped between the previous
-            // semantic token and this one is trivia.  logos does not
-            // yield skipped tokens (`logos::skip`), so reconstruct the
-            // runs from the span gaps.
-            let prev_end: usize = tokens
-                .last()
-                .map(|t: &SpannedToken| t.span.end as usize)
-                .unwrap_or(0);
-            if span_range.start > prev_end {
-                let gap = &source[prev_end..span_range.start];
-                doc_map.trivia.push(TriviaEntry {
-                    span: mk_span(prev_end, span_range.start),
-                    kind: if gap.contains("//") || gap.contains("/*") {
-                        TriviaKind::Comment
-                    } else {
-                        TriviaKind::Whitespace
-                    },
-                });
-            }
             let span = mk_span(span_range.start, span_range.end);
             tokens.push(SpannedToken { token, span });
-            // #3 position-channel sidetable: parallel to `tokens`, so
-            // token index (the doc-anchor index) → byte span.  Never
-            // hashed (StableHash contract).
-            doc_map
-                .token_offsets
-                .push((ByteOffset::new(span.start), ByteOffset::new(span.end)));
         }
+        // Doc channel: the lexer records doc comments as it scans — they are never grammar tokens —
+        // and anchors them to the index of the next token it emits, which is exactly the item the
+        // comment documents.  The channel arrives in source order, so `docs` is anchor-sorted.
+        for d in lexer.take_docs() {
+            doc_map.docs.push(DocEntry {
+                text: d.body,
+                anchor: TokenIndex::new(d.anchor),
+                // The anchor token's span travels with the entry, so a doc query is a binary
+                // search plus integer compares — no per-token sidetable, and nothing to keep in
+                // sync with `tokens`.
+                anchor_span: tokens.get(d.anchor).map(|st| st.span),
+                is_module: d.is_module,
+                span: mk_span(d.start, d.end),
+            });
+        }
+        // Trivia channel: the LEXER records every skipped run with its kind
+        // as it scans — whitespace, line/block comments and rejected error spans; doc comments go
+        // to the doc channel instead.  The parser therefore never re-classifies gap substrings
+        // (`gap.contains("//")`).  The runs arrive in source order (the lexer's `pos` advances
+        // monotonically), which keeps the channel sorted for span queries.
+        for (start, end, kind) in lexer.take_trivia() {
+            doc_map.trivia.push(TriviaEntry {
+                span: mk_span(start, end),
+                kind,
+            });
+        }
+        // Loud at the definition site: every doc query binary-searches these channels, and a
+        // binary search over unsorted data returns garbage without panicking.
+        #[cfg(debug_assertions)]
+        doc_map.validate();
         Parser {
             arena,
             source,
@@ -353,12 +373,10 @@ impl<'src, 'input> Parser<'src, 'input> {
     /// into one doc string.  Module-level docs (`//!`) are left in the
     /// channel — they are not item docs.
     fn take_doc_for_anchor(&mut self, anchor: TokenIndex) -> Option<String> {
-        let mut iter = self
-            .doc_map
-            .docs
-            .iter()
-            .filter(|d| d.anchor == anchor && !d.is_module)
-            .map(|d| d.text);
+        // `docs_at` is two `partition_point`s over the anchor-sorted channel; the filter scan
+        // this replaces walked every doc for every item — O(items × docs) per file, which is
+        // what a doc-heavy generated source actually pays.
+        let mut iter = self.doc_map.docs_at(anchor).iter().map(|d| d.text);
         let first = match iter.next() {
             None => return None,
             Some(d) => d,
@@ -465,21 +483,21 @@ impl<'src, 'input> Parser<'src, 'input> {
             self.advance();
             Ok(expected)
         } else {
+            // `to_user_string`, not `{:?}`: Debug rendered variant names and payload internals
+            // (`expected Gt, found Ident("x")`) while the rest of the parser already speaks the
+            // source spelling — two diagnostic conventions in one compiler.
             let found = match self.peek() {
-                Some(tok) => format!("{:?}", tok),
+                Some(tok) => tok.to_user_string().into_owned(),
                 None => "end of file".to_string(),
             };
+            let want = expected.to_user_string().into_owned();
             Err(
-                Diagnostic::error(format!("expected {:?}, found {}", expected, found))
+                Diagnostic::error(format!("expected {want}, found {found}"))
                     .with_code_str(ErrCode::E001)
                     .with_help(format!(
-                        "expected `{:?}` but saw `{}` — check for missing or extra tokens",
-                        expected, found
+                        "expected {want} but saw {found} — check for missing or extra tokens"
                     ))
-                    .with_suggestion(format!(
-                        "try adding `{:?}` before the `{}`",
-                        expected, found
-                    ))
+                    .with_suggestion(format!("try adding {want} before the {found}"))
                     .with_span(self.span()),
             )
         }
@@ -630,9 +648,15 @@ impl<'src, 'input> Parser<'src, 'input> {
     /// call through it (it derefs to [`Parser`]), and the scope end undoes
     /// the push even on `?` early-return.
     fn push_restrictions(&mut self, add: ParseRestrictions) -> RestrictionsGuard<'_, 'src, 'input> {
+        // Save **before** the OR.  Saving after it stored `old | add` and `Drop` restored that,
+        // so the guard never removed the restriction: after any `while let`, `NO_STRUCT_LITERAL`
+        // leaked for the rest of the function and every later struct literal misparsed as a
+        // block.  `with_restrictions` already saved first — this is the same mechanism, so the
+        // two can no longer disagree.
+        let saved = self.restrictions;
         self.restrictions |= add;
         RestrictionsGuard {
-            saved: self.restrictions,
+            saved,
             parser: self,
         }
     }

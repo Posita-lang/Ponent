@@ -20,7 +20,24 @@ impl<'src, 'input> Parser<'src, 'input> {
         self.advance();
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
-            Some(tok) => self.keyword_to_ident(&tok).unwrap_or_else(|| Symbol::intern(&format!("{:?}", tok))),
+            Some(tok) => match self.keyword_to_ident(&tok) {
+                Some(name) => name,
+                // Interning the debug spelling made `@+`/`@codomain` flow
+                // downstream as `Plus`/`Codomain`, growing the process interner
+                // unboundedly and producing absurd errors instead of one clear
+                // diagnostic at the site.
+                None => {
+                    return Err(Diagnostic::error("expected an attribute name after `@`")
+                        .with_code_str(ErrCode::E002)
+                        .with_help(
+                            "attributes must be named — e.g. `@deprecated` or `@cfg(...)`",
+                        )
+                        .with_suggestion(
+                            "use an identifier or a keyword that may serve as a name",
+                        )
+                        .with_span(self.span()));
+                }
+            },
             None => return Err(Diagnostic::error("unexpected end of file in attribute")
                 .with_code_str(ErrCode::E002)
                 .with_help("attributes must have a name — e.g. `@deprecated` or `@cfg(...)`")
@@ -36,14 +53,17 @@ impl<'src, 'input> Parser<'src, 'input> {
                     self.advance();
                     break;
                 }
-                let is_named = matches!(self.peek(), Some(Token::Ident(_)))
-                    && matches!(self.peek_next(), Some(Token::Assign));
+                // Keywords are weak identifiers in path position (`T::default()`),
+                // so `@foo(default = 1)` must accept one as a named-arg key too.
+                let named_key = self.peek().as_ref().and_then(|t| t.as_ident_symbol());
+                let is_named =
+                    named_key.is_some() && matches!(self.peek_next(), Some(Token::Assign));
                 if is_named {
-                    if let Some(Token::Ident(key)) = self.advance() {
-                        self.expect(Token::Assign)?;
-                        let value = self.parse_expr(bump)?;
-                        named_args.push((key, value));
-                    }
+                    self.advance();
+                    let key = named_key.expect("is_named checked `as_ident_symbol`");
+                    self.expect(Token::Assign)?;
+                    let value = self.parse_expr(bump)?;
+                    named_args.push((key, value));
                 } else {
                     args.push(self.parse_expr(bump)?);
                 }

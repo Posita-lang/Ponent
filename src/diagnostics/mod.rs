@@ -43,6 +43,37 @@ macro_rules! tr {
     }};
 }
 
+/// Like [`tr!`], but yields a **lazy** [`DiagMessage::Slug`] instead of rendering
+/// immediately.
+///
+/// [`tr!`] resolves against `Lang::current()` at the macro's call site, so a
+/// message built with it is frozen in the construction-time language.  That is
+/// correct for CLI chrome printed outside the emit pipeline (`--explain` headers,
+/// error-code listings) and **wrong** for anything that reaches a `Diagnostic`,
+/// `Subdiag` or `Suggestion` — those must resolve at the render boundary, which is
+/// what this macro preserves.  There is no in-tree production call site of [`tr!`]
+/// that feeds a diagnostic today; this macro exists so the correct form is the
+/// easy one when one appears.
+#[macro_export]
+macro_rules! tr_slug {
+    ($msg:literal $(, $($key:ident = $val:expr),+ $(,)?)?) => {{
+        let pairs: $crate::smallvec::SmallVec<[(&'static str, std::borrow::Cow<'_, str>); 4]> = {
+            let mut v: $crate::smallvec::SmallVec<[(&'static str, std::borrow::Cow<'_, str>); 4]> =
+                $crate::smallvec::smallvec![];
+            $(
+                $(
+                    v.push((
+                        stringify!($key),
+                        $crate::diagnostics::i18n::TrValue::into_cow($val),
+                    ));
+                )+
+            )?
+            v
+        };
+        $crate::diagnostics::DiagMessage::slug($msg, pairs)
+    }};
+}
+
 pub(crate) mod ascii;
 pub mod chain;
 pub mod collector;
@@ -72,7 +103,7 @@ pub use fix::{FixEdit, FixHints, FixSet, apply_fixes, apply_fixes_for_file, appl
 pub use glyph::GlyphRenderer;
 pub use i18n::DisplayArg;
 pub use kind::{ComptimeReason, DiagnosticKind, Humanizer, TypeCtx};
-pub use label::{AnnotationKind, Label, Snippet, SourcePos};
+pub use label::{AnnotationKind, Label, LabelText, Snippet, SourcePos};
 pub use level::DiagnosticLevel;
 pub use render::{RenderCtx, Renderer};
 pub use renderers::{HtmlRenderer, HumanRenderer, JsonRenderer, ShortRenderer};
@@ -935,6 +966,75 @@ impl From<EmissionGuarantee> for EmissionGuaranteed {
 /// Materialization is [`DiagMessage::render_into`] (buffer-reusing) /
 /// [`DiagMessage::to_string`]; `Diagnostic::humanize` is the single
 /// boundary where the collector commits.
+/// The parts of a [`DiagMessage::Joined`].
+///
+/// Newtyped rather than a bare `Box<[DiagMessage]>` for one reason: the derived
+/// `Drop` of a nested `Joined` recurses through the box, and `Joined` is a
+/// public variant, so a caller-built deep nest that is *dropped* (not rendered)
+/// overflows the stack — a process abort outside the emitter's `catch_unwind`.
+/// This type's `Drop` dismantles the tree on an explicit worklist; the common
+/// flat case still allocates nothing.
+///
+/// The `Option` is what lets [`Self::take`] move the parts out; a `Drop` type
+/// cannot be destructured by move.
+#[derive(Debug, Clone)]
+pub struct JoinedParts<'src>(Option<Box<[DiagMessage<'src>]>>);
+
+impl<'src> JoinedParts<'src> {
+    /// Borrow the parts (empty only after a [`Self::take`]).
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[DiagMessage<'src>] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+
+    /// Move the parts out, leaving this handle empty.
+    #[inline]
+    pub(crate) fn take(&mut self) -> Box<[DiagMessage<'src>]> {
+        self.0
+            .take()
+            .unwrap_or_else(|| Vec::new().into_boxed_slice())
+    }
+}
+
+impl<'src> From<Box<[DiagMessage<'src>]>> for JoinedParts<'src> {
+    #[inline]
+    fn from(parts: Box<[DiagMessage<'src>]>) -> Self {
+        Self(Some(parts))
+    }
+}
+
+impl<'src> std::ops::Deref for JoinedParts<'src> {
+    type Target = [DiagMessage<'src>];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl Drop for JoinedParts<'_> {
+    fn drop(&mut self) {
+        let Some(root) = self.0.take() else {
+            return;
+        };
+        // A flat `Joined` dismantles with no allocation; only a nested part
+        // allocates the worklist.  Each nested box is moved out and left empty,
+        // so its own `Drop` (and the per-part derived drop) is shallow.
+        let mut pending: Option<Vec<Box<[DiagMessage<'_>]>>> = None;
+        let mut parts = root;
+        loop {
+            for part in parts.into_vec() {
+                if let DiagMessage::Joined(mut inner) = part {
+                    pending.get_or_insert_with(Vec::new).push(inner.take());
+                }
+            }
+            match pending.as_mut().and_then(Vec::pop) {
+                Some(next) => parts = next,
+                None => break,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DiagMessage<'src> {
     Static(Cow<'src, str>),
@@ -953,7 +1053,7 @@ pub enum DiagMessage<'src> {
     /// which is the module's one documented mixed-language window.  With `Joined` the
     /// base slug, the header slug and every frame slug all resolve at the render
     /// boundary, i.e. in the language active *then*.
-    Joined(Box<[DiagMessage<'src>]>),
+    Joined(JoinedParts<'src>),
 }
 
 impl<'src> DiagMessage<'src> {
@@ -989,13 +1089,14 @@ impl<'src> DiagMessage<'src> {
         work.reverse();
         while let Some(part) = work.pop() {
             match part {
-                DiagMessage::Joined(inner) => {
-                    work.extend(inner.into_vec().into_iter().rev());
+                DiagMessage::Joined(mut inner) => {
+                    let boxed = inner.take();
+                    work.extend(boxed.into_vec().into_iter().rev());
                 }
                 other => flat.push(other),
             }
         }
-        DiagMessage::Joined(flat.into_boxed_slice())
+        DiagMessage::Joined(JoinedParts::from(flat.into_boxed_slice()))
     }
 
     /// Materialize into `out` (reusing its capacity across calls — the
@@ -1033,11 +1134,11 @@ impl<'src> DiagMessage<'src> {
             DiagMessage::Slug { slug, pairs } => {
                 crate::diagnostics::i18n::render_into_slug(slug, pairs, out);
             }
-            DiagMessage::Joined(parts) => {
-                // `Box<[T]>` → `Vec<T>` moves the slice out, so the parts are
-                // consumed rather than cloned (the point of the owned variant); the
-                // language is resolved once for the whole composition.
-                crate::diagnostics::i18n::render_joined_into_owned(parts, out);
+            DiagMessage::Joined(mut parts) => {
+                // Move the slice out so the parts are consumed rather than cloned
+                // (the point of the owned variant); the language is resolved once
+                // for the whole composition.
+                crate::diagnostics::i18n::render_joined_into_owned(parts.take(), out);
             }
         }
     }
@@ -1217,14 +1318,13 @@ impl MultiSpan {
     /// exists — a reader optimizing against it would believe repeated `first()`
     /// calls were cheap-min when they are cached lookups.
     pub fn first(&self) -> Option<Span> {
-        if self.dirty {
-            // Route through `primary_ref`, which sorts once and caches: the old
-            // `iter().min()` rescanned `O(n)` on every call between pushes
-            // (`stable_id`, `augment` and every renderer call `first()`).
-            self.primary_ref().first().copied()
-        } else {
-            self.primary.first().copied()
-        }
+        // Always route through `primary_ref`: it sorts once and caches when
+        // dirty, and its clean arm carries the sortedness assertion.  The old
+        // clean arm read `self.primary.first()` directly, so `first()`-only
+        // consumers (`stable_id`, `augment`) silently skipped a load-bearing
+        // invariant that `primary_ref` readers assert.  The clean path is a
+        // `Cow::Borrowed` either way, so this costs one branch, not a sort.
+        self.primary_ref().first().copied()
     }
 
     /// Clear all primary spans.
@@ -1283,6 +1383,17 @@ impl MultiSpan {
     /// identical; `primary_ref_race_fallback_returns_the_same_sorted_view` pins that claim.
     pub fn primary_ref(&self) -> Cow<'_, [Span]> {
         if !self.dirty {
+            // The clean path is the per-span fast path *every* renderer takes, and its
+            // whole contract is "already sorted + deduped" — asserted only on the
+            // dirty→sorted transition before this.  A mutation path that ever leaves
+            // `dirty == false` with unsorted data would render sections out of order and
+            // make `first()` return a non-earliest span, silently, in release.  Pin the
+            // invariant at its read boundary; the closed mutation surface means this can
+            // only fire on a real regression.
+            debug_assert!(
+                self.primary.windows(2).all(|w| w[0] < w[1]),
+                "MultiSpan clean state must be sorted+deduped"
+            );
             Cow::Borrowed(self.primary.as_ref())
         } else if let Some(cached) = self.sorted_cache.get() {
             // The cache is behind `&self`, so the borrowed view is exact.
@@ -1584,17 +1695,11 @@ impl<'src> StyledString<'src> {
 /// variants (`emit_all_to`, `emit_all_streaming_to`) do it for you.  Reading these
 /// fields before that boundary sees the constructor's defaults: an empty message and
 /// a `None` primary span.
-/// The soundness argument for [`MultiSpan`]'s interior `OnceLock` cache is that
-/// `Diagnostic` values live in the query cache (`FnBodyCheck`), whose storage is
-/// `Sync` — and today that is an unwritten assumption.  `error_code.rs` pins the
-/// same property for `ErrCode`; this is the stronger claim, so pin it at the
-/// definition site: a future non-`Sync` field then fails here instead of at a
-/// distant use site (or, worse, at runtime behind a `dyn` erasure).
-const _: () = {
-    const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<Diagnostic<'static>>();
-    assert_send_sync::<MultiSpan>();
-};
+///
+/// The `Send + Sync` claim (including [`MultiSpan`]'s interior `OnceLock` cache) is
+/// pinned below by `static_assertions::assert_impl_all!`, which has better failure
+/// messages than a hand-rolled const fn; the duplicate tripwire that lived here was
+/// removed rather than left to drift.
 
 /// Bounded `Debug`: shape and tallies, never the payload.
 ///
@@ -1633,6 +1738,58 @@ impl std::fmt::Debug for Diagnostic<'_> {
 /// condition (recorded):** the same benchmark run that executes `perf_verdict_pass_batch_shapes`
 /// should report batch-render cache-miss counters at 10⁵; reopen only if misses — not render work —
 /// dominate, since the verdict pass shrinking 8× does not change this trade by itself.
+/// Lifecycle of a diagnostic's derived view (`message`/`labels`/`help`/`suggestions`).
+///
+/// Replaces the `humanized: bool` + `humanized_lang: u8` + `poisoned: bool` triple, whose
+/// invalid combinations (`poisoned && !humanized`, `humanized` with the zero-language
+/// sentinel) were excluded only by convention spread across `humanize`, `poison_for_render`,
+/// `retry_humanize`, `with_kind`, `can_swap_views` and `labels_mut`.  Encoding the three
+/// valid states as an enum makes those combinations unrepresentable and turns every
+/// "has this been derived / for which language / is it the placeholder" question into one
+/// `match` instead of a field combination the reader has to re-derive.
+///
+/// `kind_derived_labels` deliberately stays outside: it tracks the derived/user boundary of
+/// `labels`, which is independent of the derive phase (a caller can insert through
+/// `labels_mut` before or after `humanize`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Derivation {
+    /// Never derived, or reset by `with_kind`/`retry_humanize`: `message`/`labels` are
+    /// caller-owned or still at the constructor defaults.
+    Raw,
+    /// A live `(kind, lang)` derive.
+    Live { lang: u8 },
+    /// The internal placeholder written by `poison_for_render` after a contained panic.
+    /// Never a `(kind, lang)` derive, so it is never stored in `superseded`.
+    Poisoned { lang: u8 },
+}
+
+impl Derivation {
+    /// Whether the derived fields have been materialized (a poisoned placeholder counts:
+    /// it *is* what the renderer will show).
+    #[inline]
+    fn is_humanized(self) -> bool {
+        !matches!(self, Derivation::Raw)
+    }
+
+    /// The language the current view belongs to, `None` while `Raw`.
+    #[inline]
+    fn lang(self) -> Option<u8> {
+        match self {
+            Derivation::Raw => None,
+            Derivation::Live { lang } | Derivation::Poisoned { lang } => Some(lang),
+        }
+    }
+
+    /// The language of a *live* (non-placeholder) view.
+    #[inline]
+    fn live_lang(self) -> Option<u8> {
+        match self {
+            Derivation::Live { lang } => Some(lang),
+            _ => None,
+        }
+    }
+}
+
 pub struct Diagnostic<'src> {
     level: DiagnosticLevel,
     message: Cow<'src, str>,
@@ -1705,28 +1862,8 @@ pub struct Diagnostic<'src> {
     /// first, then user-added — the same order the builders establish, since
     /// user builders only ever append.
     kind_derived_labels: u32,
-    /// Whether [`humanize`](Self::humanize) has already populated `message`
-    /// and `labels` from `kind`. Guards against redundant re-rendering on a
-    /// second call (the operation is idempotent, but not free).
-    humanized: bool,
-    /// The [`Lang`](crate::diagnostics::i18n::Lang) discriminant active at
-    /// the last [`humanize`](Self::humanize) (`0` = never humanized).
-    ///
-    /// The sentinel is sound only because no real language uses discriminant 0
-    /// (`LANG_EN = 1`, pinned by `no_language_uses_the_zero_discriminant` in
-    /// `i18n.rs`).  It is nevertheless read *only* under `humanized == true`, so a
-    /// future renumbering cannot resurrect a bug through this field alone.  When
-    /// the process language changes, the next `humanize()` re-derives
-    /// `message`/`labels`/`help` from the retained `kind` in the new
-    /// language — the LSP re-emit contract documented on
-    /// [`error_kind`](Self::error_kind).
-    humanized_lang: u8,
-    /// Set by [`poison_for_render`](Self::poison_for_render): the current view is the internal
-    /// placeholder, not a `(kind, lang)` derive, so it must never be stored in `superseded` — a
-    /// switch-back would resurrect the placeholder in the language it was poisoned under while
-    /// other languages render the kind-derived text.  Cleared by a successful derive and by
-    /// `with_kind` (a new kind re-derives).
-    poisoned: bool,
+    /// Lifecycle of the derived view.  See [`Derivation`].
+    derivation: Derivation,
     /// Views this diagnostic held before recent language switches — see [`SupersededView`].
     ///
     /// Keyed by language.  The restore path stores the view it replaces, so a two-language
@@ -1772,13 +1909,14 @@ const _: () = assert!(
     crate::diagnostics::i18n::N_LANGS == SUPERSEDED_SLOTS + 1,
     "the superseded-view memo must hold every language except the live one"
 );
-// `humanized_lang` is a `u8` (`Lang::current() as u8`), and `i18n.rs` pins only that no language
-// uses discriminant 0 — not that the language *count* fits in a byte.  A 257th language would
-// silently truncate discriminants, so two languages alias and the superseded-view memo serves the
-// wrong language's view.  Pin the width where the field that depends on it is defined.
+// `Derivation::Live/Poisoned` store the language discriminant in a `u8`
+// (`Lang::current() as u8`), and `i18n.rs` pins only that no language uses discriminant 0 —
+// not that the language *count* fits in a byte.  A 257th language would silently truncate
+// discriminants, so two languages alias and the superseded-view memo serves the wrong
+// language's view.  Pin the width where the type that depends on it is defined.
 const _: () = assert!(
     crate::diagnostics::i18n::N_LANGS <= u8::MAX as usize + 1,
-    "humanized_lang is a u8: it cannot represent every language discriminant"
+    "Derivation's language tag is a u8: it cannot represent every language discriminant"
 );
 
 /// Sentinel for [`Diagnostic::kind_derived_labels`]: the derived/user boundary is no longer a
@@ -1801,7 +1939,7 @@ const DERIVED_ALIGNMENT_UNKNOWN: u32 = u32::MAX;
 
 /// One previous materialization of a diagnostic's kind-derived view.
 ///
-/// `humanize` is already free in the same language (`humanized_lang` blocks it) and impossible for the
+/// `humanize` is already free in the same language (`Derivation`'s same-language latch blocks it) and impossible for the
 /// batch entry points (they take `&Diagnostic`), so the only repeat left was switching **back** —
 /// `En -> Zh -> En` re-ran Fluent for every diagnostic on the third step.  Two per-language slots
 /// bound that to a single extra view per language a diagnostic has ever visited, and the `Box`
@@ -1810,6 +1948,12 @@ const DERIVED_ALIGNMENT_UNKNOWN: u32 = u32::MAX;
 /// Only the language-dependent fields are stored.  `spans` are derived from the *kind's* label spans,
 /// which are language-invariant `Span` data, so a restore leaves them alone (they are already
 /// populated by the first derivation).
+///
+/// `children`/`related_errors` are **not** kind-derived: `Humanizer` exposes `message`,
+/// `labels`, `help` and `suggestions` only, and `children` are populated exclusively by the
+/// user-facing `with_*_note`/`with_*_help` builders.  They are therefore language-invariant
+/// and need no memo slot.  If a future `Humanizer` method ever derives them, it must be added
+/// here (and to `displace_view`/`install_view`) or a switch-back will mix languages.
 #[derive(Clone, Debug)]
 /// **Recorded (gated, not taken):** this memo dedups superseded views across *languages* per
 /// diagnostic; nothing dedups humanized text across *diagnostics*.  At rustc-scale batches the
@@ -1853,9 +1997,7 @@ impl<'src> Clone for Diagnostic<'src> {
             help_user_set: self.help_user_set,
             suggestions_user_set: self.suggestions_user_set,
             kind_derived_labels: self.kind_derived_labels,
-            humanized: self.humanized,
-            humanized_lang: self.humanized_lang,
-            poisoned: self.poisoned,
+            derivation: self.derivation,
             // Reset, not clone: `SupersededView` is an optimization, never a second source of truth
             // (`three_language_rotation_is_lossless` pins that any view is reconstructible byte for
             // byte).  Deep-copying it made cloning a multi-language humanized diagnostic O(view) —
@@ -1874,7 +2016,7 @@ impl<'src> Diagnostic<'src> {
     }
     pub fn message(&self) -> &str {
         debug_assert!(
-            self.kind.is_none() || self.humanized,
+            self.kind.is_none() || self.derivation.is_humanized(),
             "read message() before humanize()"
         );
         &self.message
@@ -1892,7 +2034,7 @@ impl<'src> Diagnostic<'src> {
     /// this subsystem keeps re-discovering.
     #[inline]
     pub(crate) fn is_humanized(&self) -> bool {
-        self.humanized
+        self.derivation.is_humanized()
     }
 
     /// The message a renderer should show, with the release-mode fallback applied.
@@ -1907,7 +2049,7 @@ impl<'src> Diagnostic<'src> {
     /// alone, so the batch path shipped nothing.
     #[inline]
     pub(crate) fn display_message(&self) -> std::borrow::Cow<'_, str> {
-        if self.humanized {
+        if self.derivation.is_humanized() {
             return std::borrow::Cow::Borrowed(&self.message);
         }
         match self.unhumanized_fallback() {
@@ -1929,7 +2071,7 @@ impl<'src> Diagnostic<'src> {
     /// fallback would have to leak or cache the rendering.  `Display` is the
     /// user-facing surface, which is why the guarantee lives there.
     pub(crate) fn unhumanized_fallback(&self) -> Option<String> {
-        if self.humanized {
+        if self.derivation.is_humanized() {
             return None;
         }
         let kind = self.kind.as_deref()?;
@@ -1953,21 +2095,21 @@ impl<'src> Diagnostic<'src> {
     }
     pub fn help(&self) -> Option<&str> {
         debug_assert!(
-            self.kind.is_none() || self.humanized,
+            self.kind.is_none() || self.derivation.is_humanized(),
             "read help() before humanize()"
         );
         self.help.as_deref()
     }
     pub fn suggestions(&self) -> &[Suggestion<'src>] {
         debug_assert!(
-            self.kind.is_none() || self.humanized,
+            self.kind.is_none() || self.derivation.is_humanized(),
             "read suggestions() before humanize()"
         );
         &self.suggestions
     }
     pub fn labels(&self) -> &[Label<'src>] {
         debug_assert!(
-            self.kind.is_none() || self.humanized,
+            self.kind.is_none() || self.derivation.is_humanized(),
             "read labels() before humanize()"
         );
         &self.labels
@@ -2469,7 +2611,7 @@ impl<'src> Subdiag<'src> {
     }
 
     /// Add a label to this sub-diagnostic.
-    pub fn with_label(mut self, span: Span, label: impl Into<Cow<'src, str>>) -> Self {
+    pub fn with_label(mut self, span: Span, label: impl Into<LabelText<'src>>) -> Self {
         self.labels.push(Label::new(span, label));
         self
     }
@@ -2741,9 +2883,7 @@ impl<'src> Diagnostic<'src> {
             children: Vec::new(),
             related_errors: Vec::new(),
             foreign_sources: None,
-            humanized: false,
-            humanized_lang: 0,
-            poisoned: false,
+            derivation: Derivation::Raw,
             superseded: std::array::from_fn(|_| None),
             spans_user_set: false,
             help_user_set: false,
@@ -2978,13 +3118,13 @@ impl<'src> Diagnostic<'src> {
     /// highlighting, and would silently change output for every type-built diagnostic that also
     /// carries a user label.  Callers that want the span set to include their span use
     /// [`with_span`](Self::with_span), which also disables derivation.
-    pub fn with_label(mut self, span: Span, label: impl Into<Cow<'src, str>>) -> Self {
+    pub fn with_label(mut self, span: Span, label: impl Into<LabelText<'src>>) -> Self {
         self.labels.push(Label::new(span, label));
         self
     }
 
     /// Add a secondary (tilde-underline) label.
-    pub fn with_secondary_label(mut self, span: Span, label: impl Into<Cow<'src, str>>) -> Self {
+    pub fn with_secondary_label(mut self, span: Span, label: impl Into<LabelText<'src>>) -> Self {
         self.labels.push(Label::secondary(span, label));
         self
     }
@@ -3049,9 +3189,8 @@ impl<'src> Diagnostic<'src> {
         // A new kind must be materialized by the next `humanize()`, and the
         // cached `stable_id` (hashed over `(code, span, message)`) is stale
         // until then — invalidate it exactly like every other mutator.
-        self.humanized = false;
-        // A new kind re-derives from scratch, so the placeholder state no longer applies.
-        self.poisoned = false;
+        // `Raw` also clears the placeholder state: a new kind re-derives from scratch.
+        self.derivation = Derivation::Raw;
         // A stored view describes the **old** kind; the switch-back path in `humanize` checks
         // only `can_swap_views()` + the cached language, so without this a re-kind followed by a
         // language round-trip serves the old kind's message while `kind()` is the new one.
@@ -3102,9 +3241,16 @@ impl<'src> Diagnostic<'src> {
     /// already shipped one panic on a `pub` path (`stable_id`'s fixed stack), so the
     /// exposure is not hypothetical.
     pub(crate) fn humanize_contained(&mut self) {
+        // Hold the language across both the derive and `poison_for_render`: the placeholder's
+        // `Derivation::Poisoned { lang }` must name the language the failed derive ran under,
+        // not whatever a concurrent `Lang::set` left behind.
+        let snapshot = crate::diagnostics::i18n::LangSnapshot::enter(
+            crate::diagnostics::i18n::Lang::current(),
+        );
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.humanize())).is_err() {
             self.poison_for_render();
         }
+        drop(snapshot);
     }
 
     /// Make a diagnostic renderable after `humanize` panicked mid-way.
@@ -3116,13 +3262,13 @@ impl<'src> Diagnostic<'src> {
     /// the failure visible instead of empty.
     fn poison_for_render(&mut self) {
         const PLACEHOLDER: &str = "<internal: diagnostic humanization panicked>";
-        self.humanized = true;
         // A view stored before the panic describes fields this function is about to overwrite;
         // serving it on a switch-back would undo the recovery below.  The totality contract covers
         // this slot too.
         self.clear_superseded();
-        self.poisoned = true;
-        self.humanized_lang = crate::diagnostics::i18n::Lang::current() as u8;
+        self.derivation = Derivation::Poisoned {
+            lang: crate::diagnostics::i18n::Lang::current() as u8,
+        };
         self.message = Cow::Borrowed(PLACEHOLDER);
         self.labels.clear();
         // User-set help/suggestions carry their own provenance flags and are exactly the
@@ -3151,6 +3297,10 @@ impl<'src> Diagnostic<'src> {
                     self.spans.push(span);
                 }
             }
+            // Match `humanize`'s batch-prep contract: renderers read via the O(1)
+            // clean borrow, so a poisoned diagnostic must not render through the
+            // per-read sort + `Box` allocation for its whole lifetime.
+            self.spans.compact();
         }
         // The id hashes the message, so it must be recomputed rather than left describing
         // text that no longer exists.
@@ -3216,9 +3366,7 @@ impl<'src> Diagnostic<'src> {
             self.kind.is_some(),
             "retry_humanize is meaningless without a kind: the placeholder would persist"
         );
-        self.humanized = false;
-        self.humanized_lang = 0;
-        self.poisoned = false;
+        self.derivation = Derivation::Raw;
         // `clear_superseded`, not a `[None, None]` literal: the literal only type-checks while
         // `N_LANGS == 3`, so a fourth language would have failed to compile *here*, far from the
         // language registry — the wrong-place tripwire the field's `from_fn` derivation exists to
@@ -3287,12 +3435,20 @@ impl<'src> Diagnostic<'src> {
     }
 
     pub fn humanize(&mut self) {
-        let lang = crate::diagnostics::i18n::Lang::current() as u8;
-        if self.humanized {
+        // Freeze the language for this whole derive.  `kind.message()`/`labels()`/`help()`
+        // re-read `Lang::current()` inside the generated accessors, so without this a
+        // concurrent `Lang::set` could render the message and the labels in different
+        // languages — release-silent, and exactly the hazard `EmitInFlight` only asserts
+        // about in debug.
+        let snapshot = crate::diagnostics::i18n::LangSnapshot::enter(
+            crate::diagnostics::i18n::Lang::current(),
+        );
+        let lang = snapshot.lang() as u8;
+        if self.derivation.is_humanized() {
             // No kind: message/labels were set manually — there is nothing
             // to re-resolve in another language.  Same language: the latch
             // holds and the call is free.
-            if self.kind.is_none() || self.humanized_lang == lang {
+            if self.kind.is_none() || self.derivation.lang() == Some(lang) {
                 return;
             }
             // Switch **back** to a view we still hold: restore it instead of re-running Fluent.  The
@@ -3308,10 +3464,14 @@ impl<'src> Diagnostic<'src> {
                 // the outgoing language, so every second switch re-derived and the field doc's
                 // "two slots hold both sides of an alternation" was false.  Same move discipline
                 // as the forward path: every field is overwritten immediately below.
-                let outgoing = self.displace_view(self.humanized_lang);
+                let outgoing_lang = self
+                    .derivation
+                    .live_lang()
+                    .expect("can_swap_views implies a live view");
+                let outgoing = self.displace_view(outgoing_lang);
                 self.store_superseded(outgoing);
                 self.install_view(*cached);
-                self.humanized_lang = lang;
+                self.derivation = Derivation::Live { lang };
                 return;
             }
             // Remember the view this switch replaces, so switching back is free.  Only when the
@@ -3328,7 +3488,11 @@ impl<'src> Diagnostic<'src> {
                 // `String` — a net trade of ~4 clones for one allocation.  Under a panic the
                 // poison latch overwrites all four fields and drops the stored view, so totality
                 // is unchanged.
-                let view = self.displace_view(self.humanized_lang);
+                let outgoing_lang = self
+                    .derivation
+                    .live_lang()
+                    .expect("can_swap_views implies a live view");
+                let view = self.displace_view(outgoing_lang);
                 self.store_superseded(view);
             } else {
                 self.clear_superseded();
@@ -3342,14 +3506,18 @@ impl<'src> Diagnostic<'src> {
         // The old condition invalidated unconditionally, so every LSP language switch
         // paid a full FNV recompute per diagnostic for an identical value — the exact
         // waste the neighbouring no-kind rationale already rejected.
-        if self.kind.is_some() && !self.humanized {
+        //
+        // `Poisoned` deliberately does **not** invalidate: `compute_stable_id` feeds
+        // `kind.feed_identity()`, never the rendered message, so the placeholder text a
+        // contained panic installs cannot reach an id.  `poison_recovery_invalidates_…`
+        // pins that (the placeholder id already equals a peer's).
+        if self.kind.is_some() && !self.derivation.is_humanized() {
             self.invalidate_stable_id();
         }
         let Some(kind) = self.kind.as_deref() else {
             // No kind: message/labels were set manually.  Latch so later
             // calls skip the `kind` lookup entirely.
-            self.humanized = true;
-            self.humanized_lang = lang;
+            self.derivation = Derivation::Live { lang };
             return;
         };
         // `kind` stays installed throughout — no `mem::take`, no restore guard.  This is a plain
@@ -3372,7 +3540,6 @@ impl<'src> Diagnostic<'src> {
         } else {
             Some(kind.message())
         };
-        let labels = kind.labels();
         // Skipped when the caller overrode the field: `help()` runs the payload cap,
         // `join_with_or` and the Fluent `did_you_mean` chain (several allocations) and
         // `suggestions()` builds a vector — both were then discarded by the
@@ -3454,26 +3621,24 @@ impl<'src> Diagnostic<'src> {
         // re-humanize.  This is a local type, so it does not touch `Diagnostic`'s
         // 384-byte footprint.
         let mut user: CovariantVec<'src, Label<'src>, 4> = CovariantVec::new();
-        if self.kind_derived_labels == DERIVED_ALIGNMENT_UNKNOWN {
-            // `labels_mut` surgery invalidated the positional boundary.  Reconcile by
-            // **language-invariant** identity — `(span, kind)` — not by `dedup_key`: `dedup_key`
-            // embeds the (localized) message, so a language switch between `labels_mut()` and this
-            // call would make every old-language derived label match no fresh one, keep it as "user
-            // data", and then append the new-language derived block — duplicated labels in two
-            // languages, silently.  A kind-derived label's `(span, kind)` is identical across
-            // languages, so a current label matching a fresh one on that pair is the derived label:
-            // drop it and rebuild.  Every other label is user data that must survive.  Counts are
-            // tiny, so the pairwise scan needs no set allocation.  Documented consequence: a user
-            // label added or edited at a derived label's `(span, kind)` is folded into the derived
-            // block, so its custom message is replaced by the localized derived one — an accepted
-            // user-data loss, not a visual no-op.
+        let reconcile_unknown = self.kind_derived_labels == DERIVED_ALIGNMENT_UNKNOWN;
+        if reconcile_unknown {
+            // `labels_mut` surgery invalidated the positional boundary.  Move every old label
+            // aside; after the fresh block is materialized below, keep only those the fresh block
+            // did not produce.  Reconciliation is by **language-invariant** identity —
+            // `(span, kind)` — not by `dedup_key`: `dedup_key` embeds the (localized) message, so a
+            // language switch between `labels_mut()` and this call would make every old-language
+            // derived label match no fresh one, keep it as "user data", and then append the
+            // new-language derived block — duplicated labels in two languages, silently.  A
+            // kind-derived label's `(span, kind)` is identical across languages, so a current label
+            // matching a fresh one on that pair is the derived label: drop it and rebuild.  Every
+            // other label is user data that must survive.  Counts are tiny, so the pairwise scan
+            // needs no set allocation.  Documented consequence: a user label added or edited at a
+            // derived label's `(span, kind)` is folded into the derived block, so its custom message
+            // is replaced by the localized derived one — an accepted user-data loss, not a visual
+            // no-op.
             for lbl in self.labels.drain(..) {
-                if !labels
-                    .iter()
-                    .any(|f| f.span == lbl.span && f.kind == lbl.kind)
-                {
-                    user.push(lbl);
-                }
+                user.push(lbl);
             }
         } else {
             // `min` tolerates external mutation through `labels_mut()` that shrank the vector
@@ -3483,11 +3648,32 @@ impl<'src> Diagnostic<'src> {
             }
         }
         self.labels.truncate(0);
-        for lbl in labels {
-            if derive_spans && matches!(lbl.kind, AnnotationKind::Primary) {
-                self.spans.push(lbl.span);
+        // Stream the fresh derived block straight into the diagnostic's storage: no intermediate
+        // container per re-derive (the review's D1).  The sink writes `spans` for primary labels in
+        // the same pass, so labels are still walked exactly once.  The `kind` borrow is disjoint
+        // from the two `&mut` field borrows the closure captures.
+        {
+            let labels = &mut self.labels;
+            let spans = &mut self.spans;
+            kind.for_each_label(&mut |lbl| {
+                if derive_spans && matches!(lbl.kind, AnnotationKind::Primary) {
+                    spans.push(lbl.span);
+                }
+                labels.push(lbl);
+            });
+        }
+        if reconcile_unknown {
+            let mut kept: CovariantVec<'src, Label<'src>, 4> = CovariantVec::new();
+            for lbl in user.drain(..) {
+                if !self
+                    .labels
+                    .iter()
+                    .any(|f| f.span == lbl.span && f.kind == lbl.kind)
+                {
+                    kept.push(lbl);
+                }
             }
-            self.labels.push(lbl);
+            user = kept;
         }
         debug_assert!(
             self.labels.len() <= (u32::MAX - 1) as usize,
@@ -3528,9 +3714,7 @@ impl<'src> Diagnostic<'src> {
         // the renderer's per-span reads.  Idempotent, so a re-humanize on a language switch pays
         // the `!dirty` early return.
         self.spans.compact();
-        self.humanized = true;
-        self.poisoned = false;
-        self.humanized_lang = lang;
+        self.derivation = Derivation::Live { lang };
     }
 
     // ── Query methods ──────────────────────────────────────────────
@@ -3543,8 +3727,8 @@ impl<'src> Diagnostic<'src> {
     /// sweep through every builder.
     fn can_swap_views(&self) -> bool {
         // A poisoned view is the internal placeholder, not a `(kind, lang)` derive: storing it
-        // would make a language round-trip resurrect it (see the `poisoned` field).
-        !self.poisoned
+        // would make a language round-trip resurrect it (see `Derivation::Poisoned`).
+        matches!(self.derivation, Derivation::Live { .. })
             && !self.help_user_set
             && !self.suggestions_user_set
             && self.labels.len() == self.kind_derived_labels as usize
@@ -3632,13 +3816,14 @@ impl<'src> Diagnostic<'src> {
         // Small merges on both sides keep the allocation-free scan (the
         // common case is one or two labels).
         //
-        // **Identity here is `dedup_key()` (message-sensitive), deliberately unlike
-        // `humanize`'s post-surgery reconciliation, which uses the language-invariant
-        // `(span, kind)`.**  Do not "unify" them: onto `dedup_key` would reintroduce the
-        // language-switch duplication bug documented on `humanize`; onto `(span, kind)` would
-        // silently suppress deliberately-distinct user labels that differ only in message.  The
-        // consequence of the current split — augmenting two diagnostics whose labels share
-        // span/kind but differ in language yields two labels — is accepted, not accidental.
+        // **Identity here is `dedup_key()` (span + structural message identity), deliberately
+        // unlike `humanize`'s post-surgery reconciliation, which uses `(span, kind)`.**  Do not
+        // "unify" them: onto `dedup_key` would drop the provenance distinction `(span, kind)`
+        // encodes, and onto `(span, kind)` would silently suppress deliberately-distinct user
+        // labels that differ only in message.  `dedup_key` used to embed the *localized* text, so
+        // augmenting two diagnostics whose labels differed only in language produced duplicates;
+        // it is `LabelIdentity` now, i.e. slug + argument values, so a cross-language merge
+        // collapses correctly.
         //
         // `to_add` collects first: the key set borrows `self.labels`, so it
         // must be dropped before the pushes.
@@ -3669,8 +3854,12 @@ impl<'src> Diagnostic<'src> {
                     }
                 }
             } else {
-                let mut seen: rustc_hash::FxHashSet<(FileId, u32, u32, &str)> =
-                    self.labels.iter().map(Label::dedup_key).collect();
+                let mut seen: rustc_hash::FxHashSet<(
+                    FileId,
+                    u32,
+                    u32,
+                    crate::diagnostics::label::LabelIdentity<'_>,
+                )> = self.labels.iter().map(Label::dedup_key).collect();
                 for lbl in &other.labels {
                     if seen.insert(lbl.dedup_key()) {
                         to_add.push(lbl);
@@ -3796,7 +3985,7 @@ impl fmt::Display for Diagnostic<'_> {
         // print an empty message; make that contract violation loud in debug
         // builds instead.
         debug_assert!(
-            self.kind.is_none() || self.humanized,
+            self.kind.is_none() || self.derivation.is_humanized(),
             "Display on a kind-built Diagnostic before humanize(): message is empty"
         );
         // `canonical`, not `code`: filtering (`--allow`/`--only-codes`) and
@@ -3833,7 +4022,7 @@ impl fmt::Display for Diagnostic<'_> {
                 "  {}--> {}: {}",
                 lbl.underline_char().unwrap_or(' '),
                 lbl.span,
-                lbl.message
+                lbl.message.resolve()
             )?;
         }
 
@@ -5030,6 +5219,28 @@ pub(crate) fn is_real_file_name(name: &str) -> bool {
     !name.is_empty() && !name.starts_with('<')
 }
 
+/// Assert that a recorded source file and the first primary span agree.
+///
+/// Renderers map span offsets through the source they were handed; if the
+/// recorded file and the span's file disagree, coordinates computed from the
+/// wrong buffer are printed under the span's name.  `short.rs` has always
+/// release-asserted this; the check lives here so `json.rs` and `human.rs`
+/// cannot silently skip it.  Legacy producers record nothing
+/// (`source_file == None`) and pass — an unrecorded pairing cannot be proven,
+/// which is why the recorded-file API is the structural fix and this is its
+/// enforcement layer.
+pub(crate) fn check_source_pairing(diag: &Diagnostic<'_>) {
+    if let (Some(file), Some(span)) = (diag.source_file(), diag.spans().first()) {
+        assert!(
+            file == span.file,
+            "primary span names {:?} but the attached source belongs to {:?} — \
+             coordinates would be mapped through the wrong buffer",
+            span.file,
+            file,
+        );
+    }
+}
+
 /// [`sanitize_for_terminal`] variant for one-line renderers that flatten
 /// breaks themselves: identical SWAR gates and replacement, but `\n`, `\r`
 /// and `\t` survive as layout bytes — the caller consumes them as break runs
@@ -5245,7 +5456,13 @@ pub(crate) struct ControlScan {
 #[inline]
 fn eq_byte_lanes(x: u64, byte: u8, hi: u64, ones: u64) -> u64 {
     let q = x ^ (u64::from(byte) * 0x0101_0101_0101_0101);
-    !q.wrapping_sub(ones) & !q & hi
+    // The canonical `haszero` idiom: bit 7 of a lane is set iff that lane's
+    // byte is 0 (i.e. equals `byte` after the XOR).  An earlier form negated
+    // the *difference* (`!q.wrapping_sub(ones)`) instead of the operand; since
+    // `~(q−1) == −q`, that flags lanes where `q ∈ [1, 0x7F]` — i.e. nearly
+    // every continuation byte — which silently degenerated `has_bidi_lead`
+    // into `has_high` and disabled its documented fast-path skip.
+    q.wrapping_sub(ones) & !q & hi
 }
 
 /// **The `dirty`/`has_*` masks this returns are existentially exact, not
@@ -6013,9 +6230,10 @@ impl LinePrefixTables {
 ///
 /// Past this the scan stops building them (`prefixes_truncated`) and `char_col`
 /// falls back to building one line's table on demand — so a pathological
-/// all-CJK source keeps O(1) memory per query instead of 12 bytes per non-ASCII
-/// byte.  16 Mi entries is ~128 MB of `(u32, u32)`; real sources are orders of
-/// magnitude below it.  The *fallback* is separately bounded: `untrusted_memo`
+/// all-CJK source keeps O(1) memory per query instead of 8 bytes per entry.
+/// 16 Mi *characters* ⇒ at most 16 Mi entries ⇒ ~128 MB of `(u32, u32)`; real
+/// sources are orders of magnitude below it.  The budget counts lead bytes only
+/// (one entry per character), not UTF-8 continuation bytes.  The *fallback* is separately bounded: `untrusted_memo`
 /// retains at most [`MAX_MEMO_ENTRIES`] per line, so the memo cannot reopen this
 /// hole with one oversized table.
 const MAX_PREFIX_HIGH_BYTES: usize = 16 * 1024 * 1024;
@@ -6115,9 +6333,14 @@ macro_rules! gate_fired {
         if $trusted == usize::MAX {
             $trusted = $spans.len();
         }
-        $line_gated = true;
-        $cur.clear();
-        $extra = 0;
+        // Idempotent by construction: past the gate every remaining lead byte re-enters
+        // this branch, and re-clearing already-empty state would be wasted work on the
+        // pathological path.  The line-close reset still re-arms the transition.
+        if !$line_gated {
+            $line_gated = true;
+            $cur.clear();
+            $extra = 0;
+        }
     }};
 }
 
@@ -6252,11 +6475,15 @@ fn scan_line_starts_and_ascii_capped(
                     starts.push((pos + 1) as u32);
                     close_line!();
                     line_start = (pos + 1) as u32;
-                } else {
+                } else if bytes[pos] & 0xC0 != 0x80 {
+                    // The budget is in *entries* (one per character), so count lead
+                    // bytes only: charging continuation bytes made the effective budget
+                    // 2–4× tighter than documented and forced the on-demand fallback
+                    // earlier on CJK-dense sources.
                     high_bytes += 1;
                     if high_bytes > max_high_bytes {
                         gate_fired!(trusted, line_gated, spans, cur, extra);
-                    } else if bytes[pos] & 0xC0 != 0x80 {
+                    } else {
                         let k = continuation_len(bytes, pos);
                         extra += k;
                         cur.push((pos as u32 - line_start, extra));
@@ -6293,14 +6520,14 @@ fn scan_line_starts_and_ascii_capped(
                 starts.push((pos + 1) as u32);
                 close_line!();
                 line_start = (pos + 1) as u32;
-            } else {
-                // A high byte: count it against the memory gate, then open an
-                // entry only at a *lead* byte (continuation bytes add no entry —
-                // the convention is one `(start, cumulative_extra)` per char).
+            } else if bytes[pos] & 0xC0 != 0x80 {
+                // A *lead* byte: charge the entry budget and open one
+                // `(start, cumulative_extra)` entry.  Continuation bytes add no entry and
+                // (per `MAX_PREFIX_HIGH_BYTES`) no budget.
                 high_bytes += 1;
                 if high_bytes > max_high_bytes {
                     gate_fired!(trusted, line_gated, spans, cur, extra);
-                } else if bytes[pos] & 0xC0 != 0x80 {
+                } else {
                     let k = continuation_len(bytes, pos);
                     extra += k;
                     cur.push((pos as u32 - line_start, extra));
@@ -6320,11 +6547,12 @@ fn scan_line_starts_and_ascii_capped(
             starts.push((i + 1) as u32);
             close_line!();
             line_start = (i + 1) as u32;
-        } else if b >= 0x80 {
+        } else if b >= 0x80 && b & 0xC0 != 0x80 {
+            // Lead byte only: the budget is in entries (one per character).
             high_bytes += 1;
             if high_bytes > max_high_bytes {
                 gate_fired!(trusted, line_gated, spans, cur, extra);
-            } else if b & 0xC0 != 0x80 {
+            } else {
                 let k = continuation_len(bytes, i);
                 extra += k;
                 cur.push((i as u32 - line_start, extra));
@@ -6561,11 +6789,11 @@ impl<'a> LineIndex<'a> {
     ) -> usize {
         let line = self.line(line_idx);
         // The key is `(line_idx, tab_width)`; the full key is compared below, so a wider,
-        // better-mixed table can only turn a miss into a hit.  `leading_zeros` folds the widths
-        // that matter {2,4,8,16} onto distinct low bits, and `^` keeps consecutive lines distinct
-        // (`LINE_MEMO_SLOTS` is a power of two, so xor with a constant is a bijection on the low
-        // bits).
-        let slot = (line_idx ^ (tab_width.leading_zeros() as usize)) & (LINE_MEMO_SLOTS - 1);
+        // better-mixed table can only turn a miss into a hit.  `^ tab_width` gives every
+        // small width distinct low bits (the old `leading_zeros` collapsed 2/3, 5/6/7, …),
+        // and `^` keeps consecutive lines distinct (`LINE_MEMO_SLOTS` is a power of two, so
+        // xor with a constant is a bijection on the low bits).
+        let slot = (line_idx ^ tab_width) & (LINE_MEMO_SLOTS - 1);
         // One lock per slot: workers rendering distinct lines never contend here, and the
         // full-key check keeps the answer independent of the slot choice.
         let mut cell = self.display_cols.get_or_init(new_display_cols)[slot]
@@ -7111,7 +7339,7 @@ mod tests {
                 reason: None,
                 context: None,
             });
-        d.set_file_name("src/poison.pn");
+        d.set_file_name("src/poison.ps");
         // The half-derived shape a panic can leave behind.
         d.message = std::borrow::Cow::Borrowed("");
         d.labels.clear();
@@ -7294,6 +7522,56 @@ mod tests {
         }
     }
 
+    /// A review claimed a poisoned diagnostic that was read via `stable_id()` keeps the
+    /// placeholder identity after a language-switch recovery.  It cannot: `compute_stable_id`
+    /// feeds `kind.feed_identity()` (slug + argument values, language- and text-invariant), so
+    /// the placeholder message never reaches an id.  This pins the real contract — a poisoned
+    /// diagnostic and a healthy peer of the same kind already share an id, before and after
+    /// recovery — so a future change that started hashing the rendered text here would fail
+    /// loudly rather than silently splitting dedup sets.
+    #[test]
+    fn poison_recovery_invalidates_a_placeholder_stable_id() {
+        use crate::diagnostics::i18n::{Lang, LangGuard, acquire_test_lang_lock};
+        let _lock = acquire_test_lang_lock();
+        let make = || {
+            Diagnostic::error_kind(crate::diagnostics::kind::DiagnosticKind::TypeMismatch {
+                expected: "int".into(),
+                found: "string".into(),
+                span: crate::ast::Span::new(crate::ast::FileId::DUMMY, 0, 1),
+                found_span: None,
+                reason: None,
+                context: None,
+            })
+        };
+        let mut poisoned = make();
+        {
+            let _en = LangGuard::new(Lang::En);
+            poisoned.poison_for_render();
+        }
+        let placeholder_id = poisoned.stable_id();
+        {
+            let _zh = LangGuard::new(Lang::Zh);
+            poisoned.humanize();
+            assert!(
+                !poisoned.message().contains("humanization panicked"),
+                "recovery failed: {:?}",
+                poisoned.message()
+            );
+            let mut peer = make();
+            peer.humanize();
+            assert_eq!(
+                poisoned.stable_id(),
+                peer.stable_id(),
+                "a recovered diagnostic must share its peer's identity"
+            );
+            assert_eq!(
+                poisoned.stable_id(),
+                placeholder_id,
+                "the id is kind-derived, so the poisoned text must never have reached it"
+            );
+        }
+    }
+
     /// The poisoned diagnostic must not wear a *previous* kind's source locations.
     ///
     /// `poison_for_render` used to leave `spans` untouched on the "they are the identity" argument,
@@ -7433,7 +7711,7 @@ mod tests {
                 reason: None,
                 context: None,
             });
-        d.set_file_name("src/x.pn");
+        d.set_file_name("src/x.ps");
         let fallback = d
             .unhumanized_fallback()
             .expect("a kind-built, un-humanized diagnostic needs a fallback");
@@ -7614,7 +7892,7 @@ mod tests {
                     reason: None,
                     context: None,
                 });
-            d.set_file_name("src/x.pn");
+            d.set_file_name("src/x.ps");
             d
         };
 
@@ -7673,7 +7951,7 @@ mod tests {
                     span,
                     traceback: traceback.clone().into(),
                 });
-            d.set_file_name("src/wide.pn");
+            d.set_file_name("src/wide.ps");
             d
         };
 
@@ -7693,13 +7971,13 @@ mod tests {
         let wide: Vec<DiagMessage<'_>> = (0..8)
             .map(|i| DiagMessage::Static(std::borrow::Cow::Owned(format!("p{i}"))))
             .collect();
-        let nested = DiagMessage::Joined(
+        let nested = DiagMessage::Joined(JoinedParts::from(
             vec![
                 DiagMessage::Static(std::borrow::Cow::Borrowed("a")),
-                DiagMessage::Joined(wide.into_boxed_slice()),
+                DiagMessage::Joined(JoinedParts::from(wide.into_boxed_slice())),
             ]
             .into_boxed_slice(),
-        );
+        ));
         let mut rendered = String::new();
         nested.render_into(&mut rendered);
         assert!(rendered.contains("p7"), "nested parts must still be walked");
@@ -7738,7 +8016,7 @@ mod tests {
             .with_span(Span::new(FileId::DUMMY, 50, 53))
             .with_label(Span::new(FileId::DUMMY, 0, 30), "type defined here");
         assert_eq!(diag.labels.len(), 1);
-        assert_eq!(diag.labels[0].message, "type defined here");
+        assert_eq!(diag.labels[0].message.resolve(), "type defined here");
     }
 
     #[test]
@@ -8492,13 +8770,13 @@ mod tests {
         opts.only_files = vec![CompactString::const_new("")];
         let filter = DiagFilter::from_opts(&opts);
         assert!(filter.is_empty, "an empty pattern must not arm the filter");
-        assert!(filter.matches(&Diagnostic::error("x").with_file_name("src/lib.pn")));
+        assert!(filter.matches(&Diagnostic::error("x").with_file_name("src/lib.ps")));
 
         opts.only_files = vec![CompactString::const_new("lib")];
         let filter = DiagFilter::from_opts(&opts);
         assert!(!filter.is_empty);
-        assert!(filter.matches(&Diagnostic::error("x").with_file_name("src/lib.pn")));
-        assert!(!filter.matches(&Diagnostic::error("x").with_file_name("src/main.pn")));
+        assert!(filter.matches(&Diagnostic::error("x").with_file_name("src/lib.ps")));
+        assert!(!filter.matches(&Diagnostic::error("x").with_file_name("src/main.ps")));
     }
 
     /// The two `only_files` matcher arms must agree exactly: the crossover is a performance
@@ -8517,8 +8795,8 @@ mod tests {
         let haystacks: &[&str] = &[
             "",
             "lib",
-            "src/lib.pn",
-            "src/main.pn",
+            "src/lib.ps",
+            "src/main.ps",
             "p8",
             "docs/zzz.md",
             "no-match",
@@ -8932,9 +9210,10 @@ mod tests {
     /// silently reverted to a per-query build for *all* lines.
     #[test]
     fn prefix_gate_truncates_partially_and_columns_stay_exact() {
-        // Line 0 = 6 high bytes, closed before the budget of 7 runs out inside line 2.
+        // The budget counts *characters* (lead bytes): line 0 contributes 2 ("中文"),
+        // so a budget of 4 runs out on the third character of line 2 ("中文四").
         let src = "中文\nascii\n中文四\nascii\n";
-        let (starts, ascii, _hash, tables) = super::scan_line_starts_and_ascii_capped(src, 7);
+        let (starts, ascii, _hash, tables) = super::scan_line_starts_and_ascii_capped(src, 4);
         assert!(!ascii);
         assert_eq!(
             tables.len(),
@@ -10016,7 +10295,7 @@ mod tests {
         // the cache and yield a new id (the old code returned the stale id,
         // reintroducing cross-file collisions).
         let before_rename = d.stable_id();
-        d.set_file_name("ignored.pn");
+        d.set_file_name("ignored.ps");
         assert_ne!(d.stable_id(), before_rename);
         assert_ne!(d.stable_id(), base_id);
 
@@ -10344,6 +10623,61 @@ mod tests {
         }
     }
 
+    /// `has_bidi_lead` must be *exactly* "contains `0xE2` or `0xD8`", not a
+    /// coarse superset: a false positive smuggles a full `memchr2(0xE2, 0xD8)`
+    /// probe onto every CJK/Cyrillic/accented string, and a false negative skips
+    /// a real bidi override.  The old inverted `haszero` in `eq_byte_lanes`
+    /// flagged almost every continuation byte — the flag degenerated into
+    /// `has_high` while every consumer test still passed, because the consumers
+    /// gate an *exact* probe.
+    #[test]
+    fn has_bidi_lead_is_exactly_the_e2_or_d8_byte_set() {
+        let exact = |bytes: &[u8]| bytes.iter().any(|&b| b == 0xE2 || b == 0xD8);
+        let check = |s: &str, tag: &str| {
+            let bytes = s.as_bytes();
+            let want = exact(bytes);
+            assert_eq!(
+                scan_terminal_control_flags(bytes).has_bidi_lead,
+                want,
+                "flat {tag}: {s:?}"
+            );
+            assert_eq!(
+                scan_terminal_control_flags_multiline(bytes).has_bidi_lead,
+                want,
+                "multiline {tag}: {s:?}"
+            );
+            assert_eq!(
+                scan_terminal_control_flags_flatten(bytes).has_bidi_lead,
+                want,
+                "flatten {tag}: {s:?}"
+            );
+        };
+        for f in [
+            "",
+            "plain ascii",
+            "CAFÉ",
+            "ĉ",
+            "日本語",
+            "Кириллица",
+            "‽",
+            "→",
+            "a\u{202E}b",
+            "a\u{2066}b",
+            "\u{061C}",
+            "\u{FEFF}",
+            "𝕏",
+        ] {
+            check(f, "fixture");
+        }
+        // Kernel-body coverage: both the word loop and the scalar tail.
+        for pad in [0usize, 1, 7, 8, 31] {
+            for f in ["日本語", "Кириллица", "plain", "\u{202E}"] {
+                let s = format!("{}{f}", "x".repeat(pad));
+                check(&s, "padded");
+            }
+        }
+    }
+
     /// Alternating pushes and reads: the sorted-view cache must never serve a
     /// stale view, and every `primary()` result stays sorted + deduped.
     #[test]
@@ -10408,7 +10742,7 @@ mod tests {
         assert_eq!(diag.labels[1].span, user_span);
         // Re-humanize (latch cleared, same language): no duplication, order
         // stable — the derived block is rebuilt, the user label kept.
-        diag.humanized = false;
+        diag.derivation = Derivation::Raw;
         diag.humanize();
         assert_eq!(diag.labels.len(), 2);
         assert_eq!(diag.labels[0].span, kind_span);
@@ -10439,7 +10773,7 @@ mod tests {
         );
         diag.labels_mut()
             .insert(0, Label::new(user_span, "prepended"));
-        diag.humanized = false;
+        diag.derivation = Derivation::Raw;
         diag.humanize();
         assert_eq!(
             diag.labels.len(),
@@ -10474,7 +10808,7 @@ mod tests {
         let derived_len = diag.labels.len();
         assert_eq!(derived_len, 2, "primary + secondary derived labels");
         diag.labels_mut().insert(1, Label::new(user_span, "mid"));
-        diag.humanized = false;
+        diag.derivation = Derivation::Raw;
         diag.humanize();
         assert_eq!(diag.labels.len(), derived_len + 1);
         assert_eq!(diag.labels[0].span, kind_span);
@@ -10512,7 +10846,7 @@ mod tests {
         let _ = diag.labels_mut();
         drop(en);
         let _ru = crate::diagnostics::i18n::LangGuard::new(crate::diagnostics::i18n::Lang::Ru);
-        diag.humanized = false;
+        diag.derivation = Derivation::Raw;
         diag.humanize();
         assert_eq!(
             diag.labels.len(),
@@ -10525,7 +10859,7 @@ mod tests {
     /// The `humanize` latch is keyed to [`Lang`]: a language change must
     /// re-derive `message`/`labels` from the retained kind, and a kind-less
     /// diagnostic must keep the message a caller set manually no matter how
-    /// often the language changes.  Pins the `humanized_lang != lang` branch
+    /// often the language changes.  Pins the `Derivation` language-mismatch branch
     /// that no other test exercises.
     ///
     /// [`Lang`]: crate::diagnostics::i18n::Lang
@@ -10578,7 +10912,7 @@ mod tests {
         });
         diag.humanize();
         assert!(diag.is_humanized());
-        assert_eq!(diag.humanized_lang, Lang::En as u8);
+        assert_eq!(diag.derivation.lang(), Some(Lang::En as u8));
         let first_ptr = diag.message_unchecked().as_ptr();
         let english = diag.message_unchecked().to_owned();
         assert!(!english.is_empty());
@@ -10593,15 +10927,15 @@ mod tests {
             "a same-language humanize must not re-render the view"
         );
         assert_eq!(diag.message_unchecked(), english.as_str());
-        assert_eq!(diag.humanized_lang, Lang::En as u8);
+        assert_eq!(diag.derivation.lang(), Some(Lang::En as u8));
 
         // A switch re-derives — the message is language-specific, so this is the one case where the
         // view cannot be reused — and the latch follows the new language.
         Lang::set(Lang::Zh);
         diag.humanize();
         assert_eq!(
-            diag.humanized_lang,
-            Lang::Zh as u8,
+            diag.derivation.lang(),
+            Some(Lang::Zh as u8),
             "the latch must follow the language"
         );
         assert_ne!(
@@ -10710,7 +11044,7 @@ mod tests {
         assert_eq!(diag.labels().len(), 2, "kind-derived + user label");
         assert_eq!(diag.labels()[1].span, user_span);
         assert_eq!(
-            diag.labels()[1].message,
+            diag.labels()[1].message.resolve(),
             "user context",
             "the user-added label must survive re-humanization"
         );

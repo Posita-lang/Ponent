@@ -5,7 +5,7 @@
 //! consume:
 //!
 //! ```text
-//! src/main.pn:12:5: error[E030]: type mismatch
+//! src/main.ps:12:5: error[E030]: type mismatch
 //! ```
 //!
 //! Every component already exists in the diagnostic core (`DiagMessage`,
@@ -250,7 +250,11 @@ impl FlattenSink for FlatLen {
     #[inline]
     fn truncate(&mut self, n: usize) {
         debug_assert!(n <= self.0, "truncate past the written prefix");
-        self.0 = n;
+        // Clamp rather than assign: a mark larger than what was written is a
+        // state-machine/sink disagreement.  Clamping can only over-reserve
+        // (safe); assigning would silently *grow* the recorded length and mask
+        // the bug while corrupting the reservation.
+        self.0 = self.0.min(n);
     }
 }
 
@@ -314,6 +318,16 @@ fn push_sanitized_flattened_unchecked<S: FlattenSink>(out: &mut S, msg: &str) {
     let bytes = msg.as_bytes();
     let mut pos = 0usize;
     while pos < bytes.len() {
+        // State space (the four latches): `run_start` marks a plain run being
+        // accumulated; `pending_break` means a break is waiting to emit its
+        // joiner; `space_run` is the mark of a retractable trailing space run;
+        // `emitted` is whether anything has been written (it suppresses the
+        // leading joiner).  A break *takes* the space run (truncating it), so
+        // `pending_break && space_run.is_some()` is unreachable — pin it.
+        debug_assert!(
+            !(pending_break && space_run.is_some()),
+            "a break retracts the pending space run; both cannot be armed"
+        );
         // One scan covers the whole plain run: ASCII graphics plus any multi-byte char whose
         // lead is not `0xC2`/`0xE2` (the only leads a break/control/bidi char can use).  A run
         // contains neither a space nor an event byte, so it cannot interact with the space/break
@@ -379,20 +393,14 @@ fn push_sanitized_flattened_unchecked<S: FlattenSink>(out: &mut S, msg: &str) {
             pos = end;
             continue;
         }
-        // The two predicates are each consulted exactly once (`is_bidi` in the drop branch,
-        // `is_ctrl` in the replacement branch); the space path above bypassed both.
-        let is_ctrl = c.is_control();
-        let is_bidi = crate::diagnostics::is_bidi_override(c);
-        if is_bidi {
-            pos = next;
-            continue;
-        }
+        // Break first: it is the dominant "special" char on real messages, and
         // U+2028 LINE SEPARATOR / U+2029 PARAGRAPH SEPARATOR are Zl/Zp, so
         // `char::is_control` (Cc only) misses them — they used to reach the
         // output raw and split the "exactly one physical line" contract in
         // editors and JS consumers.  U+0085 (NEL) *is* Cc, so it becomes U+FFFD
         // below; treating the two separators as breaks is the consistent choice
-        // for a format whose contract is one row.
+        // for a format whose contract is one row.  No break char is a bidi
+        // override, so checking breaks first preserves the drop rule.
         if matches!(c, '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}') {
             pending_break = true;
             if let Some(mark) = space_run.take() {
@@ -401,7 +409,12 @@ fn push_sanitized_flattened_unchecked<S: FlattenSink>(out: &mut S, msg: &str) {
             pos = next;
             continue;
         }
-        let c = if is_ctrl { '\u{FFFD}' } else { c };
+        // A bidi override is dropped entirely; any other control becomes U+FFFD.
+        if crate::diagnostics::is_bidi_override(c) {
+            pos = next;
+            continue;
+        }
+        let c = if c.is_control() { '\u{FFFD}' } else { c };
         if pending_break {
             if emitted {
                 out.push(' ');
@@ -455,6 +468,7 @@ fn flatten_component(s: &str) -> Cow<'_, str> {
 
 impl Renderer for ShortRenderer {
     fn render_into(&self, diag: &Diagnostic<'_>, cx: &RenderCtx<'_>, out: &mut String) {
+        crate::diagnostics::check_source_pairing(diag);
         // Hard assert, in every profile: the emitters guarantee an empty buffer, and a violation
         // splices two "greppable one-liners" into one row.  A release splice is silent cross-line
         // corruption in exactly the format whose contract is one row per diagnostic, so this is
@@ -471,12 +485,9 @@ impl Renderer for ShortRenderer {
         // under this file's name — the silent-cross-file failure `human.rs`'s foreign-span test
         // describes, in the one renderer with no `span.file == anchor` gate.
         //
-        // It is documented rather than asserted because `Diagnostic` carries **no source file id**
-        // (`with_source` takes text, not a `FileId`), so there is nothing to compare against; the pin
-        // that *is* available — `spans.first()` agreeing with `primary_ref().first()` — lives on the
-        // JSON side, where the two accessors meet.  Making this machine-checkable needs a
-        // `source_file: Option<FileId>` on the model, which is a `Diagnostic` API change, not a
-        // renderer one.
+        // The pairing is machine-checked: when the producer records a source file
+        // (`with_source_for`/`set_source_for`), the assert below proves the span names
+        // it.  Legacy producers record nothing and pass through.
         let file_raw = diag.file_name();
         // The machine vocabulary follows rustc: fatal errors are spelled
         // `error` so CI summarisers gating on the `error` token do not
@@ -525,10 +536,13 @@ impl Renderer for ShortRenderer {
         let linecol: Option<(usize, usize)> = match (span, src) {
             (Some(span), Some(source)) => {
                 // The one renderer with no anchor file gate: a primary span mapped through another
-                // file's buffer prints plausible-looking coordinates under this file's name.  The
-                // producer records the pairing with `with_source_for`/`set_source_for`; when it did,
-                // the mismatch is a bug in the producer and must be loud here.
-                debug_assert!(
+                // file's buffer prints plausible-looking coordinates under this file's name.  A
+                // *recorded* pairing that mismatches is an unambiguous producer bug (legacy
+                // producers record nothing and pass `is_none_or`), and the emitter's
+                // humanize-derived spans match by construction.  Release-enforced: plausible
+                // foreign coordinates under this file's name is the last silent wrong-output path
+                // in the renderer set.
+                assert!(
                     diag.source_file().is_none_or(|file| file == span.file),
                     "short renderer: primary span names {:?} but the attached source belongs to {:?} — \
                      coordinates would be mapped through the wrong buffer",
@@ -578,23 +592,17 @@ impl Renderer for ShortRenderer {
         // and `reserve` rejects it.  Realistic diagnostics are bounded by `input.len() + O(1)`,
         // so the theoretical shape is not a reachable panic (`json.rs::estimate_cap` applies the
         // same rule).
-        // `flatten_component` materializes the flattened form once: its `len()` is the exact
-        // payload size and its `Cow` *is* what the writer appends.  The old shape measured a
-        // dirty message by running `push_sanitized_flattened` into a temporary and then ran the
-        // same machine again into `out` — a throwaway allocation plus a duplicate pass.  Clean
-        // input still borrows and costs one gate + one memcpy.
+        // `flatten_component` is used only for the file name and an unknown code; the *message*
+        // never takes it.  Its flattened form is consumed as the appended payload, so a dirty
+        // component costs one machine pass and one allocation (a clean one borrows).
         //
-        // Deferred (recorded, reviewed): for a *dirty* message this still allocates the flattened
-        // `String` and then copies it into `out`.  Writing the machine straight into `out` after a
-        // lower-bound reserve (`raw_msg.len()`) would remove one allocation + one memcpy, at the
-        // cost of the "exact reservation" claim; dirty messages are rare, so it is gated on a
-        // profile rather than taken speculatively.
-        // One size pass over the *same* machine, then one write pass straight into `out`: no
-        // intermediate `String`, and no `flatten_component` allocation for the message.  A clean
-        // message has no size pass at all (its length is the input length).  The counter implements
-        // `FlattenSink`, so sizing and writing cannot disagree about the state machine — the
-        // differential corpus pins the machine, and `reservation_is_exact_and_never_reallocates`
-        // pins the arithmetic.
+        // The message takes the same machine **twice**: one size pass into `FlatLen` (no
+        // allocation, no memcpy) and one write pass straight into `out`.  That is the deliberate
+        // price of the exact reservation `reservation_is_exact_and_never_reallocates` pins — a
+        // lower-bound reserve (`raw_msg.len()`) plus a single write pass is *cheaper per byte* but
+        // forfeits the exactness claim, because a control-dense message expands past the bound.
+        // The counter implements `FlattenSink`, so sizing and writing cannot disagree about the
+        // state machine; the differential corpus pins the machine independently.
         let dirty_msg = needs_flatten_or_sanitize(raw_msg.as_bytes());
         let msg_len = if dirty_msg {
             let mut count = FlatLen::default();
@@ -616,10 +624,11 @@ impl Renderer for ShortRenderer {
                     .saturating_add(1)
                     .saturating_add(fmt::dec_digits(col as u64))
                     .saturating_add(2); // "line:col: "
-                // Deferred (recorded): `push_uint` recomputes the digit width these two
-                // `dec_digits` calls just measured.  A width-returning `write_uint` (itoa-style,
-                // one stack buffer) would halve the integer-to-decimal work per coordinate;
-                // negligible next to the sink write, so it waits for a profile.
+                // `dec_digits` sizes the reservation here (it must run before `reserve`);
+                // the write pass below calls the width-returning `fmt::write_uint` and pins
+                // the two derivations together with a `debug_assert_eq!`.  Measuring once
+                // for the reserve and once for the write is the price of the exact-
+                // reservation claim, not deferred work.
             }
             // Byte-range fallback: `push_uint(start) + ".." + push_uint(end) + ": "`.  Both
             // offsets are `u32`-sized (`json.rs` pins that), so each is ≤ 10 digits — an exact
@@ -701,7 +710,7 @@ impl Renderer for ShortRenderer {
             }
             // No span at all: the file name is printed only when a source is
             // attached, i.e. when it *places* the message.  This is a decision,
-            // not an oversight: a bare `src/lib.pn:` with neither coordinates nor
+            // not an oversight: a bare `src/lib.ps:` with neither coordinates nor
             // an excerpt is noise in the grep-style output this renderer exists
             // for (and it would print the `<input>` default for every
             // source-less diagnostic).  Pinned by
@@ -781,12 +790,14 @@ impl Renderer for ShortRenderer {
 
     /// The default marker has no trailing newline and no `level[code]:` prefix,
     /// so in this format it concatenated onto the next row
-    /// (`...panickedsrc/main.pn:2:2: error…`) and carried no token a CI
+    /// (`...panickedsrc/main.ps:2:2: error…`) and carried no token a CI
     /// summariser can grep.  Every other row ends in `\n`, so this one does too.
     fn render_internal_error(&self, out: &mut String) {
         // Same contract `json.rs` states and asserts: `fill_internal_error` clears the buffer
-        // first, and appending to a partial row would splice the marker onto it.
-        debug_assert!(
+        // first, and appending to a partial row would splice the marker onto it.  This is the
+        // identical cross-line corruption `render_into` hard-asserts, so it gets the same
+        // release-profile posture; every in-tree caller clears first.
+        assert!(
             out.is_empty(),
             "short renderer expects an empty buffer for the placeholder, got {} bytes",
             out.len()
@@ -1106,9 +1117,9 @@ mod tests {
             .with_code_str(ErrCode::E030)
             .with_span(Span::new(FileId::from_raw(3), 0, 3))
             .with_source_for(FileId::from_raw(3), src)
-            .with_file_name("src/main.pn");
+            .with_file_name("src/main.ps");
         let out = ShortRenderer::new().render(&ok, &ctx(&DiagOpts::default()));
-        assert!(out.contains("src/main.pn:1:1"), "{out:?}");
+        assert!(out.contains("src/main.ps:1:1"), "{out:?}");
     }
 
     /// A span from another file mapped through this buffer used to print plausible coordinates
@@ -1131,15 +1142,16 @@ mod tests {
             .with_code_str(ErrCode::E030)
             .with_span(Span::new(FileId::DUMMY, 12, 13))
             .with_source(src)
-            .with_file_name("src/main.pn");
+            .with_file_name("src/main.ps");
         let opts = DiagOpts::default();
         let out = ShortRenderer::new().render(&diag, &ctx(&opts));
-        assert_eq!(out, "src/main.pn:2:2: error[E030]: type mismatch\n");
+        assert_eq!(out, "src/main.ps:2:2: error[E030]: type mismatch\n");
     }
 
-    /// The empty-buffer contract is a debug assertion plus an emitter invariant.  A caller that
-    /// violates it must get a loud panic in debug builds, not a silently concatenated line; in
-    /// release the contract is documented rather than enforced (clearing would hide the bug).
+    /// The empty-buffer contract is a hard assertion, enforced in every profile: a release
+    /// splice would be silent cross-line corruption in the one format whose contract is one row
+    /// per diagnostic, so the codebase chooses the panic over the plausible output.  Every
+    /// in-tree emitter clears first (`fill_internal_error` clears too), so a fire is a caller bug.
     #[test]
     #[should_panic(expected = "short renderer expects an empty buffer")]
     fn render_into_requires_an_empty_buffer() {
@@ -1182,8 +1194,11 @@ mod tests {
 
     /// The short renderer's reservation is exact on every arm: rendering into a fresh buffer must
     /// not reallocate.  `reserve` from an empty `String` allocates exactly the requested capacity
-    /// and every write is accounted for, so `capacity == len` is the mechanical witness — the
-    /// short.rs counterpart to json.rs's `capacity == estimate` oracle.
+    /// and every write is accounted for.  The witness is `capacity >= len` with less than one
+    /// `MIN_NON_ZERO_CAP` (8 bytes for `u8`) of slack: `String::reserve(n)` from empty allocates
+    /// `max(8, n)`, so an exact `capacity == len` claim is false for rows shorter than 8 bytes
+    /// (a span-less `note` row is 7).  Slack beyond allocator rounding would indicate a sizing
+    /// bug; allocator rounding is not one.
     #[test]
     fn reservation_is_exact_and_never_reallocates() {
         use crate::diagnostics::render::Renderer as _;
@@ -1193,7 +1208,7 @@ mod tests {
             // line/column arm
             (
                 Diagnostic::error("boom")
-                    .with_file_name("src/main.pn")
+                    .with_file_name("src/main.ps")
                     .with_source("abc\n")
                     .with_span(span),
                 false,
@@ -1201,7 +1216,7 @@ mod tests {
             // dirty message: control bytes and a quote
             (
                 Diagnostic::error("a\tb\"c\nd")
-                    .with_file_name("src/main.pn")
+                    .with_file_name("src/main.ps")
                     .with_source("abc\n")
                     .with_span(span),
                 false,
@@ -1209,14 +1224,14 @@ mod tests {
             // byte-range fallback (no source attached)
             (
                 Diagnostic::error("boom")
-                    .with_file_name("src/main.pn")
+                    .with_file_name("src/main.ps")
                     .with_span(Span::new(FileId::DUMMY, 12, 4096)),
                 false,
             ),
             // source attached, no span
             (
                 Diagnostic::error("boom")
-                    .with_file_name("src/main.pn")
+                    .with_file_name("src/main.ps")
                     .with_source("abc\n"),
                 false,
             ),
@@ -1224,7 +1239,7 @@ mod tests {
             (
                 Diagnostic::error("boom")
                     .with_code_str(ErrCode::E030)
-                    .with_file_name("src/main.pn")
+                    .with_file_name("src/main.ps")
                     .with_source("abc\n")
                     .with_span(span),
                 true,
@@ -1233,7 +1248,7 @@ mod tests {
             // no `code` term, so it is the likeliest to drift if the colour reservation is edited
             (
                 Diagnostic::error("boom")
-                    .with_file_name("src/main.pn")
+                    .with_file_name("src/main.ps")
                     .with_source("abc\n")
                     .with_span(span),
                 true,
@@ -1248,10 +1263,14 @@ mod tests {
             };
             let mut out = String::new();
             renderer.render_into(&diag, &cx, &mut out);
-            assert_eq!(
-                out.capacity(),
-                out.len(),
-                "short renderer reallocated for {out:?}"
+            assert!(
+                out.capacity() >= out.len(),
+                "short renderer under-reserved for {out:?}"
+            );
+            assert!(
+                out.capacity() - out.len() < 8,
+                "short renderer over-reserved ({} bytes of slack) for {out:?}",
+                out.capacity() - out.len()
             );
         }
     }
@@ -1487,7 +1506,7 @@ mod tests {
             let diag = Diagnostic::error("boom")
                 .with_span(span)
                 .with_source(src)
-                .with_file_name("x.pn");
+                .with_file_name("x.ps");
             let mut out = String::new();
             super::ShortRenderer::default().render_into(&diag, &cx, &mut out);
             assert!(
@@ -1516,7 +1535,7 @@ mod tests {
             .with_span(later)
             .with_additional_span(earlier)
             .with_source(src)
-            .with_file_name("x.pn");
+            .with_file_name("x.ps");
 
         // Both accessors agree, and both are sorted: `MultiSpan` holds only primary
         // spans and every read goes through the dedup'd sorted view, so the
@@ -1646,7 +1665,7 @@ mod tests {
     fn no_source_no_span_omits_the_file_name() {
         let diag = Diagnostic::error("boom")
             .with_code_str(ErrCode::E030)
-            .with_file_name("src/lib.pn");
+            .with_file_name("src/lib.ps");
         let opts = DiagOpts::default();
         let out = ShortRenderer::new().render(&diag, &ctx(&opts));
         assert_eq!(out, "error[E030]: boom\n");

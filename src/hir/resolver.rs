@@ -1045,7 +1045,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                             name: method.name,
                             params: method.params,
                             return_type: method.return_type.clone(),
-                            contracts: method.contracts.clone(),
+                            contracts: method.contracts.to_vec(),
                             body,
                         })
                     })
@@ -2641,7 +2641,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
             where_clause: None,
             // The declaration's clauses are the obligation an implementation inherits, so they travel with
             // the trait's signature rather than being re-declared by every impl.
-            contracts: method.contracts.clone(),
+            contracts: method.contracts.to_vec(),
         }
     }
 

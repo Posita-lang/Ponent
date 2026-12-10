@@ -1,4 +1,9 @@
 use super::*;
+
+/// Arena-free test helper: statement/contract nodes hold `&'static Expr` now.
+fn leak<E>(e: E) -> &'static E {
+    Box::leak(Box::new(e))
+}
 use crate::ast;
 use crate::hir::builtins;
 use crate::hir::infer::{GenStatus, TypeVariableKind, VarOrigin};
@@ -1982,14 +1987,14 @@ fn test_if_expression_type_inference() {
         Literal::Bool(true),
         Span::new(FileId::DUMMY, 0, 1),
     )));
-    let then_block = vec![Stmt::Expression(Expr::Literal(
+    let then_block = vec![leak(Stmt::Expression(leak(Expr::Literal(
         Literal::Int(ast::IntLit::Small(42)),
         Span::new(FileId::DUMMY, 2, 4),
-    ))];
-    let else_block = vec![Stmt::Expression(Expr::Literal(
+    ))))];
+    let else_block = vec![leak(Stmt::Expression(leak(Expr::Literal(
         Literal::Int(ast::IntLit::Small(0)),
         Span::new(FileId::DUMMY, 5, 6),
-    ))];
+    ))))];
     let if_expr = Expr::If {
         cond,
         then_branch: Box::leak(then_block.into_boxed_slice()),
@@ -2018,25 +2023,25 @@ fn test_if_statement_with_return() {
         Span::new(FileId::DUMMY, 0, 1),
     )));
     let then_stmt = Stmt::Return {
-        value: Some(Expr::Literal(
+        value: Some(leak(Expr::Literal(
             Literal::Int(ast::IntLit::Small(42)),
             Span::new(FileId::DUMMY, 2, 4),
-        )),
+        ))),
         labels: &[],
         span: Span::new(FileId::DUMMY, 2, 4),
     };
     let else_stmt = Stmt::Return {
-        value: Some(Expr::Literal(
+        value: Some(leak(Expr::Literal(
             Literal::Int(ast::IntLit::Small(0)),
             Span::new(FileId::DUMMY, 5, 6),
-        )),
+        ))),
         labels: &[],
         span: Span::new(FileId::DUMMY, 5, 6),
     };
     let if_expr = Expr::If {
         cond,
-        then_branch: Box::leak(vec![then_stmt].into_boxed_slice()),
-        else_branch: Some(Box::leak(vec![else_stmt].into_boxed_slice())),
+        then_branch: Box::leak(vec![leak(then_stmt)].into_boxed_slice()),
+        else_branch: Some(Box::leak(vec![leak(else_stmt)].into_boxed_slice())),
         is_expression: true,
         span: Span::new(FileId::DUMMY, 0, 6),
     };
@@ -2058,14 +2063,14 @@ fn test_if_expression_branch_type_match() {
         Literal::Bool(true),
         Span::new(FileId::DUMMY, 0, 1),
     )));
-    let then_block = vec![Stmt::Expression(Expr::Literal(
+    let then_block = vec![leak(Stmt::Expression(leak(Expr::Literal(
         Literal::Int(ast::IntLit::Small(42)),
         Span::new(FileId::DUMMY, 2, 4),
-    ))];
-    let else_block = vec![Stmt::Expression(Expr::Literal(
+    ))))];
+    let else_block = vec![leak(Stmt::Expression(leak(Expr::Literal(
         Literal::Bool(false),
         Span::new(FileId::DUMMY, 5, 10),
-    ))];
+    ))))];
     let if_expr = Expr::If {
         cond,
         then_branch: Box::leak(then_block.into_boxed_slice()),
@@ -2093,17 +2098,17 @@ fn test_if_expression_tuple() {
     let if_expr = Expr::If {
         cond,
         then_branch: Box::leak(
-            vec![Stmt::Expression(Expr::Literal(
+            vec![leak(Stmt::Expression(leak(Expr::Literal(
                 Literal::Int(ast::IntLit::Small(1)),
                 Span::new(FileId::DUMMY, 2, 3),
-            ))]
+            ))))]
             .into_boxed_slice(),
         ),
         else_branch: Some(Box::leak(
-            vec![Stmt::Expression(Expr::Literal(
+            vec![leak(Stmt::Expression(leak(Expr::Literal(
                 Literal::Int(ast::IntLit::Small(2)),
                 Span::new(FileId::DUMMY, 4, 5),
-            ))]
+            ))))]
             .into_boxed_slice(),
         )),
         is_expression: true,
@@ -8241,11 +8246,12 @@ fn test_move_reinitialization() {
 fn test_move_sibling_slots_independent() {
     let result = check_source(
         "def main() -> Int<32> {
-             set arr = [\"a\", \"b\", \"c\"];
-             let i: Int<32> = 2;
-             let j: Int<32> = 0;
-             let s = move arr[i];
-             let t = move arr[j];
+             set mut a = 0;
+             set mut b = 0;
+             set mut c = 0;
+             set mut arr: [&mut Int<32>; 3] = [&mut a, &mut b, &mut c];
+             let s = move arr[2];
+             let t = move arr[0];
              return 0;
          }",
     );
@@ -8263,9 +8269,11 @@ fn test_move_sibling_slots_independent() {
 fn test_move_hole_whole_move_allowed() {
     let result = check_source(
         "def main() -> Int<32> {
-             set arr = [\"a\", \"b\", \"c\"];
-             let i: Int<32> = 2;
-             let s = move arr[i];
+             set mut a = 0;
+             set mut b = 0;
+             set mut c = 0;
+             set mut arr: [&mut Int<32>; 3] = [&mut a, &mut b, &mut c];
+             let s = move arr[2];
              let t = move arr;
              return 0;
          }",
@@ -8274,6 +8282,223 @@ fn test_move_hole_whole_move_allowed() {
         result.is_ok(),
         "the hole-containing whole-array move must be allowed: {:?}",
         result
+    );
+}
+
+/// A `move` of a COPY value is a copy: the source stays usable.  The verdict
+/// is resolved on the typed body after the solve.
+#[test]
+fn test_move_of_a_copy_value_is_a_copy() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set arr = [\"a\", \"b\", \"c\"];
+             let t = move arr;
+             let u = arr;
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "`move` on a Copy value must behave as a copy: {:?}",
+        result
+    );
+}
+
+/// The non-Copy counterpart: moving the aggregate consumes it.
+#[test]
+fn test_move_of_a_non_copy_value_consumes_it() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut a = 0;
+             set mut b = 0;
+             set mut c = 0;
+             set mut arr: [&mut Int<32>; 3] = [&mut a, &mut b, &mut c];
+             let t = move arr;
+             let u = arr;
+             return 0;
+         }",
+    );
+    let errs = result.expect_err("moving a non-Copy aggregate must consume it");
+    assert!(
+        errs.iter().any(|e| e.contains("use of moved value")),
+        "the moved-value error must be reported: {errs:?}"
+    );
+}
+
+/// The checker's scope map mints a distinct binding identity per binding
+/// SITE: a shadowing binding is distinguishable from the binding it shadows —
+/// exactly what a name-keyed (`Symbol`) analysis cannot express.
+#[test]
+fn scoped_var_map_mints_distinct_binding_ids_under_shadowing() {
+    let map = ScopedVarMap::new();
+    let x = Symbol::intern("x");
+    map.insert_with_mut(x, TypeId::NONE, false);
+    let outer = map.binding_id(x).expect("the outer binding has an identity");
+    map.push_frame();
+    map.insert_with_mut(x, TypeId::NONE, false);
+    let inner = map.binding_id(x).expect("the inner binding has an identity");
+    assert_ne!(outer, inner, "a shadowing binding must get its own id");
+    map.pop_frame();
+    assert_eq!(
+        map.binding_id(x),
+        Some(outer),
+        "after the inner scope closes, the outer binding's identity is visible again"
+    );
+}
+
+/// Index resolution is keyed by BINDING IDENTITY: the branch's `let i = 5`
+/// is a different binding, so `arr[i]` still resolves to the outer `i = 0`
+/// and the double move of slot 0 is reported (a text-keyed env would have
+/// resolved `i` to 5 and missed it).
+#[test]
+fn test_move_dynamic_index_not_resolved_through_a_shadow() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut t1 = 0;
+             set mut t2 = 0;
+             set mut t3 = 0;
+             set mut arr: [&mut Int<32>; 3] = [&mut t1, &mut t2, &mut t3];
+             set mut i: Int<32> = 0;
+             if 1 > 0 { let i: Int<32> = 5; }
+             let s = move arr[i];
+             let t = move arr[0];
+             return 0;
+         }",
+    );
+    let errs = result.expect_err("the shadow must not re-key the index");
+    assert!(
+        errs.iter().any(|e| e.contains("use of moved value")),
+        "the double move must be the reported error, not a bounds error: {errs:?}"
+    );
+}
+
+/// A symbolic index resolves to its exact slot by identity: `i = 1` makes
+/// `arr[i]` slot 1, so moving slot 1 and slot 0 are siblings (the dynamic
+/// reading would reject them).
+#[test]
+fn test_move_symbolic_index_resolves_by_identity() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut t1 = 0;
+             set mut t2 = 0;
+             set mut t3 = 0;
+             set mut arr: [&mut Int<32>; 3] = [&mut t1, &mut t2, &mut t3];
+             set mut i: Int<32> = 1;
+             let s = move arr[i];
+             let t = move arr[0];
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "a symbolic index resolves to an exact slot by identity: {:?}",
+        result
+    );
+}
+
+/// An ASSIGNED index variable falls back to a dynamic index: its value at
+/// the use is not the initializer, so `arr[i]` and `arr[0]` overlap.
+#[test]
+fn test_move_assigned_index_stays_dynamic() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut t1 = 0;
+             set mut t2 = 0;
+             set mut t3 = 0;
+             set mut arr: [&mut Int<32>; 3] = [&mut t1, &mut t2, &mut t3];
+             set mut i: Int<32> = 0;
+             i = 0;
+             let s = move arr[i];
+             let t = move arr[0];
+             return 0;
+         }",
+    );
+    let errs = result.expect_err("an assigned index must stay dynamic");
+    assert!(
+        errs.iter().any(|e| e.contains("use of moved value")),
+        "the overlap must be reported: {errs:?}"
+    );
+}
+
+/// The hole must travel on the ASSIGNMENT-target path too (`t = move arr`),
+/// not only on `let t = move arr`.
+#[test]
+fn test_move_hole_travels_through_assign_target() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut a = 0;
+             set mut b = 0;
+             set mut c = 0;
+             set mut d = 0;
+             set mut e = 0;
+             set mut f = 0;
+             set mut arr: [&mut Int<32>; 3] = [&mut a, &mut b, &mut c];
+             set mut t: [&mut Int<32>; 3] = [&mut d, &mut e, &mut f];
+             let s = move arr[0];
+             t = move arr;
+             let u = move t[0];
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "a whole-value move into an assignment target must carry the holes: {:?}",
+        result
+    );
+}
+
+    /// A whole-value move into a NON-root assignment target carries the
+    /// aggregate's holes onto the destination sub-place.
+    #[test]
+    fn test_move_hole_travels_through_non_root_assign_target() {
+        let result = check_source(
+            "def main() -> Int<32> {
+                set mut a = 0;
+                set mut b = 0;
+                set mut c = 0;
+                set mut d = 0;
+                set mut e = 0;
+                set mut f = 0;
+                set mut arr: [&mut Int<32>; 3] = [&mut a, &mut b, &mut c];
+                set mut t: [[&mut Int<32>; 3]; 2] = [
+                    [&mut d, &mut e, &mut f],
+                    [&mut d, &mut e, &mut f],
+                ];
+                let s = move arr[0];
+                t[0] = move arr;
+                let u = move t[0][0];
+                return 0;
+            }",
+        );
+        let errs = result.expect_err("the hole must travel onto t[0][0]");
+        assert!(
+            errs.iter().any(|e| e.contains("use of moved value")),
+            "the moved-value error must be reported: {errs:?}"
+        );
+    }
+
+/// A same-name shadow move (`let arr = move arr`) inside a nested block must
+/// not lose the holes: the hole collection runs before the destination retain.
+#[test]
+fn test_move_hole_survives_same_name_shadow_move() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut a = 0;
+             set mut b = 0;
+             set mut c = 0;
+             set mut arr: [&mut Int<32>; 3] = [&mut a, &mut b, &mut c];
+             let s = move arr[0];
+             if 1 > 0 {
+                 let arr = move arr;
+                 let u = move arr[0];
+             }
+             return 0;
+         }",
+    );
+    let errs = result.expect_err("the shadow move must keep the holes");
+    assert!(
+        errs.iter().any(|e| e.contains("use of moved value")),
+        "the hole must survive the same-name shadow move: {errs:?}"
     );
 }
 
@@ -10725,6 +10950,97 @@ fn test_m3_ro_field_operand_freezes_referent() {
     assert!(
         result.is_err(),
         "a write through a reference frozen by `&ro (h.r)` must be rejected: {:?}",
+        result
+    );
+}
+
+/// Control: a plain shared borrow of a deref (`&(*r)`) is an ordinary NLL
+/// loan, not a `&ro` freeze — an UNUSED binding must NOT freeze the referent
+/// (rustc accepts this shape).
+#[test]
+fn test_unused_shared_borrow_of_deref_does_not_freeze() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut a = 42;
+             set r: &mut Int<32> = &mut a;
+             let s = &(*r);
+             *r = 5;
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "an unused plain `&(*r)` must not freeze the referent: {:?}",
+        result
+    );
+}
+
+/// The unused-`&ro` freeze must span successor blocks, not only the borrow's
+/// own block (the synthetic liveness is anchored at every block terminator).
+#[test]
+fn test_unused_ro_freeze_spans_successor_blocks() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut a = 0;
+             set r: &mut Int<32> = &mut a;
+             let s = &ro r;
+             if 1 > 0 { a = 5; }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "an unused `&ro` must freeze the referent in successor blocks: {:?}",
+        result
+    );
+}
+
+/// Binding identity: an UNUSED `&ro` whose name is reused by a USED binding
+/// in an inner scope must still freeze its referent.  The per-symbol rule
+/// saw the inner use and released it (the documented limitation).
+#[test]
+fn test_unused_ro_with_a_shadowed_same_name_use_still_freezes() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut a = 0;
+             set r: &mut Int<32> = &mut a;
+             let s = &ro r;
+             if 1 > 0 {
+                 set s = 7;
+                 let t = s;
+             }
+             a = 5;
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "the outer unused `&ro` must freeze `a` despite the shadowed use: {:?}",
+        result
+    );
+}
+
+/// The complement: a USED `&ro` releases at its last use even when a
+/// same-named binding exists elsewhere — identity, not text.
+#[test]
+fn test_used_ro_releases_with_a_shadowed_same_name_binding() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut a = 0;
+             set r: &mut Int<32> = &mut a;
+             let s = &ro r;
+             let t = s;
+             if 1 > 0 {
+                 set s = 7;
+                 let u = s;
+             }
+             a = 5;
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "a used `&ro` must release at its last use: {:?}",
         result
     );
 }

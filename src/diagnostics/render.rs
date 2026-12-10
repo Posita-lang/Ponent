@@ -39,7 +39,14 @@ fn line_columns_slot(line_ptr: usize, line_no: usize) -> usize {
     // already yields ≤32 bits), but the previous `as usize` read like a platform-dependent
     // narrowing that was not happening.
     let mixed = ((line_ptr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32;
-    ((mixed as usize) ^ line_no) & (LINE_COLUMNS_SLOTS - 1)
+    // `^ line_no` alone fed only `line_no`'s low bits into the `& 3` mask, so lines 0/4/8 of one
+    // source mapped to the same slot: three locators on one long file thrashed the cache to 1-way
+    // (correct output, catastrophic slowness — a full `LineColumns::new` per query).  Folding the
+    // line number through the same multiplicative spread (high bits of `n * K`, not `n` itself)
+    // keeps consecutive lines distinct *and* breaks the 4-apart class;
+    // `line_columns_slot_mixes_both_coordinates` pins both properties.
+    let line_mixed = ((line_no as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32;
+    ((mixed ^ line_mixed) as usize) & (LINE_COLUMNS_SLOTS - 1)
 }
 
 /// Cached line tables per ctx (`line_columns_slot` masks into this; currently 4).
@@ -199,7 +206,9 @@ pub(crate) fn source_fingerprint(s: &str) -> u128 {
     // `usize` on a 32-bit target for sources above ~613 MB.
     let (windows, span) = fingerprint_window_geometry(b.len());
     let len = b.len() as u64;
-    let denom = (windows - 1).max(1) as u64;
+    // `windows >= 8` by construction in `fingerprint_window_geometry`, so this cannot be
+    // zero — the old `.max(1)` implied a `windows == 1` state that cannot exist.
+    let denom = (windows - 1) as u64;
     for i in 0..windows {
         let at = (i as u64 * span as u64 / denom) as usize;
         let end = (at + 8).min(b.len());
@@ -635,6 +644,19 @@ impl<'a> RenderCtx<'a> {
         if pos > 0 {
             cache[..=pos].rotate_right(1);
         }
+        // Debug-only ABA tripwire on the **hit** path.  The `(ptr, len)` trust rests on every live
+        // source in a batch being distinct, which the borrow checker enforces for the emitter's own
+        // constructors but not for a `pub` `RenderCtx` reused across calls (source freed between
+        // renders, a new one allocated at the same address/length).  In debug builds every entry
+        // carries a real fingerprint (`need_fp` includes `cfg!(debug_assertions)` and `preload`
+        // refuses the `0` sentinel), so recomputing is exact and turns silent wrong line numbers
+        // into a panic in every test suite.  Release keeps the O(1) hit.
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            cache[0].tables.fingerprint(),
+            crate::diagnostics::render::source_fingerprint(source),
+            "(ptr, len) ABA: the LRU entry belongs to a different source"
+        );
         Some(cache[0].tables.clone())
     }
 
@@ -1265,6 +1287,18 @@ mod tests {
                 assert_ne!(p(base, no), p(base, no + 1), "base {base:#x} line {no}");
             }
         }
+        // The old `mixed ^ line_no` fed only `line_no`'s low two bits into the `& 3` mask, so
+        // lines four apart collided as a class — the shape that degraded this cache to 1-way on
+        // a file with three locators on one long line.
+        for base in [0x1000usize, 0x1010, 0x1040, 0x2000, 0x7fff_ffff] {
+            for no in [0usize, 1, 2, 3, 5, 9, 100] {
+                assert_ne!(
+                    p(base, no),
+                    p(base, no + super::LINE_COLUMNS_SLOTS),
+                    "base {base:#x} line {no}: lines {LINE_COLUMNS_SLOTS} apart must differ"
+                );
+            }
+        }
         // Bases a multiple of 64 apart used to collide as a *class* (bits 4–5 were the only
         // address bits in the mix).  A fixed line number over 32 such bases must reach every
         // slot; per-pair equality is a 1/4 coincidence and is not asserted.
@@ -1317,7 +1351,7 @@ mod tests {
         // is the one a large real source gets.
         let len = 500_000usize;
         let (windows, span) = super::fingerprint_window_geometry(len);
-        let denom = (windows - 1).max(1);
+        let denom = windows - 1;
         let step = span / denom;
         let a = "x".repeat(len);
         for i in 0..windows {
@@ -2013,7 +2047,7 @@ mod perf_probes {
         let cx = RenderCtx::new(&opts, None);
         for len in [128usize, 1024, 4096] {
             let msg = "word ".repeat(len / 5 + 1);
-            let diag = Diagnostic::error(msg.as_str()).with_file_name("src/lib.pn");
+            let diag = Diagnostic::error(msg.as_str()).with_file_name("src/lib.ps");
             let renderer = crate::diagnostics::renderers::short::ShortRenderer::new();
             let mut out = String::new();
             renderer.render_into(&diag, &cx, &mut out);

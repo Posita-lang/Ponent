@@ -354,6 +354,14 @@ pub fn serve_explain(listener: &TcpListener, code: &str) -> std::io::Result<()> 
             if !served && delivered.load(Ordering::Acquire) {
                 served = true;
                 idle_deadline = Some(now + POST_SERVE_IDLE);
+                // The page is out; from here the only expected traffic is See-also requests
+                // (which carry data, so the defer timer cannot delay them) and preconnects,
+                // which must be *accepted* so the exit drain can close them with `shutdown`
+                // instead of leaving them deferred in the backlog for the kernel to RST at
+                // exit — the exact failure this guard's `Option`/`take()` exists to prevent.
+                // It was only released on the non-unix serial path, i.e. not on the branch
+                // that actually maintains a `pending` set.
+                drop(defer_accept.take());
             }
             if idle_deadline.is_some_and(|idle| now >= idle) {
                 break;
@@ -728,6 +736,10 @@ pub fn serve_explain(listener: &TcpListener, code: &str) -> std::io::Result<()> 
     #[cfg(unix)]
     if !served && delivered.load(Ordering::Acquire) {
         served = true;
+        // Same reason as the loop transition: the page was delivered (by a worker), so any
+        // preconnect still sitting behind the defer timer must be accepted eagerly for the
+        // exit drain to close it cleanly.
+        drop(defer_accept.take());
     }
     let result = if served {
         Ok(())
@@ -1178,12 +1190,21 @@ fn scan_framing(headers: &[u8], first_line_is_request: bool) -> HeaderFraming {
             // never sends EOF, so every such request sat out the full 1 s read budget.
             // A list that names any *real* coding (`chunked`, or `identity, chunked`) is
             // still unprovable and must keep the flag.
+            let mut saw_token = false;
             let only_identity = value
                 .split(|&b| b == b',')
                 .map(|token| token.trim_ascii())
                 .filter(|token| !token.is_empty())
-                .all(|token| token.eq_ignore_ascii_case(b"identity"));
-            if !only_identity {
+                .all(|token| {
+                    saw_token = true;
+                    token.eq_ignore_ascii_case(b"identity")
+                });
+            // An empty value (or an all-empty token list) names **no** coding: `all` is
+            // vacuously true there, so the identity exemption would treat an unparseable
+            // framing field as provable and reuse the connection with an unread body — the
+            // exact direction this parser's leniency policy forbids.  Like any other
+            // unprovable coding, it drains to EOF and closes.
+            if !saw_token || !only_identity {
                 framing.has_transfer_encoding = true;
             }
         } else if name.eq_ignore_ascii_case(b"connection") {
@@ -2105,10 +2126,7 @@ fn serve_page_after_prefix(
         // below (unparseable line, bad version, bad target) must suppress the body
         // too, and `HEAD /E030 HTTP/2` used to receive one.  `space or tab` after
         // the method, matching `parse_request_line`'s separator policy.
-        let head_only = line
-            .as_bytes()
-            .strip_prefix(b"HEAD")
-            .is_some_and(|rest| rest.first().is_some_and(|&b| b == b' ' || b == b'\t'));
+        let head_only = request_line_is_head(line.as_bytes());
         // Validate the full three-token grammar and version before
         // any routing decision, exactly like the persistent dispatcher.
         let Some(req) = parse_request_line(line.as_ref()) else {

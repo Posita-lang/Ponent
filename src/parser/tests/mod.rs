@@ -528,6 +528,213 @@ fn test_deref_prefix() {
     assert_eq!(program.items.len(), 1);
 }
 
+/// Extract the value of the first `set` in a one-function program.
+fn first_set_value(program: &Program<'static, 'static>) -> &'static crate::ast::Expr<'static> {
+    let crate::ast::Item::FunctionDef {
+        body: Some(body), ..
+    } = &program.items[0]
+    else {
+        panic!("expected a function definition");
+    };
+    body.iter()
+        .find_map(|s| match s {
+            crate::ast::Stmt::VariableDef { value: Some(v), .. } => Some(v),
+            _ => None,
+        })
+        .expect("expected a `set` with a value")
+}
+
+/// Postfix binds tighter than unary `-`/`*`/`~`/`move` — the same rule
+/// the `&` arm documents.  `-rect.width` is `-(rect.width)`, not
+/// `(-rect).width`.  Before the fix the operand was parsed with
+/// `parse_prefix`, which stops before every postfix operator.
+#[test]
+fn unary_operators_include_the_postfix_chain() {
+    let program = check_parse("def main() { set x = -rect.width; }");
+    let value = first_set_value(&program);
+    assert!(
+        matches!(
+            value,
+            crate::ast::Expr::UnaryOp { op: crate::ast::UnaryOp::Neg, expr, .. }
+                if matches!(**expr, crate::ast::Expr::FieldAccess { .. })
+        ),
+        "unary minus must wrap the field access, got {value:?}"
+    );
+
+    let program = check_parse("def main() { set x = *p.field; }");
+    let value = first_set_value(&program);
+    assert!(
+        matches!(
+            value,
+            crate::ast::Expr::UnaryOp { op: crate::ast::UnaryOp::Deref, expr, .. }
+                if matches!(**expr, crate::ast::Expr::FieldAccess { .. })
+        ),
+        "deref must wrap the field access, got {value:?}"
+    );
+
+    let program = check_parse("def main() { set x = ~m.f; }");
+    let value = first_set_value(&program);
+    assert!(
+        matches!(
+            value,
+            crate::ast::Expr::UnaryOp { op: crate::ast::UnaryOp::BitNot, expr, .. }
+                if matches!(**expr, crate::ast::Expr::FieldAccess { .. })
+        ),
+        "bit-not must wrap the field access, got {value:?}"
+    );
+
+    let program = check_parse("def main() { set x = move a.b; }");
+    let value = first_set_value(&program);
+    assert!(
+        matches!(
+            value,
+            crate::ast::Expr::Move(inner, _)
+                if matches!(**inner, crate::ast::Expr::FieldAccess { .. })
+        ),
+        "move must wrap the field access, got {value:?}"
+    );
+}
+
+/// `not` is NOT in the unary `-`/`*` family: SYNTAX.md's precedence table
+/// puts `not` at level 10, below comparison (7), so `not a == b` is
+/// `not (a == b)`.  A prior review claimed this should be `(not a) == b`;
+/// per the specification it must stay low-precedence.
+#[test]
+fn not_binds_looser_than_comparison() {
+    let program = check_parse("def main() { set x = not a == b; }");
+    let value = first_set_value(&program);
+    assert!(
+        matches!(
+            value,
+            crate::ast::Expr::UnaryOp { op: crate::ast::UnaryOp::Not, expr, .. }
+                if matches!(**expr, crate::ast::Expr::BinaryOp { .. })
+        ),
+        "`not` must apply to the whole comparison, got {value:?}"
+    );
+}
+
+/// SYNTAX.md puts `not` (10) *above* range (11): `not a .. b` is
+/// `(not a) .. b`.  This is the case the `parse_expr_bp(2)` operand
+/// actually changes; the `==` case parses the same under bp 1.
+#[test]
+fn not_binds_tighter_than_range() {
+    let program = check_parse("def main() { set x = not a .. b; }");
+    let value = first_set_value(&program);
+    assert!(
+        matches!(
+            value,
+            crate::ast::Expr::Range { start: Some(inner), .. }
+                if matches!(**inner, crate::ast::Expr::UnaryOp { op: crate::ast::UnaryOp::Not, .. })
+        ),
+        "`not` must bind tighter than range: (not a)..b, got {value:?}"
+    );
+}
+
+/// A const-generic parameter default sits inside an unclosed `<…>` list;
+/// the unbraced form must stop at `>` instead of consuming it as a
+/// comparison operator.
+#[test]
+fn const_param_default_parses() {
+    let program = check_parse("def f<const N: usize = 8>() { }");
+    assert_eq!(program.items.len(), 1);
+}
+
+/// `else if` chains are assembled iteratively.  Before the fix each link
+/// recursed into `parse_if_stmt`/`parse_if_expr`, so a long chain grew the
+/// native stack linearly and overflowed before any guard could fire.
+#[test]
+fn long_else_if_chain_parses_without_stack_growth() {
+    let mut src = String::from("def main() { if c { }");
+    for _ in 0..50_000 {
+        src.push_str(" else if c { }");
+    }
+    src.push_str(" }");
+    let mut parser = new_parser(&src);
+    let result = parser.parse_program();
+    assert!(
+        result.is_ok(),
+        "a 50 000-link else-if chain must parse: {:?}",
+        result.err()
+    );
+    assert!(
+        parser.diagnostics.is_empty(),
+        "unexpected diagnostics: {:?}",
+        parser.diagnostics
+    );
+}
+
+/// Every link in an `else if` chain spans to the end of the whole chain,
+/// exactly as the recursive form did: an inner link's extent includes its
+/// `else` branch.
+#[test]
+fn else_if_links_span_the_whole_chain() {
+    let program = check_parse("def main() { if a { } else if b { } else { } }");
+    let crate::ast::Item::FunctionDef {
+        body: Some(body), ..
+    } = &program.items[0]
+    else {
+        panic!("expected a function definition");
+    };
+    let (outer_span, else_branch) = body
+        .iter()
+        .find_map(|s| match s {
+            crate::ast::Stmt::If {
+                span,
+                else_branch: Some(eb),
+                ..
+            } => Some((span, eb)),
+            _ => None,
+        })
+        .expect("expected an if statement with an else branch");
+    let crate::ast::Stmt::If { span: inner_span, .. } = &else_branch[0] else {
+        panic!("expected the inner link to be an if statement");
+    };
+    assert_eq!(
+        outer_span.end, inner_span.end,
+        "the inner link must reach the end of the chain"
+    );
+    assert!(
+        inner_span.start > outer_span.start,
+        "the inner link must start after `else`"
+    );
+}
+
+/// SYNTAX.md: the layout attribute list is terminated by a semicolon.
+/// `}` without it must be a diagnostic, not a run-away parse that eats
+/// the rest of the file; a non-attribute token must be rejected rather
+/// than interned as `"IntLiteral(5)"`.
+#[test]
+fn layout_requires_a_terminating_semicolon() {
+    let program = check_parse("layout Foo { packed; }");
+    assert_eq!(program.items.len(), 1);
+    let errs = check_parse_err("layout Foo { packed }");
+    let rendered = format!("{errs:?}");
+    assert!(
+        rendered.contains("terminated by"),
+        "expected the missing-semicolon diagnostic, got {rendered}"
+    );
+    // A non-attribute token must be rejected, not interned as
+    // "IntLiteral(5)" and accepted.
+    check_parse_fails("layout Foo { 5; }");
+}
+
+/// The expression-position chain is the riskier rewrite: `if` reached via
+/// `parse_expr_bp` must also assemble iteratively.
+#[test]
+fn long_else_if_chain_in_expression_position_parses() {
+    let mut src = String::from("def main() { set x = if c { 1 }");
+    for _ in 0..20_000 {
+        src.push_str(" else if c { 2 }");
+    }
+    src.push_str(" else { 3 }; }");
+    let mut parser = new_parser(&src);
+    assert!(
+        parser.parse_program().is_ok(),
+        "a 20 000-link expression else-if chain must parse: {:?}",
+        parser.diagnostics
+    );
+}
+
 #[test]
 fn test_finally_block() {
     let program = check_parse("def main() { } finally { }");
@@ -968,14 +1175,9 @@ fn test_cfg_attribute() {
 fn test_module_doc_comment() {
     let src = "//! module doc\ndef main() { }";
     let program = check_parse(src);
-    // Module docs (`//!`) belong to the doc side channel, NOT to any
-    // item's `doc` field — the grammar stream must stay doc-free.
-    match &program.items[0] {
-        Item::FunctionDef { doc, .. } => {
-            assert_eq!(doc.as_deref(), None);
-        }
-        _ => panic!("expected FunctionDef"),
-    }
+    // Module docs (`//!`) belong to the doc side channel; the grammar
+    // stream and the item carry no doc text at all (single channel).
+    assert!(matches!(&program.items[0], Item::FunctionDef { .. }));
     assert_eq!(program.doc_map.docs.len(), 1);
     assert!(program.doc_map.docs[0].is_module);
     assert_eq!(program.doc_map.docs[0].text, "module doc");
@@ -985,17 +1187,13 @@ fn test_module_doc_comment() {
 fn test_item_doc_comment_via_doc_channel() {
     let src = "/// @spec A spec\n/// more\ndef f(x) { return x; }";
     let program = check_parse(src);
-    // `///` docs are diverted to the doc channel by the lexer, then
-    // pulled back into the item's `doc` field by anchor — the grammar
-    // stream itself must contain no doc tokens.
-    match &program.items[0] {
-        Item::FunctionDef { doc, .. } => {
-            assert_eq!(doc.as_deref(), Some("@spec A spec\nmore"));
-        }
-        _ => panic!("expected FunctionDef"),
-    }
+    // `///` docs live only in the doc channel (anchored to the item); the
+    // grammar stream and the item carry no doc text.
+    assert!(matches!(&program.items[0], Item::FunctionDef { .. }));
     assert_eq!(program.doc_map.docs.len(), 2);
     assert!(program.doc_map.docs.iter().all(|d| !d.is_module));
+    assert_eq!(program.doc_map.docs[0].text, "@spec A spec");
+    assert_eq!(program.doc_map.docs[1].text, "more");
 }
 
 #[test]
@@ -1536,7 +1734,7 @@ fn test_replace_ident_renames_into_nested_stmt() {
     else {
         panic!("expected an if statement");
     };
-    let collect_names = |stmts: &[Stmt<'static>]| -> Vec<Symbol> {
+    let collect_names = |stmts: &[&'static Stmt<'static>]| -> Vec<Symbol> {
         let mut names = Vec::new();
         for s in stmts {
             if let Stmt::Expression(e) = s {

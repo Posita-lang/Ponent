@@ -19,6 +19,12 @@ impl<'src, 'input> Parser<'src, 'input> {
         self.advance(); // consume <
         let mut p = Vec::new();
         loop {
+            // A trailing comma before `>` is legal (`<T,>`, `<const N: usize,>`).
+            // Only after at least one parameter, so an empty `<>` still errors.
+            if !p.is_empty() && matches!(self.peek(), Some(Token::Gt) | Some(Token::Shr)) {
+                self.expect_gt()?;
+                break;
+            }
             if matches!(self.peek(), Some(Token::Const)) {
                 p.push(self.parse_const_param(bump)?);
             } else {
@@ -123,7 +129,19 @@ impl<'src, 'input> Parser<'src, 'input> {
         let ty = self.parse_type(bump)?;
         let default = if matches!(self.peek(), Some(Token::Assign)) {
             self.advance();
-            Some(Self::alloc_shared(bump, self.parse_expr(bump)?))
+            // The default sits inside an unclosed `<…>` list.  An
+            // unbraced default must stop at `>` / `,`, so comparisons
+            // are forbidden (`default = 8 > )` would otherwise consume
+            // the list's closing `>` as a `Gt` operator).  A braced
+            // default is self-delimiting and may contain comparisons.
+            let expr = if matches!(self.peek(), Some(Token::LBrace)) {
+                self.parse_expr(bump)?
+            } else {
+                self.with_restrictions(ParseRestrictions::NO_COMPARISON, |this| {
+                    this.parse_expr(bump)
+                })?
+            };
+            Some(Self::alloc_shared(bump, expr))
         } else {
             None
         };

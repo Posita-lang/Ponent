@@ -387,6 +387,7 @@ pub(crate) fn check_function_moves<'input>(
     body: &[HirStmt<'input>],
     finally: &[HirStmt<'input>],
     non_copy_roots: &[Symbol],
+    facts: &crate::hir::polonius::BindingFacts,
 ) -> Vec<String> {
     // The CFG-level path-sensitive analysis (the flow-sensitive move
     // check): build the function's
@@ -397,7 +398,7 @@ pub(crate) fn check_function_moves<'input>(
     // §finally — it runs on every function-exit edge, so a moved value
     // used inside it is a use-after-move).
     let cfg = CfgGraph::build_function(body, finally);
-    check_cfg_moves(&cfg, non_copy_roots)
+    check_cfg_moves(&cfg, non_copy_roots, facts)
 }
 
 /// CFG-level forward move analysis: each basic block carries a moved-set
@@ -406,8 +407,13 @@ pub(crate) fn check_function_moves<'input>(
 /// a value moved on one path is possibly-moved after the join; a branch
 /// whose arms isolate moved-sets gets the precise per-arm treatment from
 /// `check_stmt_moves`).
-pub(crate) fn check_cfg_moves(cfg: &CfgGraph, non_copy_roots: &[Symbol]) -> Vec<String> {
+pub(crate) fn check_cfg_moves(
+    cfg: &CfgGraph,
+    non_copy_roots: &[Symbol],
+    facts: &crate::hir::polonius::BindingFacts,
+) -> Vec<String> {
     let n = cfg.blocks.len();
+    let consts = collect_const_index_env(cfg, facts);
     let mut block_moved: Vec<HashSet<FrozenPlace>> = vec![HashSet::new(); n];
     // First pass: forward-propagate the "is non-Copy" predicate so each
     // block's entry snapshot contains the non-Copy variables introduced in
@@ -425,6 +431,12 @@ pub(crate) fn check_cfg_moves(cfg: &CfgGraph, non_copy_roots: &[Symbol]) -> Vec<
                 entry.extend(block_non_copy[p.0].iter().cloned());
             }
             let mut out = entry.clone();
+            // `non_copy_roots` is the STATIC, resolved §Copy verdict for the
+            // function's bindings — it holds in every block.  The
+            // flow-sensitive growth below only adds bindings the type pass
+            // could not see; without this line the fixpoint rebuilds block 0's
+            // set from its (empty) predecessor set and drops the seed.
+            out.extend(non_copy_roots.iter().copied());
             propagate_block_non_copy(&cfg.blocks[b].stmts, &mut out);
             if out != block_non_copy[b] {
                 block_non_copy[b] = out;
@@ -456,6 +468,7 @@ pub(crate) fn check_cfg_moves(cfg: &CfgGraph, non_copy_roots: &[Symbol]) -> Vec<
                 &mut out,
                 &mut block_non_copy[b].clone(),
                 &mut Vec::new(),
+                &consts,
             );
             if out != block_moved[b] {
                 block_moved[b] = out;
@@ -479,6 +492,7 @@ pub(crate) fn check_cfg_moves(cfg: &CfgGraph, non_copy_roots: &[Symbol]) -> Vec<
             &mut out,
             &mut block_non_copy[b].clone(),
             &mut errs,
+            &consts,
         );
     }
     errs
@@ -499,10 +513,16 @@ fn propagate_block_non_copy<'input>(stmts: &[HirStmt<'input>], non_copy: &mut Ha
             ..
         } = stmt
         {
-            let src_is_non_copy = matches!(
-                v.as_ref(),
-                HirExpr::Ident(src, _, _) if non_copy.contains(src)
-            ) || matches!(v.as_ref(), HirExpr::Move(..));
+            let src_is_non_copy = match v.as_ref() {
+                HirExpr::Ident(src, _, _) => non_copy.contains(src),
+                // `move` of a Copy value is a copy — it does not make the
+                // binding non-Copy.  (This pass has no const environment;
+                // the root symbol is all the Copy test needs.)
+                HirExpr::Move(inner, _, _) => hir_expr_place(inner)
+                    .and_then(|p| place_root_symbol(&p))
+                    .is_some_and(|r| non_copy.contains(&r)),
+                _ => false,
+            };
             if src_is_non_copy {
                 non_copy.insert(*n);
             }
@@ -510,14 +530,89 @@ fn propagate_block_non_copy<'input>(stmts: &[HirStmt<'input>], non_copy: &mut Ha
     }
 }
 
+/// Index resolution is LITERAL-ONLY: this returns no symbolic bindings.
+///
+/// Symbols are interned by TEXT, so a function-wide `Symbol -> literal` map
+/// cannot distinguish binding identities: `if let`/`for`/`match` binders,
+/// closure and function parameters, and non-CFG-flattened block bindings all
+/// share the name but not the binding.  A resolve through the text therefore
+/// turns a genuinely dynamic (or differently bound) `arr[i]` into an exact
+/// `ConstIndex` and can hide a real double move (round-3 finding).  Until a
+/// binding-id-keyed resolution exists, only a syntactic literal index is
+/// exact; everything else stays `Index` and therefore conservative.
+/// The symbolic index environment, resolved by BINDING IDENTITY: each key is
+/// the use SPAN of an index variable that resolves — through the checker's
+/// binding-fact table — to a binding whose initializer is an integer literal
+/// and which is never assigned.  Text-keyed resolution was unsound under
+/// shadowing; identity is exact, and an assigned binding is excluded (its
+/// value at the use is not the initializer).
+type ConstIndexEnv = std::collections::HashMap<(u32, u32), u64>;
+
+fn collect_const_index_env(cfg: &CfgGraph, facts: &crate::hir::polonius::BindingFacts) -> ConstIndexEnv {
+    let mut out = ConstIndexEnv::new();
+    if facts.defs.is_empty() {
+        return out;
+    }
+    // Poison every ASSIGNED binding: an assignment changes the value the
+    // initializer established, so its uses must fall back to a dynamic index.
+    let mut assigned: HashSet<crate::hir::types::BindingId> = HashSet::new();
+    for blk in cfg.blocks() {
+        for stmt in &blk.stmts {
+            if let HirStmt::Assign { target, .. } = stmt
+                && let HirExpr::Ident(_, _, span) = target.as_ref()
+                && let Some((_, _, id)) = facts
+                    .uses
+                    .iter()
+                    .find(|(us, _, _)| us.start == span.start && us.end == span.end)
+            {
+                assigned.insert(*id);
+            }
+        }
+    }
+    for blk in cfg.blocks() {
+        for stmt in &blk.stmts {
+            let HirStmt::VariableDef {
+                span,
+                name: Some(n),
+                value: Some(v),
+                ..
+            } = stmt
+            else {
+                continue;
+            };
+            let HirExpr::Literal(crate::ast::Literal::Int(k), _, _) = v.as_ref() else {
+                continue;
+            };
+            let Some(k) = k.to_u64() else { continue };
+            let Some(def) = facts
+                .defs
+                .iter()
+                .find(|(ds, dsym, _)| dsym == n && ds.start == span.start && ds.end == span.end)
+            else {
+                continue;
+            };
+            if assigned.contains(&def.2) {
+                continue;
+            }
+            for (us, _, id) in &facts.uses {
+                if *id == def.2 {
+                    out.insert((us.start, us.end), k);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn check_block_moves<'input>(
     stmts: &[HirStmt<'input>],
     moved: &mut HashSet<FrozenPlace>,
     non_copy: &mut HashSet<Symbol>,
     errs: &mut Vec<String>,
+    consts: &ConstIndexEnv,
 ) {
     for stmt in stmts {
-        check_stmt_moves(stmt, moved, non_copy, errs);
+        check_stmt_moves(stmt, moved, non_copy, errs, consts);
     }
 }
 
@@ -531,6 +626,7 @@ fn mark_value_consumed<'input>(
     v: &HirExpr<'input>,
     non_copy: &HashSet<Symbol>,
     moved: &mut HashSet<FrozenPlace>,
+    consts: &ConstIndexEnv,
 ) {
     match v {
         HirExpr::Ident(src, _, _) => {
@@ -539,7 +635,13 @@ fn mark_value_consumed<'input>(
             }
         }
         HirExpr::Move(inner, _, _) => {
-            if let Some(p) = hir_expr_place(inner) {
+            // `move x` on a COPY value is still a copy (SYNTAX.md §Copy).
+            // `non_copy` is resolved in phase B on the typed body (the
+            // worker's binding map is merged into the driver context after
+            // the solve), so a Copy value is not consumed.
+            if let Some(p) = hir_expr_place_with(inner, consts)
+                && place_root_symbol(&p).is_some_and(|r| non_copy.contains(&r))
+            {
                 moved.insert(p);
             }
         }
@@ -575,11 +677,46 @@ fn format_frozen_place(place: &FrozenPlace, out: &mut String) {
     }
 }
 
+/// Whether a use of `read_place` conflicts with a previously moved
+/// `moved_place`.
+///
+/// The RFC unified place rule: a moved ELEMENT leaves a hole in its
+/// aggregate — the hole travels as an uninitialized slot, so the whole
+/// aggregate and its sibling elements remain usable; only the moved
+/// element itself is dead.  Element identity is exact for `ConstIndex`,
+/// which the const environment produces for `a[0]` and for `a[i]` when
+/// `i` is a single immutable literal binding.  An UNRESOLVED dynamic
+/// index stays `Index` and is conservative: it overlaps every element
+/// and the aggregate in both directions (rustc's
+/// `ProjectionElem::Index`).
+///
+/// `hole_travels` marks the read as the operand of a whole-value `move`
+/// (`let t = move a` after `move a[0]`): the hole travels into the new
+/// owner, so the whole-aggregate read is permitted.  A PLAIN whole read
+/// (`let t = a`) still conflicts — reading the aggregate would read the
+/// hole.
+fn move_conflicts(
+    moved_place: &FrozenPlace,
+    read_place: &FrozenPlace,
+    hole_travels: bool,
+) -> bool {
+    use FrozenPlace::{ConstIndex, Root};
+    match (moved_place, read_place) {
+        // A KNOWN element: a different known element is a sibling.
+        (ConstIndex(mb, i), ConstIndex(rb, j)) if mb == rb && i != j => return false,
+        // The hole travels through a whole-value MOVE, not through a read.
+        (ConstIndex(..), Root(_)) if hole_travels => return false,
+        _ => {}
+    }
+    place_is_prefix_of(moved_place, read_place) || place_is_prefix_of(read_place, moved_place)
+}
+
 fn check_stmt_moves<'input>(
     stmt: &HirStmt<'input>,
     moved: &mut HashSet<FrozenPlace>,
     non_copy: &mut HashSet<Symbol>,
     errs: &mut Vec<String>,
+    consts: &ConstIndexEnv,
 ) {
     // The statement's reads — a use of a moved place is the error.
     // Collect precise read places (FrozenPlace) rather than bare symbols,
@@ -590,22 +727,35 @@ fn check_stmt_moves<'input>(
             value, target, op, ..
         } => {
             let mut out = Vec::new();
-            collect_read_places_into(value, &mut out);
+            collect_read_places_into(value, &mut out, consts);
             if op.is_some() {
                 // Compound assignment reads the whole target's old value.
-                collect_read_places_into(target, &mut out);
+                collect_read_places_into(target, &mut out, consts);
             } else {
                 // Plain write: only reads the target's index/base (not the
                 // target itself — the written place is not read).
-                collect_read_places_in_write_target(target, &mut out);
+                collect_read_places_in_write_target(target, &mut out, consts);
             }
             out
         }
         _ => {
             let mut out = Vec::new();
-            collect_read_places_in_stmt(stmt, &mut out);
+            collect_read_places_in_stmt(stmt, &mut out, consts);
             out
         }
+    };
+    // A whole-value `move` read (`let t = move a`) may carry the aggregate's
+    // holes into the new binding; a plain whole read (`let t = a`) may not.
+    let hole_travels_place: Option<FrozenPlace> = match stmt {
+        HirStmt::VariableDef {
+            value: Some(v), ..
+        }
+        | HirStmt::Assign { value: v, .. } => match v.as_ref() {
+            HirExpr::Move(inner, _, _) => hir_expr_place_with(inner, consts)
+                .filter(|p| matches!(p, FrozenPlace::Root(_))),
+            _ => None,
+        },
+        _ => None,
     };
     for read_place in &read_places {
         // Bidirectional prefix check:
@@ -613,9 +763,10 @@ fn check_stmt_moves<'input>(
         // - read is prefix of moved → read touches whole containing a moved part
         // For ConstIndex: arr[0] and arr[1] are NOT prefixes of each other,
         // so moving arr[0] does not block reading arr[1].
+        let hole_travels = hole_travels_place.as_ref() == Some(read_place);
         if moved
             .iter()
-            .any(|mp| place_is_prefix_of(mp, read_place) || place_is_prefix_of(read_place, mp))
+            .any(|mp| move_conflicts(mp, read_place, hole_travels))
         {
             let mut place_str = String::new();
             format_frozen_place(read_place, &mut place_str);
@@ -623,22 +774,63 @@ fn check_stmt_moves<'input>(
         }
     }
     match stmt {
+        // A destructuring binding (`let (x, y) = move pair`) has no single name,
+        // but its RHS still CONSUMES the value — without this arm the source
+        // stayed reusable (`let z = pair;` was accepted).  The binders are not
+        // tracked individually (no binding identity at this layer).
+        HirStmt::VariableDef {
+            name: None,
+            value: Some(v),
+            ..
+        } => {
+            mark_value_consumed(v.as_ref(), non_copy, moved, consts);
+        }
         HirStmt::VariableDef {
             name: Some(n),
             value: Some(v),
             ..
         } => {
-            let src_is_non_copy = matches!(
-                v.as_ref(),
-                HirExpr::Ident(src, _, _) if non_copy.contains(src)
-            ) || matches!(v.as_ref(), HirExpr::Move(..));
-            mark_value_consumed(v.as_ref(), non_copy, moved);
+            let src_is_non_copy = match v.as_ref() {
+                HirExpr::Ident(src, _, _) => non_copy.contains(src),
+                // `move` of a Copy value is a copy — it does not make the
+                // binding non-Copy.
+                HirExpr::Move(inner, _, _) => hir_expr_place_with(inner, consts)
+                    .and_then(|p| place_root_symbol(&p))
+                    .is_some_and(|r| non_copy.contains(&r)),
+                _ => false,
+            };
+            mark_value_consumed(v.as_ref(), non_copy, moved, consts);
             if src_is_non_copy {
                 non_copy.insert(*n);
             }
+            // Collect the aggregate's element holes BEFORE the retain below:
+            // `let arr = move arr` shadows and moves the SAME name, so the
+            // retain would delete exactly the holes that must travel.
+            let moved_holes: Option<(FrozenPlace, Vec<FrozenPlace>)> = match v.as_ref() {
+                HirExpr::Move(inner, _, _) => hir_expr_place_with(inner, consts).map(|from| {
+                    let holes: Vec<FrozenPlace> = moved
+                        .iter()
+                        .filter(|mp| **mp != from && place_is_prefix_of(&from, mp))
+                        .cloned()
+                        .collect();
+                    (from, holes)
+                }),
+                _ => None,
+            };
             // Re-initialization: clear ALL moved marks for this variable
             // (including sub-places like ConstIndex, Field, etc.).
             moved.retain(|mp| place_root_symbol(mp) != Some(*n));
+            // A whole-value move RE-BINDS the aggregate: its element holes
+            // travel with it (`let t = move arr` after `move arr[0]` leaves
+            // `t[0]` uninitialized).
+            if let Some((from, holes)) = moved_holes {
+                let to = FrozenPlace::Root(*n);
+                for hole in holes {
+                    if let Some(rekeyed) = rekey_prefix(&hole, &from, &to) {
+                        moved.insert(rekeyed);
+                    }
+                }
+            }
         }
         // The branch path propagation — the branches' moved states
         // merge (the union) at the join: a variable moved on ANY branch
@@ -664,14 +856,14 @@ fn check_stmt_moves<'input>(
             // { ... }`) — it was previously ignored (use-after-move false
             // negative).
             let mut pre = moved.clone();
-            mark_value_consumed(scrutinee, non_copy, &mut pre);
+            mark_value_consumed(scrutinee, non_copy, &mut pre, consts);
             let mut merged: HashSet<FrozenPlace> = HashSet::new();
             for arm in arms {
                 let mut am = pre.clone();
                 let mut nc_arm = non_copy.clone();
                 let tmp_stmt = HirStmt::Expression(arm.body.clone());
                 let tmp_arr = [tmp_stmt];
-                check_block_moves(&tmp_arr, &mut am, &mut nc_arm, errs);
+                check_block_moves(&tmp_arr, &mut am, &mut nc_arm, errs, consts);
                 merged.extend(am);
             }
             *moved = merged;
@@ -683,7 +875,21 @@ fn check_stmt_moves<'input>(
         // - *r = value     → removes Deref(Root(r)) exactly
         // - p.f = value    → removes Field(Root(p), f) exactly
         HirStmt::Assign { target, value, .. } => {
-            if let Some(target_place) = hir_expr_place(target) {
+            // The source aggregate's holes are collected BEFORE the target's
+            // marks are cleared: a self-assign (`arr = move arr`) must keep
+            // them, and the destination may be a non-root place.
+            let moved_holes: Option<(FrozenPlace, Vec<FrozenPlace>)> = match value.as_ref() {
+                HirExpr::Move(inner, _, _) => hir_expr_place_with(inner, consts).map(|from| {
+                    let holes: Vec<FrozenPlace> = moved
+                        .iter()
+                        .filter(|mp| **mp != from && place_is_prefix_of(&from, mp))
+                        .cloned()
+                        .collect();
+                    (from, holes)
+                }),
+                _ => None,
+            };
+            if let Some(target_place) = hir_expr_place_with(target, consts) {
                 moved.remove(&target_place);
                 // If target is a Root (whole-variable assignment), clear all
                 // sub-place hollow marks for that variable.
@@ -694,15 +900,27 @@ fn check_stmt_moves<'input>(
             }
             // The RHS of an assignment CONSUMES the value — `b = a`
             // moves `a` (previously unrecorded → double moves passed).
-            mark_value_consumed(value, non_copy, moved);
+            mark_value_consumed(value, non_copy, moved, consts);
+            // A whole-value move into an ASSIGNMENT target re-binds the
+            // aggregate too (`t = move arr`, `t[0] = move arr`): carry arr's
+            // element holes onto the destination sub-place.
+            if let Some((from, holes)) = moved_holes
+                && let Some(to) = hir_expr_place_with(target.as_ref(), consts)
+            {
+                for hole in holes {
+                    if let Some(rekeyed) = rekey_prefix(&hole, &from, &to) {
+                        moved.insert(rekeyed);
+                    }
+                }
+            }
         }
         // A `return` / bare expression statement also CONSUMES its
         // value (previously `_ => {}` — double moves passed).
         HirStmt::Return { value: Some(v), .. } => {
-            mark_value_consumed(v, non_copy, moved);
+            mark_value_consumed(v, non_copy, moved, consts);
         }
         HirStmt::Expression(e) if !matches!(e.as_ref(), HirExpr::Match { .. }) => {
-            mark_value_consumed(e, non_copy, moved);
+            mark_value_consumed(e, non_copy, moved, consts);
         }
         _ => {}
     }
@@ -965,14 +1183,19 @@ fn used_vars_in_write_target<'input>(expr: &HirExpr<'input>, out: &mut Vec<Symbo
 /// Top-level places (e.g. `arr[0]`) are collected as their full
 /// `ConstIndex`/`Index` form, not as `Root(arr)` — enabling the partial
 /// move check to distinguish `arr[0]` from `arr[1]`.
-fn collect_read_places_into<'input>(expr: &HirExpr<'input>, out: &mut Vec<FrozenPlace>) {
-    collect_read_places_into_inner(expr, false, out);
+fn collect_read_places_into<'input>(
+    expr: &HirExpr<'input>,
+    out: &mut Vec<FrozenPlace>,
+    consts: &ConstIndexEnv,
+) {
+    collect_read_places_into_inner(expr, false, out, consts);
 }
 
 fn collect_read_places_into_inner<'input>(
     expr: &HirExpr<'input>,
     in_place_base: bool,
     out: &mut Vec<FrozenPlace>,
+    consts: &ConstIndexEnv,
 ) {
     match expr {
         HirExpr::Ident(name, _, _) => {
@@ -982,20 +1205,20 @@ fn collect_read_places_into_inner<'input>(
         }
         HirExpr::FieldAccess { base, .. } => {
             if !in_place_base {
-                if let Some(p) = hir_expr_place(expr) {
+                if let Some(p) = hir_expr_place_with(expr, consts) {
                     out.push(p);
                 }
             }
-            collect_read_places_into_inner(base, true, out);
+            collect_read_places_into_inner(base, true, out, consts);
         }
         HirExpr::Index { base, index, .. } => {
             if !in_place_base {
-                if let Some(p) = hir_expr_place(expr) {
+                if let Some(p) = hir_expr_place_with(expr, consts) {
                     out.push(p);
                 }
             }
-            collect_read_places_into_inner(base, true, out);
-            collect_read_places_into_inner(index, false, out);
+            collect_read_places_into_inner(base, true, out, consts);
+            collect_read_places_into_inner(index, false, out, consts);
         }
         HirExpr::UnaryOp {
             op: UnaryOp::Deref,
@@ -1003,44 +1226,44 @@ fn collect_read_places_into_inner<'input>(
             ..
         } => {
             if !in_place_base {
-                if let Some(p) = hir_expr_place(expr) {
+                if let Some(p) = hir_expr_place_with(expr, consts) {
                     out.push(p);
                 }
             }
-            collect_read_places_into_inner(inner, true, out);
+            collect_read_places_into_inner(inner, true, out, consts);
         }
         HirExpr::UnaryOp {
             op: UnaryOp::RefMut | UnaryOp::Ro | UnaryOp::Ref,
             expr: inner,
             ..
         } => {
-            collect_read_places_into_inner(inner, false, out);
+            collect_read_places_into_inner(inner, false, out, consts);
         }
         HirExpr::UnaryOp { expr: inner, .. } => {
-            collect_read_places_into_inner(inner, false, out);
+            collect_read_places_into_inner(inner, false, out, consts);
         }
         HirExpr::BinaryOp { left, right, .. } => {
-            collect_read_places_into_inner(left, false, out);
-            collect_read_places_into_inner(right, false, out);
+            collect_read_places_into_inner(left, false, out, consts);
+            collect_read_places_into_inner(right, false, out, consts);
         }
         HirExpr::Move(inner, _, _) => {
-            collect_read_places_into_inner(inner, in_place_base, out);
+            collect_read_places_into_inner(inner, in_place_base, out, consts);
         }
         HirExpr::Call { callee, args, .. } => {
-            collect_read_places_into_inner(callee, false, out);
+            collect_read_places_into_inner(callee, false, out, consts);
             for a in args {
-                collect_read_places_into_inner(a, false, out);
+                collect_read_places_into_inner(a, false, out, consts);
             }
         }
         HirExpr::Match {
             scrutinee, arms, ..
         } => {
-            collect_read_places_into_inner(scrutinee, false, out);
+            collect_read_places_into_inner(scrutinee, false, out, consts);
             for a in arms {
                 if let Some(g) = &a.guard {
-                    collect_read_places_into_inner(g, false, out);
+                    collect_read_places_into_inner(g, false, out, consts);
                 }
-                collect_read_places_in_stmt(&HirStmt::Expression(a.body.clone()), out);
+                collect_read_places_in_stmt(&HirStmt::Expression(a.body.clone()), out, consts);
             }
         }
         HirExpr::If {
@@ -1055,45 +1278,45 @@ fn collect_read_places_into_inner<'input>(
             else_branch,
             ..
         } => {
-            collect_read_places_into_inner(cond, false, out);
+            collect_read_places_into_inner(cond, false, out, consts);
             for s in then_branch {
-                collect_read_places_in_stmt(s, out);
+                collect_read_places_in_stmt(s, out, consts);
             }
             if let Some(e) = else_branch {
                 for s in e {
-                    collect_read_places_in_stmt(s, out);
+                    collect_read_places_in_stmt(s, out, consts);
                 }
             }
         }
         HirExpr::LeaveWith { expr: inner, .. } => {
-            collect_read_places_into_inner(inner, false, out);
+            collect_read_places_into_inner(inner, false, out, consts);
         }
         HirExpr::Catch { expr, branches, .. } => {
-            collect_read_places_into_inner(expr, false, out);
+            collect_read_places_into_inner(expr, false, out, consts);
             for b in branches {
                 for s in &b.body {
-                    collect_read_places_in_stmt(s, out);
+                    collect_read_places_in_stmt(s, out, consts);
                 }
             }
         }
         HirExpr::Block(stmts, _, _) => {
             for s in stmts {
-                collect_read_places_in_stmt(s, out);
+                collect_read_places_in_stmt(s, out, consts);
             }
         }
         HirExpr::Tuple(elems, _, _) | HirExpr::Array(elems, _, _) => {
             for el in elems {
-                collect_read_places_into_inner(el, false, out);
+                collect_read_places_into_inner(el, false, out, consts);
             }
         }
         HirExpr::StructLit { fields, .. } => {
             for (_, val) in fields {
-                collect_read_places_into_inner(val, false, out);
+                collect_read_places_into_inner(val, false, out, consts);
             }
         }
         HirExpr::EnumLit { payload, .. } => {
             if let Some(p) = payload {
-                collect_read_places_into_inner(p, false, out);
+                collect_read_places_into_inner(p, false, out, consts);
             }
         }
         HirExpr::Cast { expr: inner, .. }
@@ -1104,36 +1327,36 @@ fn collect_read_places_into_inner<'input>(
         | HirExpr::PolyBox { expr: inner, .. }
         | HirExpr::PolyUnbox { expr: inner, .. }
         | HirExpr::Return { value: inner, .. } => {
-            collect_read_places_into_inner(inner, false, out);
+            collect_read_places_into_inner(inner, false, out, consts);
         }
         HirExpr::Range { start, end, .. } => {
             if let Some(s) = start {
-                collect_read_places_into_inner(s, false, out);
+                collect_read_places_into_inner(s, false, out, consts);
             }
             if let Some(e) = end {
-                collect_read_places_into_inner(e, false, out);
+                collect_read_places_into_inner(e, false, out, consts);
             }
         }
         HirExpr::AttrAccess { base, .. } => {
-            collect_read_places_into_inner(base, false, out);
+            collect_read_places_into_inner(base, false, out, consts);
         }
         HirExpr::Quantified { range, body, .. } => {
-            collect_read_places_into_inner(range, false, out);
-            collect_read_places_into_inner(body, false, out);
+            collect_read_places_into_inner(range, false, out, consts);
+            collect_read_places_into_inner(body, false, out, consts);
         }
         HirExpr::UnsafeBlock { body, .. } => {
             for s in body {
-                collect_read_places_in_stmt(s, out);
+                collect_read_places_in_stmt(s, out, consts);
             }
         }
         HirExpr::Closure { body, .. } => {
             for s in body {
-                collect_read_places_in_stmt(s, out);
+                collect_read_places_in_stmt(s, out, consts);
             }
         }
         HirExpr::Task { block, .. } => {
             for s in block {
-                collect_read_places_in_stmt(s, out);
+                collect_read_places_in_stmt(s, out, consts);
             }
         }
         _ => {}
@@ -1141,26 +1364,30 @@ fn collect_read_places_into_inner<'input>(
 }
 
 /// Statement-level precise read place collection.
-fn collect_read_places_in_stmt<'input>(stmt: &HirStmt<'input>, out: &mut Vec<FrozenPlace>) {
+fn collect_read_places_in_stmt<'input>(
+    stmt: &HirStmt<'input>,
+    out: &mut Vec<FrozenPlace>,
+    consts: &ConstIndexEnv,
+) {
     match stmt {
         HirStmt::VariableDef { value: Some(v), .. } => {
-            collect_read_places_into(v, out);
+            collect_read_places_into(v, out, consts);
         }
         HirStmt::Assign {
             target, value, op, ..
         } => {
-            collect_read_places_into(value, out);
+            collect_read_places_into(value, out, consts);
             if op.is_some() {
-                collect_read_places_into(target, out);
+                collect_read_places_into(target, out, consts);
             } else {
-                collect_read_places_in_write_target(target, out);
+                collect_read_places_in_write_target(target, out, consts);
             }
         }
         HirStmt::Return { value: Some(v), .. } => {
-            collect_read_places_into(v, out);
+            collect_read_places_into(v, out, consts);
         }
         HirStmt::Expression(expr) => {
-            collect_read_places_into(expr, out);
+            collect_read_places_into(expr, out, consts);
         }
         HirStmt::If {
             cond,
@@ -1174,13 +1401,13 @@ fn collect_read_places_in_stmt<'input>(stmt: &HirStmt<'input>, out: &mut Vec<Fro
             else_branch,
             ..
         } => {
-            collect_read_places_into(cond, out);
+            collect_read_places_into(cond, out, consts);
             for s in then_branch {
-                collect_read_places_in_stmt(s, out);
+                collect_read_places_in_stmt(s, out, consts);
             }
             if let Some(e) = else_branch {
                 for s in e {
-                    collect_read_places_in_stmt(s, out);
+                    collect_read_places_in_stmt(s, out, consts);
                 }
             }
         }
@@ -1190,27 +1417,27 @@ fn collect_read_places_in_stmt<'input>(stmt: &HirStmt<'input>, out: &mut Vec<Fro
             body,
             ..
         } => {
-            collect_read_places_into(cond, out);
+            collect_read_places_into(cond, out, consts);
             for s in body {
-                collect_read_places_in_stmt(s, out);
+                collect_read_places_in_stmt(s, out, consts);
             }
         }
         HirStmt::For { iterable, body, .. } => {
-            collect_read_places_into(iterable, out);
+            collect_read_places_into(iterable, out, consts);
             for s in body {
-                collect_read_places_in_stmt(s, out);
+                collect_read_places_in_stmt(s, out, consts);
             }
         }
         HirStmt::Loop { body, .. } => {
             for s in body {
-                collect_read_places_in_stmt(s, out);
+                collect_read_places_in_stmt(s, out, consts);
             }
         }
         HirStmt::ComptimeBlock { body, .. }
         | HirStmt::Isolate { body, .. }
         | HirStmt::Unsafe { body, .. } => {
             for s in body {
-                collect_read_places_in_stmt(s, out);
+                collect_read_places_in_stmt(s, out, consts);
             }
         }
         HirStmt::ScopeCleanup {
@@ -1219,14 +1446,14 @@ fn collect_read_places_in_stmt<'input>(stmt: &HirStmt<'input>, out: &mut Vec<Fro
             ..
         } => {
             if let Some(cond) = when_condition {
-                collect_read_places_into(cond, out);
+                collect_read_places_into(cond, out, consts);
             }
             for s in body {
-                collect_read_places_in_stmt(s, out);
+                collect_read_places_in_stmt(s, out, consts);
             }
         }
         HirStmt::GhostVariableDef { inner, .. } => {
-            collect_read_places_in_stmt(inner, out);
+            collect_read_places_in_stmt(inner, out, consts);
         }
         _ => {}
     }
@@ -1235,25 +1462,29 @@ fn collect_read_places_in_stmt<'input>(stmt: &HirStmt<'input>, out: &mut Vec<Fro
 /// Read-place collection for plain assignment targets.
 /// Only collects index expressions (not the target itself or its base),
 /// matching the semantics of `used_vars_in_write_target`.
-fn collect_read_places_in_write_target<'input>(expr: &HirExpr<'input>, out: &mut Vec<FrozenPlace>) {
+fn collect_read_places_in_write_target<'input>(
+    expr: &HirExpr<'input>,
+    out: &mut Vec<FrozenPlace>,
+    consts: &ConstIndexEnv,
+) {
     match expr {
         HirExpr::Ident(..) => {}
         HirExpr::Index { base, index, .. } => {
-            collect_read_places_into(index, out);
-            collect_read_places_in_write_target(base, out);
+            collect_read_places_into(index, out, consts);
+            collect_read_places_in_write_target(base, out, consts);
         }
         HirExpr::FieldAccess { base, .. } => {
-            collect_read_places_in_write_target(base, out);
+            collect_read_places_in_write_target(base, out, consts);
         }
         HirExpr::UnaryOp {
             op: UnaryOp::Deref,
             expr: inner,
             ..
         } => {
-            collect_read_places_in_write_target(inner, out);
+            collect_read_places_in_write_target(inner, out, consts);
         }
         _ => {
-            collect_read_places_into(expr, out);
+            collect_read_places_into(expr, out, consts);
         }
     }
 }
@@ -1403,6 +1634,7 @@ pub(crate) fn collect_borrow_data<'input>(
         Point,
         crate::ast::Span,
         bool,
+        bool,
     )>,
     Vec<(FrozenPlace, Point, bool, crate::ast::Span)>,
     Vec<(FrozenPlace, Option<Symbol>, Point)>,
@@ -1418,6 +1650,7 @@ pub(crate) fn collect_borrow_data<'input>(
         LoanKind,
         Point,
         crate::ast::Span,
+        bool,
         bool,
     )> = Vec::new();
     let mut events: Vec<(FrozenPlace, Point, bool, crate::ast::Span)> = Vec::new();
@@ -1481,34 +1714,44 @@ pub(crate) fn collect_borrow_data<'input>(
 /// Extract the PLACE from a HIR expression (the storage path being read,
 /// borrowed or mutated).
 pub(crate) fn hir_expr_place<'input>(e: &HirExpr<'input>) -> Option<FrozenPlace> {
+    hir_expr_place_with(e, &ConstIndexEnv::new())
+}
+
+/// As `hir_expr_place`, but resolving an `arr[i]` index through `consts`
+/// (the function-wide `let n = <integer literal>` environment): a
+/// statically known index becomes a `ConstIndex` (an exact element place),
+/// while an unresolved dynamic index stays `Index` and is conservative.
+pub(crate) fn hir_expr_place_with<'input>(
+    e: &HirExpr<'input>,
+    consts: &ConstIndexEnv,
+) -> Option<FrozenPlace> {
     match e {
         HirExpr::Ident(name, _, _) => Some(FrozenPlace::Root(*name)),
         HirExpr::FieldAccess { base, field, .. } => {
-            hir_expr_place(base).map(|p| FrozenPlace::Field(Box::new(p), *field))
+            hir_expr_place_with(base, consts).map(|p| FrozenPlace::Field(Box::new(p), *field))
         }
         HirExpr::Index { base, index, .. } => {
-            // A CONSTANT index (`a[0]`, `a[3]`) is statically known, so the
-            // element is an exact place (`a[0]` vs `a[1]` are distinct —
-            // freezing one does NOT freeze the other, mirroring rustc's
-            // `ProjectionElem::ConstantIndex`).  A DYNAMIC index (`a[i]`)
-            // is conservatively treated as touching every element.
-            match index.as_ref() {
-                HirExpr::Literal(crate::ast::Literal::Int(n), _, _) => {
-                    // Attempt to convert the value into a u64 type. If the value is negative or exceeds the range of u64, fall back to dynamic indexing.
-                    if let Some(idx) = n.to_u64() {
-                        hir_expr_place(base).map(|p| FrozenPlace::ConstIndex(Box::new(p), idx))
-                    } else {
-                        hir_expr_place(base).map(|p| FrozenPlace::Index(Box::new(p)))
-                    }
-                }
-                _ => hir_expr_place(base).map(|p| FrozenPlace::Index(Box::new(p))),
-            }
+            // A CONSTANT index (`a[0]`, `a[i]` with `let i = 0`) is
+            // statically known, so the element is an exact place (`a[0]` vs
+            // `a[1]` are distinct — freezing one does NOT freeze the other,
+            // mirroring rustc's `ProjectionElem::ConstantIndex`).  A DYNAMIC
+            // index is conservatively treated as touching every element.
+            let idx = match index.as_ref() {
+                HirExpr::Literal(crate::ast::Literal::Int(n), _, _) => n.to_u64(),
+                HirExpr::Ident(_, _, span) => consts.get(&(span.start, span.end)).copied(),
+                _ => None,
+            };
+            let base = hir_expr_place_with(base, consts)?;
+            Some(match idx {
+                Some(i) => FrozenPlace::ConstIndex(Box::new(base), i),
+                None => FrozenPlace::Index(Box::new(base)),
+            })
         }
         HirExpr::UnaryOp {
             op: UnaryOp::Deref,
             expr,
             ..
-        } => hir_expr_place(expr).map(|p| FrozenPlace::Deref(Box::new(p))),
+        } => hir_expr_place_with(expr, consts).map(|p| FrozenPlace::Deref(Box::new(p))),
         // The borrow operators strip the operator — the `&mut a` argument
         // (and `&a` / `&ro r`) refers to the operand's place (the
         // cross-function call-site loan detection needs this).
@@ -1516,11 +1759,43 @@ pub(crate) fn hir_expr_place<'input>(e: &HirExpr<'input>) -> Option<FrozenPlace>
             op: UnaryOp::RefMut | UnaryOp::Ro | UnaryOp::Ref,
             expr,
             ..
-        } => hir_expr_place(expr),
+        } => hir_expr_place_with(expr, consts),
         // `move expr` refers to the same place as `expr` — strip the
         // wrapper so `move arr[0]` yields `ConstIndex(Root(arr), 0)`.
-        HirExpr::Move(inner, _, _) => hir_expr_place(inner),
+        HirExpr::Move(inner, _, _) => hir_expr_place_with(inner, consts),
         _ => None,
+    }
+}
+
+/// Rebuild `place` with its root variable replaced by `to` (the hole-travel
+/// rekey on a whole-value move).  Returns `None` when `place` is not rooted
+/// at `from`.
+/// Rebuild `place` with its `from` prefix replaced by `to` (the hole-travel
+/// rekey on a whole-value move).  Returns `None` when `place` is not rooted
+/// at `from`.  `to` may be a NON-root place (`p.arr = move arr`), so a hole
+/// under a struct field or element is re-keyed to the corresponding
+/// sub-place of the destination.
+fn rekey_prefix(
+    place: &FrozenPlace,
+    from: &FrozenPlace,
+    to: &FrozenPlace,
+) -> Option<FrozenPlace> {
+    if place == from {
+        return Some(to.clone());
+    }
+    match place {
+        FrozenPlace::Root(_) => None,
+        FrozenPlace::Field(base, field) => rekey_prefix(base, from, to)
+            .map(|b| FrozenPlace::Field(Box::new(b), *field)),
+        FrozenPlace::Index(base) => {
+            rekey_prefix(base, from, to).map(|b| FrozenPlace::Index(Box::new(b)))
+        }
+        FrozenPlace::ConstIndex(base, idx) => {
+            rekey_prefix(base, from, to).map(|b| FrozenPlace::ConstIndex(Box::new(b), *idx))
+        }
+        FrozenPlace::Deref(base) => {
+            rekey_prefix(base, from, to).map(|b| FrozenPlace::Deref(Box::new(b)))
+        }
     }
 }
 
@@ -1554,6 +1829,7 @@ fn collect_stmt<'input>(
         LoanKind,
         Point,
         crate::ast::Span,
+        bool,
         bool,
     )>,
     events: &mut Vec<(FrozenPlace, Point, bool, crate::ast::Span)>,
@@ -1621,7 +1897,15 @@ fn collect_stmt<'input>(
                     (UnaryOp::Ro, _) => FrozenPlace::Deref(Box::new(p)),
                     _ => p,
                 };
-                loans.push((place, Some(*n), borrow_kind(op), pt, *span, false));
+                loans.push((
+                    place,
+                    Some(*n),
+                    borrow_kind(op),
+                    pt,
+                    *span,
+                    false,
+                    matches!(op, UnaryOp::Ro),
+                ));
             } else if let Some(n) = name
                 // `set r = &mut self.x` — the HIR is
                 // `FieldAccess(base: UnaryOp(RefMut, self), x)`: the borrow
@@ -1642,6 +1926,7 @@ fn collect_stmt<'input>(
                     pt,
                     *span,
                     false,
+                    matches!(op, UnaryOp::Ro),
                 ));
             } else if let Some(n) = name
                 // `set r: &mut T = &mut arr[1]` — the HIR is
@@ -1666,6 +1951,7 @@ fn collect_stmt<'input>(
                     vpt,
                     *span,
                     false,
+                    matches!(op, UnaryOp::Ro),
                 ));
                 // Traverse the index expression — reads/temporary loans there must
                 // be observed (the top-level borrow operand itself is not re-walked).
@@ -1725,7 +2011,7 @@ fn collect_stmt<'input>(
                         // would keep it live until the variable's last
                         // use (the `b.put(b.get()); b.v = 2;` E110
                         // over-rejection — rustc accepts).
-                        loans.push((p, None, kind, vpt, callee.span(), false));
+                        loans.push((p, None, kind, vpt, callee.span(), false, false));
                     }
                 }
                 // The cross-function returned borrow — the callee's
@@ -1843,6 +2129,7 @@ fn collect_stmt<'input>(
                             // E0499).  Mirrors the expression arm below.
                             arg.span(),
                             true,
+                            false,
                         ));
                         *next += 1;
                         if let HirExpr::UnaryOp {
@@ -1916,6 +2203,7 @@ fn collect_stmt<'input>(
                     Point { expr: *next, ..pt },
                     *vspan,
                     false,
+                    matches!(op, UnaryOp::Ro),
                 ));
             }
             collect_expr(
@@ -2016,6 +2304,7 @@ fn collect_expr<'input>(
         Point,
         crate::ast::Span,
         bool,
+        bool,
     )>,
     events: &mut Vec<(FrozenPlace, Point, bool, crate::ast::Span)>,
     kills: &mut Vec<(FrozenPlace, Option<Symbol>, Point)>,
@@ -2081,7 +2370,7 @@ fn collect_expr<'input>(
                     (UnaryOp::Ro, _) => FrozenPlace::Deref(Box::new(p)),
                     _ => p,
                 };
-                loans.push((place, None, borrow_kind(op), ept, *span, false));
+                loans.push((place, None, borrow_kind(op), ept, *span, false, false));
             }
         }
         HirExpr::UnaryOp {
@@ -2161,7 +2450,7 @@ fn collect_expr<'input>(
                     // The receiver autoref is a TEMPORARY in rustc (NLL):
                     // it dies at the end of the call's statement (see the
                     // collect_stmt Call branch for the rationale).
-                    loans.push((p, None, kind, ept, callee.span(), false));
+                    loans.push((p, None, kind, ept, callee.span(), false, false));
                 }
                 // The returned-borrow-covered argument positions (a call NESTED inside
                 // an aggregate/argument — `set t = (get(&mut a), 1)`): the
@@ -2231,6 +2520,7 @@ fn collect_expr<'input>(
                             Point { expr: *next, ..pt },
                             arg.span(),
                             true,
+                            false,
                         ));
                         *next += 1;
                         if let HirExpr::UnaryOp {
@@ -2434,6 +2724,7 @@ fn collect_target_reads<'input>(
         LoanKind,
         Point,
         crate::ast::Span,
+        bool,
         bool,
     )>,
     events: &mut Vec<(FrozenPlace, Point, bool, crate::ast::Span)>,
@@ -3514,14 +3805,16 @@ mod tests {
         );
     }
 
-    /// Move arr[0], then read whole arr — must be rejected (hollow element
-    /// invalidates the whole variable).
+    /// Move arr[0], then read whole arr — must be rejected (a plain whole
+    /// read sees the hole; only a whole-value MOVE carries it).
     #[test]
     fn test_partial_move_read_whole_array() {
         let result = check_source(
             "def main() -> Int<32> {
-                set mut target = 0;
-                set mut arr: [&mut Int<32>; 3] = [&mut target, &mut target, &mut target];
+                set mut t1 = 0;
+                set mut t2 = 0;
+                set mut t3 = 0;
+                set mut arr: [&mut Int<32>; 3] = [&mut t1, &mut t2, &mut t3];
                 let s = move arr[0];
                 let t = arr;
                 return 0;
@@ -3534,44 +3827,89 @@ mod tests {
         );
     }
 
-    /// Dynamic index move: `move arr[i]` then `move arr[i]` — must be
-    /// rejected (dynamic index is conservatively any element).
+    /// A dynamic index moved twice — must be rejected conservatively (without a
+    /// binding-id keyed resolution the index is `Index`, which overlaps every
+    /// element).
     #[test]
     fn test_partial_move_dynamic_index() {
         let result = check_source(
             "def main() -> Int<32> {
-                set mut target = 0;
-                set mut arr: [&mut Int<32>; 3] = [&mut target, &mut target, &mut target];
+                set mut t1 = 0;
+                set mut t2 = 0;
+                set mut t3 = 0;
+                set mut arr: [&mut Int<32>; 3] = [&mut t1, &mut t2, &mut t3];
                 let i: Int<32> = 0;
                 let s = move arr[i];
                 let t = move arr[i];
                 return 0;
             }",
         );
+        let errs = result.expect_err("a dynamic index must stay conservative");
         assert!(
-            result.is_err(),
-            "dynamic index after move must be rejected: {:?}",
-            result
+            errs.iter().any(|e| e.contains("use of moved value")),
+            "the double move must be the reported error, not a bounds error: {errs:?}"
         );
     }
 
-    /// Dynamic index move then different literal index — must be rejected
-    /// (dynamic is conservatively ANY element).
+    /// A dynamic index and a literal index overlap conservatively; two different
+    /// literal indices are siblings and allowed (the RFC unified place rule).
     #[test]
     fn test_partial_move_dynamic_then_literal() {
-        let result = check_source(
+        let same = check_source(
             "def main() -> Int<32> {
-                set mut target = 0;
-                set mut arr: [&mut Int<32>; 3] = [&mut target, &mut target, &mut target];
-                let i: Int<32> = 0;
+                set mut t1 = 0;
+                set mut t2 = 0;
+                set mut t3 = 0;
+                set mut arr: [&mut Int<32>; 3] = [&mut t1, &mut t2, &mut t3];
+                let i: Int<32> = 1;
                 let s = move arr[i];
                 let t = move arr[1];
                 return 0;
             }",
         );
+        let errs = same.expect_err("a dynamic index must overlap a literal element");
+        assert!(
+            errs.iter().any(|e| e.contains("use of moved value")),
+            "the move error must be reported: {errs:?}"
+        );
+        let siblings = check_source(
+            "def main() -> Int<32> {
+                set mut t1 = 0;
+                set mut t2 = 0;
+                set mut t3 = 0;
+                set mut arr: [&mut Int<32>; 3] = [&mut t1, &mut t2, &mut t3];
+                let s = move arr[0];
+                let t = move arr[1];
+                return 0;
+            }",
+        );
+        assert!(
+            siblings.is_ok(),
+            "sibling literal slots must be independent: {:?}",
+            siblings
+        );
+    }
+
+    /// A whole-value move carries the holes: after `move arr[0]`, moving the
+    /// whole array into `t` leaves `t[0]` uninitialized, so moving it out
+    /// again must be rejected.
+    #[test]
+    fn test_partial_move_hole_travels_through_whole_move() {
+        let result = check_source(
+            "def main() -> Int<32> {
+                set mut t1 = 0;
+                set mut t2 = 0;
+                set mut t3 = 0;
+                set mut arr: [&mut Int<32>; 3] = [&mut t1, &mut t2, &mut t3];
+                let s = move arr[0];
+                let t = move arr;
+                let u = move t[0];
+                return 0;
+            }",
+        );
         assert!(
             result.is_err(),
-            "dynamic index move must conservatively block literal index: {:?}",
+            "the hole must travel with the whole-value move: {:?}",
             result
         );
     }

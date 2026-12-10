@@ -268,7 +268,7 @@ impl StableHash for FnSignatureFacts {
 fn signature_facts_of(
     params: &[crate::ast::Param<'_>],
     return_type: Option<&crate::ast::Type<'_>>,
-    body: Option<&[Stmt<'_>]>,
+    body: Option<&[&Stmt<'_>]>,
 ) -> FnSignatureFacts {
     // `SmallVec`, not `Vec`: these are per-compute temporaries consumed as slices by
     // `extract_borrow_signature` / `derive_output_origins_ast`, and a function with ≤ 8 parameters —
@@ -432,7 +432,15 @@ pub struct FnBodyCheck<'input> {
     /// because a query value cannot carry a `Result`'s borrow-bearing
     /// error type without the same lifetime obligations.
     pub hir: crate::hir::hir::HirStmt<'input>,
-    pub runtime_checks: Vec<(Symbol, Vec<crate::hir::hir::HirStmt<'input>>)>,
+    /// The pending bodies with their §Copy verdicts and binding identity
+    /// facts (both resolved at the end of each body check, where the checking
+    /// context still owns the body's inference variables).
+    pub runtime_checks: Vec<(
+        Symbol,
+        Vec<crate::hir::hir::HirStmt<'input>>,
+        Vec<Symbol>,
+        crate::hir::polonius::BindingFacts,
+    )>,
     /// `BTreeMap`, not `HashMap`: iteration is deterministic by construction,
     /// so `stable_hash` needs no per-call sort and no future reader can
     /// accidentally iterate it in an unspecified order.
@@ -865,6 +873,7 @@ fn hash_ast_param(h: &mut FxHasher, p: &crate::ast::Param<'_>) {
         span: _,
     } = p;
     name.hash(h);
+    // `Param::ty` is still an inline `Option<Type>`, so the closure receives `&Type` directly.
     hash_opt(h, ty, hash_ast_type);
     hash_opt(h, default, |h, e| hash_ast_expr_leaf(h, e));
 }
@@ -927,7 +936,6 @@ fn hash_ast_item(h: &mut FxHasher, item: &crate::ast::Item<'_>) {
             span: _,
             attributes,
             contracts,
-            doc: _,
             name,
             params,
             return_type,
@@ -954,7 +962,6 @@ fn hash_ast_item(h: &mut FxHasher, item: &crate::ast::Item<'_>) {
         I::TypeDef {
             span: _,
             attributes,
-            doc: _,
             name,
             params,
             definition,
@@ -970,7 +977,6 @@ fn hash_ast_item(h: &mut FxHasher, item: &crate::ast::Item<'_>) {
         I::TraitDef {
             span: _,
             attributes,
-            doc: _,
             name,
             super_traits,
             methods,
@@ -1119,8 +1125,9 @@ fn hash_where_clause(h: &mut FxHasher, wc: &Option<crate::ast::WhereClause<'_>>)
 /// be reused.  Every span is skipped, including inside nested items
 ///: the whole
 /// walker is now trivia-invariant.
-fn hash_ast_stmts(h: &mut FxHasher, ss: &[crate::ast::Stmt<'_>]) {
-    hash_seq(h, ss, hash_ast_stmt);
+fn hash_ast_stmts(h: &mut FxHasher, ss: &[&crate::ast::Stmt<'_>]) {
+    // Statements are arena references now, so the sequence element is `&&Stmt`.
+    hash_seq(h, ss, |h, s| hash_ast_stmt(h, s));
 }
 
 fn hash_ast_stmt(h: &mut FxHasher, s: &crate::ast::Stmt<'_>) {
@@ -1137,7 +1144,6 @@ fn hash_ast_stmt(h: &mut FxHasher, s: &crate::ast::Stmt<'_>) {
             span: _,
             attributes,
             // `doc` is trivia: the two-channel invariant forbids hashing it.
-            doc: _,
             type_captures,
             type_modifiers,
         } => {
@@ -1145,9 +1151,9 @@ fn hash_ast_stmt(h: &mut FxHasher, s: &crate::ast::Stmt<'_>) {
             h.write_u8(*kind as u8);
             h.write_u8(*mutable as u8);
             hash_opt(h, name, |h, n| n.hash(h));
-            hash_opt(h, pattern, hash_ast_pattern);
-            hash_opt(h, ty, hash_ast_type);
-            hash_opt(h, value, hash_ast_expr);
+            hash_opt(h, pattern, |h, p| hash_ast_pattern(h, *p));
+            hash_opt(h, ty, |h, t| hash_ast_type(h, *t));
+            hash_opt(h, value, |h, e| hash_ast_expr(h, *e));
             hash_opt(h, else_branch, |h, b| hash_ast_stmts(h, b));
             hash_seq(h, attributes, hash_attribute);
             hash_seq(h, type_captures, hash_type_param);
@@ -1197,8 +1203,8 @@ fn hash_ast_stmt(h: &mut FxHasher, s: &crate::ast::Stmt<'_>) {
             hash_opt(h, label, |h, l| l.hash(h));
             hash_ast_expr(h, cond);
             hash_ast_stmts(h, body);
-            hash_opt(h, invariant, hash_ast_expr);
-            hash_opt(h, decreases, hash_ast_expr);
+            hash_opt(h, invariant, |h, e| hash_ast_expr(h, *e));
+            hash_opt(h, decreases, |h, e| hash_ast_expr(h, *e));
         }
         S::WhileLet {
             label,
@@ -1214,8 +1220,8 @@ fn hash_ast_stmt(h: &mut FxHasher, s: &crate::ast::Stmt<'_>) {
             hash_ast_pattern(h, pattern);
             hash_ast_expr(h, scrutinee);
             hash_ast_stmts(h, body);
-            hash_opt(h, invariant, hash_ast_expr);
-            hash_opt(h, decreases, hash_ast_expr);
+            hash_opt(h, invariant, |h, e| hash_ast_expr(h, *e));
+            hash_opt(h, decreases, |h, e| hash_ast_expr(h, *e));
         }
         S::For {
             label,
@@ -1231,8 +1237,8 @@ fn hash_ast_stmt(h: &mut FxHasher, s: &crate::ast::Stmt<'_>) {
             hash_ast_pattern(h, pattern);
             hash_ast_expr(h, iterable);
             hash_ast_stmts(h, body);
-            hash_opt(h, invariant, hash_ast_expr);
-            hash_opt(h, decreases, hash_ast_expr);
+            hash_opt(h, invariant, |h, e| hash_ast_expr(h, *e));
+            hash_opt(h, decreases, |h, e| hash_ast_expr(h, *e));
         }
         S::Loop {
             label,
@@ -1257,7 +1263,7 @@ fn hash_ast_stmt(h: &mut FxHasher, s: &crate::ast::Stmt<'_>) {
             span: _,
         } => {
             h.write_u8(11);
-            hash_opt(h, value, hash_ast_expr);
+            hash_opt(h, value, |h, e| hash_ast_expr(h, *e));
             hash_seq(h, labels, |h, l| l.hash(h));
         }
         S::Assign {
@@ -1459,7 +1465,7 @@ fn hash_ast_expr(h: &mut FxHasher, e: &crate::ast::Expr<'_>) {
         } => {
             h.write_u8(17);
             hash_seq(h, params, hash_ast_param);
-            hash_opt(h, return_type, hash_ast_type);
+            hash_opt(h, return_type, |h, t| hash_ast_type(h, *t));
             hash_seq(h, captures, hash_capture);
             hash_ast_stmts(h, body);
         }
@@ -1541,7 +1547,7 @@ fn hash_ast_expr(h: &mut FxHasher, e: &crate::ast::Expr<'_>) {
         } => {
             h.write_u8(27);
             hash_ast_expr(h, expr);
-            hash_opt(h, scheme, hash_ast_type_scheme);
+            hash_opt(h, scheme, |h, t| hash_ast_type_scheme(h, *t));
         }
         E::PolyUnbox {
             expr,
@@ -1550,7 +1556,7 @@ fn hash_ast_expr(h: &mut FxHasher, e: &crate::ast::Expr<'_>) {
         } => {
             h.write_u8(28);
             hash_ast_expr(h, expr);
-            hash_opt(h, scheme, hash_ast_type_scheme);
+            hash_opt(h, scheme, |h, t| hash_ast_type_scheme(h, *t));
         }
         E::Quantified {
             quantifier,
@@ -2262,7 +2268,6 @@ fn hash_stmt(h: &mut FxHasher, s: &crate::hir::hir::HirStmt<'_>) {
             span: _,
             attributes,
             contracts,
-            doc,
             name,
             params,
             return_type,
@@ -2279,30 +2284,9 @@ fn hash_stmt(h: &mut FxHasher, s: &crate::hir::hir::HirStmt<'_>) {
             h.write_u8(1);
             hash_seq(&mut *h, attributes, hash_attribute);
             hash_seq(&mut *h, contracts, hash_contract);
-            // NOTE: `doc` should be `None` in the checked HIR (the checker
-            // strips doc comments into the doc channel before body-checking).
-            // If it can be `Some`, hashing it here would break the
-            // two-channel invariance (a doc-only edit would flip the
-            // fingerprint).  The doc channel is `DocTokens`' responsibility;
-            // this hash is the body's SEMANTIC identity.
-            // Fail loudly at the moment the invariant is first violated,
-            // not later when a doc-only edit silently reinvalidates every
-            // function body.
-            debug_assert!(
-                doc.is_none(),
-                "checker leaked a doc comment into the HIR FunctionDef body; \
-                 hashing it breaks two-channel invariance (doc edits would invalidate)"
-            );
-            // Release arm: ignore `doc` unconditionally.  The invariant is
-            // "the checker strips doc"; a release build that violates it
-            // must degrade memoization NOT AT ALL rather than flipping every
-            // fingerprint on a doc-only edit (the debug assert above fires
-            // first in debug builds).
-            // Hash `doc` uniformly in every profile: `hash_opt` writes the
-            // presence byte even for `None`, so the old debug-only arm made
-            // debug and release fingerprints diverge.  The debug_assert above
-            // still enforces "checked HIR has doc == None".
-            hash_opt(&mut *h, doc, |h, d| d.hash(h));
+            // The doc channel is `DocTokens`' responsibility; the body's
+            // semantic identity never hashes documentation (two-channel
+            // invariance).
             name.hash(&mut *h);
             hash_seq(&mut *h, params, hash_hir_param);
             hash_opt(&mut *h, return_type, |h, t| t.hash(h));
@@ -2336,7 +2320,6 @@ fn hash_stmt(h: &mut FxHasher, s: &crate::hir::hir::HirStmt<'_>) {
         S::TypeDef {
             span: _,
             attributes,
-            doc,
             name,
             params,
             definition,
@@ -2344,20 +2327,6 @@ fn hash_stmt(h: &mut FxHasher, s: &crate::hir::hir::HirStmt<'_>) {
         } => {
             h.write_u8(2);
             hash_seq(&mut *h, attributes, hash_attribute);
-            // Same two-channel invariant as `S::FunctionDef`'s `doc` above:
-            // fail loudly at the first violation, not later when a doc-only
-            // edit flips every type definition's fingerprint.
-            debug_assert!(
-                doc.is_none(),
-                "checker leaked a doc comment into the HIR TypeDef body; \
-                 hashing it breaks two-channel invariance (doc edits would invalidate)"
-            );
-            // Release arm: same rule as `S::FunctionDef`'s `doc` above.
-            // Hash `doc` uniformly in every profile: `hash_opt` writes the
-            // presence byte even for `None`, so the old debug-only arm made
-            // debug and release fingerprints diverge.  The debug_assert above
-            // still enforces "checked HIR has doc == None".
-            hash_opt(&mut *h, doc, |h, d| d.hash(h));
             name.hash(&mut *h);
             hash_seq(&mut *h, params, hash_type_param);
             // `definition` is a `TypeDefinition` body: typed hasher (see
@@ -2370,27 +2339,12 @@ fn hash_stmt(h: &mut FxHasher, s: &crate::hir::hir::HirStmt<'_>) {
         S::TraitDef {
             span: _,
             attributes,
-            doc,
             name,
             methods,
             associated_types,
         } => {
             h.write_u8(3);
             hash_seq(&mut *h, attributes, hash_attribute);
-            // Same two-channel invariant as `S::FunctionDef`'s `doc` above:
-            // the checker strips doc into the doc channel; hashing a leaked
-            // doc here would flip every trait's fingerprint on a doc-only
-            // edit.  Fail loudly at the first violation.
-            debug_assert!(
-                doc.is_none(),
-                "checker leaked a doc comment into the HIR TraitDef body; \
-                 hashing it breaks two-channel invariance (doc edits would invalidate)"
-            );
-            // Hash `doc` uniformly in every profile: `hash_opt` writes the
-            // presence byte even for `None`, so the old debug-only arm made
-            // debug and release fingerprints diverge.  The debug_assert above
-            // still enforces "checked HIR has doc == None".
-            hash_opt(&mut *h, doc, |h, d| d.hash(h));
             name.hash(&mut *h);
             hash_seq(&mut *h, methods, hash_trait_method);
             hash_seq(&mut *h, associated_types, hash_associated_type);
@@ -2682,7 +2636,7 @@ impl<'input> StableHash for FnBodyCheck<'input> {
         stacker::maybe_grow(256 * 1024, 16 * 1024 * 1024, || {
             let mut h = FxHasher::default();
             hash_stmt(&mut h, &self.hir);
-            hash_seq(&mut h, &self.runtime_checks, |h, (name, checks)| {
+            hash_seq(&mut h, &self.runtime_checks, |h, (name, checks, _roots, _facts)| {
                 name.hash(&mut *h);
                 hash_stmts(&mut *h, checks);
             });
@@ -3578,7 +3532,7 @@ mod stable_hash_tests {
                 span: sp(3),
             };
             let stmt = AStmt::Return {
-                value: Some(call),
+                value: Some(Box::leak(Box::new(call))),
                 labels: &[],
                 span: sp(4),
             };
@@ -3628,10 +3582,12 @@ mod stable_hash_tests {
                     span: sp(2),
                 }],
                 contracts: vec![Contract::Requires(
-                    crate::ast::Expr::Literal(Literal::Int(crate::ast::IntLit::Small(1)), sp(3)),
+                    Box::leak(Box::new(crate::ast::Expr::Literal(
+                        Literal::Int(crate::ast::IntLit::Small(1)),
+                        sp(3),
+                    ))),
                     sp(4),
                 )],
-                doc: None,
                 name: Symbol::intern("f"),
                 params: vec![HirParam {
                     name: x,
@@ -3678,7 +3634,10 @@ mod stable_hash_tests {
         let mut w = v(0);
         if let HirStmt::FunctionDef { contracts, .. } = &mut w.hir {
             contracts[0] = Contract::Ensures {
-                expr: crate::ast::Expr::Ident(Symbol::intern("y"), Span::new(FileId::DUMMY, 0, 1)),
+                expr: Box::leak(Box::new(crate::ast::Expr::Ident(
+                    Symbol::intern("y"),
+                    Span::new(FileId::DUMMY, 0, 1),
+                ))),
                 span: Span::new(FileId::DUMMY, 0, 1),
                 target: EnsuresTarget::Unconditional,
                 labels: vec![],
@@ -3730,7 +3689,9 @@ mod stable_hash_tests {
     }
 }
 
-#[cfg(test)]
+// Same reason as `ast::int_lit_edge_tests`: this test builds `TraitMethod`s and therefore interns
+// symbols, which is impossible outside a Shuttle execution under `--features shuttle`.
+#[cfg(all(test, not(feature = "shuttle")))]
 mod trait_method_fingerprint {
     use super::{FxHasher, hash_trait_method};
     use crate::ast::{FileId, Span, TraitMethod, Type};
@@ -3753,7 +3714,7 @@ mod trait_method_fingerprint {
             params: &[],
             return_type: Type::Never(span),
             body: None,
-            contracts: vec![],
+            contracts: &[],
             span,
         };
         let with_body = TraitMethod {
@@ -3761,7 +3722,7 @@ mod trait_method_fingerprint {
             params: &[],
             return_type: Type::Never(span),
             body: Some(&[]),
-            contracts: vec![],
+            contracts: &[],
             span,
         };
         assert_ne!(

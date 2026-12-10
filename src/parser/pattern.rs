@@ -172,15 +172,27 @@ impl<'src, 'input> Parser<'src, 'input> {
                 } else if matches!(self.peek(), Some(Token::Comma)) {
                     let mut patterns = bumpalo::collections::Vec::with_capacity_in(4, bump);
                     patterns.push(first);
-                    while matches!(self.peek(), Some(Token::Comma)) {
+                    loop {
                         self.advance();
+                        // `(a,)` is the one-element tuple pattern; `(a, b,)` the usual trailing
+                        // comma.  The loop used to re-enter `parse_pattern` at `)` and error, so
+                        // there was no way to write a 1-tuple pattern at all.
+                        if matches!(self.peek(), Some(Token::RParen)) {
+                            break;
+                        }
                         patterns.push(self.parse_pattern(bump)?);
+                        if !matches!(self.peek(), Some(Token::Comma)) {
+                            break;
+                        }
                     }
                     self.expect(Token::RParen)?;
                     Ok(Pattern::Tuple(patterns.into_bump_slice(), Span::new(self.file_id, start, self.span().end)))
                 } else {
                     self.expect(Token::RParen)?;
-                    Ok(Pattern::Tuple(Self::alloc_slice(bump, std::slice::from_ref(&first)), Span::new(self.file_id, start, self.span().end)))
+                    // Grouping, matching expression position: `(a)` is `a`, not a 1-tuple.  The
+                    // two sides used to disagree — the same text meant different trees depending
+                    // on whether it appeared in a pattern or an expression.
+                    Ok(first)
                 }
             }
             _ => Err(Diagnostic::error("expected pattern")
@@ -213,6 +225,17 @@ impl<'src, 'input> Parser<'src, 'input> {
                 rest = true;
                 if matches!(self.peek(), Some(Token::Comma)) {
                     self.advance();
+                }
+                // `..` must be the last element: a field after it is unreachable in the match and
+                // rustc rejects the shape for exactly that reason.  It used to parse and simply
+                // mean nothing.
+                if !matches!(self.peek(), Some(Token::RBrace)) {
+                    return Err(
+                        Diagnostic::error("`..` must be the last element in a struct pattern")
+                            .with_code_str(ErrCode::E004)
+                            .with_span(self.span())
+                            .with_help("move `..` after every field pattern"),
+                    );
                 }
                 continue;
             }

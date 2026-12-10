@@ -804,13 +804,12 @@ pub fn declared_grades<'a>(
 /// counted as a use of the outer name — a conservative over-count, which can only make a declared
 /// grade violation louder, never hide one.
 #[must_use]
-pub fn count_uses(body: &[crate::ast::Stmt<'_>], name: Symbol) -> Grade {
+pub fn count_uses(body: &[&crate::ast::Stmt<'_>], name: Symbol) -> Grade {
     struct Counter {
         name: Symbol,
         count: u32,
     }
     impl<'ast, 'input> crate::ast::visit::Visitor<'ast, 'input> for Counter {
-        type Result = ();
         fn visit_ident(&mut self, ident: Symbol, _span: &'ast crate::ast::Span) {
             if ident == self.name {
                 self.count = self.count.saturating_add(1);

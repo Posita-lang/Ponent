@@ -193,7 +193,19 @@ fn unknown_escape_error(c: char, ctx: &str) -> LitError {
 /// result is the scalar as `u32` — `'\u{10FFFF}'` and `'é'` are valid.
 #[inline]
 pub(crate) fn parse_char_literal(s: &str) -> Result<u32, LitError> {
-    let inner = &s[1..s.len() - 1];
+    // `get` rather than indexing: the module contract is total — a
+    // malformed token (e.g. a bare `'`) must fail closed, never panic.
+    let inner = s
+        .get(1..s.len().saturating_sub(1))
+        .ok_or("malformed char literal token")?;
+    // Uniform with strings: a raw newline is outside every literal grammar (SYNTAX.md defines
+    // only escaped breaks), and a char literal spanning a physical line break is almost always
+    // an unterminated literal that closed on a later line.  The lexer stays permissive — rejecting
+    // there would fall back to `Apostrophe` and produce *no* error at all — so the rule is
+    // enforced where it can be reported.
+    if inner.contains('\n') {
+        return Err("raw newline in char literal (use the \\n escape)".into());
+    }
     let mut chars = inner.chars();
     let value = match chars.next() {
         Some('\\') => {
@@ -259,30 +271,51 @@ pub(crate) fn parse_char_literal(s: &str) -> Result<u32, LitError> {
 /// as `\xNN`.
 #[inline]
 pub(crate) fn parse_byte_char_literal(s: &str) -> Result<u8, LitError> {
-    let inner = &s[2..s.len() - 1];
-    let mut chars = inner.chars();
-    match chars.next() {
-        Some('\\') => match chars.next() {
-            Some('n') => Ok(b'\n'),
-            Some('r') => Ok(b'\r'),
-            Some('t') => Ok(b'\t'),
-            Some('\\') => Ok(b'\\'),
-            Some('"') => Ok(b'"'),
-            Some('\'') => Ok(b'\''),
-            Some('0') => Ok(b'\0'),
-            Some('x') => scan_hex_escape(&mut chars, "byte char literal"),
-            Some('u') => Err("\\u{...} is not allowed in byte char literals (use \\xNN)".into()),
-            Some(other) => Err(unknown_escape_error(other, "byte char literal")),
-            None => Err("unexpected end of byte char literal after backslash".into()),
-        },
-        Some(c) if c.is_ascii() => Ok(c as u8),
-        Some(_) => Err("non-ASCII character not allowed in byte char literal (use \\xNN)".into()),
-        None => Err("empty byte char literal".into()),
+    // See `parse_char_literal`: total, never panics on a short token.
+    let inner = s
+        .get(2..s.len().saturating_sub(1))
+        .ok_or("malformed byte char literal token")?;
+    // See `parse_char_literal`: the newline rule is uniform, and the message must name the
+    // newline rather than the one-unit check that used to fire first and mislead.
+    if inner.contains('\n') {
+        return Err("raw newline in byte char literal (use the \\n escape)".into());
     }
+    let mut chars = inner.chars();
+    let value = match chars.next() {
+        Some('\\') => match chars.next() {
+            Some('n') => b'\n',
+            Some('r') => b'\r',
+            Some('t') => b'\t',
+            Some('\\') => b'\\',
+            Some('"') => b'"',
+            Some('\'') => b'\'',
+            Some('0') => b'\0',
+            Some('x') => scan_hex_escape(&mut chars, "byte char literal")?,
+            Some('u') => {
+                return Err("\\u{...} is not allowed in byte char literals (use \\xNN)".into())
+            }
+            Some(other) => return Err(unknown_escape_error(other, "byte char literal")),
+            None => return Err("unexpected end of byte char literal after backslash".into()),
+        },
+        Some(c) if c.is_ascii() => c as u8,
+        Some(_) => {
+            return Err("non-ASCII character not allowed in byte char literal (use \\xNN)".into())
+        }
+        None => return Err("empty byte char literal".into()),
+    };
+    // One-unit rule, mirroring `parse_char_literal`: `b'ab'` / `b'\x41Z'`
+    // must be rejected, not silently truncated to the first unit.
+    if chars.next().is_some() {
+        return Err("byte char literal must contain exactly one unit".into());
+    }
+    Ok(value)
 }
 
 pub(crate) fn parse_string_literal(s: &str) -> Result<Cow<'_, str>, LitError> {
-    let inner = &s[1..s.len() - 1];
+    // See `parse_char_literal`: total, never panics on a short token.
+    let inner = s
+        .get(1..s.len().saturating_sub(1))
+        .ok_or("malformed string literal token")?;
     // Fast path: no escape sequences — zero-copy borrow of the source slice.
     if !inner.contains('\\') {
         return Ok(Cow::Borrowed(inner));
@@ -345,7 +378,10 @@ fn parse_string_literal_escaped(inner: &str) -> Result<Cow<'_, str>, LitError> {
 }
 
 pub(crate) fn parse_byte_string_literal(s: &str) -> Result<Cow<'_, [u8]>, LitError> {
-    let inner = &s[2..s.len() - 1];
+    // See `parse_char_literal`: total, never panics on a short token.
+    let inner = s
+        .get(2..s.len().saturating_sub(1))
+        .ok_or("malformed byte string literal token")?;
     // Fast path: no escapes and all ASCII — zero-copy borrow of the source
     // slice.  `str::is_ascii` is word-at-a-time, unlike a `bytes().all`.
     if !inner.contains('\\') && inner.is_ascii() {
@@ -600,7 +636,11 @@ fn parse_suffixed_int_literal_slow<'input>(
     Some((int_lit_from_u128(bump, acc), width))
 }
 
-/// Parse a float literal.  The fast path parses the ORIGINAL slice
+/// Parse a float literal.  Underflow to `±0.0` is accepted (`1e-400` → `0.0`):
+/// the spec traps overflow to infinity, not subnormal rounding, and this matches
+/// `f64`'s own parse.  Pinned by `float_underflow_is_accepted_as_zero`.
+///
+/// The fast path parses the ORIGINAL slice
 /// directly (zero allocation) when it contains no `_` separator — which
 /// is the overwhelming majority of literals; only literals WITH `_` fall
 /// back to a cleaned String.  Errors are [`LitError`] statics, so the

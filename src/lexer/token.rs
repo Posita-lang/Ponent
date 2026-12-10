@@ -18,11 +18,9 @@ use memchr::memchr2;
 // non-whitespace byte), so shortening `[...]+` to one byte cannot change
 // longest-match.  The callback only runs at the top level — logos has
 // already decided the position is outside any string/comment — so the
-// SIMD scan can never eat into a `"…"` or `//` body.  `FilterResult::Skip`
-// preserves the gap-based trivia reconstruction in `parser::mod`
-// byte-for-byte: whitespace bytes stay in the `prev_end..span_range.start`
-// gap, never entering the token stream, so `TriviaKind` classification
-// (`gap.contains("//") || gap.contains("/*")`) is unchanged.
+// SIMD scan can never eat into a `"…"` or `//` body.  The skipped run is
+// reported through the lexer's trivia channel (`Lexer::take_trivia`, kind
+// `Whitespace`), not re-derived from the bytes between token spans.
 
 /// Longest run of ASCII lexical whitespace at the start of `bytes`:
 /// `\t \n \x0B \x0C \r` (0x09..=0x0D) plus space (0x20).
@@ -296,17 +294,17 @@ pub fn token_class(tok: &Token) -> TokenClass {
 }
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Token<'src> {
-    // `allow_greedy = true` is LOAD-BEARING, not optional: in logos 0.16+ a
-    // `[^\n]*` tail requires it, and it keeps `//` from winning over the
-    // longer `///` / `//!` doc-comment regexes below.  Do not "clean up".
-    WhitespaceOrComment,
-    DocComment(&'src str),
-    Bom,
-    ModuleDocComment(&'src str),
+    // NOTE: there are no comment variants.  Whitespace, line comments, block
+    // comments and doc comments all live on the lexer's trivia/doc channels, so
+    // every token in this stream is a grammar token — the source partition is
+    // total with no exceptions for a consumer to remember.
     Def,
     Set,
     Type,
     Const,
+    /// A top-level binding introducer (`static x = …`) — a real keyword per
+    /// SYNTAX.md, not a contextual identifier.
+    Static,
     /// `codomain` — reserved by SYNTAX.md for `ensures` clauses; may not
     /// be used as an ordinary variable or parameter name anywhere.
     /// Deliberately NOT in `as_ident_symbol`.

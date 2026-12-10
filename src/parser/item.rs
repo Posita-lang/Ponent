@@ -28,23 +28,13 @@ impl<'src, 'input> Parser<'src, 'input> {
                 _ => break,
             }
         }
-        // Doc anchor: the semantic-token position the parser will
-        // consume next for this item.  `peek()` has already consumed
-        // from `tokens` into `peeked`, so the position is cursor-1 when
-        // a token is cached.
-        let item_anchor = if self.peeked.is_some() {
-            TokenIndex::new(self.cursor.as_usize() - 1)
-        } else {
-            self.cursor
-        };
-        let doc = self.take_doc_for_anchor(item_anchor);
         match self.peek() {
-            Some(Token::Comptime) => self.parse_comptime_item(attributes, doc, bump),
+            Some(Token::Comptime) => self.parse_comptime_item(attributes, bump),
             Some(Token::Async) => {
                 self.advance();
                 self.expect(Token::Def)?;
                 self.with_restrictions(ParseRestrictions::ALLOW_TYPE_PARAMS, |this| {
-                    this.parse_function_def(attributes, doc, false, true, bump)
+                    this.parse_function_def(attributes, false, true, bump)
                 })
             }
             Some(Token::Def) => {
@@ -53,7 +43,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 // and referenced, not rejected).
                 self.advance();
                 self.with_restrictions(ParseRestrictions::ALLOW_TYPE_PARAMS, |this| {
-                    this.parse_function_def(attributes, doc, false, false, bump)
+                    this.parse_function_def(attributes, false, false, bump)
                 })
             }
             Some(Token::Edition) => self.parse_edition(),
@@ -72,10 +62,10 @@ impl<'src, 'input> Parser<'src, 'input> {
                 // consumed), parse_type_def consumes the `type` keyword
                 // itself.
                 self.with_restrictions(ParseRestrictions::ALLOW_TYPE_PARAMS, |this| {
-                    this.parse_type_def(attributes, doc, bump)
+                    this.parse_type_def(attributes, bump)
                 })
             }
-            Some(Token::Trait) => self.parse_trait_def(attributes, doc, bump),
+            Some(Token::Trait) => self.parse_trait_def(attributes, bump),
             Some(Token::Impl) => self
                 .with_restrictions(ParseRestrictions::ALLOW_TYPE_PARAMS, |this| {
                     this.parse_impl_block(attributes, bump)
@@ -98,7 +88,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 let tok = self.advance();
                 let mut diag = Diagnostic::error(format!("unexpected token at top level: {}", tok.as_ref().map(|t| t.to_user_string()).unwrap_or_else(|| "end of file".into())))
                     .with_code_str(ErrCode::E003)
-                    .with_help("only items (`def`, `type`, `trait`, `import`, `edition`, `constraint`, `extern`, `impl`, `comptime`, `async`, `set`, `let`) are allowed at the top level")
+                    .with_help("only items (`def`, `type`, `trait`, `import`, `edition`, `constraint`, `extern`, `impl`, `comptime`, `async`, `layout`, `generate`) are allowed at the top level")
                     .with_span(self.span());
                 if let Some(Token::Ident(name)) = &tok {
                     // Reuse the parser-owned suggestion buffers (error path;
@@ -116,8 +106,12 @@ impl<'src, 'input> Parser<'src, 'input> {
                     diag = diag.with_suggestion("enclose this in a function definition, or start a new top-level declaration");
                 }
                 if self.cascade_suppressed {
+                    // Carry the offending token's span: a zero span made the
+                    // error item anchor at offset 0, so doc comments attached
+                    // to it and IDE navigation pointed at the file start.
+                    let err_span = self.span();
                     self.skip_to_next_top_level();
-                    return Ok(Item::Error(Span::new(self.file_id, 0, 0)));
+                    return Ok(Item::Error(err_span));
                 }
                 self.cascade_suppressed = true;
                 Err(diag)
@@ -132,7 +126,6 @@ impl<'src, 'input> Parser<'src, 'input> {
     fn parse_comptime_item(
         &mut self,
         attributes: Vec<Attribute<'input>>,
-        doc: Option<String>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
         let start = self.span().start;
@@ -163,7 +156,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 }
                 self.advance();
                 self.with_restrictions(ParseRestrictions::ALLOW_TYPE_PARAMS, |this| {
-                    this.parse_function_def(attributes, doc, true, false, bump)
+                    this.parse_function_def(attributes, true, false, bump)
                 })
             }
             Some(Token::LBracket) => {
@@ -262,7 +255,6 @@ impl<'src, 'input> Parser<'src, 'input> {
     pub(super) fn parse_function_def(
         &mut self,
         mut attributes: Vec<Attribute<'input>>,
-        doc: Option<String>,
         is_comptime: bool,
         is_async: bool,
         bump: &'input bumpalo::Bump,
@@ -365,7 +357,6 @@ impl<'src, 'input> Parser<'src, 'input> {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
             contracts: bump.alloc_slice_clone(&contracts),
-            doc,
             name,
             params: params.into_bump_slice(),
             return_type,
@@ -385,7 +376,6 @@ impl<'src, 'input> Parser<'src, 'input> {
     pub(super) fn parse_trait_def(
         &mut self,
         attributes: Vec<Attribute<'input>>,
-        doc: Option<String>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
         let start = self.span().start;
@@ -480,7 +470,16 @@ impl<'src, 'input> Parser<'src, 'input> {
                                     let param = self.parse_self_param(bump)?;
                                     params.push(param);
                                 }
-                                Some(Token::Ident(s)) if s.eq_str("self") || s.eq_str("SelfKw") => {
+                                // `Self` is a token variant, not an identifier: the old
+                                // `s.eq_str("SelfKw")` compared *source text* against the variant's
+                                // debug name, so it matched only an identifier literally spelled
+                                // `SelfKw`, while genuine `Self` fell through to `parse_param`
+                                // ("expected parameter name, found SelfKw").
+                                Some(Token::SelfKw) => {
+                                    let param = self.parse_self_param(bump)?;
+                                    params.push(param);
+                                }
+                                Some(Token::Ident(s)) if s.eq_str("self") => {
                                     let param = self.parse_self_param(bump)?;
                                     params.push(param);
                                 }
@@ -527,7 +526,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             params: params.into_bump_slice(),
                             return_type,
                             body,
-                            contracts,
+                            contracts: bump.alloc_slice_clone(&contracts),
                             span: Span::new(self.file_id, start, self.span().end),
                         });
                     }
@@ -543,7 +542,6 @@ impl<'src, 'input> Parser<'src, 'input> {
         Ok(Item::TraitDef {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
-            doc,
             name,
             super_traits: bump.alloc_slice_clone(&super_traits),
             methods: bump.alloc_slice_clone(&methods),
@@ -682,7 +680,12 @@ impl<'src, 'input> Parser<'src, 'input> {
                     let param = self.parse_self_param(bump)?;
                     params.push(param);
                 }
-                Some(Token::Ident(s)) if s.eq_str("self") || s.eq_str("SelfKw") => {
+                // See the trait-method loop: `Self` is a variant, not ident text.
+                Some(Token::SelfKw) => {
+                    let param = self.parse_self_param(bump)?;
+                    params.push(param);
+                }
+                Some(Token::Ident(s)) if s.eq_str("self") => {
                     let param = self.parse_self_param(bump)?;
                     params.push(param);
                 }
@@ -728,6 +731,10 @@ impl<'src, 'input> Parser<'src, 'input> {
             self.expect(Token::RBrace)?;
             Some(block)
         } else {
+            // Mirrors `parse_trait_def`: a declaration without a body terminates with `;`.
+            // Accepting it silently here made `def a() def b() { … }` parse as two methods with
+            // the missing body surfacing later as an opaque checker error.
+            self.expect(Token::Semicolon)?;
             None
         };
         let end = self.span().end;
@@ -1026,7 +1033,10 @@ impl<'src, 'input> Parser<'src, 'input> {
             Token::Requires => {
                 let expr = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| this.parse_expr(bump))?;
                 let end = self.span().end;
-                Ok(Contract::Requires(expr, Span::new(self.file_id, start, end)))
+                Ok(Contract::Requires(
+                    Self::alloc_shared(bump, expr),
+                    Span::new(self.file_id, start, end),
+                ))
             }
             Token::Ensures => {
                 let mut target = EnsuresTarget::Unconditional;
@@ -1111,22 +1121,36 @@ impl<'src, 'input> Parser<'src, 'input> {
                 let expr = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| this.parse_expr(bump))?;
                 let labels = Vec::new(); // @label support not yet in lexer
                 let end = self.span().end;
-                Ok(Contract::Ensures { expr, span: Span::new(self.file_id, start, end), target, labels })
+                Ok(Contract::Ensures {
+                    expr: Self::alloc_shared(bump, expr),
+                    span: Span::new(self.file_id, start, end),
+                    target,
+                    labels,
+                })
             }
             Token::Invariant => {
                 let expr = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| this.parse_expr(bump))?;
                 let end = self.span().end;
-                Ok(Contract::Invariant(expr, Span::new(self.file_id, start, end)))
+                Ok(Contract::Invariant(
+                    Self::alloc_shared(bump, expr),
+                    Span::new(self.file_id, start, end),
+                ))
             }
             Token::Decreases => {
                 let expr = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| this.parse_expr(bump))?;
                 let end = self.span().end;
-                Ok(Contract::Decreases(expr, Span::new(self.file_id, start, end)))
+                Ok(Contract::Decreases(
+                    Self::alloc_shared(bump, expr),
+                    Span::new(self.file_id, start, end),
+                ))
             }
             Token::Terminates => {
                 let expr = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| this.parse_expr(bump))?;
                 let end = self.span().end;
-                Ok(Contract::Terminates(expr, Span::new(self.file_id, start, end)))
+                Ok(Contract::Terminates(
+                    Self::alloc_shared(bump, expr),
+                    Span::new(self.file_id, start, end),
+                ))
             }
             _ => unreachable!(),
         }

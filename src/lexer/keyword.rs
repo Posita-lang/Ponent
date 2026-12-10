@@ -45,8 +45,8 @@ macro_rules! keyword_symbols {
             /// weak identifiers in path position.
             ///
             /// ## When adding a new keyword token
-            /// 1. Add the token variant to the `#[token("keyword")]` section of
-            ///    `Token` (the logos lexer).
+            /// 1. Add the token variant to `Token` and its surface form to
+            ///    `classify_ident` in `handrolled.rs`.
             /// 2. Add ONE entry to the `keyword_symbols!` invocation below — it
             ///    generates the `LazyLock` static and the match arm together.
             ///    Also add an arm to `Token::to_user_string` in `display.rs` —
@@ -73,6 +73,14 @@ macro_rules! keyword_symbols {
             ///    a method name — `default`, `move`, `copy`, and `type` have all
             ///    been needed.  Missing one will produce a confusing
             ///    `expected identifier after '::'` error.
+            /// Every `(surface, token)` pair the table knows, in declaration
+            /// order.  `keyword_table_matches_classify_ident` cross-checks it
+            /// against `classify_ident`, so the two lists cannot drift (the
+            /// `static` bug class).
+            pub(crate) const KEYWORD_TOKENS: &[(&str, Token<'static>)] = &[
+                $(($surface, Token::$variant)),*
+            ];
+
             #[inline]
             pub fn as_ident_symbol(&self) -> Option<Symbol> {
                 match self {
@@ -175,6 +183,7 @@ keyword_symbols! {
     SYM_SCOPE_CLEANUP : ScopeCleanup => "scope_cleanup";
     SYM_SET : Set => "set";
     SYM_SIZEOF : Sizeof => "sizeof";
+    SYM_STATIC : Static => "static";
     SYM_TASK : Task => "task";
     SYM_TERMINATES : Terminates => "terminates";
     SYM_TRAIT : Trait => "trait";

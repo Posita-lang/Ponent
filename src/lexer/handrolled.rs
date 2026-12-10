@@ -6,10 +6,14 @@
 //! is produced (skipping whitespace/line-comments) or EOF.  Each matcher
 //! returns a `Step` describing how to advance.
 //!
-//! Correctness is pinned by `differential_lexer_matches_logos` (tests.rs),
-//! which lexes a broad corpus with both this lexer and the live `logos`
-//! `Token::lexer` and asserts byte-identical token streams.
+//! `Token::lexer` delegates to [`Lexer::new`].  Correctness is pinned by the
+//! lexer test suite (per-token-class expectations and the edge-case corpus)
+//! and by `lexer_stream_is_deterministic`.  NOTE: there is currently no
+//! differential oracle against a second implementation — the former
+//! `logos` derive was removed, so the old "matches logos" claim no longer
+//! holds and must not be restated.
 
+use super::TriviaKind;
 use super::token::{Token, scan_block_comment, scan_whitespace};
 use crate::symbol::Symbol;
 use std::ops::Range;
@@ -22,6 +26,30 @@ pub struct Lexer<'src> {
     src: &'src [u8],
     pos: usize,
     last_span: Range<usize>,
+    /// Every skipped run, in source order: `(start, end, kind)`.  The
+    /// parser drains this into `DocMap::trivia` instead of re-scanning the
+    /// gaps between token spans.
+    trivia: Vec<(usize, usize, TriviaKind)>,
+    /// Documentation comments, in source order — the **third** channel.
+    /// They are never grammar tokens (see `Step::Doc`).
+    docs: Vec<DocRun<'src>>,
+    /// Grammar tokens emitted so far: a doc's anchor is this count, i.e. the
+    /// index of the next token to be emitted (the item it documents).
+    emitted: usize,
+}
+
+/// One documentation comment recorded on the doc channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocRun<'src> {
+    /// Trimmed body (`/// @spec foo` → `@spec foo`).
+    pub body: &'src str,
+    /// `//!` module doc as opposed to `///`.
+    pub is_module: bool,
+    /// Grammar tokens emitted before this comment: the anchor index.
+    pub anchor: usize,
+    /// Raw comment bytes (also recorded as `Comment` trivia).
+    pub start: usize,
+    pub end: usize,
 }
 
 impl<'src> Lexer<'src> {
@@ -31,12 +59,44 @@ impl<'src> Lexer<'src> {
             src: src.as_bytes(),
             pos: 0,
             last_span: 0..0,
+            trivia: Vec::new(),
+            docs: Vec::new(),
+            emitted: 0,
         }
     }
 
     #[inline]
     pub fn span(&self) -> Range<usize> {
         self.last_span.clone()
+    }
+
+    /// Byte length of the (possibly malformed) scalar starting at `start`
+    /// for an UNRECOGNIZED character: a valid UTF-8 scalar consumes its
+    /// whole encoding so the error span (and its `Invalid` trivia run) is
+    /// char-aligned; a stray byte consumes one.
+    #[inline]
+    fn bad_scalar_len(&self, start: usize) -> usize {
+        utf8_scalar_len(self.src, start).unwrap_or(1)
+    }
+
+    /// Drain the skipped-run channel (source order: `(start, end, kind)`).
+    ///
+    /// The runs cover every byte that does NOT become a grammar token, and the
+    /// partition is now **total with no exceptions**: `grammar-token spans ∪
+    /// trivia runs` tiles the source, because comments (doc, module and block)
+    /// never enter the token stream at all.  Before, three token variants were
+    /// both tokens and trivia, so a consumer keeping them had to know not to
+    /// double-count — a convention, not a property.
+    #[inline]
+    pub fn take_trivia(&mut self) -> Vec<(usize, usize, TriviaKind)> {
+        std::mem::take(&mut self.trivia)
+    }
+
+    /// Drain the doc channel (source order).  `anchor` is the index of the next
+    /// grammar token, i.e. the item the comment documents.
+    #[inline]
+    pub fn take_docs(&mut self) -> Vec<DocRun<'src>> {
+        std::mem::take(&mut self.docs)
     }
 
     #[inline]
@@ -53,14 +113,46 @@ impl<'src> Lexer<'src> {
 }
 
 /// Outcome of matching at the current position.
+/// Why a lex failed.  The parser turns this into a specific diagnostic instead
+/// of the old generic "unexpected character" (which also fired for an
+/// unterminated comment or a misplaced BOM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LexError {
+    /// A byte that cannot start any token.
+    UnrecognizedChar,
+    /// A NUL byte in the source.
+    NulByte,
+    /// A `/*` without its closing `*/`.
+    UnterminatedBlockComment,
+    /// A `"` without its closing `"`.
+    UnterminatedString,
+    /// A raw newline inside `"…"` / `b"…"`: the literal *is* terminated, but a physical line
+    /// break is not part of the literal grammar (only `\n` is).  Reporting this as
+    /// `UnterminatedString` sent readers looking for a missing quote in a correctly-quoted
+    /// string.
+    NewlineInString,
+    /// A BOM (`EF BB BF`) anywhere but offset 0.
+    MisplacedBom,
+}
+
 enum Step<'src> {
     /// Emit `token` covering `[start..end)`.
     Emit(Token<'src>, usize, usize),
-    /// Skip `[start..end)` (whitespace / line comment) — never enters the
-    /// token stream, mirroring `logos::skip`.
-    Skip(usize),
-    /// Lexer error covering `[start..end)`, mirroring `logos::FilterResult::Error`.
-    Error(usize, usize),
+    /// Skip `[start..end)` with its trivia kind (whitespace / comment) —
+    /// never enters the token stream, mirroring `logos::skip`.
+    Skip(usize, TriviaKind),
+    /// A documentation comment over `[start..end)`: its bytes are comment
+    /// trivia **and** its body joins the doc channel.  Never a grammar token.
+    ///
+    /// This is what makes the partition exception-free.  Doc and block comments
+    /// used to be emitted as `Token::DocComment`/`ModuleDocComment`/
+    /// `WhitespaceOrComment` *while also* being recorded as trivia, so "token
+    /// spans ∪ trivia spans tile the source" held only after excluding three
+    /// variants — a protocol every consumer had to know and the parser enforced
+    /// with a documented one-arm exception and a test exclusion.
+    Doc(usize, usize, &'src str, bool),
+    /// Lexer error covering `[start..end)`, with its kind.
+    Error(usize, usize, LexError),
 }
 
 impl<'src> Token<'src> {
@@ -72,9 +164,9 @@ impl<'src> Token<'src> {
 }
 
 impl<'src> Iterator for Lexer<'src> {
-    type Item = Result<Token<'src>, ()>;
+    type Item = Result<Token<'src>, LexError>;
 
-    fn next(&mut self) -> Option<Result<Token<'src>, ()>> {
+    fn next(&mut self) -> Option<Result<Token<'src>, LexError>> {
         loop {
             if self.pos >= self.src.len() {
                 return None;
@@ -83,18 +175,34 @@ impl<'src> Iterator for Lexer<'src> {
             let b = self.src[start];
             match self.dispatch(start, b) {
                 Step::Emit(tok, s, e) => {
+                    self.emitted += 1;
                     self.last_span = s..e;
                     self.pos = e;
                     return Some(Ok(tok));
                 }
-                Step::Skip(e) => {
+                Step::Doc(s, e, body, is_module) => {
+                    // Comment bytes are trivia; the body is the doc channel's.
+                    self.trivia.push((s, e, TriviaKind::Comment));
+                    self.docs.push(DocRun {
+                        body,
+                        is_module,
+                        anchor: self.emitted,
+                        start: s,
+                        end: e,
+                    });
                     self.pos = e;
                     continue;
                 }
-                Step::Error(s, e) => {
+                Step::Skip(e, kind) => {
+                    self.trivia.push((start, e, kind));
+                    self.pos = e;
+                    continue;
+                }
+                Step::Error(s, e, kind) => {
+                    self.trivia.push((s, e, TriviaKind::Invalid));
                     self.last_span = s..e;
                     self.pos = e;
-                    return Some(Err(()));
+                    return Some(Err(kind));
                 }
             }
         }
@@ -108,7 +216,7 @@ impl<'src> Lexer<'src> {
             // ── Whitespace (SIMD run-scan, skip) ──
             0x09..=0x0D | 0x20 => {
                 let n = scan_whitespace(&self.src[start..]);
-                Step::Skip(start + n)
+                Step::Skip(start + n, TriviaKind::Whitespace)
             }
             // ── `/` : comment / doc / block / SlashEq / Slash ──
             b'/' => match (self.byte(1), self.byte(2)) {
@@ -123,12 +231,15 @@ impl<'src> Lexer<'src> {
             0xEF => match (self.byte(1), self.byte(2)) {
                 (Some(0xBB), Some(0xBF)) => {
                     if start == 0 {
-                        Step::Skip(start + 3)
+                        Step::Skip(start + 3, TriviaKind::Whitespace)
                     } else {
-                        Step::Error(start, start + 3)
+                        Step::Error(start, start + 3, LexError::MisplacedBom)
                     }
                 }
-                _ => Step::Error(start, start + 1),
+                _ => {
+                    let n = self.bad_scalar_len(start);
+                    Step::Error(start, start + n, LexError::UnrecognizedChar)
+                }
             },
             // ── `b` : byte-char / byte-string / ident (must precede the
             //    ident-range arm — `b` is in `a..=z`) ──
@@ -214,8 +325,15 @@ impl<'src> Lexer<'src> {
             b'[' => Step::Emit(LBracket, start, start + 1),
             b']' => Step::Emit(RBracket, start, start + 1),
             b'@' => Step::Emit(At, start, start + 1),
+            b'\0' => Step::Error(start, start + 1, LexError::NulByte),
             // ── Unrecognised byte (e.g. stray UTF-8 lead, `$`, backtick) ──
-            _ => Step::Error(start, start + 1),
+            // A valid multi-byte scalar consumes its WHOLE encoding so the
+            // error span is char-aligned; a one-byte span across `é` (C3 A9)
+            // panicked the parser's `&source[span]` diagnostic slice.
+            _ => {
+                let n = self.bad_scalar_len(start);
+                Step::Error(start, start + n, LexError::UnrecognizedChar)
+            }
         }
     }
 
@@ -226,43 +344,43 @@ impl<'src> Lexer<'src> {
     fn line_comment(&self, start: usize) -> Step<'src> {
         let body = &self.src[start + 2..];
         let n = memchr_newline(body);
-        Step::Skip(start + 2 + n)
+        Step::Skip(start + 2 + n, TriviaKind::Comment)
     }
 
-    /// `///[^\n]*` — doc comment, emits `DocComment(slice[3..].trim())`.
+    /// `///[^\n]*` — doc comment: body to the doc channel, bytes to trivia.
+    /// Never a grammar token (see `Step::Doc`).
     #[inline]
     fn doc_comment(&self, start: usize, prefix: usize) -> Step<'src> {
         let body = &self.src[start + prefix..];
         let n = memchr_newline(body);
         let end = start + prefix + n;
-        Step::Emit(
-            Token::DocComment(self.slice(start + prefix, end).trim()),
+        Step::Doc(
             start,
             end,
+            self.slice(start + prefix, end).trim(),
+            false,
         )
     }
 
-    /// `//![^\n]*` — module doc comment, emits `ModuleDocComment(slice[3..].trim())`.
+    /// `//![^\n]*` — module doc comment; same channel, flagged as module-level.
     #[inline]
     fn module_doc_comment(&self, start: usize, prefix: usize) -> Step<'src> {
         let body = &self.src[start + prefix..];
         let n = memchr_newline(body);
         let end = start + prefix + n;
-        Step::Emit(
-            Token::ModuleDocComment(self.slice(start + prefix, end).trim()),
-            start,
-            end,
-        )
+        Step::Doc(start, end, self.slice(start + prefix, end).trim(), true)
     }
 
-    /// `/* … */` (nested) — emits `WhitespaceOrComment` on close, `Error` if
-    /// unterminated.  Mirrors `logos::FilterResult::Emit` (NOT skip).
+    /// `/* … */` (nested) — comment trivia, never a token; `Error` if
+    /// unterminated.
     #[inline]
     fn block_comment(&self, start: usize) -> Step<'src> {
         let body = &self.src[start + 2..];
         match scan_block_comment(body) {
-            Ok(consumed) => Step::Emit(Token::WhitespaceOrComment, start, start + 2 + consumed),
-            Err(consumed) => Step::Error(start, start + 2 + consumed),
+            Ok(consumed) => Step::Skip(start + 2 + consumed, TriviaKind::Comment),
+            Err(consumed) => {
+                Step::Error(start, start + 2 + consumed, LexError::UnterminatedBlockComment)
+            }
         }
     }
 
@@ -306,7 +424,22 @@ impl<'src> Lexer<'src> {
     fn byte_string(&self, start: usize) -> Step<'src> {
         match try_quoted(self.src, start + 2, b'"') {
             Ok(end) => Step::Emit(Token::ByteStringLiteral(self.slice(start, end)), start, end),
-            Err(_) => self.ident(start),
+            // Not `self.ident(start)`: that fallback reported the error one token late (spanning
+            // `"…` instead of `b"…`) and called it a *string*, for the one failure mode where the
+            // `b` prefix is exactly what the reader needs to see.  It was reachable only when the
+            // byte string was already malformed, so nothing is lost: `b "x"` (with a space) still
+            // lexes as `Ident(b)` followed by a string.
+            Err(at) => Step::Error(start, at, self.quoted_error_kind(at)),
+        }
+    }
+
+    /// Which literal failure a `try_quoted` error position names.
+    #[inline]
+    fn quoted_error_kind(&self, at: usize) -> LexError {
+        if self.src.get(at) == Some(&b'\n') {
+            LexError::NewlineInString
+        } else {
+            LexError::UnterminatedString
         }
     }
 
@@ -315,7 +448,7 @@ impl<'src> Lexer<'src> {
     fn string_literal(&self, start: usize) -> Step<'src> {
         match try_quoted(self.src, start + 1, b'"') {
             Ok(end) => Step::Emit(Token::StringLiteral(self.slice(start, end)), start, end),
-            Err(consumed) => Step::Error(start, consumed),
+            Err(at) => Step::Error(start, at, self.quoted_error_kind(at)),
         }
     }
 
@@ -507,6 +640,30 @@ fn is_dec(b: u8) -> bool {
 /// Try to match the char-literal regex at `start` (`src[start] == b'\''`).
 /// Returns `Some(end)` on success, `None` on mismatch (caller emits
 /// `Apostrophe`).
+/// Length of one strictly valid UTF-8 scalar at `i`, or `None`.
+///
+/// Strict is load-bearing: `Lexer::slice` runs `from_utf8(..).expect(..)`, so a
+/// token ending mid-scalar or containing invalid UTF-8 is a panic path.  Rejects
+/// overlongs, surrogates and code points above U+10FFFF (Unicode Table 3-7).
+fn utf8_scalar_len(src: &[u8], i: usize) -> Option<usize> {
+    let b0 = *src.get(i)?;
+    let cont = |j: usize| src.get(j).is_some_and(|&b| (0x80..=0xBF).contains(&b));
+    match b0 {
+        0xC2..=0xDF => cont(i + 1).then_some(2),
+        0xE0 => ((0xA0..=0xBF).contains(src.get(i + 1)?) && cont(i + 2)).then_some(3),
+        0xE1..=0xEC | 0xEE..=0xEF => (cont(i + 1) && cont(i + 2)).then_some(3),
+        0xED => ((0x80..=0x9F).contains(src.get(i + 1)?) && cont(i + 2)).then_some(3),
+        0xF0 => {
+            ((0x90..=0xBF).contains(src.get(i + 1)?) && cont(i + 2) && cont(i + 3)).then_some(4)
+        }
+        0xF1..=0xF3 => (cont(i + 1) && cont(i + 2) && cont(i + 3)).then_some(4),
+        0xF4 => {
+            ((0x80..=0x8F).contains(src.get(i + 1)?) && cont(i + 2) && cont(i + 3)).then_some(4)
+        }
+        _ => None,
+    }
+}
+
 fn try_char_literal(src: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 1;
     let b = *src.get(i)?;
@@ -536,10 +693,18 @@ fn try_char_literal(src: &[u8], start: usize) -> Option<usize> {
             b'\n' => return None, // [^\n]
             _ => i += 1,          // unknown escape = one unit
         }
-    } else if b == b'\'' || b == b'\\' {
-        return None; // [^'\\]
+    } else if b == b'\'' {
+        // `[^'\\]`: the backslash case was already taken by the branch above, so testing for
+        // it here was dead — and dead conditions in escape recovery invite edits to the wrong arm.
+        return None;
+    } else if b < 0x80 {
+        i += 1;
     } else {
-        i += 1; // plain byte (logos regex is byte-wise here)
+        // One UTF-8 scalar, strictly validated.  `Lexer::slice` asserts the
+        // token boundaries are char boundaries, so an invalid or partial scalar
+        // must fall back to `Apostrophe` rather than emit a span that
+        // `from_utf8(..).expect(..)` would panic on.
+        i += utf8_scalar_len(src, i)?;
     }
     if src.get(i) == Some(&b'\'') {
         Some(i + 1)
@@ -575,22 +740,30 @@ fn try_byte_char(src: &[u8], start: usize) -> Option<usize> {
 fn try_quoted(src: &[u8], body_start: usize, delim: u8) -> Result<usize, usize> {
     let mut i = body_start;
     loop {
-        let b = match src.get(i) {
-            Some(&b) => b,
-            None => return Err(i),
+        // `memchr3` scans (delimiter | escape | newline) in SIMD; the scalar
+        // loop this replaces walked every byte of every string literal.
+        let Some(off) = memchr::memchr3(delim, b'\\', b'\n', &src[i..]) else {
+            return Err(src.len());
         };
-        if b == delim {
-            return Ok(i + 1);
-        }
-        if b == b'\\' {
-            i += 1;
-            match src.get(i) {
-                Some(&e) if e == b'\n' => return Err(i),
-                Some(_) => i += 1,
-                None => return Err(i),
+        let at = i + off;
+        match src[at] {
+            b if b == delim => return Ok(at + 1),
+            b'\n' => {
+                // A raw newline is not part of the string grammar: the escape
+                // arm already rejects `\<LF>`, so accepting one here made the
+                // two arms disagree and silently produced multi-line literals
+                // the spec does not describe.  The error position is the newline.
+                return Err(at);
             }
-        } else {
-            i += 1;
+            _ => {
+                // Backslash: the next byte is escaped (`\<LF>` is rejected).
+                i = at + 1;
+                match src.get(i) {
+                    Some(&e) if e == b'\n' => return Err(i),
+                    Some(_) => i += 1,
+                    None => return Err(i),
+                }
+            }
         }
     }
 }
@@ -599,6 +772,10 @@ fn try_quoted(src: &[u8], body_start: usize, delim: u8) -> Result<usize, usize> 
 /// Returns `(token, end)`.  Order mirrors logos longest-match: the longest
 /// matching prefix wins, with prefix-specific regexes (hex/bin/suffix)
 /// tried before plain int/float.
+///
+/// Uppercase `0X`/`0B` prefixes are accepted as a deliberate extension (the
+/// spec shows lowercase only): both spell the same token and `parse_int_literal`
+/// strips two bytes either way.  Pinned by `uppercase_radix_prefixes_are_accepted`.
 fn scan_numeric<'src>(src: &'src [u8], start: usize) -> (Token<'src>, usize) {
     if src[start] == b'0' {
         match src.get(start + 1).copied() {
@@ -756,13 +933,14 @@ fn token_bin_suffix<'src>(s: &'src str, marker: u8) -> Token<'src> {
 /// Keyword → `Token` classification.  `ro` and `codomain` map to their
 /// reserved variants (present here, absent from `as_ident_symbol`).
 /// Everything else falls through to `Ident(intern(slice))`.
-fn classify_ident(s: &str) -> Token<'static> {
+pub(crate) fn classify_ident(s: &str) -> Token<'static> {
     use Token::*;
     match s {
         "def" => Def,
         "set" => Set,
         "type" => Type,
         "const" => Const,
+        "static" => Static,
         "codomain" => Codomain,
         "with" => With,
         "default" => Default,

@@ -105,6 +105,15 @@ struct Prefetch<'a> {
     /// allocation per render for 1–2 entries.  Two inline slots cover that shape with the same
     /// `iter().find(..)` API, matching the file's existing inline-capacity discipline.
     foreign_names: smallvec::SmallVec<[(crate::ast::FileId, &'a str, usize); 2]>,
+    /// Resolved **top-level** labels: `(file, resolved text, escaped length)`.
+    ///
+    /// `LabelText::resolve` is a materializing accessor (a Fluent render for a
+    /// `Slug`), and both the estimator and the writer called it, so a slug label
+    /// was rendered and esc-scanned twice per render.  Child labels stay
+    /// un-hoisted: a styled child's labels are rare, and hoisting them would
+    /// need a per-child table; the decline is recorded here rather than paid
+    /// silently.
+    labels: smallvec::SmallVec<[(crate::ast::FileId, std::borrow::Cow<'a, str>, usize); 4]>,
 }
 
 impl<'a> Prefetch<'a> {
@@ -124,6 +133,18 @@ impl<'a> Prefetch<'a> {
                     .collect()
             })
             .unwrap_or_default();
+        let labels: smallvec::SmallVec<
+            [(crate::ast::FileId, std::borrow::Cow<'a, str>, usize); 4],
+        > = diag
+            .labels()
+            .iter()
+            .map(|l| {
+                let m = l.message.resolve();
+                let extra = escaped_extra(m.as_bytes());
+                (l.span.file, m, extra)
+            })
+            .collect();
+        debug_assert_eq!(labels.len(), diag.labels().len());
         Self {
             message,
             message_esc,
@@ -132,6 +153,7 @@ impl<'a> Prefetch<'a> {
             anchor_name,
             anchor_esc,
             foreign_names,
+            labels,
         }
     }
 
@@ -200,12 +222,15 @@ impl Renderer for JsonRenderer {
     }
 
     fn render_into(&self, diag: &Diagnostic<'_>, cx: &RenderCtx<'_>, out: &mut String) {
+        crate::diagnostics::check_source_pairing(diag);
         // Same buffer contract as `render_internal_error`: `out` must be empty.
         // Every emitter call site clears its per-diagnostic buffer first, and a
         // non-empty one would concatenate two objects into the batch array — the
-        // exact corruption the placeholder path guards against, so the normal
-        // path asserts it too instead of relying on an undocumented convention.
-        debug_assert!(
+        // exact corruption the placeholder path guards against.  This is a release
+        // `assert!`: a spliced batch is *unparseable*, strictly worse than the
+        // greppable row-splice `short.rs` panics on, so the machine format is where
+        // the codebase chooses the panic over the plausible output.
+        assert!(
             out.is_empty(),
             "render_into expects an empty buffer; got {} bytes",
             out.len()
@@ -222,6 +247,10 @@ impl Renderer for JsonRenderer {
     /// `[ … ]` at level 2.  That is a different layout, not a copy of the batch
     /// path, so it cannot be expressed by the default `render_into` delegate.
     fn render(&self, diag: &Diagnostic<'_>, cx: &RenderCtx<'_>) -> String {
+        // Same release-enforced pairing audit as every other renderer entry point.
+        // This path writes one object directly (no array, no batch prep), so it was
+        // the one public render surface a producer bug could reach un-audited.
+        crate::diagnostics::check_source_pairing(diag);
         // `write_diagnostic` owns the sizing (`reserve(estimate_cap)`), so this
         // start empty: a `with_capacity(estimate_cap(..))` here evaluated the
         // same O(fields) estimator a second time and then made the inner
@@ -260,10 +289,9 @@ impl Renderer for JsonRenderer {
         // panicking `render_into` leaves a syntactically-closed but semantically
         // garbage object behind (`JsonContainer::drop` auto-closes) and
         // appending to it would make the array unparseable — reintroducing the
-        // failure this method exists to prevent.  The debug assertion makes a
-        // future caller that forgets the clear fail loudly instead of producing
-        // a corrupt stream.
-        debug_assert!(
+        // failure this method exists to prevent.  Release-enforced: an invalid
+        // machine stream is the failure class this module treats as worst.
+        assert!(
             out.is_empty(),
             "render_internal_error expects an empty buffer; got {} bytes",
             out.len()
@@ -506,10 +534,16 @@ impl JsonRenderer {
         // ~36 bytes per label and removes the reallocation the headline "one allocation" claim
         // promised.  `wide` is deliberately the *upper* bound, not a digit computation: the estimator
         // runs before the line index exists, so it cannot resolve line/column.
-        let label_bytes: usize = diag
-            .labels()
+        // Resolved once by `Prefetch::of`; `resolve()` is a Fluent render for a
+        // slug label, and the writer used to call it a second time.
+        let label_bytes: usize = pf
+            .labels
             .iter()
-            .map(|l| label_element(l.span.file, &l.message))
+            .map(|(file, _, extra)| {
+                130usize
+                    .saturating_add(pf.esc_for(*file))
+                    .saturating_add(*extra)
+            })
             .fold(0usize, |a, b| a.saturating_add(b));
         cap = cap.saturating_add(label_bytes);
         // The writer emits **nothing** for an empty code (`if let Some(code) && !code.code().is_empty()`,
@@ -617,7 +651,7 @@ impl JsonRenderer {
                         base = base.saturating_add(span_object(sp.file));
                     }
                     let labels = c.labels.iter().fold(labels, |acc, l| {
-                        acc.saturating_add(label_element(l.span.file, &l.message))
+                        acc.saturating_add(label_element(l.span.file, &l.message.resolve()))
                     });
                     (base, styled, labels)
                 });
@@ -891,7 +925,7 @@ impl JsonRenderer {
         if !diag.labels().is_empty() {
             obj.key("labels");
             let mut arr = JsonContainer::array(&mut *obj.out, &ind1, &ind, self.pretty);
-            for lbl in diag.labels() {
+            for (lbl, (_, msg, msg_esc)) in diag.labels().iter().zip(pf.labels.iter()) {
                 arr.element();
                 // Flat `{"k": v, …}` element: bytes pushed directly, no
                 // per-element `JsonContainer` frame (see `flat_key0`).
@@ -928,7 +962,7 @@ impl JsonRenderer {
                     }
                 }
                 flat_key(o, "message");
-                Self::push_json_str(o, &lbl.message);
+                Self::push_json_str_with_extra(o, msg.as_ref(), *msg_esc);
                 flat_key(o, "kind");
                 Self::push_json_str_static(o, crate::diagnostics::annotation_kind_name(lbl.kind));
                 o.push('}');
@@ -1134,7 +1168,7 @@ impl JsonRenderer {
                             }
                         }
                         flat_key(o, "message");
-                        Self::push_json_str(o, &lbl.message);
+                        Self::push_json_str(o, &lbl.message.resolve());
                         flat_key(o, "kind");
                         Self::push_json_str_static(
                             o,
@@ -1443,6 +1477,11 @@ struct JsonContainer<'a> {
     /// A position marker rather than a `pending: bool` so no value method has to
     /// cooperate: any value write appends bytes, so equality alone answers it and a
     /// missed method cannot desynchronise the flag.
+    ///
+    /// **Soundness condition:** every value method appends at least one byte (`u64` ≥ 1
+    /// digit, `string` ≥ 2 quotes, `raw("")` degrades to `null`; `u64`/`u32`/`u64_hex`
+    /// deliberately never clear the marker).  A new value method that can write zero
+    /// bytes must clear this marker itself, or `"key": }` corruption returns.
     pending_value_at: Option<usize>,
     /// `(slot_start, truncate_to, was_first)` for the most recent [`Self::element`].
     ///
@@ -2655,6 +2694,25 @@ mod tests {
                     dirty(&mut state, 24),
                 ));
             }
+            // Grouped suggestions: `parts: [p]` only proves the *single-part* booking.  A
+            // multi-part suggestion adds per-part framing (`,"replacement": `, braces, comma)
+            // that the estimate's suggestion term does not book explicitly, so sweep 1..=4
+            // parts and let the exactness oracle say whether the base slack absorbs it.
+            let part_count = 1 + round % 4;
+            let mut suggestion_parts = Vec::with_capacity(part_count);
+            for i in 0..part_count {
+                let part_span = if i % 2 == 0 { span } else { foreign_span };
+                suggestion_parts.push(crate::diagnostics::SuggestionPart {
+                    span: part_span,
+                    replacement: dirty(&mut state, 24).into(),
+                });
+            }
+            let suggestions = vec![crate::diagnostics::Suggestion {
+                message: dirty(&mut state, 16).into(),
+                applicability: crate::diagnostics::Applicability::MachineApplicable,
+                style: crate::diagnostics::SuggestionStyle::ShowCode,
+                parts: suggestion_parts.into_boxed_slice(),
+            }];
             let mut diag = Diagnostic::error(dirty(&mut state, 40))
                 .with_code_str(ErrCode::E030)
                 .with_file_name(dirty(&mut state, 40))
@@ -2666,16 +2724,7 @@ mod tests {
                 .with_additional_span(foreign_span)
                 .with_label(span, dirty(&mut state, 24))
                 .with_help(dirty(&mut state, 24))
-                .with_suggestions(vec![crate::diagnostics::Suggestion {
-                    message: dirty(&mut state, 16).into(),
-                    applicability: crate::diagnostics::Applicability::MachineApplicable,
-                    style: crate::diagnostics::SuggestionStyle::ShowCode,
-                    parts: vec![crate::diagnostics::SuggestionPart {
-                        span,
-                        replacement: dirty(&mut state, 24).into(),
-                    }]
-                    .into_boxed_slice(),
-                }])
+                .with_suggestions(suggestions)
                 .with_related(crate::diagnostics::RelatedError {
                     code: Some(ErrCode::new("E030")),
                     message: dirty(&mut state, 24).into(),
@@ -2899,7 +2948,7 @@ mod tests {
             "from real.rs",
         ));
         let diag = Diagnostic::error("x")
-            .with_file_name("custom.pn")
+            .with_file_name("custom.ps")
             .with_source("a\nb\n")
             .with_span(Span::new(FileId::DUMMY, 0, 1))
             .with_foreign_source(foreign, "real.rs", "a\nb\n")
@@ -2927,15 +2976,15 @@ mod tests {
             "top",
         ));
         let diag = Diagnostic::error("x")
-            .with_file_name("custom.pn")
+            .with_file_name("custom.ps")
             .with_source("a\nb\n")
             .with_span(Span::new(FileId::DUMMY, 0, 1))
             .with_call_chain(chain);
         let v: serde_json::Value =
             serde_json::from_str(&json_of(&diag, false)).expect("valid JSON");
         let entry = &v["callChain"][0];
-        assert_eq!(entry["file"], "custom.pn", "{entry}");
-        assert_eq!(entry["location"], "custom.pn:1:1", "{entry}");
+        assert_eq!(entry["file"], "custom.ps", "{entry}");
+        assert_eq!(entry["location"], "custom.ps:1:1", "{entry}");
     }
 
     #[test]
@@ -3359,7 +3408,7 @@ mod tests {
 
         let diag = Diagnostic::error("boom")
             .with_source("x\n")
-            .with_file_name("a.pn")
+            .with_file_name("a.ps")
             .with_span(Span::new(FileId::DUMMY, 0, 1))
             .with_label(Span::new(FileId::DUMMY, 0, 1), "here");
         let opts = crate::diagnostics::DiagOpts::default();

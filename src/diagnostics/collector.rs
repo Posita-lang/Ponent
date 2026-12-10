@@ -55,7 +55,7 @@ impl std::fmt::Debug for DiagCtxt<'_> {
         f.debug_struct("DiagCtxt")
             .field("diagnostics", &self.diags.len())
             .field("reported", &self.reported_len)
-            .field("humanized", &self.humanized_len)
+            .field("humanized", &self.emit_frontier.humanized())
             .field("emit_seen", &self.emit_frontier.seen())
             .field("errors", &self.errors)
             .field("warnings", &self.warnings)
@@ -101,6 +101,16 @@ enum FrontierOwner {
 #[derive(Clone, Debug)]
 struct EmitFrontier {
     seen: usize,
+    /// `diags[0..humanized]` is humanized.
+    ///
+    /// Monotone in every mutator that *appends* (`push`/`extend`), and adjusted
+    /// only when a mutator removes elements from somewhere other than the tail.
+    /// It lives here so the three cursors over one vector (`humanized`, `seen`,
+    /// `len`) share one owner and one validator; it used to be a bare field
+    /// maintained at eight sites, which is the shape that produced the recorded
+    /// `drain_unreported` release panic.  Sound because `humanize` is idempotent:
+    /// a stale-low value only re-humanizes.
+    humanized: usize,
     owner: FrontierOwner,
     dropped_unhumanized: bool,
 }
@@ -109,6 +119,7 @@ impl EmitFrontier {
     const fn fresh() -> Self {
         Self {
             seen: 0,
+            humanized: 0,
             owner: FrontierOwner::Unclaimed,
             dropped_unhumanized: false,
         }
@@ -117,6 +128,21 @@ impl EmitFrontier {
     #[inline]
     fn seen(&self) -> usize {
         self.seen
+    }
+
+    #[inline]
+    fn humanized(&self) -> usize {
+        self.humanized
+    }
+
+    #[inline]
+    fn set_humanized(&mut self, humanized: usize) {
+        self.humanized = humanized;
+    }
+
+    #[inline]
+    fn advance_humanized(&mut self) {
+        self.humanized += 1;
     }
 
     #[inline]
@@ -130,10 +156,10 @@ impl EmitFrontier {
     }
 
     /// Claim (or keep) the frontier for `epoch`, resetting to `humanized` on a change of owner.
-    fn claim(&mut self, epoch: u64, humanized: usize) {
+    fn claim(&mut self, epoch: u64) {
         if self.owner != FrontierOwner::Filter(epoch) {
-            debug_assert!(humanized <= self.seen);
-            self.seen = humanized;
+            debug_assert!(self.humanized <= self.seen);
+            self.seen = self.humanized;
             self.owner = FrontierOwner::Filter(epoch);
         }
     }
@@ -157,8 +183,8 @@ impl EmitFrontier {
     }
 
     /// The contiguous humanized prefix reached the end, so no un-humanized drop can remain.
-    fn note_all_humanized(&mut self, humanized: usize, len: usize) {
-        if humanized == len {
+    fn note_all_humanized(&mut self, len: usize) {
+        if self.humanized == len {
             self.dropped_unhumanized = false;
         }
     }
@@ -168,6 +194,7 @@ impl EmitFrontier {
     }
 
     fn truncate_to(&mut self, len: usize) {
+        self.humanized = self.humanized.min(len);
         self.seen = self.seen.min(len);
         if self.seen == 0 {
             self.dropped_unhumanized = false;
@@ -175,6 +202,7 @@ impl EmitFrontier {
     }
 
     fn shift_after_prefix_removal(&mut self, removed: usize) {
+        self.humanized = self.humanized.saturating_sub(removed);
         self.seen = self.seen.saturating_sub(removed);
         if self.seen == 0 {
             self.dropped_unhumanized = false;
@@ -185,16 +213,43 @@ impl EmitFrontier {
     ///
     /// The inspection walks exactly the range the frontiers bound, so the clear is **proven**:
     /// a stale `false` would let a same-epoch emit skip a genuinely un-humanized diagnostic.
-    fn recheck<'a>(&mut self, diags: &[Diagnostic<'a>], humanized: usize) {
+    fn recheck<'a>(&mut self, diags: &[Diagnostic<'a>]) {
         debug_assert!(
-            humanized <= self.seen,
-            "frontier order inverted: humanized {humanized} > seen {}",
-            self.seen
+            self.humanized <= self.seen && self.seen <= diags.len(),
+            "frontier order inverted: humanized {} > seen {} > len {}",
+            self.humanized,
+            self.seen,
+            diags.len()
         );
-        if self.dropped_unhumanized && diags[humanized..self.seen].iter().all(|d| d.is_humanized())
+        if self.dropped_unhumanized
+            && diags[self.humanized..self.seen]
+                .iter()
+                .all(|d| d.is_humanized())
         {
             self.dropped_unhumanized = false;
         }
+    }
+}
+
+/// The admission mask paired with the index base it is aligned to.
+///
+/// The two used to travel as separate parameters (`Option<&[bool]>` plus a `reported` index), so
+/// a caller that built the mask over one range and passed a stale base read a *neighbouring*
+/// diagnostic's bit — in bounds, hence no panic, just wrong admission for a budget-suppressed
+/// diagnostic.  Binding them makes the alignment a fact of construction rather than a convention
+/// repeated at every call site.
+struct AdmissionMask<'a> {
+    /// Absolute index of `mask[0]`.
+    base: usize,
+    mask: &'a [bool],
+}
+
+impl AdmissionMask<'_> {
+    /// Whether the diagnostic at absolute index `global` was admitted.  Callers must have
+    /// checked `global >= base`; indices below it belong to the already-reported prefix.
+    #[inline]
+    fn admits(&self, global: usize) -> bool {
+        self.mask[global - self.base]
     }
 }
 
@@ -207,21 +262,6 @@ pub struct DiagCtxt<'src> {
     /// store is kept at 2 rather than widened.
     diags: SmallVec<[Diagnostic<'src>; 2]>,
     reported_len: usize,
-    /// `diags[0..humanized_len]` is humanized.
-    ///
-    /// Monotone in every mutator that *appends* (`push`/`extend`), and adjusted
-    /// only when a mutator removes elements from somewhere other than the tail.
-    /// It exists because `humanize_pending` used to walk **every** diagnostic on
-    /// every `emit` — including the reported prefix, which is never rendered
-    /// again — making a context that lives across N modules with per-module emits
-    /// pay Σᵢnᵢ = O(n²) branch-and-call work.  `humanize` is latched, so the old
-    /// loop was cheap per element; it was the *count* that was quadratic.  With
-    /// the frontier, `emit` touches only the un-humanized suffix, matching the
-    /// rest of `emit`'s O(suffix) story.
-    ///
-    /// Sound because `humanize` is idempotent: the frontier is pure
-    /// optimisation, and a stale-low value only re-humanizes.
-    humanized_len: usize,
     /// Reusable verdict buffer for [`Self::emit`]'s filtered path.
     ///
     /// A fresh `Vec` per filtered emit was one allocation on the LSP per-publish path; the buffer
@@ -312,7 +352,6 @@ impl<'src> Clone for DiagCtxt<'src> {
         Self {
             diags: self.diags.clone(),
             reported_len: self.reported_len,
-            humanized_len: self.humanized_len,
             verdict_scratch: Vec::new(),
             emit_frontier: self.emit_frontier.clone(),
             #[cfg(debug_assertions)]
@@ -569,7 +608,6 @@ impl<'src> DiagCtxt<'src> {
         DiagCtxt {
             diags: SmallVec::new(),
             reported_len: 0,
-            humanized_len: 0,
             verdict_scratch: Vec::new(),
             emit_frontier: EmitFrontier::fresh(),
             #[cfg(debug_assertions)]
@@ -906,7 +944,7 @@ impl<'src> DiagCtxt<'src> {
         base: usize,
         verdicts: &[crate::diagnostics::FilterVerdict],
     ) {
-        self.humanize_pending_ranged(base, verdicts.len(), |j| verdicts[j].keeps(), None, 0);
+        self.humanize_pending_ranged(base, verdicts.len(), |j| verdicts[j].keeps(), None);
     }
 
     /// Humanize `[seen..]` under `keeps_at` (indexed relative to `base`), optionally narrowed by
@@ -920,8 +958,7 @@ impl<'src> DiagCtxt<'src> {
         base: usize,
         verdict_len: usize,
         keeps_at: F,
-        admitted: Option<&[bool]>,
-        reported: usize,
+        admitted: Option<AdmissionMask<'_>>,
     ) where
         F: Fn(usize) -> bool + Sync,
     {
@@ -956,22 +993,24 @@ impl<'src> DiagCtxt<'src> {
         let dropped = super::humanize_slice_parallel(&mut self.diags[seen..], |_, i| {
             let global = seen + i;
             keeps_at(global - base)
-                && admitted.is_none_or(|mask| global < reported || mask[global - reported])
+                && admitted
+                    .as_ref()
+                    .is_none_or(|m| global < m.base || m.admits(global))
         });
         self.emit_frontier.record_pass(self.diags.len(), dropped);
         // `humanized_len` must stay a contiguous humanized prefix, so advance it only over
         // indices that are humanized *now* — a skipped diagnostic stops it, and
         // `humanize_pending` (inspection) covers the rest from there.
-        while self.humanized_len < self.diags.len() && self.diags[self.humanized_len].is_humanized()
+        while self.emit_frontier.humanized() < self.diags.len()
+            && self.diags[self.emit_frontier.humanized()].is_humanized()
         {
-            self.humanized_len += 1;
+            self.emit_frontier.advance_humanized();
         }
         // Reaching the end proves every diagnostic is humanized (the loop only stepped over
         // humanized ones), so no drop can remain below the frontier.  This is the recheck's proof
         // made local and free — the loop already paid the reads — and it keeps a stale `true` from
         // forcing every later epoch reset down the slow path for the rest of the context's life.
-        self.emit_frontier
-            .note_all_humanized(self.humanized_len, self.diags.len());
+        self.emit_frontier.note_all_humanized(self.diags.len());
     }
 
     fn humanize_pending_indexed<F>(&mut self, keep: F)
@@ -996,6 +1035,13 @@ impl<'src> DiagCtxt<'src> {
         let pending = self.diags.len() - base;
         let threads = verdict_workers(pending);
         let mut verdicts = std::mem::take(&mut self.verdict_scratch);
+        // Accepted trade-off (deliberate, not an oversight): a panic inside the pass below
+        // unwinds past the restore at the end of this function, so the scratch capacity is
+        // lost for one allocation and the next emit re-grows it.  Correctness is unaffected
+        // (the frontier is recorded after the pass, so the next emit re-derives), and panics
+        // here are already contained one level up.  A restore guard would have to hold
+        // `&mut self.verdict_scratch` across `humanize_pending_for_verdicts(&mut self, ..)`,
+        // which the borrow checker forbids without a raw pointer.
         {
             let diags = &self.diags;
             compute_verdicts_by(pending, threads, &mut verdicts, |i| {
@@ -1040,10 +1086,10 @@ impl<'src> DiagCtxt<'src> {
         // humanized) surfaces only as an empty message at render time — the failure
         // mode this subsystem treats as the worst outcome.
         debug_assert!(
-            self.humanized_len <= self.diags.len(),
+            self.emit_frontier.humanized() <= self.diags.len(),
             "humanization frontier outran the vector ({} > {}) — a mutator forgot to \
              reset it; see `drain_unreported`'s fast path",
-            self.humanized_len,
+            self.emit_frontier.humanized(),
             self.diags.len()
         );
         // Only the un-humanized frontier: see `humanized_len`.  This still covers
@@ -1052,7 +1098,7 @@ impl<'src> DiagCtxt<'src> {
         // call humanizes them (a `*_kind`-built diagnostic in the prefix would
         // otherwise stay un-humanized forever: a debug panic, or an empty message
         // in release, on the very inspection paths this method exists for).
-        let pending = &mut self.diags[self.humanized_len..];
+        let pending = &mut self.diags[self.emit_frontier.humanized()..];
         // Humanization is the last serial stage feeding the emitter's *parallel*
         // renderer: at rustc-scale batches (10^5 diagnostics × ~1–5 µs: Fluent message
         // rendering, label derivation, suggestion mapping) that is 0.1–0.5 s of serial
@@ -1073,7 +1119,7 @@ impl<'src> DiagCtxt<'src> {
         // chunking formula and the cached `available_parallelism` used to exist twice.  The
         // collector keeps every diagnostic, hence the trivial predicate.
         super::humanize_slice_parallel(pending, |_, _| true);
-        self.humanized_len = self.diags.len();
+        self.emit_frontier.set_humanized(self.diags.len());
         // Everything is humanized, so it is also processed for emit and no drop can remain.
         self.emit_frontier.finish_all(self.diags.len());
     }
@@ -1113,7 +1159,7 @@ impl<'src> DiagCtxt<'src> {
     /// `discard_reported` all call it after shifting the cursors, instead of the truncation path
     /// carrying the only copy.
     fn recheck_dropped_unhumanized(&mut self) {
-        self.emit_frontier.recheck(&self.diags, self.humanized_len);
+        self.emit_frontier.recheck(&self.diags);
     }
 
     pub fn truncate_unreported(&mut self, keep_unreported: usize) {
@@ -1174,7 +1220,6 @@ impl<'src> DiagCtxt<'src> {
             }
             self.diags.truncate(keep);
         }
-        self.humanized_len = self.humanized_len.min(self.diags.len());
         self.emit_frontier.truncate_to(self.diags.len());
         self.recheck_dropped_unhumanized();
         if self.diags.len() == self.reported_len {
@@ -1207,7 +1252,6 @@ impl<'src> DiagCtxt<'src> {
     pub fn clear(&mut self) {
         self.diags.clear();
         self.reported_len = 0;
-        self.humanized_len = 0;
         self.emit_frontier.clear();
         self.errors = 0;
         self.warnings = 0;
@@ -1266,8 +1310,7 @@ impl<'src> DiagCtxt<'src> {
         // different predicate, and a frontier that latched past a diagnostic *this* filter keeps
         // would skip humanizing it.  `claim` is the whole transition: same owner keeps the O(1)
         // path, any other owner (including `Unclaimed`) resets to `humanized_len`.
-        self.emit_frontier
-            .claim(emitter.filter_epoch(), self.humanized_len);
+        self.emit_frontier.claim(emitter.filter_epoch());
         // Filter first, then humanize: the emitter drops diagnostics the filter rejects,
         // and humanizing those was the largest avoidable cost in this path.
         // **One** predicate evaluation per diagnostic per emit: the verdicts feed both consumers —
@@ -1335,22 +1378,25 @@ impl<'src> DiagCtxt<'src> {
                 self.diags.len() - base,
                 |_| true,
                 None,
-                emit_base,
             ),
             (true, Some(mask)) => self.humanize_pending_ranged(
                 base,
                 self.diags.len() - base,
                 |_| true,
-                Some(mask),
-                emit_base,
+                Some(AdmissionMask {
+                    base: emit_base,
+                    mask,
+                }),
             ),
             (false, None) => self.humanize_pending_for_verdicts(base, &verdicts),
             (false, Some(mask)) => self.humanize_pending_ranged(
                 base,
                 verdicts.len(),
                 |j| verdicts[j].keeps(),
-                Some(mask),
-                emit_base,
+                Some(AdmissionMask {
+                    base: emit_base,
+                    mask,
+                }),
             ),
         }
         // The result is bound before the scratch is returned: an I/O error must not drop the
@@ -1689,12 +1735,14 @@ impl<'src> DiagCtxt<'src> {
     /// Release `emit` does not pay this scan at all; the O(1) tallies stay exact
     /// because every mutator on this type updates them.
     ///
-    /// **The unsourced flags are not recomputed here in release.**  A consumer that
-    /// hand-builds diagnostics should feed them through [`Self::push`]/
-    /// [`Self::extend`] (which set the flags); one that rewrites the vector
-    /// directly must call [`Self::attach_source`] or accept the audit.  In debug
-    /// the scan below ORs its answer in, so an external mutation cannot produce a
-    /// stale **false** (the unsound direction) even then.
+    /// **The unsourced suffix flag is OR-armed here in *every* profile**, not only in debug: the
+    /// release scan below derives the suffix tallies and `|=`s its "any unsourced" answer into
+    /// `may_have_unsourced_suffix` for free (it touches every suffix diagnostic anyway).  An
+    /// earlier version of this comment claimed release did not recompute the flag and derived a
+    /// caller obligation ("must call `attach_source`") from that; the obligation is advisory, and
+    /// the OR is one-way — it can only arm — so staleness in the unsound direction is impossible
+    /// in either profile.  The **prefix** flag is trusted in release (the emitter's documented
+    /// boundary is that only the suffix moves) and re-derived by the debug full scan.
     /// Batches at or below this length always run the debug cross-check; above it the check is
     /// sampled on power-of-two lengths (see `recount_derived_state`).
     #[cfg(debug_assertions)]
@@ -1702,21 +1750,27 @@ impl<'src> DiagCtxt<'src> {
 
     pub(crate) fn recount_derived_state(&mut self) {
         let reported_len = self.reported_len;
-        let (unreported_errors, unreported_warnings) = {
+        let (unreported_errors, unreported_warnings, has_unsourced_suffix) = {
             let suffix = &self.diags[reported_len..];
             let mut errors = 0usize;
             let mut warnings = 0usize;
+            let mut unsourced = false;
             for d in suffix.iter() {
                 if d.is_error() {
                     errors += 1;
                 } else if d.is_warning() {
                     warnings += 1;
                 }
+                // Free here: this loop already touches every suffix diagnostic, and the
+                // release path otherwise never re-derives the flag after an external
+                // rewriter replaces the suffix with unsourced diagnostics.
+                unsourced |= d.source().is_none();
             }
-            (errors, warnings)
+            (errors, warnings, unsourced)
         };
         self.unreported_errors = unreported_errors;
         self.unreported_warnings = unreported_warnings;
+        self.may_have_unsourced_suffix |= has_unsourced_suffix;
         // Totals = immutable prefix tallies + the freshly scanned suffix.  The
         // emitter only receives `&mut diags[reported_len..]` (through
         // `HumanizeOnly`), so the prefix cannot have changed; rescanning it was
@@ -1786,7 +1840,6 @@ impl<'src> DiagCtxt<'src> {
             // after the drain landed at index 0 behind a frontier claiming `0..1` was
             // humanized — so that diagnostic was *never* humanized and the renderer
             // emitted an empty message.
-            self.humanized_len = 0;
             self.emit_frontier.clear();
             #[cfg(debug_assertions)]
             {
@@ -1833,7 +1886,6 @@ impl<'src> DiagCtxt<'src> {
         self.unreported_warnings = 0;
         // Truncating the tail cannot un-humanize the prefix, but it can leave the
         // frontier past the end.
-        self.humanized_len = self.humanized_len.min(self.diags.len());
         self.emit_frontier.truncate_to(self.diags.len());
         // The suffix is gone, so nothing unsourced can be left in it.
         self.may_have_unsourced_suffix = false;
@@ -1882,8 +1934,8 @@ impl<'src> DiagCtxt<'src> {
         // The prefix left the vector: every remaining index shifted down by
         // exactly `reported_len`, and every one of them was already humanized or
         // not independently of that shift.
-        self.humanized_len = self.humanized_len.saturating_sub(reported_len);
-        self.emit_frontier.shift_after_prefix_removal(reported_len);
+        self.emit_frontier
+            .shift_after_prefix_removal(reported_len);
         self.recheck_dropped_unhumanized();
         // The prefix is empty, so it cannot hold an unsourced diagnostic.
         // `refresh_unsourced_flag` only clears when the *whole* vector is empty,
@@ -1909,8 +1961,8 @@ impl<'src> DiagCtxt<'src> {
         self.reported_len = 0;
         // Same reasoning as `drain_reported`: an empty prefix cannot be unsourced.
         self.may_have_unsourced_prefix = false;
-        self.humanized_len = self.humanized_len.saturating_sub(reported_len);
-        self.emit_frontier.shift_after_prefix_removal(reported_len);
+        self.emit_frontier
+            .shift_after_prefix_removal(reported_len);
         self.recheck_dropped_unhumanized();
         self.reported_errors = 0;
         self.reported_warnings = 0;
@@ -2014,9 +2066,12 @@ impl<'src> DiagCtxt<'src> {
                 start + first + 1
             )
         } else {
+            // Same convention as the single-offender shape: raw 0-based vector indices here
+            // meant a reader who learned "#N is 1-based" from that message misread this one by
+            // exactly one — on the message class this module can least afford to garble.
             format!(
-                "{total} diagnostics reached emission without a source (first: #{})",
-                start + first
+                "{total} diagnostics reached emission without a source (first: #{} (1-based))",
+                start + first + 1
             )
         };
         self.report_internal_bug(&msg);
@@ -2183,7 +2238,6 @@ impl<'src> From<Vec<Diagnostic<'src>>> for DiagCtxt<'src> {
             reported_len: 0,
             // Externally built diagnostics carry no humanization guarantee, so the
             // frontier starts at zero and the first `humanize_pending` covers them.
-            humanized_len: 0,
             verdict_scratch: Vec::new(),
             emit_frontier: EmitFrontier::fresh(),
             #[cfg(debug_assertions)]
@@ -2603,7 +2657,7 @@ mod tests {
         let mut c = DiagCtxt::new();
         c.push(Diagnostic::warning("w1"));
         c.humanize_pending();
-        assert_eq!(c.humanized_len, 1, "the frontier advances over appends");
+        assert_eq!(c.emit_frontier.humanized(), 1, "the frontier advances over appends");
 
         // Promote without an emit, then append: the next pass must still cover
         // everything, and the frontier must equal the length afterwards.
@@ -2612,7 +2666,7 @@ mod tests {
         c.push(Diagnostic::warning("w3"));
         c.humanize_pending();
         assert_eq!(
-            c.humanized_len,
+            c.emit_frontier.humanized(),
             c.len(),
             "promoted + appended must be covered"
         );
@@ -2621,7 +2675,7 @@ mod tests {
         // exactly `reported_len`.
         let drained = c.drain_reported();
         assert_eq!(drained.len(), 1);
-        assert_eq!(c.humanized_len, c.len());
+        assert_eq!(c.emit_frontier.humanized(), c.len());
 
         // Truncation clamps the frontier to the surviving length rather than
         // leaving it past the end.
@@ -2630,13 +2684,13 @@ mod tests {
             c.push(Diagnostic::warning("w"));
         }
         c.humanize_pending();
-        assert_eq!(c.humanized_len, 4);
+        assert_eq!(c.emit_frontier.humanized(), 4);
         c.truncate_unreported(1);
         assert_eq!(c.len(), 1);
-        assert_eq!(c.humanized_len, 1);
+        assert_eq!(c.emit_frontier.humanized(), 1);
         // A second pass is a no-op over an empty frontier.
         c.humanize_pending();
-        assert_eq!(c.humanized_len, 1);
+        assert_eq!(c.emit_frontier.humanized(), 1);
     }
 
     /// Draining or discarding the reported prefix must clear
@@ -2748,7 +2802,7 @@ mod tests {
         for filtered in [false, true] {
             let mut opts = crate::diagnostics::DiagOpts::default();
             if filtered {
-                opts.only_files = vec![compact_str::CompactString::from("keep.pn")];
+                opts.only_files = vec![compact_str::CompactString::from("keep.ps")];
             }
             let out = Rc::new(RefCell::new(String::new()));
             let captured = Rc::clone(&out);
@@ -2758,9 +2812,9 @@ mod tests {
                 opts,
             );
             let mut c = DiagCtxt::new();
-            c.push(Diagnostic::error("reported-before-mark").with_file_name("keep.pn"));
+            c.push(Diagnostic::error("reported-before-mark").with_file_name("keep.ps"));
             c.mark_all_reported();
-            c.push(Diagnostic::warning("unreported-after-mark").with_file_name("keep.pn"));
+            c.push(Diagnostic::warning("unreported-after-mark").with_file_name("keep.ps"));
             c.emit(&mut emitter).unwrap();
             let rendered = out.borrow().clone();
             assert!(
@@ -2828,7 +2882,7 @@ mod tests {
     /// Cross-`DiagCtxt` evidence for the cached-view finding: a **second** emitter over one context
     /// does no humanization work on what the first already materialized.
     ///
-    /// The view is keyed by `(lang, *_user_set)` (`humanized` + `humanized_lang`), so the second
+    /// The view is keyed by `(lang, *_user_set)` (`Derivation` carries the language), so the second
     /// emitter's `emit` finds the reported diagnostic already humanized in the current language and
     /// derives nothing — the message allocation is untouched.  A re-derive would replace the `String`,
     /// which is what the pointer comparison detects.
@@ -2888,10 +2942,10 @@ mod tests {
         let _guard = acquire_test_lang_lock();
         Lang::set(Lang::En);
         let mut opts = crate::diagnostics::DiagOpts::default();
-        opts.only_files = vec!["keep.pn".into()];
+        opts.only_files = vec!["keep.ps".into()];
         let mut c = DiagCtxt::new();
-        c.push(Diagnostic::warning("dropped").with_file_name("drop.pn"));
-        c.push(Diagnostic::warning("kept").with_file_name("keep.pn"));
+        c.push(Diagnostic::warning("dropped").with_file_name("drop.ps"));
+        c.push(Diagnostic::warning("kept").with_file_name("keep.ps"));
 
         let mut filtered = Emitter::new(
             crate::diagnostics::JsonRenderer::new(false),
@@ -2974,7 +3028,7 @@ mod tests {
             .with_file_name(file)
         };
         let mut opts = crate::diagnostics::DiagOpts::default();
-        opts.only_files = vec![compact_str::CompactString::from("keep.pn")];
+        opts.only_files = vec![compact_str::CompactString::from("keep.ps")];
         opts.max_errors = Some(1);
         let mut emitter = Emitter::new(
             crate::diagnostics::JsonRenderer::new(false),
@@ -2985,10 +3039,10 @@ mod tests {
         // The one arm composing two index spaces — verdicts align to `[base..]`, the admission
         // mask to `[emit_base..]` — was unpinned; an off-by-one here silently drops a survivor or
         // renders a rejected diagnostic.
-        c.push(named(0, "keep.pn"));
-        c.push(named(1, "drop.pn"));
-        c.push(named(2, "keep.pn"));
-        c.push(named(3, "keep.pn"));
+        c.push(named(0, "keep.ps"));
+        c.push(named(1, "drop.ps"));
+        c.push(named(2, "keep.ps"));
+        c.push(named(3, "keep.ps"));
 
         c.emit(&mut emitter).expect("emit");
 
@@ -3021,15 +3075,15 @@ mod tests {
             .with_file_name(file)
         };
         let mut opts = crate::diagnostics::DiagOpts::default();
-        opts.only_files = vec![compact_str::CompactString::from("keep.pn")];
+        opts.only_files = vec![compact_str::CompactString::from("keep.ps")];
         let mut emitter = Emitter::new(
             crate::diagnostics::JsonRenderer::new(false),
             crate::diagnostics::sink::string(),
             opts,
         );
         let mut c = DiagCtxt::new();
-        c.push(named(0, "keep.pn"));
-        c.push(named(1, "drop.pn"));
+        c.push(named(0, "keep.ps"));
+        c.push(named(1, "drop.ps"));
         c.emit(&mut emitter).unwrap();
 
         assert!(
@@ -3057,7 +3111,7 @@ mod tests {
                 span: Span::new(FileId::DUMMY, i, i + 1),
                 suggestions: crate::smallvec::SmallVec::new(),
             })
-            .with_file_name(format!("f{i}.pn"))
+            .with_file_name(format!("f{i}.ps"))
         };
         let mut c = DiagCtxt::new();
         c.push(named(0));
@@ -3065,7 +3119,7 @@ mod tests {
         c.push(named(2));
 
         // Drop the middle one, as a `--only-files` filter would.
-        c.humanize_pending_for(|d| d.file_name() != "f1.pn");
+        c.humanize_pending_for(|d| d.file_name() != "f1.ps");
         assert!(
             c.iter().next().expect("first").is_humanized(),
             "survivor before the drop must be humanized"
@@ -3080,7 +3134,7 @@ mod tests {
              the contiguous prefix)"
         );
         assert_eq!(
-            c.humanized_len, 1,
+            c.emit_frontier.humanized(), 1,
             "the contiguous humanized prefix stops at the dropped diagnostic"
         );
         assert_eq!(
@@ -3103,7 +3157,7 @@ mod tests {
             c.iter().nth(1).expect("middle").is_humanized(),
             "inspection must cover what the filter skipped"
         );
-        assert_eq!(c.humanized_len, c.len());
+        assert_eq!(c.emit_frontier.humanized(), c.len());
     }
 
     /// An all-keep emit after a filtered one must humanize **only the pending suffix**.  The fast
@@ -3114,9 +3168,9 @@ mod tests {
     #[test]
     fn an_all_keep_emit_does_not_humanize_a_previous_drop() {
         let mut c = DiagCtxt::new();
-        c.push(Diagnostic::warning("dropped").with_file_name("drop.pn"));
-        c.push(Diagnostic::warning("kept").with_file_name("keep.pn"));
-        c.humanize_pending_for(|d| d.file_name() != "drop.pn");
+        c.push(Diagnostic::warning("dropped").with_file_name("drop.ps"));
+        c.push(Diagnostic::warning("kept").with_file_name("keep.ps"));
+        c.humanize_pending_for(|d| d.file_name() != "drop.ps");
         assert!(!c.iter().next().unwrap().is_humanized());
         assert!(c.iter().nth(1).unwrap().is_humanized());
         assert!(
@@ -3149,18 +3203,18 @@ mod tests {
         use crate::diagnostics::{DiagFilter, DiagOpts};
 
         let mut opts = DiagOpts::default();
-        opts.only_files = vec!["keep.pn".into()];
+        opts.only_files = vec!["keep.ps".into()];
         let filter = DiagFilter::from_opts(&opts);
 
         let mut c = DiagCtxt::new();
-        c.push(Diagnostic::warning("dropped").with_file_name("drop.pn"));
-        c.push(Diagnostic::warning("kept").with_file_name("keep.pn"));
+        c.push(Diagnostic::warning("dropped").with_file_name("drop.ps"));
+        c.push(Diagnostic::warning("kept").with_file_name("keep.ps"));
         let verdicts: Vec<_> = c.iter().map(|d| filter.verdict(d)).collect();
         c.humanize_pending_for_verdicts(0, &verdicts);
         assert!(!c.iter().next().unwrap().is_humanized());
         assert!(c.iter().nth(1).unwrap().is_humanized());
 
-        c.push(Diagnostic::warning("later").with_file_name("keep.pn"));
+        c.push(Diagnostic::warning("later").with_file_name("keep.ps"));
         let verdicts: Vec<_> = c.iter().map(|d| filter.verdict(d)).collect();
         c.humanize_pending_for_verdicts(0, &verdicts);
         assert!(
@@ -3209,7 +3263,7 @@ mod tests {
             "fixture: the foreign predicate must leave its drop un-humanized"
         );
         assert_eq!(c.emit_frontier.seen(), 3);
-        assert_eq!(c.humanized_len, 2);
+        assert_eq!(c.emit_frontier.humanized(), 2);
 
         // Same emitter (same filter epoch): the frontier must be re-derived, not trusted.
         c.emit(&mut emitter).expect("second emit");
@@ -3225,14 +3279,14 @@ mod tests {
         let mut c = DiagCtxt::new();
         c.push(Diagnostic::warning("one"));
         c.push(Diagnostic::warning("two"));
-        assert_eq!(c.humanized_len, 0, "pushed, never humanized");
+        assert_eq!(c.emit_frontier.humanized(), 0, "pushed, never humanized");
         c.mark_all_reported();
         c.push(Diagnostic::warning("three"));
         let drained = c.drain_reported();
         assert_eq!(drained.len(), 2);
         // The prefix left the vector: both cursors shift down to 0, so the survivor is
         // still covered by the next pass (`saturating_sub` is the branch this pins).
-        assert_eq!(c.humanized_len, 0);
+        assert_eq!(c.emit_frontier.humanized(), 0);
         assert_eq!(c.emit_frontier.seen(), 0);
         c.humanize_pending();
         assert!(
@@ -3249,12 +3303,12 @@ mod tests {
         let mut c = DiagCtxt::new();
         c.push(Diagnostic::warning("w"));
         c.humanize_pending();
-        assert_eq!(c.humanized_len, 1);
+        assert_eq!(c.emit_frontier.humanized(), 1);
         let drained = c.drain_unreported();
         assert_eq!(drained.len(), 1);
         assert_eq!(c.diags.len(), 0);
         assert_eq!(
-            c.humanized_len, 0,
+            c.emit_frontier.humanized(), 0,
             "frontier must follow the emptied vector"
         );
         // Must not panic (the slice would start past the end).
@@ -3508,7 +3562,7 @@ mod tests {
         assert!(!ctx.may_have_unsourced_suffix);
 
         // A full-vector patch clears both, and the fast path is armed again.
-        ctx.attach_source("src/x.pn");
+        ctx.attach_source("src/x.ps");
         assert!(!ctx.may_have_unsourced_prefix);
         assert!(!ctx.may_have_unsourced_suffix);
         for d in ctx.iter() {

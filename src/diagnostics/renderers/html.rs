@@ -392,11 +392,16 @@ impl HtmlRenderer {
             html.push_str("</div>\n");
         }
 
-        // Source context — render directly from Diagnostic struct fields
-        if let Some(source) = source_ctx {
-            let idx = idx_opt
-                .as_ref()
-                .expect("idx_opt is Some whenever a source is present");
+        // Source context — render directly from Diagnostic struct fields.
+        //
+        // Guarded on **both** the source and the index.  The `needs_index` disjunction above
+        // deliberately excludes `source.is_some()` (a summary-level diagnostic with an attached
+        // source would otherwise pay an O(file) scan for nothing), so a source-attached but
+        // locator-free diagnostic reaches here with `idx_opt == None`.  The old `expect` asserted
+        // an invariant that predicate never established — a reachable panic on a shape
+        // `.with_source` alone produces.  When the index is absent there is nothing this block
+        // could emit anyway (no spans, labels, related errors, chain entries or suggestion parts).
+        if let (Some(source), Some(idx)) = (source_ctx, idx_opt.as_ref()) {
             // Multi-file guard: the source buffer belongs to the first
             // primary span's file (emitter contract), so only labels from
             // that file can be located in it.  Labels from other files are
@@ -456,7 +461,7 @@ impl HtmlRenderer {
                         continue;
                     }
                     html.push_str("<span class='label'>= note: ");
-                    html.push_str(&self.escape(&lbl.message));
+                    html.push_str(&self.escape(&lbl.message.resolve()));
                     html.push_str(" at ");
                     html.push_str(&self.escape(&lbl.span.to_string()));
                     html.push_str("</span>\n");
@@ -555,7 +560,7 @@ impl HtmlRenderer {
                     continue;
                 }
                 html.push_str("<span class='label'>= note: ");
-                html.push_str(&self.escape(&lbl.message));
+                html.push_str(&self.escape(&lbl.message.resolve()));
                 html.push_str(" at ");
                 html.push_str(&self.escape(&lbl.span.to_string()));
                 html.push_str("</span>\n");
@@ -601,7 +606,7 @@ impl HtmlRenderer {
                     _ => lbl.span.to_string(),
                 };
                 html.push_str("<span class='label'>= note: ");
-                html.push_str(&self.escape(&lbl.message));
+                html.push_str(&self.escape(&lbl.message.resolve()));
                 html.push_str(" at ");
                 html.push_str(&self.escape(&loc));
                 html.push_str("</span>\n");
@@ -1220,8 +1225,12 @@ impl HtmlRenderer {
                         // The payload carries only the label index; the message
                         // resolves from the section's `all_labels` (the synthetic
                         // primary has `None` and an empty message).
+                        let resolved;
                         let msg: &str = match label_idx {
-                            Some(i) => all_labels[i].message.as_ref(),
+                            Some(i) => {
+                                resolved = all_labels[i].message.resolve();
+                                resolved.as_ref()
+                            }
                             None => "",
                         };
                         if msg.is_empty() {
@@ -1304,7 +1313,7 @@ impl HtmlRenderer {
             let (start_line, start_col) =
                 idx.linecol_display(lbl.span.start_as_usize().min(source.len()));
             html.push_str("<span class='label'>= note: ");
-            self.push_escaped_cached(html, &lbl.message);
+            self.push_escaped_cached(html, &lbl.message.resolve());
             html.push_str(" at ");
             fmt::push_uint(html, (start_line + 1) as u64);
             html.push(':');

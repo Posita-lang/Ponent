@@ -1190,7 +1190,10 @@ fn lower_literal(lit: &Literal) -> MirConst {
     }
 }
 
-#[cfg(test)]
+// The helpers below live in `crate::hir::checker::tests`, which is gated to non-shuttle test builds
+// (the checker suite is not Shuttle-compatible).  Without the same gate here, `--features shuttle`
+// fails to resolve `check_source_keep_hir` and reports it as a missing module.
+#[cfg(all(test, not(feature = "shuttle")))]
 mod range_representation {
     use super::*;
 

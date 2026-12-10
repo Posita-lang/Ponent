@@ -51,9 +51,14 @@ impl HumanRenderer {
 
 impl Renderer for HumanRenderer {
     fn render_into(&self, diag: &Diagnostic<'_>, cx: &RenderCtx<'_>, out: &mut String) {
-        // Same empty-buffer contract as `json.rs`/`short.rs`: a stale non-empty
-        // buffer splices two boxes together, and nothing else asserts it.
-        debug_assert!(
+        crate::diagnostics::check_source_pairing(diag);
+        // Hard assert, in every profile, matching `json.rs` and `short.rs`: a stale
+        // non-empty buffer splices two boxes together.  A spliced machine batch is
+        // unparseable and a spliced row breaks the one-row contract, so both of those
+        // panic in release; a spliced human batch is merely garbled, but "plausible
+        // wrong output" is not a mode this renderer should silently ship either — and
+        // every in-tree emitter clears first, so a fire here is a caller bug.
+        assert!(
             out.is_empty(),
             "human renderer expects an empty buffer, got {} bytes",
             out.len()
@@ -111,8 +116,9 @@ impl Renderer for HumanRenderer {
         // different file must fall back to its kind label instead of being mapped through this
         // buffer.  Older producers still set `source` without the id, so the primary-span and
         // label fallbacks remain as the documented legacy derivation.
-        let anchor_file = diag
-            .source_file()
+        // Bound once: `anchor_file` and the unverified-buffer gate below both read it.
+        let source_file = diag.source_file();
+        let anchor_file = source_file
             .or_else(|| first_primary.map(|s| s.file))
             .or_else(|| labels.first().map(|l| l.span.file));
         // The **labels** disjunct was removed: glyph picks its excerpt from `spans.primary_ref()`,
@@ -131,6 +137,13 @@ impl Renderer for HumanRenderer {
         // work on the dominant shape — and in a traceback-heavy batch a long chain was scanned
         // twice per diagnostic for an answer that was known.  `anchor_file` stays unconditional
         // because the chain footer below needs it either way.
+        // One `source()` call for both consumers — the `needs_index` arm and the chain footer.
+        // `source()` is the accessor `json.rs` documents as the future caching/metrics seam, and
+        // this file's contract is one accessor call per field.  Hoisted above the gate because
+        // without a source no index can be built, so the chain scan's answer would be discarded
+        // by `src.map(..)` — dead work on a reachable shape (a chain-carrying diagnostic with no
+        // attached source).
+        let src = diag.source();
         let needs_index = if first_primary.is_some() {
             true
         } else {
@@ -141,18 +154,27 @@ impl Renderer for HumanRenderer {
             // offset; the label side already renders byte ranges.  A probe pinned the rendered
             // form, so the O(related + file) scan and its LRU insert were dead work, not the
             // "load-bearing" the previous comment claimed.
-            call_chain.is_some_and(|c| {
-                c.entries().iter().any(|e| match e.span {
-                    Some(s) => anchor_file.is_none_or(|f| s.file == f),
-                    None => false,
+            src.is_some()
+                && call_chain.is_some_and(|c| {
+                    c.entries().iter().any(|e| match e.span {
+                        Some(s) => anchor_file.is_none_or(|f| s.file == f),
+                        None => false,
+                    })
                 })
-            })
         };
-        // One `source()` call for both consumers — the `needs_index` arm and the chain footer.
-        // `source()` is the accessor `json.rs` documents as the future caching/metrics seam, and
-        // this file's contract is one accessor call per field.
-        let src = diag.source();
-        let idx = if needs_index {
+        // **Unverified-buffer gate.**  `anchor_file` falls back to the first label when the
+        // producer recorded no `source_file`.  If a label-only diagnostic also carries an
+        // attached source for some *other* file, the chain disjunct above matches an entry in
+        // the label's file and the footer would map it through that attached buffer — the same
+        // silent foreign-coordinate corruption the primary-span path eliminated, in the one
+        // shape where neither the primary span nor a recorded file can confirm the pairing.
+        // Only build the index when the pairing is provable (`first_primary`, a recorded
+        // `source_file`) or when there is no anchor at all (the documented chain-only legacy,
+        // where any spanned entry is mapped because there is nothing to contradict it).
+        let index_verified = first_primary.is_some()
+            || anchor_file.is_none()
+            || diag.source_file().is_some();
+        let idx = if needs_index && index_verified {
             src.map(|s| cx.line_index(s))
         } else {
             None
@@ -265,8 +287,8 @@ mod tests {
         let diag = Diagnostic::error("boom")
             .with_span(Span::new(anchor, 20, 23))
             .with_source(anchor_src)
-            .with_file_name("anchor.pn")
-            .with_foreign_source(other, "other.pn", foreign_src)
+            .with_file_name("anchor.ps")
+            .with_foreign_source(other, "other.ps", foreign_src)
             .with_related(RelatedError {
                 code: None,
                 message: "see also".into(),
@@ -280,12 +302,12 @@ mod tests {
         HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
 
         assert_eq!(
-            out.matches("anchor.pn:").count(),
+            out.matches("anchor.ps:").count(),
             1,
             "only the anchor body may be attributed to the anchor file: {out}"
         );
         assert!(
-            out.contains("other.pn:3:"),
+            out.contains("other.ps:3:"),
             "the foreign span must report its own line 3: {out}"
         );
         assert!(
@@ -293,7 +315,7 @@ mod tests {
             "the foreign excerpt must come from the foreign source: {out}"
         );
         assert!(
-            !out.contains("anchor.pn:3:"),
+            !out.contains("anchor.ps:3:"),
             "a foreign offset must never be mapped through the anchor buffer: {out}"
         );
     }
@@ -309,7 +331,7 @@ mod tests {
 
         let diag = Diagnostic::error("boom")
             .with_source("x\n")
-            .with_file_name("a.pn")
+            .with_file_name("a.ps")
             .with_related(RelatedError {
                 code: None,
                 message: "see also".into(),
@@ -325,7 +347,7 @@ mod tests {
             "the related item must still render: {out}"
         );
         assert!(
-            !out.contains("a.pn:"),
+            !out.contains("a.ps:"),
             "no anchor means no coordinates: {out}"
         );
     }
@@ -334,11 +356,6 @@ mod tests {
     /// `spans.primary_ref()`, so with no primary span every label is foreign to
     /// `anchor_file == None` and renders as a **byte range**, not coordinates.  Pinned as the
     /// actual contract; the index is no longer built for this shape.
-    /// The shape the removed `related_needs_index` disjunct used to build an index for: **no primary
-    /// span**, a related-error span in the same file as the first label.  The probe behind this
-    /// test showed glyph renders the related error as a numbered item with no coordinates and the
-    /// label as a byte range, so nothing consumes an index here — the disjunct was dead work.
-    /// Pinned so a future "restore the disjunct" edit fails a test.
     #[test]
     fn a_labels_only_diagnostic_with_an_anchor_file_related_span_renders_numbered() {
         use crate::ast::{FileId, Span};
@@ -350,7 +367,7 @@ mod tests {
         let label_span = Span::new(f, 16, 19);
         let diag = Diagnostic::error("boom")
             .with_source(src)
-            .with_file_name("a.pn")
+            .with_file_name("a.ps")
             .with_label(label_span, "here")
             .with_related(RelatedError {
                 code: None,
@@ -371,12 +388,8 @@ mod tests {
             "the related error renders as an unlocated numbered item: {out}"
         );
         assert!(
-            !out.contains("a.pn:") && !out.contains("2:5"),
+            !out.contains("a.ps:") && !out.contains("2:5"),
             "no excerpt means no mapped coordinates for the related item: {out}"
-        );
-        assert!(
-            out.contains("here at 16..19"),
-            "the label still renders as a byte range (no excerpt): {out}"
         );
         assert!(
             out.contains("here at 16..19"),
@@ -386,6 +399,10 @@ mod tests {
 
     /// A foreign related span cannot resolve against this buffer, so it must not force the
     /// anchor-file related disjunct: only an *anchor-file* related span sets `related_needs_index`.
+    /// The shape the removed `related_needs_index` disjunct used to build an index for — a
+    /// related-error span in the anchor file — renders as a numbered item with no coordinates
+    /// here, so nothing consumes an index; the disjunct was dead work.  Pinned so a future
+    /// "restore the disjunct" edit fails a test.
     #[test]
     fn a_labels_only_diagnostic_with_only_a_foreign_related_span_skips_the_index() {
         use crate::ast::{FileId, Span};
@@ -395,7 +412,7 @@ mod tests {
         let f = FileId::from_raw(1);
         let diag = Diagnostic::error("boom")
             .with_source("x\n")
-            .with_file_name("a.pn")
+            .with_file_name("a.ps")
             .with_label(Span::new(f, 0, 1), "here")
             .with_related(RelatedError {
                 code: None,
@@ -425,7 +442,7 @@ mod tests {
         let span = Span::new(f, 16, 19);
         let diag = Diagnostic::error("boom")
             .with_source(src)
-            .with_file_name("a.pn")
+            .with_file_name("a.ps")
             .with_label(span, "here");
         assert!(
             diag.spans.first().is_none(),
@@ -440,7 +457,7 @@ mod tests {
             "a labels-only label renders its byte range: {out}"
         );
         assert!(
-            !out.contains("a.pn:2:"),
+            !out.contains("a.ps:2:"),
             "no excerpt means no coordinates to print: {out}"
         );
     }
@@ -461,7 +478,7 @@ mod tests {
         chain.push(ChainEntry::new(ChainEntryKind::Call, Some(span), "caller"));
         let diag = Diagnostic::error("boom")
             .with_source(src)
-            .with_file_name("a.pn")
+            .with_file_name("a.ps")
             .with_call_chain(chain);
         assert!(diag.spans.first().is_none());
         assert!(diag.labels().is_empty());
@@ -470,7 +487,7 @@ mod tests {
         let mut out = String::new();
         HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
         assert!(
-            out.contains("a.pn:2:"),
+            out.contains("a.ps:2:"),
             "the footer must locate the chain entry via needs_index's chain disjunct: {out}"
         );
     }
@@ -498,7 +515,7 @@ mod tests {
         ));
         let diag = Diagnostic::error("boom")
             .with_source(src)
-            .with_file_name("a.pn")
+            .with_file_name("a.ps")
             .with_call_chain(chain);
         assert!(diag.spans.first().is_none());
         assert!(diag.labels().is_empty());
@@ -507,7 +524,7 @@ mod tests {
         let mut out = String::new();
         HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
         assert!(
-            out.contains("a.pn:2:"),
+            out.contains("a.ps:2:"),
             "legacy behaviour: the foreign entry is mapped through the anchor index: {out}"
         );
     }
@@ -532,7 +549,7 @@ mod tests {
         ));
         let diag = Diagnostic::error("boom")
             .with_source_for(home, src)
-            .with_file_name("a.pn")
+            .with_file_name("a.ps")
             .with_span(Span::new(home, 16, 19))
             .with_call_chain(chain);
         let opts = crate::diagnostics::DiagOpts::default();
@@ -541,7 +558,7 @@ mod tests {
         HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
         assert!(out.contains("caller"), "the entry still renders: {out}");
         assert!(
-            !out.contains("a.pn:1:1"),
+            !out.contains("a.ps:1:1"),
             "a foreign entry must not be mapped through the anchor source: {out}"
         );
     }
@@ -562,14 +579,14 @@ mod tests {
         ));
         let diag = Diagnostic::error("boom")
             .with_source("fn main() {}\n")
-            .with_file_name("a.pn")
+            .with_file_name("a.ps")
             .with_call_chain(chain);
         let opts = crate::diagnostics::DiagOpts::default();
         let cx = RenderCtx::new(&opts, None);
         let mut out = String::new();
         HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
         assert!(out.contains("caller"), "the entry renders: {out}");
-        assert!(out.contains("a.pn:2:1"), "clamped to EOF: {out}");
+        assert!(out.contains("a.ps:2:1"), "clamped to EOF: {out}");
     }
 
     /// `needs_index` short-circuits on a primary span even when no source is attached, so the
@@ -589,7 +606,7 @@ mod tests {
             "caller",
         ));
         let diag = Diagnostic::error("boom")
-            .with_file_name("a.pn")
+            .with_file_name("a.ps")
             .with_span(Span::new(f, 0, 3))
             .with_call_chain(chain);
         let opts = crate::diagnostics::DiagOpts::default();
@@ -598,7 +615,7 @@ mod tests {
         HumanRenderer::with_opts(false, None).render_into(&diag, &cx, &mut out);
         assert!(out.contains("caller"), "the entry renders: {out}");
         assert!(
-            !out.contains("a.pn:"),
+            !out.contains("a.ps:"),
             "no source means no coordinates: {out}"
         );
     }

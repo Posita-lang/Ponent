@@ -545,14 +545,12 @@ pub trait Humanizer<'src> {
     /// (`Diagnostic::humanize` / renderers), never at construction.
     fn message(&self) -> DiagMessage<'src>;
 
-    /// Produce labels (annotations) for source-context rendering.
+    /// Stream this kind's labels into `f`, one at a time.
     ///
-    /// Returns the same inline-capacity container [`Diagnostic::labels`]
-    /// stores, so `humanize` moves it straight in: a single-label kind —
-    /// the overwhelming majority — never touches the heap, and a two-label
-    /// kind skips the intermediate `Vec` allocation the old `Vec` return
-    /// forced.  (The inline capacity stays 1: widening it to 2 grows every
-    /// `Diagnostic` past its 416-byte size guard.)
+    /// This is the primitive; [`Self::labels`] is the collecting convenience.  `humanize`
+    /// uses the streaming form so a language switch does not allocate an intermediate
+    /// container per diagnostic (the review's D1): the sink writes straight into the
+    /// diagnostic's reusable `labels`/`spans` storage.
     ///
     /// **Labels are resolved eagerly**, against the `Lang` active at call time
     /// (`Label` carries text, not a slug), while messages stay lazy.  That is the
@@ -561,11 +559,21 @@ pub trait Humanizer<'src> {
     /// the labels in the old language.
     ///
     /// **Deferred (P2-8):** each `label_*` accessor allocates a fresh `String`, and a
-    /// language switch re-renders every label — after warm-up, generated `*_into(slug, arg,
-    /// &mut String)` siblings plus a humanize-scoped scratch would make this take-and-refill.
-    /// Not taken yet: it is a codegen change with no correctness surface, gated on profiling
-    /// the switch path over 10⁴ diagnostics.
-    fn labels(&self) -> CovariantVec<'src, Label<'src>, 1>;
+    /// language switch re-renders every label.  Removing that needs generated
+    /// `*_into(slug, arg, &mut String)` siblings (a codegen change), which is the
+    /// §A prerequisite rather than a local edit.
+    fn for_each_label(&self, f: &mut dyn FnMut(Label<'src>));
+
+    /// Collect [`Self::for_each_label`] into the container `Diagnostic` stores.
+    ///
+    /// Inline capacity 1: a single-label kind — the overwhelming majority — never
+    /// touches the heap.  (The inline capacity stays 1: widening it to 2 grows every
+    /// `Diagnostic` past its size guard.)
+    fn labels(&self) -> CovariantVec<'src, Label<'src>, 1> {
+        let mut out = CovariantVec::new();
+        self.for_each_label(&mut |label| out.push(label));
+        out
+    }
 
     /// Optional help text.
     fn help(&self) -> Option<Cow<'src, str>> {
@@ -791,10 +799,15 @@ fn capped_payload<'a>(text: Cow<'a, str>) -> Cow<'a, str> {
 /// so an over-cap owned payload was copied twice.  This copies only the surviving prefix, computed
 /// by the same [`payload_cut`] rule.
 fn capped_payload_ref<'a, 'src>(text: &'a Cow<'src, str>) -> Cow<'a, str> {
-    let Some(cut) = payload_cut(text.as_ref()) else {
-        // Borrow from the *caller's* slice borrow: an owned payload that fits no longer pays the
-        // full `String` clone the `'src`-pinned signature forced.
-        return Cow::Borrowed(text.as_ref());
+    capped_payload_str(text.as_ref())
+}
+
+/// [`capped_payload_ref`] for a plain `&str` borrow.
+fn capped_payload_str(text: &str) -> Cow<'_, str> {
+    let Some(cut) = payload_cut(text) else {
+        // Borrow from the caller's slice: an owned payload that fits no longer pays the full
+        // `String` clone the `'src`-pinned signature forced.
+        return Cow::Borrowed(text);
     };
     let mut out = String::with_capacity(cut + '…'.len_utf8());
     out.push_str(&text[..cut]);
@@ -1157,7 +1170,7 @@ pub(crate) fn feed_message_identity(msg: &DiagMessage<'_>, feed: &mut impl FnMut
             }
             DiagMessage::Joined(parts) => {
                 feed(&[2u8]);
-                frames.push((parts.as_ref(), 0));
+                frames.push((parts.as_slice(), 0));
             }
         }
     }
@@ -1200,7 +1213,11 @@ impl<'src> DiagnosticKind<'src> {
                 found,
                 reason,
                 context,
-                ..
+                // Excluded **by contract**: the id names the finding, not its location.
+                // Spelled out instead of `..` so a future field cannot join the diagnostic
+                // (or be silently left out of its identity) without a decision here.
+                span: _,
+                found_span: _,
             } => {
                 // Structural, not the generic walk: the generic walk hashes the `ctx` pair's
                 // *value*, and that value is `TypeCtx::label()` — Fluent-resolved text.  Hashing it
@@ -1232,12 +1249,16 @@ impl<'src> DiagnosticKind<'src> {
                 }
             }
             DiagnosticKind::Comptime {
-                kind, traceback, ..
+                kind,
+                traceback,
+                // The traceback's frame spans are part of the message identity (fed below);
+                // the top-level span is location, not identity.
+                span: _,
             } => feed_comptime_identity(kind, traceback, feed),
             DiagnosticKind::NoSuchField {
                 field_name,
                 type_name,
-                ..
+                span: _,
             } => {
                 feed(&[1u8]);
                 field(feed, "field-not-found");
@@ -1251,7 +1272,8 @@ impl<'src> DiagnosticKind<'src> {
                 param_name,
                 expected,
                 found,
-                ..
+                span: _,
+                param_span: _,
             } => {
                 feed(&[1u8]);
                 field(feed, "argument-type-mismatch");
@@ -1264,19 +1286,34 @@ impl<'src> DiagnosticKind<'src> {
                 field(feed, "found");
                 field_capped(feed, found);
             }
-            DiagnosticKind::NameNotFound { name, .. } => {
+            DiagnosticKind::NameNotFound {
+                name,
+                span: _,
+                // Suggestions are structured text, but they are not part of the finding's
+                // identity: two misses for one name with different suggestion sets dedupe to
+                // one finding, which is the dedup behaviour this id exists for.
+                suggestions: _,
+            } => {
                 feed(&[1u8]);
                 field(feed, "name-not-found");
                 field(feed, "name");
                 field_capped(feed, name);
             }
-            DiagnosticKind::DuplicateDefinition { name, .. } => {
+            DiagnosticKind::DuplicateDefinition {
+                name,
+                this_span: _,
+                original_span: _,
+            } => {
                 feed(&[1u8]);
                 field(feed, "duplicate-definition");
                 field(feed, "name");
                 field_capped(feed, name);
             }
-            DiagnosticKind::ContractNonBool { clause, found, .. } => {
+            DiagnosticKind::ContractNonBool {
+                clause,
+                found,
+                span: _,
+            } => {
                 feed(&[1u8]);
                 field(feed, "contract-non-bool");
                 field(feed, "clause");
@@ -1287,7 +1324,8 @@ impl<'src> DiagnosticKind<'src> {
             DiagnosticKind::ImplMissingMethod {
                 trait_name,
                 method_name,
-                ..
+                impl_span: _,
+                trait_span: _,
             } => {
                 feed(&[1u8]);
                 field(feed, "impl-missing-method");
@@ -1398,13 +1436,34 @@ impl<'src> DiagnosticKind<'src> {
 ///
 /// One `lang_idx` for the whole composition — the `Joined` walker resolves the language once, and
 /// resolving it per part would let a concurrent `Lang::set` mix languages inside one message.
+/// Format a `u32` into ASCII digits in `buf`, returning the used slice.
+fn stack_u32(mut n: u32, buf: &mut [u8; 10]) -> &str {
+    let mut i = buf.len();
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while n > 0 {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).expect("ASCII digits")
+}
+
 fn render_comptime_into(kind: &ComptimeErrorKind, traceback: &Traceback, out: &mut String) {
     use crate::diagnostics::i18n::{Lang, render_slug_ref_with};
     let lang_idx = Lang::current().index();
-    match comptime_message(kind) {
-        DiagMessage::Slug { slug, pairs } => render_slug_ref_with(lang_idx, slug, &pairs, out),
-        other => other.render_into(out),
-    }
+    // Borrow the payload instead of building a whole `DiagMessage`: this function
+    // renders and returns, so the `'src` constraint that forces
+    // `comptime_message`'s owned `Cow` (the `Humanizer` shape) does not apply.
+    let pairs: crate::smallvec::SmallVec<[(&'static str, Cow<'_, str>); 1]> =
+        match comptime_payload(kind) {
+            Some(e) => smallvec![("e", capped_payload_str(e))],
+            None => smallvec![],
+        };
+    render_slug_ref_with(lang_idx, comptime_slug(kind), &pairs, out);
     out.push_str("\n\n");
     render_slug_ref_with(lang_idx, "comptime-call-stack-header", &[], out);
     out.push('\n');
@@ -1431,15 +1490,22 @@ fn render_comptime_into(kind: &ComptimeErrorKind, traceback: &Traceback, out: &m
         render_slug_ref_with(lang_idx, "comptime-frame-bullet", &[], out);
         out.push(' ');
         match span {
-            Some(span) => render_slug_ref_with(
-                lang_idx,
-                "comptime-frame-offset",
-                &[
-                    ("reason", Cow::Borrowed(reason.as_str())),
-                    ("offset", Cow::Owned(span.start.to_string())),
-                ],
-                out,
-            ),
+            Some(span) => {
+                // Stack-formatted: `to_string()` allocated one tiny `String` per
+                // positioned frame (up to 16 per traceback) for digits the render
+                // consumes synchronously.
+                let mut buf = [0u8; 10];
+                let offset = stack_u32(span.start, &mut buf);
+                render_slug_ref_with(
+                    lang_idx,
+                    "comptime-frame-offset",
+                    &[
+                        ("reason", Cow::Borrowed(reason.as_str())),
+                        ("offset", Cow::Borrowed(offset)),
+                    ],
+                    out,
+                )
+            }
             None => render_slug_ref_with(
                 lang_idx,
                 "comptime-frame",
@@ -1520,7 +1586,7 @@ impl<'src> Humanizer<'src> for DiagnosticKind<'src> {
         }
     }
 
-    fn labels(&self) -> CovariantVec<'src, Label<'src>, 1> {
+    fn for_each_label(&self, f: &mut dyn FnMut(Label<'src>)) {
         match self {
             DiagnosticKind::TypeMismatch {
                 span,
@@ -1529,32 +1595,28 @@ impl<'src> Humanizer<'src> for DiagnosticKind<'src> {
                 found,
                 ..
             } => {
-                let mut labels = CovariantVec::new();
                 // Pass the `Cow` straight through: the generated wrapper is
                 // lifetime-parametric, so a borrowed type name stays borrowed
                 // instead of being formatted into a fresh `String`.
-                labels.push(Label::new(
+                f(Label::new(
                     *span,
-                    crate::diagnostics::i18n::fluent::label_expected(capped_payload(
-                        expected.clone(),
-                    ))
-                    .lift(),
+                    crate::diagnostics::LabelText::slug1(
+                        "label-expected",
+                        capped_payload(expected.clone()),
+                    ),
                 ));
                 if let Some(fs) = found_span {
                     // `found` is already a `Cow`: a borrowed type name
                     // clones as a pointer copy with no `format!` buffer.
                     // (An owned one still copies, exactly as before.)
-                    labels.push(Label::secondary(*fs, capped_payload(found.clone())));
+                    f(Label::secondary(*fs, capped_payload(found.clone())));
                 }
-                labels
             }
             DiagnosticKind::NoSuchField { span, .. } => {
-                let mut labels = CovariantVec::new();
-                labels.push(Label::new(
+                f(Label::new(
                     *span,
-                    crate::diagnostics::i18n::fluent::label_field_not_found().lift(),
+                    crate::diagnostics::LabelText::slug("label-field-not-found"),
                 ));
-                labels
             }
             DiagnosticKind::ArgumentTypeMismatch {
                 span,
@@ -1563,73 +1625,65 @@ impl<'src> Humanizer<'src> for DiagnosticKind<'src> {
                 found,
                 ..
             } => {
-                let mut labels = CovariantVec::new();
-                labels.push(Label::new(
+                f(Label::new(
                     *span,
-                    crate::diagnostics::i18n::fluent::label_expected_found(
-                        capped_payload(expected.clone()),
-                        capped_payload(found.clone()),
-                    )
-                    .lift(),
+                    crate::diagnostics::LabelText::slug_n(
+                        "label-expected-found",
+                        vec![
+                            ("expected", capped_payload(expected.clone())),
+                            ("found", capped_payload(found.clone())),
+                        ],
+                    ),
                 ));
                 if let Some(ps) = param_span {
-                    labels.push(Label::secondary(
+                    f(Label::secondary(
                         *ps,
-                        crate::diagnostics::i18n::fluent::label_declared_here(capped_payload(
-                            expected.clone(),
-                        ))
-                        .lift(),
+                        crate::diagnostics::LabelText::slug1(
+                            "label-declared-here",
+                            capped_payload(expected.clone()),
+                        ),
                     ));
                 }
-                labels
             }
             DiagnosticKind::NameNotFound { span, .. } => {
-                let mut labels = CovariantVec::new();
-                labels.push(Label::new(
+                f(Label::new(
                     *span,
-                    crate::diagnostics::i18n::fluent::label_not_in_scope().lift(),
+                    crate::diagnostics::LabelText::slug("label-not-in-scope"),
                 ));
-                labels
             }
             DiagnosticKind::DuplicateDefinition {
                 this_span,
                 original_span,
                 ..
             } => {
-                let mut labels = CovariantVec::new();
-                labels.push(Label::new(
+                f(Label::new(
                     *this_span,
-                    crate::diagnostics::i18n::fluent::label_duplicate_definition().lift(),
+                    crate::diagnostics::LabelText::slug("label-duplicate-definition"),
                 ));
-                labels.push(Label::secondary(
+                f(Label::secondary(
                     *original_span,
-                    crate::diagnostics::i18n::fluent::label_first_defined_here().lift(),
+                    crate::diagnostics::LabelText::slug("label-first-defined-here"),
                 ));
-                labels
             }
             DiagnosticKind::ContractNonBool { span, .. } => {
-                let mut labels = CovariantVec::new();
-                labels.push(Label::new(
+                f(Label::new(
                     *span,
-                    crate::diagnostics::i18n::fluent::label_expected_bool().lift(),
+                    crate::diagnostics::LabelText::slug("label-expected-bool"),
                 ));
-                labels
             }
             DiagnosticKind::ImplMissingMethod {
                 impl_span,
                 trait_span,
                 ..
             } => {
-                let mut labels = CovariantVec::new();
-                labels.push(Label::new(
+                f(Label::new(
                     *impl_span,
-                    crate::diagnostics::i18n::fluent::label_method_missing().lift(),
+                    crate::diagnostics::LabelText::slug("label-method-missing"),
                 ));
-                labels.push(Label::secondary(
+                f(Label::secondary(
                     *trait_span,
-                    crate::diagnostics::i18n::fluent::label_required_by_trait().lift(),
+                    crate::diagnostics::LabelText::slug("label-required-by-trait"),
                 ));
-                labels
             }
             DiagnosticKind::Comptime {
                 span, traceback, ..
@@ -1638,8 +1692,12 @@ impl<'src> Humanizer<'src> for DiagnosticKind<'src> {
                 // marker); see `comptime_traceback_labels`.
                 // Positioned frames become secondary annotations (see the
                 // helper's doc for the dedup/cap/marker policy, which the message
-                // path mirrors).
-                comptime_traceback_labels(*span, traceback)
+                // path mirrors).  This arm still collects the helper's vector; a
+                // comptime traceback is the rare shape, so it is not on the
+                // allocation-critical path the other arms are.
+                for label in comptime_traceback_labels(*span, traceback) {
+                    f(label);
+                }
             }
         }
     }
@@ -2334,7 +2392,7 @@ mod humanizer_differential_tests {
         (
             l.span.start_as_usize(),
             l.span.end_as_usize(),
-            l.message.to_string(),
+            l.message.resolve().to_string(),
         )
     }
 
@@ -2412,7 +2470,7 @@ mod humanizer_differential_tests {
             repeated
                 .labels()
                 .iter()
-                .map(|l| l.message.to_string())
+                .map(|l| l.message.resolve().to_string())
                 .collect::<Vec<_>>()
         );
     }
@@ -2466,7 +2524,7 @@ mod humanizer_differential_tests {
             "primary + one collapsed frame span: {:?}",
             kind.labels()
                 .iter()
-                .map(|l| l.message.to_string())
+                .map(|l| l.message.resolve().to_string())
                 .collect::<Vec<_>>()
         );
         let out = render(kind.message());
@@ -2607,9 +2665,9 @@ mod humanizer_differential_tests {
             // uncapped, this label was 20 021 chars.
             for label in kind.labels() {
                 assert!(
-                    label.message.chars().count() <= MAX_PAYLOAD_CHARS * 2 + 64,
+                    label.message.resolve().chars().count() <= MAX_PAYLOAD_CHARS * 2 + 64,
                     "{slug}: label payload unbounded ({})",
-                    label.message.chars().count()
+                    label.message.resolve().chars().count()
                 );
             }
         }

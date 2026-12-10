@@ -830,7 +830,9 @@ fn c11_arena_invalidation_and_reget_from_two_threads() {
             scope.spawn(move || {
                 let mut reads = 0u64;
                 let mut saw_new = false;
-                while !STOP.load(Ordering::SeqCst) {
+                // Do-while: a reader descheduled past the writer's ~4 ms window
+                // must still perform one get, so `reads > 0` cannot flake.
+                loop {
                     let before = CONTENT.load(Ordering::SeqCst);
                     let v = system
                         .get::<C11CQ>(DKey(7), provider)
@@ -853,6 +855,9 @@ fn c11_arena_invalidation_and_reget_from_two_threads() {
                         saw_new = true;
                     }
                     reads += 1;
+                    if STOP.load(Ordering::SeqCst) {
+                        break;
+                    }
                 }
                 if saw_new {
                     SAW_NEW.fetch_add(1, Ordering::SeqCst);
@@ -2842,10 +2847,12 @@ fn waiter_must_not_serve_a_value_the_owner_restored_red() {
 
 /// Latch-waiter wake-order invariant: when a latch
 /// waiter wakes AFTER a concurrent `clear_all` fully completed, the
-/// waiter's `park_wait` voluntarily released the quiesce read lock, and
-/// parking_lot is write-preferring — clear_all's queued write is granted
-/// the moment the owner drops its read guard, BEFORE the waiter's
-/// `unpark` re-takes the read lock.  Pre-fix the waiter then served
+/// waiter's `park_wait` voluntarily released the quiesce read pin.  The
+/// gate stores `mutating` BEFORE draining pins, so observing the flag
+/// proves clear_all has arrived and will be served before any reader that
+/// subsequently observes it; the waiter's `unpark` sees `mutating`, steps
+/// aside, and re-parks — hence owner-finalize → guard-drop →
+/// clear-all-completes → waiter-reacquire.  Pre-fix the waiter then served
 /// through its PRE-wait snapshot: `vtable` is an ORPHANED Arc whose cache
 /// still holds the OWNER's just-inserted value — visible only through
 /// that orphaned Arc, invisible to the fresh (emptied) registry — and
@@ -2944,9 +2951,9 @@ fn d18_waiter_re_resolves_after_clear_all() {
     }
     assert!(parked, "waiter must be parked on the owner's latch");
 
-    // Releaser: only release the owner once a WRITER is actually queued —
-    // parking_lot writer preference makes `try_read` fail exactly while
-    // clear_all's write waits behind the owner's read guard.
+    // Releaser: only release the owner once the gate has recorded a writer —
+    // `mutating` is stored before the write side drains pins, so it is set
+    // exactly while clear_all is at the gate behind the owner's read pin.
     let releaser = {
         let sys = system;
         thread::spawn(move || {
@@ -2968,20 +2975,17 @@ fn d18_waiter_re_resolves_after_clear_all() {
                 std::thread::yield_now();
             }
             // ENVIRONMENTAL ASSUMPTION, not a test outcome: the oracle
-            // "a writer is queued ⇒ try_read fails" holds only for a
-            // WRITE-PREFERRING lock (parking_lot, which `crate::sync`
-            // aliases today).  A fair or reader-preferring implementation
-            // would let this read succeed while the writer waits, the
-            // deadline would expire, and the release would fire anyway —
-            // after which K_RUNS could legitimately read 1 and the test
-            // would flake.  Fail loudly instead so the assumption is
-            // impossible to miss.
+            // "`mutating` is set ⇒ clear_all is at the gate" holds only while
+            // the gate stores `mutating` BEFORE draining read pins.  A gate
+            // that set the flag after draining could let the release fire
+            // while clear_all still waits, and K_RUNS could legitimately read
+            // 1.  Fail loudly so the assumption cannot be missed.
             assert!(
                 saw_writer,
-                "d18 requires a WRITE-PREFERRING quiesce lock: `try_read` \
-                 still succeeded after clear_all was queued, so this test's \
-                 'writer is queued' oracle is invalid for the current \
-                 `crate::sync` implementation"
+                "d18 requires the quiesce gate to store `mutating` before \
+                 draining read pins: clear_all never set the flag, so this \
+                 test's 'writer is queued' oracle is invalid for the current \
+                 gate implementation"
             );
             RELEASE.store(true, Ordering::SeqCst);
         })
@@ -4596,11 +4600,13 @@ fn d8b_lexer_semantic_stream_invariance() {
             .any(|t| t.kind == TriviaKind::Comment),
         "comments must be captured into the trivia channel"
     );
+    // "No doc token survives into the semantic stream" is now a type-level fact — there is no
+    // comment token variant to survive — so the pin moves to the doc channel.  `noisy` carries
+    // only block/line comments, so its doc channel must stay empty (the `docced` case above pins
+    // that a `///` comment *is* captured there).
     assert!(
-        !parser2
-            .semantic_tokens()
-            .any(|t| matches!(t, Token::DocComment(_) | Token::ModuleDocComment(_))),
-        "no doc token may survive into the semantic stream"
+        parser2.doc_map.docs.is_empty(),
+        "a source without doc comments must leave the doc channel empty"
     );
 }
 
@@ -5628,12 +5634,14 @@ fn t1_no_spurious_cycle_under_mutual_request_storm() {
             );
         }
     }
-    // Dedup must have engaged at least once under the storm (same keys,
-    // concurrent requests); a pure-cache run would suggest the waiters
-    // never formed and the test exercised nothing.
-    assert!(
-        T1_COMPUTES.load(Ordering::SeqCst) < THREADS * GETS_PER_THREAD,
-        "the storm must produce same-key dedup waits, not one compute per request"
+    // Exact dedup oracle: unbounded cache, no invalidation and key-pure
+    // computes over `KEYS` distinct keys ⇒ exactly one compute per key.  A
+    // surplus can only come from a waiter that recomputed instead of parking.
+    assert_eq!(
+        T1_COMPUTES.load(Ordering::SeqCst),
+        KEYS,
+        "each of the {KEYS} distinct keys must compute exactly once — any surplus is a \
+         broken same-key dedup (a waiter that recomputed instead of parking)"
     );
 }
 
@@ -7558,11 +7566,9 @@ fn post_reset_rebuild_racing_slow_first_registration() {
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     static ERRORS: AtomicUsize = AtomicUsize::new(0);
     static VALUES: AtomicUsize = AtomicUsize::new(0);
-    static STOP: AtomicBool = AtomicBool::new(false);
     RUNS.store(0, Ordering::SeqCst);
     ERRORS.store(0, Ordering::SeqCst);
     VALUES.store(0, Ordering::SeqCst);
-    STOP.store(false, Ordering::SeqCst);
 
     struct RQ;
     impl<'q, 'src: 'q> Query<'q, 'src> for RQ {
@@ -7642,7 +7648,6 @@ fn post_reset_rebuild_racing_slow_first_registration() {
             system.clear_all();
             std::thread::sleep(Duration::from_millis(1));
         }
-        STOP.store(true, Ordering::SeqCst);
     });
 
     // At least one round must have been reset-over-taken, otherwise the

@@ -343,6 +343,18 @@ pub fn extract_borrow_signature(
 /// facts at the call points) + the callee signature facts merged.
 /// `registry`: the (function name, input-borrow parameter positions, the
 /// A(ρ) signature facts) triples — from the checker's `signature_facts`.
+/// Per-body binding identity facts, minted by the checker's scope map: the
+/// id each identifier USE resolves to and the id each binding DEFINITION
+/// minted.  This is the Polonius `variable` atom (`var_defined_at` /
+/// `var_used_at`) for this compiler: `Symbol` is a name and aliases under
+/// shadowing, a `BindingId` does not.  Empty for callers that cannot supply
+/// facts (unit tests), which keeps the per-symbol fallback.
+#[derive(Debug, Clone, Default)]
+pub struct BindingFacts {
+    pub uses: Vec<(crate::ast::Span, Symbol, crate::hir::types::BindingId)>,
+    pub defs: Vec<(crate::ast::Span, Symbol, crate::hir::types::BindingId)>,
+}
+
 pub fn extract_cross_function<'input>(
     cfg: &CfgGraph<'input>,
     body: &[HirStmt<'input>],
@@ -350,7 +362,19 @@ pub fn extract_cross_function<'input>(
     registry: &[(Symbol, bool, Option<TypeId>, Vec<usize>, SignatureFacts)],
     ctx: &crate::hir::types::TypeContext<'input>,
 ) -> Result<(PoloniusFacts, Vec<LoanInfo>), String> {
-    let (mut facts, infos, _events) = extract_facts(cfg, body, finally, registry, ctx)?;
+    extract_cross_function_with(cfg, body, finally, registry, ctx, &BindingFacts::default())
+}
+
+pub fn extract_cross_function_with<'input>(
+    cfg: &CfgGraph<'input>,
+    body: &[HirStmt<'input>],
+    finally: &[HirStmt<'input>],
+    registry: &[(Symbol, bool, Option<TypeId>, Vec<usize>, SignatureFacts)],
+    ctx: &crate::hir::types::TypeContext<'input>,
+    binding_facts: &BindingFacts,
+) -> Result<(PoloniusFacts, Vec<LoanInfo>), String> {
+    let (mut facts, infos, _events) =
+        extract_facts_with(cfg, body, finally, registry, ctx, binding_facts)?;
     // The call-site integration: for each statement, walk the expressions
     // for the calls to the known-signature functions.
     for (bi, blk) in cfg.blocks().iter().enumerate() {
@@ -954,6 +978,24 @@ pub fn extract_facts<'input>(
     ),
     String,
 > {
+    extract_facts_with(cfg, body, finally, registry, ctx, &BindingFacts::default())
+}
+
+pub fn extract_facts_with<'input>(
+    cfg: &CfgGraph<'input>,
+    body: &[HirStmt<'input>],
+    finally: &[HirStmt<'input>],
+    registry: &[(Symbol, bool, Option<TypeId>, Vec<usize>, SignatureFacts)],
+    ctx: &crate::hir::types::TypeContext<'input>,
+    binding_facts: &BindingFacts,
+) -> Result<
+    (
+        PoloniusFacts,
+        Vec<LoanInfo>,
+        Vec<(FrozenPlace, Point, bool, crate::ast::Span)>,
+    ),
+    String,
+> {
     let live = cfg.compute_point_liveness();
     let (loans, events, kills, counts) = collect_borrow_data(cfg, registry, ctx);
     let mut facts = PoloniusFacts::default();
@@ -1059,7 +1101,7 @@ pub fn extract_facts<'input>(
     // borrow), and the (parent, child) pair is recorded in
     // `reborrow_sources` so the E112 exclusivity check exempts it.
     let mut resolved_places: Vec<FrozenPlace> = Vec::with_capacity(loans.len());
-    for (i, (place, _var, _kind, pt, _span, _is_pb)) in loans.iter().enumerate() {
+    for (i, (place, _var, _kind, pt, _span, _is_pb, _is_ro)) in loans.iter().enumerate() {
         let resolved = match place {
             FrozenPlace::Deref(base) => match base.as_ref() {
                 FrozenPlace::Root(v) => {
@@ -1073,7 +1115,7 @@ pub fn extract_facts<'input>(
                     // any overflow aborts the extraction via `?` instead
                     // of silently degrading to point 0).
                     let mut prior: Vec<(usize, Option<Symbol>, u64)> = Vec::with_capacity(i);
-                    for (j, (_, var, _, jpt, _, _)) in loans[..i].iter().enumerate() {
+                    for (j, (_, var, _, jpt, _, _, _)) in loans[..i].iter().enumerate() {
                         prior.push((j, *var, point_id(*jpt)?));
                     }
                     match prior
@@ -1107,7 +1149,7 @@ pub fn extract_facts<'input>(
         };
         resolved_places.push(resolved);
     }
-    for (i, (place, var, kind, pt, span, _is_pb)) in loans.iter().enumerate() {
+    for (i, (place, var, kind, pt, span, _two_phase, is_ro)) in loans.iter().enumerate() {
         let id = i as u32;
         let origin = i as u32;
         match var {
@@ -1117,9 +1159,11 @@ pub fn extract_facts<'input>(
                 // covers the whole statement: the backward liveness
                 // closure reaches every expression of the statement and
                 // the preceding ones).
+                let mut has_use = false;
                 for (bi, blk_uses) in live.var_uses().iter().enumerate() {
                     for (si, used) in blk_uses.iter().enumerate() {
                         if used.contains(v) {
+                            has_use = true;
                             let e = *counts.get(&(bi, si)).unwrap_or(&1);
                             facts.var_used_at.push((
                                 v.to_u32(),
@@ -1130,6 +1174,65 @@ pub fn extract_facts<'input>(
                                 })?,
                             ));
                         }
+                    }
+                }
+                // Binding identity (the Polonius `variable` atom): the
+                // liveness channel is keyed by `Symbol`, so a shadowing
+                // binding's use can mask an unused `&ro`.  With
+                // checker-supplied facts the `&ro` binding is the innermost
+                // definition containing the loan's span, and only a use that
+                // resolves to THAT binding counts as a use.
+                let ro_id = binding_facts
+                    .defs
+                    .iter()
+                    .filter(|(ds, dsym, _)| {
+                        dsym == v && ds.start <= span.start && span.end <= ds.end
+                    })
+                    .min_by_key(|(ds, _, _)| ds.end - ds.start)
+                    .map(|(_, _, id)| *id);
+                if let Some(ro_id) = ro_id {
+                    has_use = binding_facts
+                        .uses
+                        .iter()
+                        .any(|(_, usym, id)| usym == v && *id == ro_id);
+                }
+                // `&ro` freezes the referent for the binding's LEXICAL scope
+                // when the binding is NEVER USED — the borrow is a
+                // compile-time mutability surrender (SYNTAX.md §Explicit
+                // Read-Only Borrow), so an UNUSED `let s = &ro (h.r)` still
+                // freezes `h.r` through the rest of its scope.  A USED
+                // binding follows point-level NLL and releases the referent
+                // at its last use (the release pin).  `is_ro` distinguishes
+                // `&ro` from a plain `&` (both are ReadOnly), so `&(*r)` is
+                // not over-frozen.
+                //
+                // Known limitation: `has_use` is per-SYMBOL (text interning),
+                // so a same-named binding elsewhere can both mask an unused
+                // `&ro` and — if the symbol were treated as shadowed — freeze
+                // a genuinely used one.  There is no binding identity at this
+                // layer, so the per-symbol rule is kept (a shadowed-name
+                // freeze would reject valid NLL releases; cf. the release
+                // pin).  Closing this needs binding-id-keyed liveness.
+                //
+                // The CFG carries no lexical block boundaries, so the
+                // synthetic use is anchored at the terminator of EVERY block:
+                // the origin then stays live through successor blocks
+                // (if/match bodies, loops, finally) instead of only the
+                // borrow's own block, which is the conservative reading of
+                // "lexical scope" available here.
+                if *is_ro && !has_use {
+                    for b in 0..cfg.blocks().len() {
+                        let blk = BlockId(b);
+                        let n = cfg.block(blk).stmts.len();
+                        let e = *counts.get(&(b, n)).unwrap_or(&1);
+                        facts.var_used_at.push((
+                            v.to_u32(),
+                            point_id(Point {
+                                block: blk,
+                                stmt: n,
+                                expr: e - 1,
+                            })?,
+                        ));
                     }
                 }
                 facts.use_of_var_derefs_origin.push((v.to_u32(), origin));
@@ -1208,7 +1311,8 @@ pub fn extract_facts<'input>(
             kind: *kind,
             point: *pt,
             span: *span,
-            two_phase: receiver_places.contains(place),
+            two_phase: receiver_places.contains(place)
+                || receiver_places.contains(&resolved_places[i]),
         });
     }
     // The reborrow-KILLS case: an assignment to the
@@ -1299,7 +1403,7 @@ pub fn extract_facts<'input>(
     // VARIABLE's reassignment (`r = r2`) is a reborrow-KILL, NOT a drop
     // of the source — it must not fire the drop-while-borrowed error
     // (the previous borrow_var-based extraction misfired on it).
-    for (i, (place, _, _, _, _, _)) in loans.iter().enumerate() {
+    for (i, (place, _, _, _, _, _, _)) in loans.iter().enumerate() {
         if let Some(source_var) = place_root_var(place)
             && facts
                 .var_dropped_at
@@ -1322,7 +1426,7 @@ pub fn extract_facts<'input>(
     // (which stay variable-level: a bare-identifier reassignment).
     let mut path_ids: HashMap<FrozenPlace, u32> = HashMap::new();
     let mut next_path = 0u32;
-    for (i, (_place, _, _, _, _, _)) in loans.iter().enumerate() {
+    for (i, (_place, _, _, _, _, _, _)) in loans.iter().enumerate() {
         let mut cur = resolved_places[i].clone();
         loop {
             let cur_id = *path_ids.entry(cur.clone()).or_insert_with(|| {
@@ -1844,6 +1948,22 @@ pub fn borrow_check_function<'input>(
     )],
     ctx: &crate::hir::types::TypeContext<'input>,
 ) -> Vec<crate::hir::cfg_graph::BorrowError> {
+    borrow_check_function_with(body, finally, registry, ctx, &BindingFacts::default())
+}
+
+pub fn borrow_check_function_with<'input>(
+    body: &[HirStmt<'input>],
+    finally: &[HirStmt<'input>],
+    registry: &[(
+        Symbol,
+        bool,
+        Option<crate::hir::types::TypeId>,
+        Vec<usize>,
+        crate::hir::types::SignatureFacts,
+    )],
+    ctx: &crate::hir::types::TypeContext<'input>,
+    binding_facts: &BindingFacts,
+) -> Vec<crate::hir::cfg_graph::BorrowError> {
     // The ENGINE path (the Polonius production switch): the facts
     // extraction + the R1-R9 rules + the diagnostic mapping replace
     // the handwritten flow-sensitive pass.  Equivalence with the old
@@ -1851,7 +1971,7 @@ pub fn borrow_check_function<'input>(
     // `test_engine_switch_equivalence` (same accept/reject + error
     // categories).
     let cfg = CfgGraph::build_function(body, finally);
-    let (facts, infos) = match extract_cross_function(&cfg, body, finally, registry, ctx) {
+    let (facts, infos) = match extract_cross_function_with(&cfg, body, finally, registry, ctx, binding_facts) {
         Ok(x) => x,
         Err(e) => {
             // The raw stderr trace is a DEBUGGING aid only — it bypasses

@@ -115,13 +115,17 @@ pub struct ScopedVarMap {
     /// immutable local.  Kept in the same frame as the type (rather
     /// than a parallel stack) so shadowing, the `insert_global` cache
     /// and GADT refinement frames push/pop in lockstep with the type.
-    frames: Rc<RefCell<Vec<HashMap<Symbol, (TypeId, bool)>>>>,
+    frames: Rc<RefCell<Vec<HashMap<Symbol, (TypeId, bool, crate::hir::types::BindingId)>>>>,
     /// Parallel scope frames tracking the rigidity of each variable
     /// (Peyton Jones et al. PLDI'06 §2).  Rigid types come from user
     /// annotations/signatures; wobbly types from inference.  GADT
     /// refinement applies only to rigid types — wobbly types are
     /// never refined, preventing unsound refinement of inferred types.
     rigidity_frames: Rc<RefCell<Vec<HashMap<Symbol, crate::hir::types::Rigidity>>>>,
+    /// Monotone allocator for [`crate::hir::types::BindingId`]s: one id per
+    /// binding SITE, so a shadowing binding is distinguishable from the
+    /// binding it shadows (the identity a name-keyed analysis cannot carry).
+    next_binding: Rc<std::cell::Cell<u32>>,
 }
 
 impl ScopedVarMap {
@@ -129,6 +133,7 @@ impl ScopedVarMap {
         ScopedVarMap {
             frames: Rc::new(RefCell::new(vec![HashMap::new()])),
             rigidity_frames: Rc::new(RefCell::new(vec![HashMap::new()])),
+            next_binding: Rc::new(std::cell::Cell::new(0)),
         }
     }
 
@@ -175,11 +180,12 @@ impl ScopedVarMap {
         rigidity: crate::hir::types::Rigidity,
         mutable: bool,
     ) {
+        let binding = self.fresh_binding();
         self.frames
             .borrow_mut()
             .last_mut()
             .expect("insert called with empty scope frame stack (push_frame missing)")
-            .insert(name, (ty, mutable));
+            .insert(name, (ty, mutable, binding));
         self.rigidity_frames
             .borrow_mut()
             .last_mut()
@@ -200,7 +206,8 @@ impl ScopedVarMap {
     /// immutable — mutable globals are governed by `mutable_globals` +
     /// the `@trusted` effect check, not by this flag.
     pub fn insert_global(&self, name: Symbol, ty: TypeId) {
-        self.frames.borrow_mut()[0].insert(name, (ty, false));
+        let binding = self.fresh_binding();
+        self.frames.borrow_mut()[0].insert(name, (ty, false, binding));
         self.rigidity_frames.borrow_mut()[0].insert(name, crate::hir::types::Rigidity::Wobbly);
     }
 
@@ -208,7 +215,7 @@ impl ScopedVarMap {
     pub fn get(&self, name: Symbol) -> Option<TypeId> {
         let frames = self.frames.borrow();
         for frame in frames.iter().rev() {
-            if let Some(&(ty, _)) = frame.get(&name) {
+            if let Some(&(ty, _, _)) = frame.get(&name) {
                 return Some(ty);
             }
         }
@@ -222,7 +229,7 @@ impl ScopedVarMap {
     pub fn is_mutable(&self, name: Symbol) -> Option<bool> {
         let frames = self.frames.borrow();
         for frame in frames.iter().rev() {
-            if let Some(&(_, mutable)) = frame.get(&name) {
+            if let Some(&(_, mutable, _)) = frame.get(&name) {
                 return Some(mutable);
             }
         }
@@ -257,7 +264,8 @@ impl ScopedVarMap {
             .expect("extend called with empty scope frame stack (push_frame missing)");
         for (name, ty) in iter {
             rigidity_frame.insert(name, crate::hir::types::Rigidity::Wobbly);
-            frame.insert(name, (ty, false));
+            let binding = self.fresh_binding();
+            frame.insert(name, (ty, false, binding));
         }
     }
 
@@ -266,7 +274,7 @@ impl ScopedVarMap {
     fn rc_clone(
         &self,
     ) -> (
-        Rc<RefCell<Vec<HashMap<Symbol, (TypeId, bool)>>>>,
+        Rc<RefCell<Vec<HashMap<Symbol, (TypeId, bool, crate::hir::types::BindingId)>>>>,
         Rc<RefCell<Vec<HashMap<Symbol, crate::hir::types::Rigidity>>>>,
     ) {
         (Rc::clone(&self.frames), Rc::clone(&self.rigidity_frames))
@@ -290,13 +298,32 @@ impl ScopedVarMap {
         let mut result = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for frame in frames.iter().rev() {
-            for (name, (ty, _)) in frame {
+            for (name, (ty, _, _)) in frame {
                 if seen.insert(*name) {
                     result.push((*name, *ty));
                 }
             }
         }
         result
+    }
+
+    /// Mint a fresh binding identity (one per binding SITE).
+    pub(crate) fn fresh_binding(&self) -> crate::hir::types::BindingId {
+        let id = self.next_binding.get();
+        self.next_binding.set(id.wrapping_add(1));
+        crate::hir::types::BindingId(id)
+    }
+
+    /// The identity of the binding `name` currently resolves to (the
+    /// innermost frame wins, so shadowing is exact).
+    pub fn binding_id(&self, name: Symbol) -> Option<crate::hir::types::BindingId> {
+        let frames = self.frames.borrow();
+        for frame in frames.iter().rev() {
+            if let Some(&(_, _, binding)) = frame.get(&name) {
+                return Some(binding);
+            }
+        }
+        None
     }
 }
 
@@ -326,7 +353,7 @@ struct GradeObligation {
 /// Owns its own `Rc` reference to the frames vector, completely
 /// independent of any borrow on the `TypeChecker` or `ScopedVarMap`.
 pub(crate) struct VarScopeGuard {
-    frames: Rc<RefCell<Vec<HashMap<Symbol, (TypeId, bool)>>>>,
+    frames: Rc<RefCell<Vec<HashMap<Symbol, (TypeId, bool, crate::hir::types::BindingId)>>>>,
     rigidity_frames: Rc<RefCell<Vec<HashMap<Symbol, crate::hir::types::Rigidity>>>>,
     span_frames: Rc<RefCell<Vec<HashMap<Symbol, Span>>>>,
     ghost_frames: Rc<RefCell<Vec<HashSet<Symbol>>>>,
@@ -335,7 +362,7 @@ pub(crate) struct VarScopeGuard {
 
 impl VarScopeGuard {
     fn new(
-        frames: Rc<RefCell<Vec<HashMap<Symbol, (TypeId, bool)>>>>,
+        frames: Rc<RefCell<Vec<HashMap<Symbol, (TypeId, bool, crate::hir::types::BindingId)>>>>,
         rigidity_frames: Rc<RefCell<Vec<HashMap<Symbol, crate::hir::types::Rigidity>>>>,
         span_frames: Rc<RefCell<Vec<HashMap<Symbol, Span>>>>,
         ghost_frames: Rc<RefCell<Vec<HashSet<Symbol>>>>,
@@ -372,7 +399,7 @@ impl Drop for VarScopeGuard {
 ///
 /// Modelled on `VarScopeGuard` but does NOT push on construction.
 pub(crate) struct GadtRefinementGuard {
-    frames: Rc<RefCell<Vec<HashMap<Symbol, (TypeId, bool)>>>>,
+    frames: Rc<RefCell<Vec<HashMap<Symbol, (TypeId, bool, crate::hir::types::BindingId)>>>>,
     rigidity_frames: Rc<RefCell<Vec<HashMap<Symbol, crate::hir::types::Rigidity>>>>,
     span_frames: Rc<RefCell<Vec<HashMap<Symbol, Span>>>>,
     ghost_frames: Rc<RefCell<Vec<HashSet<Symbol>>>>,
@@ -578,9 +605,22 @@ pub struct TypeChecker<'a, 'src, 'input> {
     /// borrow-check + move post-passes run over ALL of them in Phase B,
     /// AFTER the signature registry is complete (order-independent).
     /// The pending runtime post-checks (Phase B): the function name → its
-    /// HIR body (the borrow + move checks run over these AFTER the
-    /// signature registry is complete).
-    pub(crate) pending_runtime_checks: Vec<(Symbol, Vec<HirStmt<'input>>)>,
+    /// HIR body plus the §Copy verdict resolved at the end of the body check
+    /// (the checking context still owns the body's inference variables;
+    /// they are not resolvable from this driver context afterwards).  The
+    /// borrow + move checks run over these AFTER the signature registry is
+    /// complete.
+    pub(crate) pending_runtime_checks: Vec<(
+        Symbol,
+        Vec<HirStmt<'input>>,
+        Vec<Symbol>,
+        crate::hir::polonius::BindingFacts,
+    )>,
+    /// Per-body binding identity facts: `(span, symbol, id)` at each
+    /// identifier USE and each binding DEFINITION.  Carried into the borrow
+    /// analysis so the `&ro` freeze keys by identity, not by text.
+    binding_uses: Vec<(crate::ast::Span, Symbol, crate::hir::types::BindingId)>,
+    binding_defs: Vec<(crate::ast::Span, Symbol, crate::hir::types::BindingId)>,
     /// The `finally` blocks of the pending functions (name → block
     /// statements): passed to `borrow_check_function` so the finally
     /// statements participate in the borrow check (SYNTAX.md §finally —
@@ -1086,6 +1126,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             shared: std::sync::Arc::new(SharedCheckState::default()),
             query_system: crate::hir::query::QuerySystem::new(),
             pending_runtime_checks: Vec::new(),
+            binding_uses: Vec::new(),
+            binding_defs: Vec::new(),
             function_finally: BTreeMap::new(),
             pending_gadt_constructs: Vec::new(),
             method_cache: HashMap::new(),
@@ -1784,28 +1826,24 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     use rayon::prelude::*;
                     self.pending_runtime_checks
                         .par_iter()
-                        .map(|(name, body_stmts)| {
+                        .map(|(name, body_stmts, non_copy_roots, binding_facts)| {
                             let finally = self
                                 .function_finally
                                 .get(name)
                                 .map_or(&[][..], |v| v.as_slice());
-                            let borrow_errors = crate::hir::polonius::borrow_check_function(
-                                body_stmts,
-                                finally,
-                                &self.shared.signature_facts.read(),
-                                &self.ctx,
-                            );
-                            // The static move check (the CFG-level affine
-                            // use-after-move).  The non-Copy roots come
-                            // from the variable types (the §Copy
-                            // `type_is_copy` — the String and the
-                            // aggregates containing it).
-                            let mut non_copy_roots: Vec<Symbol> = Vec::new();
-                            collect_non_copy_roots(body_stmts, &self.ctx, &mut non_copy_roots);
+                            let borrow_errors =
+                                crate::hir::polonius::borrow_check_function_with(
+                                    body_stmts,
+                                    finally,
+                                    &self.shared.signature_facts.read(),
+                                    &self.ctx,
+                                    binding_facts,
+                                );
                             let move_errors = crate::hir::cfg_graph::check_function_moves(
                                 body_stmts,
                                 finally,
-                                &non_copy_roots,
+                                non_copy_roots,
+                                binding_facts,
                             );
                             (borrow_errors, move_errors)
                         })
@@ -3324,8 +3362,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     &cond_hir,
                     &body_hir,
                     *span,
-                    invariant.as_ref(),
-                    decreases.as_ref(),
+                    *invariant,
+                    *decreases,
                 );
                 self.invariant_discharged_by_facts = false;
                 Ok(HirStmt::While {
@@ -4496,7 +4534,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                             ret_ty: ret,
                             span: method.span,
                             attributes: Vec::new(),
-                            contracts: method.contracts.clone(),
+                            contracts: method.contracts.to_vec(),
                             has_auto_deref: false,
                         });
                     }
@@ -4747,7 +4785,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 )
                 .expect("an identifier is always a valid lvalue"),
                 op: None,
-                value: (*value_expr).clone(),
+                value: *value_expr,
                 span: *span,
             };
             return self.check_assign_stmt(&assign);
@@ -5137,6 +5175,16 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     }
                 }
             }
+        }
+        // The §Copy verdict for this binding is resolved HERE — the checker's
+        // context owns the binding chain.  It is NOT recoverable later from
+        // the driver context (only the interner is shared, and the worker's
+        // binding map dies with the body-check context), so it must travel
+        // with the pending body.
+        if let Some(n) = name
+            && let Some(ident) = self.local_variable_types.binding_id(*n)
+        {
+            self.binding_defs.push((*span, *n, ident));
         }
         Ok(HirStmt::VariableDef {
             kind: *kind,
@@ -6420,7 +6468,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     Predicate::True,
                     Predicate::Type(ensures_ty),
                     None,
-                    Some(Box::new(expr.clone())),
+                    Some(Box::new((*expr).clone())),
                 );
                 guard.checker.guarantee_chain.push(g);
             }
@@ -6889,10 +6937,22 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             // its callee was checked against the callee's
             // AST-level (under-approximated) signature, and the
             // later HIR-level replacement never re-checked it.
-            guard
-                .checker
-                .pending_runtime_checks
-                .push((*name, body_stmts.clone()));
+            let mut non_copy_roots: Vec<Symbol> = Vec::new();
+            // The §Copy verdict is resolved HERE, at the end of the body
+            // check: the checker's context still owns the body's inference
+            // variables (they are undone when the guard commits and the
+            // solver rewrites the chains, so phase B cannot recompute them).
+            collect_non_copy_roots(body_stmts, &guard.checker.ctx, &mut non_copy_roots);
+            let binding_facts = crate::hir::polonius::BindingFacts {
+                uses: std::mem::take(&mut guard.checker.binding_uses),
+                defs: std::mem::take(&mut guard.checker.binding_defs),
+            };
+            guard.checker.pending_runtime_checks.push((
+                *name,
+                body_stmts.clone(),
+                non_copy_roots,
+                binding_facts,
+            ));
             // Collect all labels from ensures clauses (extracted from `@identifier`
             // references in the expression, e.g. `ensures @even % 2 == 0`).
             let ensures_labels: Vec<Symbol> = contracts
@@ -7935,7 +7995,6 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             span: *span,
             attributes: attributes.to_vec(),
             contracts: contracts.to_vec(),
-            doc: None,
             name: *name,
             params: hir_params,
             return_type: Some(return_ty),
@@ -8082,8 +8141,18 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // at this point — the same order-dependence as the FunctionDef
         // arm).
         if let Ok(ref body_stmts) = result {
-            self.pending_runtime_checks
-                .push((m.name, body_stmts.clone()));
+            let mut non_copy_roots: Vec<Symbol> = Vec::new();
+            collect_non_copy_roots(body_stmts, &self.ctx, &mut non_copy_roots);
+            let binding_facts = crate::hir::polonius::BindingFacts {
+                uses: std::mem::take(&mut self.binding_uses),
+                defs: std::mem::take(&mut self.binding_defs),
+            };
+            self.pending_runtime_checks.push((
+                m.name,
+                body_stmts.clone(),
+                non_copy_roots,
+                binding_facts,
+            ));
             // The HIR-level signature facts (the A(ρ)
             // constraints from the RESOLVED reference types) — replaces the
             // AST-level facts registered by `pre_register_signatures`.
@@ -8911,7 +8980,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
 
     fn check_block(
         &mut self,
-        stmts: &[Stmt<'input>],
+        stmts: &[&'input Stmt<'input>],
     ) -> Result<Vec<HirStmt<'input>>, Diagnostic<'src>> {
         let mut fc = FnCtxt::new(self);
         fc.check_block(stmts)
@@ -11570,11 +11639,17 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         runtime_rc.borrow_mut().push(HashSet::new());
 
         for (name, ty, rig, mutable) in &refined {
+            // A refinement refines an EXISTING binding; keep its identity so a
+            // name-keyed consumer cannot confuse it with a later shadowing.
+            let binding = self
+                .local_variable_types
+                .binding_id(*name)
+                .unwrap_or_else(|| self.local_variable_types.fresh_binding());
             frames_rc
                 .borrow_mut()
                 .last_mut()
                 .unwrap()
-                .insert(*name, (*ty, *mutable));
+                .insert(*name, (*ty, *mutable, binding));
             rigidity_rc
                 .borrow_mut()
                 .last_mut()
@@ -13717,6 +13792,34 @@ pub mod tests;
 /// recursively through the nested blocks (if/while/for bodies), so an
 /// independent non-Copy binding inside a nested block (e.g. a function
 /// call returning a `String`) is tracked too.
+///
+/// Whether the type's Copy verdict is still INDETERMINATE: an unbound
+/// inference variable, possibly nested inside an aggregate's element type.
+/// The solver defaults these to Copy primitives (the numeric-literal case),
+/// so classifying them non-Copy would reject valid aggregates.
+fn type_verdict_is_unknown(ctx: &TypeContext<'_>, ty: crate::hir::types::TypeId) -> bool {
+    use crate::hir::types::TypeData;
+    match ctx.get(ty) {
+        TypeData::InferVar { .. } => true,
+        TypeData::Tuple { elems } => elems
+            .iter()
+            .any(|e| type_verdict_is_unknown(ctx, *e)),
+        TypeData::Array { elem, .. } | TypeData::Slice { elem, .. } => {
+            type_verdict_is_unknown(ctx, *elem)
+        }
+        _ => false,
+    }
+}
+
+/// The §Copy verdict is resolved at the END of the body check, where the
+/// checking context still owns the body's inference variables: the solver
+/// rewrites the binding chains afterwards, so phase B cannot recompute them
+/// (the definition site sees them resolved, the driver context does not).
+///
+/// An indeterminate type (`type_verdict_is_unknown`) is NOT recorded: the
+/// solver defaults it to a Copy primitive, and fail-closing on it would
+/// reject valid aggregates of numeric literals.  Skolem/generic types are
+/// definite (no `Copy` bound) and ARE recorded.
 pub(crate) fn collect_non_copy_roots<'input>(
     stmts: &[HirStmt<'input>],
     ctx: &TypeContext<'input>,
@@ -13727,7 +13830,15 @@ pub(crate) fn collect_non_copy_roots<'input>(
             HirStmt::VariableDef {
                 name: Some(n), ty, ..
             } => {
-                if !ctx.type_is_copy(*ty) {
+                // Compiler-generated temporaries (`$iterator`,
+                // `$next_result`, …) are managed by the desugaring that
+                // mints them; tracking them as user values makes the
+                // desugared loop's own re-reads look like use-after-move.
+                // A user identifier can never start with `$` (lexer).
+                if !n.as_str().starts_with('$')
+                    && !ctx.type_is_copy(*ty)
+                    && !type_verdict_is_unknown(ctx, *ty)
+                {
                     out.push(*n);
                 }
             }
@@ -14122,7 +14233,6 @@ struct BodyInfoCollector<'a, 'src, 'input> {
 impl<'ast, 'src, 'input: 'a, 'a> crate::ast::visit::Visitor<'ast, 'input>
     for BodyInfoCollector<'a, 'src, 'input>
 {
-    type Result = ();
     fn visit_expr(&mut self, expr: &'ast crate::ast::Expr<'input>) {
         match expr {
             crate::ast::Expr::Ident(name, _) => {
@@ -14447,7 +14557,7 @@ fn place_root_ast(e: &crate::ast::Expr) -> Option<Symbol> {
 /// The AST-level output-derivation analysis (the counterpart of the HIR
 /// `derive_output_origins` in `polonius.rs`).
 pub(crate) fn derive_output_origins_ast(
-    stmts: &[crate::ast::Stmt],
+    stmts: &[&crate::ast::Stmt],
     params: &[Symbol],
 ) -> Vec<usize> {
     let mut deriving = Vec::new();
@@ -14460,7 +14570,7 @@ pub(crate) fn derive_output_origins_ast(
 /// are order-independent for nested returns too (the
 /// AST-level analysis missed nested returns, under-approximating the
 /// cross-function borrow freeze — the unsound direction).
-fn collect_returns_ast(stmts: &[crate::ast::Stmt], params: &[Symbol], out: &mut Vec<usize>) {
+fn collect_returns_ast(stmts: &[&crate::ast::Stmt], params: &[Symbol], out: &mut Vec<usize>) {
     for stmt in stmts {
         match stmt {
             crate::ast::Stmt::Return { value: Some(v), .. } => {

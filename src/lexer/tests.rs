@@ -6,6 +6,64 @@ use crate::ast::IntLit;
 use crate::lexer::Token;
 use crate::symbol::Symbol;
 
+/// The lexer's trivia channel is a TOTAL partition: every source byte is
+/// either a grammar-token span or a trivia span (whitespace / comment /
+/// rejected error run), with no gap and no overlap.  This is the property
+/// oracle for the lexer-emitted trivia — a missed skip site now shows up
+/// as a hole instead of being silently re-derived from the gap text.
+#[test]
+fn trivia_spans_partition_the_source_for_generated_inputs() {
+    // Deterministic LCG: reproducible, dependency-free corpus generation.
+    let alphabet: &[&str] = &[
+        "def", "x", "y", "(", ")", "{", "}", "[", "]", "=", "==", "+", "-", "*", "/", "42",
+        "0x2a", "\"s\"", "'c'", " ", "\t", "\n", "\r\n", "// line\n", "/* block */", "/**/",
+        "/// doc\n", "//! module\n", ",", ";", ":", "->", "if", "else", "let", "set", "&",
+        "&ro", "move", ".", "|", "<", ">", "_z", "\0", "\u{FEFF}", "\"", "/*", "b\"", "é",
+    ];
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize
+    };
+    for _case in 0..512 {
+        let n = 1 + next() % 24;
+        let mut src = String::new();
+        for _ in 0..n {
+            src.push_str(alphabet[next() % alphabet.len()]);
+        }
+        let mut lexer = Token::lexer(&src);
+        let mut spans: Vec<(usize, usize)> = Vec::new();
+        while let Some(tok) = lexer.next() {
+            let r = lexer.span();
+            // Rejected byte runs live in the trivia channel, not the grammar
+            // stream.  Comments do not need an exemption: they are never tokens,
+            // so "token spans ∪ trivia spans" tiles the source with no
+            // exceptions to remember.
+            if !matches!(&tok, Err(_)) {
+                spans.push((r.start, r.end));
+            }
+        }
+        let runs = lexer.take_trivia();
+        assert!(
+            runs.windows(2).all(|w| w[0].1 <= w[1].0),
+            "trivia runs must be in source order: {src:?}"
+        );
+        for (s, e, _kind) in runs {
+            spans.push((s, e));
+        }
+        spans.sort_unstable();
+        let mut cursor = 0usize;
+        for (s, e) in spans {
+            assert_eq!(s, cursor, "gap/overlap at byte {s} in {src:?}");
+            assert!(e > s, "empty span at {s} in {src:?}");
+            cursor = e;
+        }
+        assert_eq!(cursor, src.len(), "coverage for {src:?}");
+    }
+}
+
 fn check_tokens(source: &str, expected: Vec<Token>) {
     let mut lexer = Token::lexer(source);
     for exp in expected {
@@ -14,9 +72,6 @@ fn check_tokens(source: &str, expected: Vec<Token>) {
                 .next()
                 .expect("unexpected end of token stream")
                 .expect("lexer error");
-            if tok == Token::WhitespaceOrComment {
-                continue;
-            }
             assert_eq!(
                 tok,
                 exp,
@@ -26,9 +81,8 @@ fn check_tokens(source: &str, expected: Vec<Token>) {
             break;
         }
     }
-    while let Some(t) = lexer.next() {
+    if let Some(t) = lexer.next() {
         match t {
-            Ok(Token::WhitespaceOrComment) => {}
             Ok(_) => panic!("extra tokens after expected end"),
             Err(_) => panic!("extra error tokens after expected end"),
         }
@@ -48,9 +102,6 @@ fn check_tokens_borrowed(source: &str, expected: impl FnOnce(&str) -> Vec<Token<
                 .next()
                 .expect("unexpected end of token stream")
                 .expect("lexer error");
-            if tok == Token::WhitespaceOrComment {
-                continue;
-            }
             assert_eq!(
                 tok,
                 exp,
@@ -60,16 +111,15 @@ fn check_tokens_borrowed(source: &str, expected: impl FnOnce(&str) -> Vec<Token<
             break;
         }
     }
-    while let Some(t) = lexer.next() {
+    if let Some(t) = lexer.next() {
         match t {
-            Ok(Token::WhitespaceOrComment) => {}
             Ok(_) => panic!("extra tokens after expected end"),
             Err(_) => panic!("extra error tokens after expected end"),
         }
     }
 }
 
-fn collect_all_tokens(source: &str) -> Vec<Result<Token<'_>, ()>> {
+fn collect_all_tokens(source: &str) -> Vec<Result<Token<'_>, super::LexError>> {
     Token::lexer(source).collect()
 }
 
@@ -112,6 +162,35 @@ fn test_parse_byte_string_literal_fn() {
         vec![0x00, 0xFF]
     );
     assert!(parse_byte_string_literal(r#"b"\u{41}""#).is_err());
+}
+
+/// The literal parsers are `pub(crate)` and documented as total: every
+/// rejection path returns `Err`, never panics.  Before this pin they
+/// sliced `&s[1..s.len() - 1]`, so a short token panicked.  These are the
+/// inputs a fuzz target or a future diagnostic path will hand them.
+#[test]
+fn malformed_literal_tokens_fail_closed() {
+    for bad in ["", "'", "''", "b", "b'", "b''", "\"", "b\"", "x"] {
+        let _ = parse_char_literal(bad);
+        let _ = parse_byte_char_literal(bad);
+        let _ = parse_string_literal(bad);
+        let _ = parse_byte_string_literal(bad);
+    }
+    assert!(parse_char_literal("'").is_err());
+    assert!(parse_char_literal("").is_err());
+    assert!(parse_byte_char_literal("b").is_err());
+    assert!(parse_byte_char_literal("b'").is_err());
+    assert!(parse_string_literal("\"").is_err());
+    assert!(parse_byte_string_literal("b\"").is_err());
+
+    // One-unit rule for byte chars (mirrors `parse_char_literal`): trailing
+    // content must be rejected, not silently truncated.
+    assert!(parse_byte_char_literal("b'ab'").is_err());
+    assert!(parse_byte_char_literal("b'\\x41Z'").is_err());
+    assert!(parse_byte_char_literal("b'\\nX'").is_err());
+    // …while the escaped-quote and escaped-backslash forms stay valid.
+    assert_eq!(parse_byte_char_literal("b'\\''").unwrap(), b'\'');
+    assert_eq!(parse_byte_char_literal("b'\\\\'").unwrap(), b'\\');
 }
 
 #[test]
@@ -326,6 +405,7 @@ fn every_keyword_resolves_in_path_position() {
         "scope_cleanup",
         "set",
         "sizeof",
+        "static",
         "task",
         "terminates",
         "trait",
@@ -783,7 +863,7 @@ fn float_literals() {
 #[test]
 fn char_literals() {
     check_tokens(
-        r"'\n' '\t' '\\' '\'' '\x41' 'a'",
+        r"'\n' '\t' '\\' '\'' '\x41' 'a' 'é' '中' '𝄞'",
         vec![
             Token::CharLiteral(r"'\n'"),
             Token::CharLiteral(r"'\t'"),
@@ -791,8 +871,27 @@ fn char_literals() {
             Token::CharLiteral("'\\''"),
             Token::CharLiteral(r"'\x41'"),
             Token::CharLiteral(r"'a'"),
+            // SYNTAX.md: `Char` is a Unicode scalar, so a raw multi-byte
+            // character is one literal (2-, 3- and 4-byte scalars).
+            Token::CharLiteral("'é'"),
+            Token::CharLiteral("'中'"),
+            Token::CharLiteral("'𝄞'"),
         ],
     );
+}
+
+#[test]
+fn multi_scalar_char_literals_do_not_fold_into_one_token() {
+    // Two scalars are still not a char literal; the fallback must not emit a
+    // boundary-violating span (that is the `slice()` panic path).
+    let mut lexer = Token::lexer("'éé'");
+    let mut saw_char = false;
+    while let Some(tok) = lexer.next() {
+        if matches!(tok, Ok(Token::CharLiteral(_))) {
+            saw_char = true;
+        }
+    }
+    assert!(!saw_char, "two scalars must not lex as one CharLiteral");
 }
 
 #[test]
@@ -874,31 +973,16 @@ fn operators_and_delimiters() {
 fn comments_and_docs() {
     let source = "// line comment\n/// doc comment\n//! module doc\nx";
     let mut lex = Token::lexer(source);
-    loop {
-        let tok = lex.next().unwrap().unwrap();
-        if tok == Token::WhitespaceOrComment {
-            continue;
-        }
-        assert_eq!(tok, Token::DocComment("doc comment"));
-        break;
-    }
-    loop {
-        let tok = lex.next().unwrap().unwrap();
-        if tok == Token::WhitespaceOrComment {
-            continue;
-        }
-        assert_eq!(tok, Token::ModuleDocComment("module doc"));
-        break;
-    }
-    loop {
-        let tok = lex.next().unwrap().unwrap();
-        if tok == Token::WhitespaceOrComment {
-            continue;
-        }
-        assert_eq!(tok, Token::Ident(Symbol::intern("x")));
-        break;
-    }
+    // Exactly one grammar token: comments and docs are channel data only.
+    assert_eq!(lex.next().unwrap().unwrap(), Token::Ident(Symbol::intern("x")));
     assert!(lex.next().is_none());
+    let docs = lex.take_docs();
+    assert_eq!(docs.len(), 2, "both doc comments, in source order");
+    assert_eq!(docs[0].body, "doc comment");
+    assert!(!docs[0].is_module);
+    assert_eq!(docs[0].anchor, 0, "anchored to the next grammar token");
+    assert_eq!(docs[1].body, "module doc");
+    assert!(docs[1].is_module);
 }
 
 #[test]
@@ -908,7 +992,6 @@ fn block_comment_skip() {
     let mut toks = Vec::new();
     while let Some(t) = lex.next() {
         match t {
-            Ok(Token::WhitespaceOrComment) => {}
             Ok(other) => toks.push(other),
             Err(_) => panic!("lexer error"),
         }
@@ -922,26 +1005,48 @@ fn block_comment_skip() {
     );
 }
 
-/// logos longest-match: `///[^\n]*` and `//[^\n]*` both match `////x` to
-/// end-of-line; the `///` (DocComment) variant wins (defined after
-/// `WhitespaceOrComment`).  Pin this so the hand-rolled lexer reproduces
-/// it — the tie-break is on definition order, not regex length.
+/// `///[^\n]*` and `//[^\n]*` both match `////x` to end-of-line; the `///`
+/// (doc) form wins, so `////x` is a doc whose body is `/x`.  Pinned here
+/// because the tie-break is on matcher order, not regex length — and the
+/// result now lands on the doc channel rather than in the token stream.
 #[test]
 fn doc_comment_beats_line_comment_on_equal_length() {
-    check_tokens("////x", vec![Token::DocComment("/x")]);
-    check_tokens("/////x", vec![Token::DocComment("//x")]);
-    check_tokens("///x", vec![Token::DocComment("x")]);
-    check_tokens("//x", vec![]);
-    check_tokens("//!x", vec![Token::ModuleDocComment("x")]);
+    for (src, body) in [
+        ("////x", "/x"),
+        ("/////x", "//x"),
+        ("///x", "x"),
+        ("//!x", "x"),
+    ] {
+        let mut lex = Token::lexer(src);
+        assert!(lex.next().is_none(), "no grammar tokens in {src:?}");
+        let docs = lex.take_docs();
+        assert_eq!(docs.len(), 1, "one doc entry for {src:?}");
+        assert_eq!(docs[0].body, body, "{src:?}");
+    }
+    // A plain line comment is trivia, not a doc.
+    let mut lex = Token::lexer("//x");
+    assert!(lex.next().is_none());
+    assert!(lex.take_docs().is_empty());
 }
 
-/// Differential oracle: the hand-rolled lexer must produce a byte-identical
-/// `(Token, Span)` stream to the live `logos` `Token::lexer` on a corpus
-/// covering every token class and the P0/P1 edge cases.  This is the gate
-/// that lets us swap `#[derive(Logos)]` for `handrolled::Lexer` without
-/// re-trusting 1800 lines of lexer tests one by one.
+/// Determinism pin: two independently constructed lexers over the same
+/// source produce the identical `(Token, Span)` stream across a corpus
+/// covering every token class and the P0/P1 edge cases.
+///
+/// This is deliberately NOT a differential oracle against a second
+/// implementation.  `Token::lexer` now delegates to
+/// `handrolled::Lexer` (`handrolled.rs`), so both sides are the same
+/// lexer and a divergence between two implementations is not observable
+/// here.  A genuine oracle (feature-gated `logos`, or the
+/// span-partition/progress/round-trip properties) is still owed; this
+/// test pins determinism and nothing stronger.
 #[test]
-fn differential_lexer_matches_logos() {
+fn lexer_stream_is_deterministic() {
+    // **Not a differential oracle.**  `Token::lexer` delegates to `handrolled::Lexer`, so the two
+    // lexers below are the same code; what this pins is that a fixed input yields a fixed stream
+    // twice (no dependence on interner state, lazily-built LazyLock tables or hash iteration
+    // order).  Genuine differential coverage comes from
+    // `trivia_spans_partition_the_source_for_generated_inputs` and the literal reference tests.
     use super::handrolled;
     let corpus: &[&str] = &[
         "x",
@@ -982,6 +1087,10 @@ fn differential_lexer_matches_logos() {
         "0b12",
         "0x",
         "0b",
+        "0XFF 0B101",
+        "'é' '中'",
+        "'éé'",
+        "\"a\nb\"",
         "0X",
         "0B",
         "3.14",
@@ -1038,31 +1147,31 @@ fn differential_lexer_matches_logos() {
         "T::default() T::move() T::type",
     ];
     'outer: for &src in corpus {
-        let mut logos_lex = Token::lexer(src);
-        let mut hand_lex = handrolled::Lexer::new(src);
+        let mut first_lex = Token::lexer(src);
+        let mut second_lex = handrolled::Lexer::new(src);
         loop {
-            let l = logos_lex.next();
-            let h = hand_lex.next();
+            let l = first_lex.next();
+            let h = second_lex.next();
             match (l, h) {
                 (None, None) => continue 'outer,
                 (Some(Ok(lt)), Some(Ok(ht))) => {
                     assert_eq!(
                         lt, ht,
-                        "token mismatch in {:?}: logos {:?} vs hand {:?}",
+                        "token mismatch in {:?}: first {:?} vs second {:?}",
                         src, lt, ht
                     );
                     assert_eq!(
-                        logos_lex.span(),
-                        hand_lex.span(),
+                        first_lex.span(),
+                        second_lex.span(),
                         "span mismatch after {:?} in {:?}",
                         lt,
                         src
                     );
                 }
-                (Some(Err(())), Some(Err(()))) => {
+                (Some(Err(_)), Some(Err(_))) => {
                     assert_eq!(
-                        logos_lex.span(),
-                        hand_lex.span(),
+                        first_lex.span(),
+                        second_lex.span(),
                         "error span mismatch in {:?}",
                         src
                     );
@@ -1083,9 +1192,6 @@ fn invalid_char_error() {
     assert!(lex.next().unwrap().is_err());
     loop {
         let tok = lex.next().unwrap().unwrap();
-        if tok == Token::WhitespaceOrComment {
-            continue;
-        }
         assert_eq!(tok, Token::Ident(Symbol::intern("hello")));
         break;
     }
@@ -1167,7 +1273,6 @@ fn comprehensive_small_example() {
         Token::Plus,
         Token::IntLiteral("15"),
         Token::Semicolon,
-        Token::DocComment("doc comment"),
         Token::Let,
         Token::Ident(Symbol::intern("y")),
         Token::Assign,
@@ -1217,7 +1322,6 @@ fn numeric_literal_safety_does_not_panic_on_overflow() {
     let huge_int = "999999999999999999999999999999999999999";
     let tokens: Vec<_> = Token::lexer(huge_int)
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(tokens, vec![Token::IntLiteral(huge_int)]);
     // Consumption must still surface the overflow error.
@@ -1228,7 +1332,6 @@ fn numeric_literal_safety_does_not_panic_on_overflow() {
     let huge_hex = "0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF";
     let tokens: Vec<_> = Token::lexer(huge_hex)
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(tokens, vec![Token::HexLiteral(huge_hex)]);
     let err = parse_int_literal(bump, &huge_hex[2..], 16, "hex literal overflow").unwrap_err();
@@ -1237,7 +1340,6 @@ fn numeric_literal_safety_does_not_panic_on_overflow() {
     let huge_float = "1e9999";
     let tokens: Vec<_> = Token::lexer(huge_float)
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(tokens, vec![Token::FloatLiteral(huge_float)]);
     let err = parse_float_literal(huge_float).unwrap_err();
@@ -1249,7 +1351,6 @@ fn nested_block_comment_handling() {
     let source = "a/* still comment */b";
     let tokens: Vec<_> = Token::lexer(source)
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(
         tokens,
@@ -1265,6 +1366,90 @@ fn unclosed_string_emits_error() {
     let source = "\"unclosed";
     let tokens: Vec<_> = collect_all_tokens(source);
     assert!(tokens.iter().any(|r| r.is_err()));
+}
+
+#[test]
+fn keyword_table_matches_classify_ident() {
+    // B2: the path-position table and `classify_ident` are two spellings of
+    // one keyword set; this pins them together so a new keyword cannot be
+    // added to one and forgotten in the other (which is how `static` drifted).
+    for &(surface, expected) in Token::KEYWORD_TOKENS {
+        assert_eq!(
+            super::handrolled::classify_ident(surface),
+            expected,
+            "classify_ident drift for `{surface}`"
+        );
+    }
+    // Reserved words are keywords but can never serve as path identifiers.
+    for reserved in ["ro", "codomain"] {
+        let tok = super::handrolled::classify_ident(reserved);
+        assert!(
+            tok.as_ident_symbol().is_none(),
+            "`{reserved}` must stay reserved in path position"
+        );
+    }
+}
+
+#[test]
+fn float_underflow_is_accepted_as_zero() {
+    // Decision: the spec traps overflow to infinity, not subnormal rounding.
+    // `1e-400` is accepted as 0.0 (matching `f64`'s parse) and overflow still
+    // errors; pinning both makes a future "trap on underflow" a deliberate change.
+    assert_eq!(parse_float_literal("1e-400").ok(), Some(0.0));
+    assert!(parse_float_literal("1e400").is_err());
+}
+
+#[test]
+fn uppercase_radix_prefixes_are_accepted() {
+    // Decision: accept `0X`/`0B` as an extension — both spell the same token and
+    // `parse_int_literal` strips two bytes either way.
+    check_tokens(
+        "0XFF 0B101",
+        vec![Token::HexLiteral("0XFF"), Token::BinLiteral("0B101")],
+    );
+}
+
+#[test]
+fn raw_newline_in_string_is_rejected() {
+    // The escape arm rejects `\<LF>`; a raw newline is equally outside the
+    // grammar and must not silently form a multi-line literal.
+    let tokens = collect_all_tokens("\"a\nb\"");
+    assert!(
+        tokens
+            .iter()
+            .any(|r| matches!(r, Err(super::LexError::NewlineInString))),
+        "a raw newline must report `NewlineInString`, not `UnterminatedString`: {tokens:?}"
+    );
+    let tokens = collect_all_tokens("b\"a\nb\"");
+    assert!(
+        tokens
+            .iter()
+            .any(|r| matches!(r, Err(super::LexError::NewlineInString))),
+        "a byte string with a raw newline must report the same kind: {tokens:?}"
+    );
+    // The *other* failure keeps its own kind: EOF before the closing quote.
+    let tokens = collect_all_tokens("\"abc");
+    assert!(
+        tokens
+            .iter()
+            .any(|r| matches!(r, Err(super::LexError::UnterminatedString))),
+        "a genuinely unterminated string must stay `UnterminatedString`: {tokens:?}"
+    );
+}
+
+#[test]
+fn raw_newline_is_rejected_in_char_literals_too() {
+    // Uniform rule: the literal grammar defines only escaped breaks, so a char literal may not
+    // span a physical line break.  The lexer stays permissive (a lex-time rejection would fall
+    // back to `Apostrophe` and report nothing), so the parse layer owns the diagnostic.
+    let err = parse_char_literal("'\n'").expect_err("a raw newline in a char literal must error");
+    assert!(err.as_str().contains("raw newline"), "{}", err.as_str());
+    let err = parse_byte_char_literal("b'a\nb'")
+        .expect_err("a raw newline in a byte char literal must error");
+    assert!(err.as_str().contains("raw newline"), "{}", err.as_str());
+    // The escaped form remains valid in both.
+    assert_eq!(parse_char_literal(r"'\n'").unwrap(), '\n' as u32);
+    assert_eq!(parse_byte_char_literal(r"b'\n'").unwrap(), b'\n');
 }
 
 #[test]
@@ -1345,7 +1530,6 @@ fn long_identifier() {
     let source = long.as_str();
     let tokens: Vec<_> = Token::lexer(source)
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(tokens, vec![Token::Ident(Symbol::intern(&long))]);
 }
@@ -1370,21 +1554,23 @@ fn unterminated_string() {
 #[test]
 fn doc_comment_trimming() {
     let source = "///   hello world   \n";
-    let tokens: Vec<_> = Token::lexer(source)
-        .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
-        .collect();
-    assert_eq!(tokens, vec![Token::DocComment("hello world")]);
+    let mut lex = Token::lexer(source);
+    assert!(lex.next().is_none(), "a doc comment is not a grammar token");
+    let docs = lex.take_docs();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].body, "hello world");
+    assert!(!docs[0].is_module);
 }
 
 #[test]
 fn module_doc_comment_trimming() {
     let source = "//!   module docs   \n";
-    let tokens: Vec<_> = Token::lexer(source)
-        .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
-        .collect();
-    assert_eq!(tokens, vec![Token::ModuleDocComment("module docs")]);
+    let mut lex = Token::lexer(source);
+    assert!(lex.next().is_none());
+    let docs = lex.take_docs();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].body, "module docs");
+    assert!(docs[0].is_module);
 }
 
 #[test]
@@ -1453,7 +1639,6 @@ fn nested_block_comment() {
     let source = "a/* outer /* inner */ still comment */b";
     let tokens: Vec<_> = Token::lexer(source)
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(
         tokens,
@@ -1469,7 +1654,6 @@ fn deeply_nested_block_comment() {
     let source = "/* a /* b /* c */ d */ e */ x";
     let tokens: Vec<_> = Token::lexer(source)
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(tokens, vec![Token::Ident(Symbol::intern("x"))]);
 }
@@ -1493,7 +1677,6 @@ fn block_comment_with_stars_and_slashes() {
     let source = "/***/a/*/*/b";
     let tokens: Vec<_> = Token::lexer(source)
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     // `/*/*/b` opens a nested comment that never closes: the whole
     // remainder is consumed by the error, so no `Ident(b)` may follow.
@@ -1507,7 +1690,6 @@ fn multiple_errors_and_recovery() {
     let source = "`hello` world ` again";
     let tokens: Vec<_> = Token::lexer(source)
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(
         tokens,
@@ -1572,22 +1754,22 @@ fn byte_string_literal_with_invalid_hex() {
 
 #[test]
 fn doc_comment_empty() {
-    let source = "///\n";
-    let tokens: Vec<_> = Token::lexer(source)
-        .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
-        .collect();
-    assert_eq!(tokens, vec![Token::DocComment("")]);
+    let mut lex = Token::lexer("///\n");
+    assert!(lex.next().is_none());
+    let docs = lex.take_docs();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].body, "");
+    assert!(!docs[0].is_module);
 }
 
 #[test]
 fn module_doc_comment_empty() {
-    let source = "//!\n";
-    let tokens: Vec<_> = Token::lexer(source)
-        .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
-        .collect();
-    assert_eq!(tokens, vec![Token::ModuleDocComment("")]);
+    let mut lex = Token::lexer("//!\n");
+    assert!(lex.next().is_none());
+    let docs = lex.take_docs();
+    assert_eq!(docs.len(), 1);
+    assert_eq!(docs[0].body, "");
+    assert!(docs[0].is_module);
 }
 
 #[test]
@@ -1625,7 +1807,6 @@ fn carriage_return_skipped() {
     let source = "a\r\nb";
     let tokens: Vec<_> = Token::lexer(source)
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(
         tokens,
@@ -1645,7 +1826,6 @@ fn invalid_char_escape_reports_error() {
     let source = r"'\q'";
     let tokens: Vec<_> = Token::lexer(source)
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(tokens, vec![Token::CharLiteral(source)]);
     let err = parse_char_literal(source).unwrap_err();
@@ -1660,7 +1840,6 @@ fn invalid_string_escape_reports_error() {
     let source = r#""\p""#;
     let tokens: Vec<_> = Token::lexer(source)
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(tokens, vec![Token::StringLiteral(source)]);
     let err = parse_string_literal(source).unwrap_err();
@@ -1776,7 +1955,6 @@ fn bom_stripped_only_at_file_start() {
     // File-start BOM is an encoding signature: skipped, never a token.
     let toks: Vec<_> = Token::lexer("\u{FEFF}x")
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(toks, vec![Token::Ident(Symbol::intern("x"))]);
     // Mid-file BOM is a lexical error (exactly one, then lexing stops).
@@ -1790,7 +1968,6 @@ fn vertical_tab_is_lexical_whitespace() {
     // \x0B (VT) is in the ASCII lexical-whitespace closed set.
     let toks: Vec<_> = Token::lexer("a\u{0B}b")
         .filter_map(|r| r.ok())
-        .filter(|t| *t != Token::WhitespaceOrComment)
         .collect();
     assert_eq!(
         toks,
@@ -1989,15 +2166,6 @@ fn to_user_string_table() {
         (Token::Shr, "`>>`"),
         (Token::PlusWrap, "`+%`"),
         (Token::SelfKw, "`Self`"),
-        (Token::WhitespaceOrComment, "whitespace or comment"),
-        (
-            Token::DocComment("hello"),
-            "documentation comment `///hello`",
-        ),
-        (
-            Token::ModuleDocComment("mod"),
-            "module documentation comment `//!mod`",
-        ),
     ];
     for (tok, expected) in table {
         assert_eq!(tok.to_user_string(), *expected, "token {tok:?}");

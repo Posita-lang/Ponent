@@ -759,6 +759,13 @@ pub enum Rigidity {
     Wobbly,
 }
 
+/// Identity of one LOCAL BINDING (parameter, `let`, pattern binder, `for` /
+/// `match` / closure binder).  Minted by the checker's scope map, so it is
+/// distinct under shadowing — the Polonius `variable` atom of this compiler.
+/// `Symbol` is a name and aliases under shadowing; this does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BindingId(pub u32);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DefId(pub usize);
 impl DefId {

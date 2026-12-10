@@ -6,7 +6,7 @@ The solution is in [`solution.md`](solution.md); the code landing is described i
 
 **Line breaking with an indivisible locator: feasibility, optimal line count, and DP under an asymmetric last-line budget**
 
-**Motivation.** When rendering compiler diagnostics in a terminal, each line has a column budget; the last line of a diagnostic entry must carry an indivisible, immovable, non-omittable locator (e.g. `main.pn:12:3`) after the body, so the last line's effective budget differs from that of all other lines.
+**Motivation.** When rendering compiler diagnostics in a terminal, each line has a column budget; the last line of a diagnostic entry must carry an indivisible, immovable, non-omittable locator (e.g. `main.ps:12:3`) after the body, so the last line's effective budget differs from that of all other lines.
 
 **Definitions.** Let $A \in \mathbb{Z}_{>0}$ be the content measure (column budget for ordinary lines) and $s \in \mathbb{Z}_{\ge 0}$ the locator width. A message is a word sequence $w_1,\dots,w_n$ ($n \ge 0$), each word having display width $|w_t| \in \mathbb{Z}_{>0}$. For an index interval $[i,j]$ ($1 \le i \le j \le n$) define the span width
 

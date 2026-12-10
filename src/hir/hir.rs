@@ -25,7 +25,6 @@ pub enum HirStmt<'input> {
         span: Span,
         attributes: Vec<Attribute<'input>>,
         contracts: Vec<Contract<'input>>,
-        doc: Option<String>,
         name: Symbol,
         params: Vec<HirParam<'input>>,
         return_type: Option<TypeId>,
@@ -47,7 +46,6 @@ pub enum HirStmt<'input> {
     TypeDef {
         span: Span,
         attributes: Vec<Attribute<'input>>,
-        doc: Option<String>,
         name: Symbol,
         params: Vec<TypeParam<'input>>,
         definition: TypeDefinition<'input>,
@@ -56,7 +54,6 @@ pub enum HirStmt<'input> {
     TraitDef {
         span: Span,
         attributes: Vec<Attribute<'input>>,
-        doc: Option<String>,
         name: Symbol,
         methods: Vec<TraitMethod<'input>>,
         associated_types: Vec<AssociatedType<'input>>,

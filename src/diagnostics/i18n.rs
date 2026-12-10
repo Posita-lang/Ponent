@@ -653,7 +653,7 @@ static_assertions::const_assert!(Lang::Zh as u8 != LANG_UNSET);
 static_assertions::const_assert!(matches!(Lang::from_u8(LANG_EN), Some(Lang::En)));
 static_assertions::const_assert!(matches!(Lang::from_u8(LANG_RU), Some(Lang::Ru)));
 static_assertions::const_assert!(matches!(Lang::from_u8(LANG_ZH), Some(Lang::Zh)));
-// `Diagnostic::humanized_lang` stores this discriminant in a `u8`.  A `Lang`
+// `Diagnostic`'s `Derivation` stores this discriminant in a `u8`.  A `Lang`
 // domain wider than 255 would alias there and make the re-humanization latch
 // serve stale text silently; pin the width while it is still cheap.
 static_assertions::const_assert!(N_LANGS < u8::MAX as usize);
@@ -664,6 +664,57 @@ static_assertions::const_assert!(N_LANGS < u8::MAX as usize);
 pub(crate) const N_LANGS: usize = 3;
 
 static LANG: AtomicU8 = AtomicU8::new(LANG_UNSET);
+
+thread_local! {
+    /// Per-thread language snapshot installed by [`LangSnapshot`].
+    ///
+    /// `LANG` is process-global, but a derive/render pass must observe **one** language
+    /// for its whole duration: `Diagnostic::humanize` reads the language once, then
+    /// `kind.message()` and `kind.labels()` read it again inside the generated Fluent
+    /// accessors.  A concurrent `Lang::set` between those reads would render a message in
+    /// one language and labels in another — the release-silent form of the hazard
+    /// `EmitInFlight` only asserts about in debug.  The snapshot makes the language a
+    /// scoped value for a derive without changing the documented process-global contract
+    /// (set the language between emits).
+    static LANG_SNAPSHOT: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// Scoped language freeze: [`Lang::current`] returns the frozen language until the
+/// guard drops, including across a panic unwind.
+///
+/// This is the "language binding" half of the render-time split that does **not**
+/// require regenerating the label accessors: it makes the language a single value per
+/// derive, so a batch (or one diagnostic) can never mix languages.  Full render-time
+/// resolution of lazy labels additionally needs generated lazy `(slug, args)` label
+/// constructors and a `Label` representation that carries them; see the note on
+/// [`crate::diagnostics::Humanizer::for_each_label`].
+pub(crate) struct LangSnapshot {
+    previous: Option<u8>,
+    lang: Lang,
+}
+
+impl LangSnapshot {
+    /// Freeze this thread's language at `lang` for the guard's lifetime.
+    #[must_use]
+    pub(crate) fn enter(lang: Lang) -> Self {
+        let previous = LANG_SNAPSHOT.with(|slot| slot.replace(Some(lang as u8)));
+        LangSnapshot {
+            previous,
+            lang,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn lang(&self) -> Lang {
+        self.lang
+    }
+}
+
+impl Drop for LangSnapshot {
+    fn drop(&mut self) {
+        LANG_SNAPSHOT.with(|slot| slot.set(self.previous));
+    }
+}
 
 /// Guards tests that mutate the process-global [`LANG`]: parallel tests
 /// share one atomic, so a test that sets a language must hold this lock
@@ -783,6 +834,11 @@ impl Drop for EmitInFlight {
 
 impl Lang {
     pub fn current() -> Self {
+        // A scoped freeze wins over the process-global value: it is what keeps one
+        // derive/batch in a single language while a driver switches the global.
+        if let Some(snapshot) = LANG_SNAPSHOT.with(std::cell::Cell::get) {
+            return Self::from_u8(snapshot).unwrap_or(Lang::En);
+        }
         let cached = LANG.load(Ordering::Relaxed);
         if cached != LANG_UNSET {
             return Self::from_u8(cached).unwrap_or(Lang::En);
@@ -1272,6 +1328,16 @@ static PRIMARY_PATTERNS: OnceLock<
     [std::sync::RwLock<rustc_hash::FxHashMap<Box<str>, Option<&'static Pattern>>>; N_LANGS],
 > = OnceLock::new();
 
+/// Per-language cap on the [`PRIMARY_PATTERNS`] fallback map.
+///
+/// The generated slot index covers the closed `en.ftl` slug set; this map only sees
+/// dynamically-shaped slugs (tests, legacy keys, user-authored message strings).  Each
+/// distinct such string costs ~80 bytes per language for the process lifetime, so the
+/// map is bounded like `file_url`'s memo: at the cap, evict one arbitrary entry per
+/// insert.  This is deliberately silent in release *and* debug — unlike `file_url`,
+/// slug-shaped user text is legitimate input, not a producer bug.
+const PRIMARY_PATTERNS_CAP: usize = 4096;
+
 /// Per-slug slot for the primary bundle's pattern: one `OnceLock` load per
 /// (slug, language), with no `RwLock` acquire and no hash probe.
 ///
@@ -1298,10 +1364,23 @@ fn cached_primary_pattern(lang_idx: usize, msg: &str) -> Option<&'static Pattern
         return *hit;
     }
     let pattern = bundle_at(lang_idx).get_message(msg).and_then(|m| m.value());
-    cache
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .insert(Box::from(msg), pattern);
+    {
+        let mut guard = cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Bound the fallback: the slug arriving here need not be generated (the public
+        // `render` accepts any slug-shaped `&str`), so a producer minting distinct
+        // slug-shaped strings would grow this map without limit.  The generated-slot path
+        // above stays unbounded by construction (its key set is closed); this one mirrors
+        // `FILE_URL_MAP_MAX`'s evict-one-arbitrary policy, and stays silent in both
+        // profiles because slug-shaped user text is legitimate input, not a producer bug.
+        if guard.len() >= PRIMARY_PATTERNS_CAP {
+            if let Some(victim) = guard.keys().next().cloned() {
+                guard.remove(&victim);
+            }
+        }
+        guard.insert(Box::from(msg), pattern);
+    }
     pattern
 }
 
@@ -1506,7 +1585,7 @@ fn render_joined_into_with(
                 render_slug_ref_with(lang_idx, slug, pairs, out);
             }
             crate::diagnostics::DiagMessage::Joined(inner) => {
-                frames.push((inner.as_ref(), 0));
+                frames.push((inner.as_slice(), 0));
             }
         }
     }
@@ -1555,7 +1634,9 @@ fn render_joined_into_owned_with(
             crate::diagnostics::DiagMessage::Slug { slug, pairs } => {
                 render_slug_owned_with(lang_idx, slug, pairs, out);
             }
-            crate::diagnostics::DiagMessage::Joined(inner) => frames.push((inner.into_vec(), 0)),
+            crate::diagnostics::DiagMessage::Joined(mut inner) => {
+                frames.push((inner.take().into_vec(), 0))
+            }
         }
     }
 }
@@ -1792,18 +1873,21 @@ mod tests {
     /// overflow is a process abort, which the emitter's `catch_unwind` containment cannot catch.
     /// 20 000 levels render here; the previous recursive walkers aborted the test binary.
     ///
-    /// The borrowed fixture is **leaked** on purpose: `to_rendered` only borrows, so the nest still
-    /// has to be dropped, and `DiagMessage`'s derived `Drop` is itself recursive (a language
-    /// limitation, not this walker's) — dropping it would overflow the very stack this test proves
-    /// unnecessary.  The owned walker needs no such trick: it dismantles the nest as it consumes
-    /// it (each consumed slot becomes an empty `Static`), so its final `Drop` is shallow.
+    /// The borrowed fixture is dropped normally: `JoinedParts`'s `Drop` dismantles
+    /// nested `Joined`s on an explicit worklist, so dropping the 20 000-deep nest
+    /// cannot overflow — and that drop is itself part of what this test pins (the
+    /// previous derived `Drop` recursed and aborted the test binary).  The owned
+    /// walker still dismantles as it consumes (each consumed slot becomes an empty
+    /// `Static`).
     #[test]
     fn deeply_nested_joined_messages_render_iteratively() {
         fn nest(depth: usize) -> crate::diagnostics::DiagMessage<'static> {
             let mut msg =
                 crate::diagnostics::DiagMessage::Static(std::borrow::Cow::Borrowed("deep"));
             for _ in 0..depth {
-                msg = crate::diagnostics::DiagMessage::Joined(vec![msg].into_boxed_slice());
+                msg = crate::diagnostics::DiagMessage::Joined(
+                    crate::diagnostics::JoinedParts::from(vec![msg].into_boxed_slice()),
+                );
             }
             msg
         }
@@ -1814,7 +1898,7 @@ mod tests {
             "deep",
             "borrowed walker must iterate"
         );
-        std::mem::forget(borrowed);
+        drop(borrowed);
 
         let owned = nest(20_000);
         let mut out = String::new();
@@ -2617,16 +2701,14 @@ mod tests {
         }
     }
 
-    /// `Diagnostic::humanized_lang` uses `0` as its "never humanized" sentinel, so
-    /// no real language may use that discriminant.  Pinned here rather than in
-    /// `mod.rs` because this is where the numbering lives.
+    /// `Derivation` now encodes "never humanized" as `Raw` rather than a zero-language
+    /// sentinel, but the numbering invariant is still worth pinning here (this is where
+    /// the numbering lives): a future `lang as u8` conversion must not produce 0 for a
+    /// real language, and `i18n::Lang::index()` assumes the count fits a byte.
     #[test]
     fn no_language_uses_the_zero_discriminant() {
         for lang in [Lang::En, Lang::Ru, Lang::Zh] {
-            assert_ne!(
-                lang as u8, 0,
-                "{lang:?} must not be 0 — it is the `humanized_lang` sentinel"
-            );
+            assert_ne!(lang as u8, 0, "{lang:?} must not use discriminant 0");
         }
     }
 

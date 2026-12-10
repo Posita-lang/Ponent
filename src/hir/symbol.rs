@@ -175,7 +175,7 @@ pub struct DefaultMethod<'input> {
     pub params: &'input [Param<'input>],
     pub return_type: Type<'input>,
     pub contracts: Vec<Contract<'input>>,
-    pub body: &'input [Stmt<'input>],
+    pub body: &'input [&'input Stmt<'input>],
 }
 
 #[derive(Debug, Clone)]

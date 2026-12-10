@@ -305,6 +305,14 @@ fn u4_untracked_evict_one_keeps_a_survivor() {
 /// published, every later get — from any thread — must hit the memo,
 /// return the identical `Arc`, and stop recomputing.
 ///
+/// NOTE: every herd compute returns a bit-identical value by design, so the
+/// value assertion detects garbage only — it cannot distinguish "one herd
+/// member's value" from "any other".  Uniqueness is deliberately NOT
+/// introduced: distinct per-compute nonces would make the convergence oracle
+/// ambiguous and turn this into a flake machine.  Tear-freedom is delivered
+/// by the memo map's single-slot insert, pinned by the herd bound and the
+/// convergence check.
+///
 /// This is also the one place `get_shared` can legitimately hand out
 /// different handles for one key, so the test pins the two halves of the
 /// contract separately and documents that the herd is by design

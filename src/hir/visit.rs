@@ -1,7 +1,6 @@
 //! HIR walker. Follows the same pattern as `ast::visit`.
 //! Each overridden visit method has full control; the default calls `walk_*`.
 
-use crate::ast::visit::VisitorResult;
 use crate::ast::*;
 use crate::hir::hir::*;
 use crate::hir::types::TypeId;

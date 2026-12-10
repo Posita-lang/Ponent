@@ -20,7 +20,7 @@
 
 use crate::diagnostics::{DEFAULT_MAX_WIDTH, HEX_UPPER};
 use std::borrow::Cow;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal};
 use terminal_size::{self, Width};
 
@@ -74,7 +74,7 @@ pub struct TermCaps {
 }
 
 impl TermCaps {
-    /// The four capabilities in one env snapshot.
+    /// The five capabilities in one env snapshot.
     ///
     /// **Deliberately ignores [`HYPERLINK_OVERRIDE`]**, unlike [`supports_hyperlinks`].
     /// This is the raw, hermeticity-free reading of the environment: it is what the
@@ -93,15 +93,7 @@ impl TermCaps {
         // exactly the reads this function used to duplicate inline, so a
         // future variable cannot be added to one and forgotten in the other.
         let caps = color_caps_from_env(stderr_is_tty, term);
-        let locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|v| {
-            std::env::var_os(v).filter(|s| {
-                // Non-empty **and** not whitespace-only: a blank locale is as unset as an
-                // empty one, the same rule `env_trimmed` and the no-color.org presence
-                // check use.  A non-UTF-8 locale stays "set" on purpose — that is what lets
-                // `unicode_decision_os` answer "set but not UTF-8", which is the truth.
-                !s.is_empty() && s.to_str().is_none_or(|t| !t.trim().is_empty())
-            })
-        });
+        let locale = locale_from_env();
         // Case-insensitive like every other term comparison in this module
         // (`COLORTERM`, TERM suffixes, JetBrains); `TERM=DUMB` on an embedded
         // CI terminal would otherwise enable colour *and* box drawing.
@@ -131,6 +123,22 @@ impl TermCaps {
 /// rather than the environment probes, so the snapshot is not observable
 /// there.  [`TermCaps::detect`] remains available for a caller that genuinely
 /// wants a fresh probe (e.g. after deliberately changing the environment).
+/// The POSIX locale chain (`LC_ALL` > `LC_CTYPE` > `LANG`), filtered to values that count as
+/// **set**: non-empty and not whitespace-only.
+///
+/// One home for the rule: it was spelled out verbatim in both snapshot paths (and defensively
+/// in `unicode_decision_os`), which is three places for a future edit — a fourth variable, or an
+/// ASCII-trim swap — to land in one and miss two.  A non-UTF-8 locale deliberately stays "set";
+/// that is what lets `unicode_decision_os` answer "set but not UTF-8".  The core keeps its own
+/// copy as defence (it is a pure function that must not trust its caller), not as authority.
+fn locale_from_env() -> Option<OsString> {
+    ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|v| {
+        std::env::var_os(v).filter(|s| {
+            !s.is_empty() && s.to_str().is_none_or(|t| !t.trim().is_empty())
+        })
+    })
+}
+
 /// Colour-only probe: `isatty` plus the colour env reads, nothing else.
 fn detect_color_caps_fresh() -> ColorCaps {
     let stderr_is_tty = io::stderr().is_terminal();
@@ -143,18 +151,7 @@ fn detect_color_caps_fresh() -> ColorCaps {
 fn detect_unicode_fresh() -> bool {
     let term_env = std::env::var_os("TERM");
     let term = term_env.as_deref();
-    let locale = ["LC_ALL", "LC_CTYPE", "LANG"].iter().find_map(|v| {
-        std::env::var_os(v).filter(|s| {
-            // Non-empty **and** not whitespace-only: a blank locale is as unset as an
-            // empty one (the rule `env_trimmed` also applies).  This is *not* the
-            // `NO_COLOR` presence rule, which is pinned to the opposite convention
-            // (`NO_COLOR=" "` is present and suppresses).  A non-UTF-8 locale stays
-            // "set" on purpose — that is what lets `unicode_decision_os` answer
-            // "set but not UTF-8", which is the truth.  Kept here as well as in the
-            // core so a blank `LC_ALL` still defers to `LC_CTYPE`/`LANG`.
-            !s.is_empty() && s.to_str().is_none_or(|t| !t.trim().is_empty())
-        })
-    });
+    let locale = locale_from_env();
     unicode_decision_os(locale.as_deref(), is_dumb_term(term))
 }
 
@@ -988,16 +985,23 @@ fn is_dumb_term(term: Option<&OsStr>) -> bool {
     })
 }
 
-fn wsl_distro_name() -> Option<&'static str> {
-    static WSL_DISTRO: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+fn wsl_distro_name() -> Option<&'static [u8]> {
+    static WSL_DISTRO: std::sync::OnceLock<Option<Box<[u8]>>> = std::sync::OnceLock::new();
     WSL_DISTRO
         .get_or_init(|| {
             let is_linux = cfg!(target_os = "linux");
             // Gate first: on macOS/BSD there is no `/proc` to verify against, so a
             // forwarded `WSL_DISTRO_NAME` (SSH/CI) would translate paths into
             // `file://wsl.localhost/...` URLs that point nowhere on that host.
+            //
+            // Bytes, not `var`'s UTF-8-gated `String`: a present-but-undecodable distro name
+            // used to drop the whole signal (`NotUnicode` → `None` → no translation), silently
+            // emitting the dead `file:///home/...` links this feature exists to prevent — in a
+            // module whose stated premise is byte-exactness.  The encoder is byte-based, so a
+            // byte-faithful name round-trips correctly.
             let distro = if is_linux {
-                std::env::var("WSL_DISTRO_NAME").ok()
+                std::env::var_os("WSL_DISTRO_NAME")
+                    .map(|v| v.as_encoded_bytes().to_vec().into_boxed_slice())
             } else {
                 None
             };
@@ -1007,7 +1011,8 @@ fn wsl_distro_name() -> Option<&'static str> {
             let version = std::fs::read_to_string("/proc/version").ok();
             #[cfg(not(target_os = "linux"))]
             let version: Option<String> = None;
-            wsl_distro_decision(is_linux, distro.as_deref(), version.as_deref()).map(str::to_owned)
+            wsl_distro_decision(is_linux, distro.as_deref(), version.as_deref())
+                .map(|b| b.to_vec().into_boxed_slice())
         })
         .as_deref()
 }
@@ -1030,9 +1035,9 @@ fn wsl_distro_name() -> Option<&'static str> {
 ///    SSH/CI can forward the env var to a native Linux host.
 fn wsl_distro_decision<'a>(
     is_linux: bool,
-    distro: Option<&'a str>,
+    distro: Option<&'a [u8]>,
     proc_version: Option<&str>,
-) -> Option<&'a str> {
+) -> Option<&'a [u8]> {
     if !is_linux {
         return None;
     }
@@ -1147,6 +1152,7 @@ fn encode_file_url_path_pre(out: &mut Vec<u8>, s: &[u8], first_unsafe: usize, un
 /// everything else (including `\x1b`, `\x07`, space, `#`, `?`, `%`).  This
 /// keeps a filename from terminating the enclosing OSC 8 hyperlink early or
 /// injecting terminal control codes.
+#[must_use]
 pub(crate) fn encode_file_url_path(s: &[u8]) -> Cow<'_, str> {
     // One implementation, not two.  The old `FUSED_MAX = 4096` split kept a
     // short-path arm that found the first unsafe byte with `position` and then
@@ -1485,12 +1491,25 @@ fn finish(out: Vec<u8>) -> String {
 /// The `distro.is_some()` clause is subsumed by the WSL arm's own `Some(..)` and
 /// only affects paths that cannot reach it (`//` implies a leading `/`), but it
 /// is kept so the two call sites pass the same predicate they always did.
+/// The one home for the drive heuristic: a `C:`-shaped path takes the three-slash prefix,
+/// everything else two.
+///
+/// This predicate lived twice — here and inlined in `format_file_url`'s fallback arm — and the
+/// two `//`-prefix arms once *disagreed* about identical bytes: the WSL arm emitted the
+/// two-slash form unconditionally, so `//C:/x` produced `file://C:/x` under WSL and
+/// `file:///C:/x` without a distro, i.e. a malformed URL whose shape depended on whether a WSL
+/// distro was known.  A future edit to the rule must land here or the divergence returns.
 #[inline]
-fn slash_authority_prefix(rest: &[u8], distro: Option<&str>) -> &'static [u8] {
-    let looks_like_drive = rest.len() >= 2
-        && rest[1] == b':'
-        && (cfg!(windows) || distro.is_some() || rest[0].is_ascii_uppercase());
-    if looks_like_drive {
+fn looks_like_drive_path(p: &[u8], distro: Option<&[u8]>) -> bool {
+    p.len() >= 2
+        && p[1] == b':'
+        && (cfg!(windows) || distro.is_some() || p[0].is_ascii_uppercase())
+}
+
+/// The authority prefix for a `//`-rooted path — see [`looks_like_drive_path`].
+#[inline]
+fn slash_authority_prefix(rest: &[u8], distro: Option<&[u8]>) -> &'static [u8] {
+    if looks_like_drive_path(rest, distro) {
         b"file:///"
     } else {
         b"file://"
@@ -1498,7 +1517,7 @@ fn slash_authority_prefix(rest: &[u8], distro: Option<&str>) -> &'static [u8] {
 }
 
 #[must_use]
-fn format_file_url(path: &[u8], distro: Option<&str>) -> String {
+fn format_file_url(path: &[u8], distro: Option<&[u8]>) -> String {
     // One scan, in the caller: percent-encoding expands an unsafe byte to three
     // bytes, so the old `path.len() + 32` under-reserved by up to 2× and forced a
     // realloc on exactly the long/heavily-encoded paths this sizing exists for.
@@ -1574,21 +1593,21 @@ fn format_file_url(path: &[u8], distro: Option<&str>) -> String {
         // the distro name is opaque to the client.)  The review of this code read the
         // position as "authority"; `a_colon_in_the_distro_stays_a_legal_path_segment`
         // pins the real shape so a future edit cannot silently switch encoders.
-        static WSL_PREFIX: std::sync::OnceLock<(Box<str>, Box<[u8]>)> = std::sync::OnceLock::new();
+        static WSL_PREFIX: std::sync::OnceLock<(Box<[u8]>, Box<[u8]>)> = std::sync::OnceLock::new();
         let cached = WSL_PREFIX.get_or_init(|| {
             let mut v: Vec<u8> = Vec::with_capacity(21 + distro.len() * 3);
             // `21` is exactly `len("file://wsl.localhost/")` and `3 * len` bounds the encoder's
             // worst case, so the buffer is sized once for the life of the process instead of
             // growing on the first distro longer than ~3 characters.
             v.extend_from_slice(b"file://wsl.localhost/");
-            encode_url_component_into(&mut v, distro.as_bytes());
+            encode_url_component_into(&mut v, distro);
             (Box::from(distro), v.into_boxed_slice())
         });
         if &*cached.0 == distro {
             out.extend_from_slice(&cached.1);
         } else {
             out.extend_from_slice(b"file://wsl.localhost/");
-            encode_url_component_into(&mut out, distro.as_bytes());
+            encode_url_component_into(&mut out, distro);
         }
         encode_file_url_path_pre(&mut out, path, first_unsafe, unsafe_count);
         return finish(out);
@@ -1606,9 +1625,7 @@ fn format_file_url(path: &[u8], distro: Option<&str>) -> String {
     // never `:`).  It is a defensive/test-only shape, pinned by
     // `format_file_url_wsl_and_windows`; do not "fix" it without deciding what a
     // POSIX file literally named `c:` should link to.
-    let looks_like_drive = path.len() >= 2
-        && path[1] == b':'
-        && (cfg!(windows) || distro.is_some() || path[0].is_ascii_uppercase());
+    let looks_like_drive = looks_like_drive_path(path, distro);
     if looks_like_drive {
         out.extend_from_slice(b"file:///");
         encode_file_url_path_pre(&mut out, path, first_unsafe, unsafe_count);
@@ -1735,19 +1752,19 @@ mod tests {
         let wsl_kernel = "Linux version 5.15.0-1-microsoft-standard-WSL2";
         // 1. Not Linux: never translate (there is no `/proc` to verify against).
         assert_eq!(
-            wsl_distro_decision(false, Some("Ubuntu"), Some(wsl_kernel)),
+            wsl_distro_decision(false, Some(&b"Ubuntu"[..]), Some(wsl_kernel)),
             None
         );
         // 2. Missing or empty name.
         assert_eq!(wsl_distro_decision(true, None, Some(wsl_kernel)), None);
-        assert_eq!(wsl_distro_decision(true, Some(""), Some(wsl_kernel)), None);
+        assert_eq!(wsl_distro_decision(true, Some(&b""[..]), Some(wsl_kernel)), None);
         // 3. Unreadable `/proc/version` fails **closed**.
-        assert_eq!(wsl_distro_decision(true, Some("Ubuntu"), None), None);
+        assert_eq!(wsl_distro_decision(true, Some(&b"Ubuntu"[..]), None), None);
         // 4. A native Linux kernel is not WSL, despite a forwarded env var.
         assert_eq!(
             wsl_distro_decision(
                 true,
-                Some("Ubuntu"),
+                Some(&b"Ubuntu"[..]),
                 Some("Linux version 6.8.0-generic (gcc 13.2.0)")
             ),
             None
@@ -1760,15 +1777,15 @@ mod tests {
             "linux version 5.15 WSL",
         ] {
             assert_eq!(
-                wsl_distro_decision(true, Some("Ubuntu-22.04"), Some(kernel)),
-                Some("Ubuntu-22.04"),
+                wsl_distro_decision(true, Some(&b"Ubuntu-22.04"[..]), Some(kernel)),
+                Some(&b"Ubuntu-22.04"[..]),
                 "{kernel:?}"
             );
         }
         // `wsl` must match as a substring of the kernel string, not as a prefix.
         assert_eq!(
-            wsl_distro_decision(true, Some("Debian"), Some("Linux 5.15 gnu-wsl-build")),
-            Some("Debian")
+            wsl_distro_decision(true, Some(&b"Debian"[..]), Some("Linux 5.15 gnu-wsl-build")),
+            Some(&b"Debian"[..])
         );
     }
 
@@ -1833,7 +1850,7 @@ mod tests {
         assert_eq!(width_decision(Some(" \u{a0} "), Some(100)), 100);
         // A `//server/share` path is a native UNC path: it must never be routed through
         // `wsl.localhost` (that makes 9P traverse a CIFS mount), even with a distro known.
-        let unc = format_file_url(b"//server/share/x", Some("Ubuntu"));
+        let unc = format_file_url(b"//server/share/x", Some(&b"Ubuntu"[..]));
         assert!(
             !unc.contains("wsl.localhost"),
             "a UNC path must keep its native form: {unc}"
@@ -1853,12 +1870,12 @@ mod tests {
     #[test]
     fn a_bare_drive_root_with_a_distro_stays_native() {
         assert_eq!(
-            format_file_url(b"C:", Some("Ubuntu")),
+            format_file_url(b"C:", Some(&b"Ubuntu"[..])),
             "file:///C:/",
             "the bare-root branch appends the trailing slash"
         );
         assert_eq!(
-            format_file_url(b"C:/Users/x", Some("Ubuntu")),
+            format_file_url(b"C:/Users/x", Some(&b"Ubuntu"[..])),
             "file:///C:/Users/x",
             "a path below the drive keeps its prefix"
         );
@@ -1868,11 +1885,11 @@ mod tests {
     #[test]
     fn a_colon_in_the_distro_stays_a_legal_path_segment() {
         assert_eq!(
-            format_file_url(b"/home/u/x", Some("U:buntu")),
+            format_file_url(b"/home/u/x", Some(&b"U:buntu"[..])),
             "file://wsl.localhost/U:buntu/home/u/x"
         );
         assert_eq!(
-            format_file_url(b"/home/u/x", Some("Ubuntu 20.04")),
+            format_file_url(b"/home/u/x", Some(&b"Ubuntu 20.04"[..])),
             "file://wsl.localhost/Ubuntu%2020.04/home/u/x",
             "a space in the distro must still be encoded"
         );
@@ -2999,14 +3016,14 @@ mod tests {
     fn only_real_mnt_drives_translate() {
         // `/mnt/cdrom` is not a drive: the second byte must be `/`.
         assert_eq!(
-            format_file_url(b"/mnt/cdrom/x", Some("Ubuntu")),
+            format_file_url(b"/mnt/cdrom/x", Some(&b"Ubuntu"[..])),
             "file://wsl.localhost/Ubuntu/mnt/cdrom/x"
         );
         // Uppercase drive letters are preserved as uppercase.
-        assert_eq!(format_file_url(b"/mnt/C/x", Some("Ubuntu")), "file:///C:/x");
+        assert_eq!(format_file_url(b"/mnt/C/x", Some(&b"Ubuntu"[..])), "file:///C:/x");
         // Bare `/mnt` and `/mnt/` are ordinary WSL paths, not drives.
         assert_eq!(
-            format_file_url(b"/mnt", Some("Ubuntu")),
+            format_file_url(b"/mnt", Some(&b"Ubuntu"[..])),
             "file://wsl.localhost/Ubuntu/mnt"
         );
     }
@@ -3014,15 +3031,15 @@ mod tests {
     #[test]
     fn format_file_url_wsl_and_windows() {
         assert_eq!(
-            format_file_url(b"/home/user/file.rs", Some("Ubuntu")),
+            format_file_url(b"/home/user/file.rs", Some(&b"Ubuntu"[..])),
             "file://wsl.localhost/Ubuntu/home/user/file.rs"
         );
         assert_eq!(
-            format_file_url(b"/mnt/c/Users/user/file.rs", Some("Ubuntu")),
+            format_file_url(b"/mnt/c/Users/user/file.rs", Some(&b"Ubuntu"[..])),
             "file:///C:/Users/user/file.rs"
         );
-        assert_eq!(format_file_url(b"/mnt/d/", Some("Ubuntu")), "file:///D:/");
-        assert_eq!(format_file_url(b"/mnt/c", Some("Ubuntu")), "file:///C:/");
+        assert_eq!(format_file_url(b"/mnt/d/", Some(&b"Ubuntu"[..])), "file:///D:/");
+        assert_eq!(format_file_url(b"/mnt/c", Some(&b"Ubuntu"[..])), "file:///C:/");
         assert_eq!(
             format_file_url(b"/home/user/file.rs", None),
             "file:///home/user/file.rs"
@@ -3044,29 +3061,29 @@ mod tests {
         // the WSL branch's `//` arm used to emit `file://C:/...` here (two
         // slashes), which parses `C:` as the URL *host*.
         assert_eq!(
-            format_file_url(b"//C:/Users/user/file.rs", Some("Ubuntu")),
+            format_file_url(b"//C:/Users/user/file.rs", Some(&b"Ubuntu"[..])),
             "file:///C:/Users/user/file.rs"
         );
         // Under WSL the host *is* Windows, so a lowercase drive letter is still
         // a drive: both arms must agree on that too (on POSIX the uppercase
         // heuristic in `slash_authority_prefix` is what decides).
-        assert_eq!(format_file_url(b"//c:/x", Some("Ubuntu")), "file:///c:/x");
+        assert_eq!(format_file_url(b"//c:/x", Some(&b"Ubuntu"[..])), "file:///c:/x");
         assert_eq!(
-            format_file_url(b"/home/user/file.rs", Some("Ubuntu 20.04")),
+            format_file_url(b"/home/user/file.rs", Some(&b"Ubuntu 20.04"[..])),
             "file://wsl.localhost/Ubuntu%2020.04/home/user/file.rs"
         );
         // A UNC share stays a native UNC URL under WSL too: the 9P server
         // usually cannot traverse a CIFS mount, so `wsl.localhost/<distro>//
         // server/share` would be a dead (and slower) link.
         assert_eq!(
-            format_file_url(b"//server/share/file.rs", Some("Ubuntu")),
+            format_file_url(b"//server/share/file.rs", Some(&b"Ubuntu"[..])),
             "file://server/share/file.rs"
         );
         // A Windows-native path must NOT be routed through `wsl.localhost`
         // (which produced `file://wsl.localhost/UbuntuC:/...`): it falls
         // through to the drive-letter branch instead.
         assert_eq!(
-            format_file_url(b"C:/Users/user/file.rs", Some("Ubuntu")),
+            format_file_url(b"C:/Users/user/file.rs", Some(&b"Ubuntu"[..])),
             "file:///C:/Users/user/file.rs"
         );
         // A POSIX directory named `c:/x` is not a Windows drive; on Windows the
@@ -3078,11 +3095,13 @@ mod tests {
         }
     }
 
-    /// The short-path encoder (`<= FUSED_MAX`) and the long-path encoder are two
-    /// implementations of one mapping, and nothing compared them: the split was
-    /// the only place in this module without a differential test.  Feed the same
-    /// byte patterns at lengths straddling the boundary and assert identical
-    /// output *and* identical `Cow` shape (`Borrowed` iff every byte is safe).
+    /// The unified encoder against an independent reference implementation, over clean,
+    /// single-unsafe, multi-unsafe and multibyte patterns at lengths from 1 to 8192 — asserting
+    /// identical bytes *and* identical `Cow` shape (`Borrowed` iff every byte is safe).
+    ///
+    /// The encoder used to be split at `FUSED_MAX = 4096` and this test was written to bridge
+    /// the two arms; the split was measured away (the fused form is never behind), so the length
+    /// list now buys size coverage rather than boundary straddling.
     #[test]
     fn path_encoder_agrees_with_its_reference_across_the_short_split() {
         fn long_reference(s: &[u8]) -> Cow<'_, str> {

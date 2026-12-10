@@ -25,17 +25,34 @@ impl<'src, 'input> Parser<'src, 'input> {
                 | Some(Token::LBrace)
                 | Some(Token::If)
                 | Some(Token::Match)
+                // Every one of these is a never-typed constructor whose
+                // expression form is unambiguous in argument position; leaving
+                // them out sent `Vec<loop …>` down the type-first path while
+                // `Vec<if …>` got the correct "wrap in braces" diagnostic.
+                | Some(Token::Loop)
+                | Some(Token::While)
+                | Some(Token::For)
+                | Some(Token::Catch)
+                | Some(Token::Panic)
         ) {
             return true;
         }
         matches!(self.peek(), Some(Token::Ident(_)))
-            && matches!(self.peek_next(), Some(Token::LParen))
+            // `f!()` is an unbraced comptime call — a documented, supported form whose
+            // `Expr::Call { comptime: true }` result `is_simple_const_expr` already accepts.  The
+            // old `LParen`-only test sent `Vec<f!()>` down the type-first path and errored at the
+            // `!` with "expected ',' or '>'".
+            && matches!(
+                self.peek_next(),
+                Some(Token::LParen) | Some(Token::Bang)
+            )
     }
 
     /// Parse a const generic argument (value side), e.g. `<{ 2 + 2 }>`, `<N>`, or `{ 42 }`.
     /// Returns an `AnonConst<'input>` wrapping the expression.
     /// Per the Posita syntax spec: complex expressions MUST be wrapped in `{ }`;
-    /// only simple literals and identifier paths may appear unbraced.
+    /// literals, single-segment identifier paths, and `comptime` calls
+    /// (`f!()`) may appear unbraced.
     /// Analogous to rustc's `parse_const_arg` (rustc_parse/src/parser/path.rs).
     pub(super) fn parse_const_arg(
         &mut self,
