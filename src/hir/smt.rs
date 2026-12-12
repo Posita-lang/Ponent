@@ -1521,11 +1521,18 @@ impl SmtSolver {
         }
 
         let result = if saw_unknown {
-            // The binary printed `unknown` (undecided) with exit code 0; callers must fail closed
-            // instead of reading it as sat.
-            if started.elapsed().as_millis() as u64 >= timeout_ms {
+            // An undecided answer must never be read as sat: callers fail closed.
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if elapsed_ms >= timeout_ms {
                 SmtResult::Timeout
             } else {
+                // Undecided without exhausting the budget is a statement about the formula, not
+                // about the clock, and the refinement treats both the same way — it stops the
+                // walk.  z3's own reason is the only thing that tells the two apart, so it is
+                // recorded rather than discarded.
+                if let Some(reason) = solver.get_reason_unknown() {
+                    eprintln!("smt: undecided after {elapsed_ms} ms: {reason}");
+                }
                 SmtResult::Unknown
             }
         } else if saw_sat {
