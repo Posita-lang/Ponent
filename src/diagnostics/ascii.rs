@@ -2893,8 +2893,10 @@ mod tests {
 
     /// Restores the previous per-thread level override on drop (nesting-safe, the
     /// same reason `ForceSwarGuard` restores instead of clearing).
+    #[cfg(target_arch = "x86_64")]
     struct LevelOverrideGuard(u8);
 
+    #[cfg(target_arch = "x86_64")]
     impl LevelOverrideGuard {
         fn new(level: u8) -> Self {
             let prev = super::LEVEL_OVERRIDE.with(std::cell::Cell::get);

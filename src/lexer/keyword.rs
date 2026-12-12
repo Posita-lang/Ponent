@@ -77,7 +77,7 @@ macro_rules! keyword_symbols {
             /// order.  `keyword_table_matches_classify_ident` cross-checks it
             /// against `classify_ident`, so the two lists cannot drift (the
             /// `static` bug class).
-            pub(crate) const KEYWORD_TOKENS: &[(&str, Token<'static>)] = &[
+            pub(crate) const KEYWORD_TOKENS: &'static [(&'static str, Token<'static>)] = &[
                 $(($surface, Token::$variant)),*
             ];
 
