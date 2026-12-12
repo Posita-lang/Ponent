@@ -1411,6 +1411,14 @@ impl SmtSolver {
         {
             let mut params = z3::Params::new();
             params.set_u32("timeout", timeout_ms.min(u32::MAX as u64) as u32);
+            // `smt`'s `bv` selector names the bit-vector engine.  The SMT-LIB front end runs the
+            // goals this layer emits through the bit-blaster (its statistics show a single
+            // `bv-bit2core` pass and an `:rlimit-count` in the tens of thousands), while the
+            // default engine decides the same text by word-level reasoning and reports a
+            // different model for the same formula.  Both models satisfy the query, but a
+            // refinement that reads bounds off the witness follows whichever one answers, so the
+            // engine has to match the front end for the two to agree.
+            params.set_symbol("bv", "bit-blast");
             solver.set_params(&params);
         }
 
