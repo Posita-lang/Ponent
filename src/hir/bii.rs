@@ -549,11 +549,10 @@ pub(crate) fn synthesize_linear_bii(
         if candidates.is_empty() {
             return Some(cur); // nothing tighter is representable — BII.
         }
-        // Refine: single round-trip — the query ends with `(get-model)`,
-        // and `call_z3` classifies an `unsat` answer correctly even though
-        // z3 then errors on the model request (non-zero exit, decisive
-        // `unsat` line still in stdout). On sat the witness arrives in the
-        // same response — no second solve.
+        // Refine: single round-trip — the query ends with `(get-model)`.  An
+        // `unsat` answer leaves the model request unanswered, and the
+        // transcript's decisive `unsat` line still classifies as `Unsat`.  On
+        // sat the witness arrives in the same response — no second solve.
         let query = build_refine_query(
             &candidates,
             &cur,
@@ -1088,9 +1087,9 @@ pub(crate) fn synthesize_bitwise_bii(
         }
 
         // Refine: single round-trip — `(get-model)` appended up front; an
-        // `unsat` answer (model request errors) is still classified
-        // correctly by `call_z3`'s text-based fallback, and on sat the
-        // witness arrives in the same response.
+        // `unsat` answer still classifies as `Unsat` from the transcript (the
+        // model request simply has no answer), and on sat the witness arrives
+        // in the same response.
         // The script is assembled from the cached skeleton: this round
         // contributes only the factored candidate disjunction.
         // Encoding failure: if witnesses were already adopted, return the
@@ -1119,9 +1118,8 @@ pub(crate) fn synthesize_bitwise_bii(
                         return if adopted { Some(cur) } else { None };
                     }
                     // Single round-trip leap: `(get-model)` is appended up
-                    // front; an `unsat` answer (model request errors, non-
-                    // zero exit) is still classified correctly by
-                    // `call_z3`'s text-based fallback.
+                    // front; an `unsat` answer still classifies as `Unsat`
+                    // from the transcript (the model request has no answer).
                     let Some(leap) = build_bounded_leap_query(
                         &cur,
                         Some(&limits),
@@ -1696,9 +1694,9 @@ fn template_formula_concrete(
 /// Build the SMT-LIB2 query for `Refine`:
 /// `∃A'.(⋁_c A'⊑c) ∧ ∀X,X'.P(A',X,X')`, where `P` = Init ∧ Inductiveness.
 /// `get_model` appends `(get-model)` to the SAME script — a single
-/// round-trip. On `unsat` z3 errors on the model request and exits
-/// non-zero, but `call_z3` classifies from the stdout text, so the
-/// decisive `unsat` still lands as `RawQueryOutcome::Unsat`.
+/// round-trip. On `unsat` the model request has no answer, and the
+/// transcript's decisive `unsat` line still lands as
+/// `RawQueryOutcome::Unsat`.
 ///
 /// Returns `None` if the transition encoding fails (fail-closed).
 ///
@@ -3183,9 +3181,8 @@ pub(crate) fn synthesize_problem_bii(
                         return if adopted { Some(cur) } else { None };
                     }
                     // Single round-trip leap: `(get-model)` is appended up
-                    // front; an `unsat` answer (model request errors, non-
-                    // zero exit) is still classified correctly by
-                    // `call_z3`'s text-based fallback.
+                    // front; an `unsat` answer still classifies as `Unsat`
+                    // from the transcript (the model request has no answer).
                     let Some(leap) = build_bounded_leap_query_problem(
                         problem,
                         &cur,

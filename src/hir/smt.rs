@@ -557,7 +557,7 @@ impl SmtSolver {
         }
 
         // ── 10. Query Z3 ─────────────────────────────────────────
-        let output = self.call_z3(&smt);
+        let output = self.run_script(&smt);
         match output {
             SmtResult::Sat(result) => Self::parse_unicity_results(&result, &shape_names),
             SmtResult::Unsat => {
@@ -1210,11 +1210,11 @@ impl SmtSolver {
             swrite!(smt, "(assert {})\n", e);
         }
         smt.push_str("(check-sat)\n");
-        // `call_z3` reports success by exit code and wraps the RAW stdout
-        // (the unicity query parses it line-by-line); here the last
-        // sat/unsat result line decides.  Anything else (unsat, timeout,
-        // error, unparsable) drops the candidate — fail-closed.
-        match self.call_z3(&smt) {
+        // The transcript holds every request's answer in order (the unicity
+        // query parses it line-by-line); here the last sat/unsat result line
+        // decides.  Anything else (unknown, timeout, error, unparsable) drops
+        // the candidate — fail-closed.
+        match self.run_script(&smt) {
             SmtResult::Sat(out) => out
                 .lines()
                 .rev()
@@ -1235,16 +1235,15 @@ impl SmtSolver {
     /// distinguished from `sat`/`unsat` — the caller fails closed on
     /// `Unknown`.
     pub fn run_raw_query(&self, smt: &str) -> RawQueryOutcome {
-        let raw = match self.call_z3(smt) {
+        let raw = match self.run_script(smt) {
             SmtResult::Sat(out) => out,
             SmtResult::Unsat => return RawQueryOutcome::Unsat,
             SmtResult::Unknown | SmtResult::Timeout => return RawQueryOutcome::Unknown,
             SmtResult::Error(e) => return RawQueryOutcome::Error(e),
         };
-        // `call_z3` classifies by EXIT CODE, so a successful `unsat`/`sat`
-        // output arrives inside `SmtResult::Sat(raw)`.  The decisive
-        // result is the LAST sat/unsat/unknown line of the raw output —
-        // classify from the text, not the process status.
+        // A decided query arrives inside `SmtResult::Sat(raw)`, and the
+        // decisive result is the LAST sat/unsat/unknown line of that text:
+        // classify from the transcript, not from a process status.
         match raw.lines().rev().find_map(|line| match line.trim() {
             "sat" => Some(RawQueryOutcome::Sat(raw.clone())),
             "unsat" => Some(RawQueryOutcome::Unsat),
@@ -1384,7 +1383,7 @@ impl SmtSolver {
     /// The script is what callers build for a *driver* — declarations, assertions, and trailing
     /// `(check-sat)` / `(get-model)` requests.  The driver commands are stripped and issued through
     /// the API instead, so the formula is what the solver parses and the questions are ours.
-    fn call_z3(&self, smt: &str) -> SmtResult {
+    fn run_script(&self, smt: &str) -> SmtResult {
         if smt.is_empty() {
             return SmtResult::Error("empty query".into());
         }
@@ -1393,8 +1392,8 @@ impl SmtSolver {
         }
         let timeout_ms = *self.timeout_ms.borrow();
 
-        // Same cache identity the spawned path used: the effective budget is part of the query,
-        // because a timeout under one budget may decide under another.
+        // The effective budget is part of the cache identity: a query that times out under one
+        // budget may decide under another.
         let cache_key = format!("t{};m{}\n{}", timeout_ms, Z3_MEMORY_LIMIT_MB, smt);
         if let Some(cached) = SMT_RESULT_CACHE.lock().unwrap().get(&cache_key) {
             return cached.clone();
