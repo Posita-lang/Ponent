@@ -1521,18 +1521,17 @@ impl SmtSolver {
         }
 
         let result = if saw_unknown {
-            // An undecided answer must never be read as sat: callers fail closed.
+            // An undecided answer must never be read as sat: callers fail closed.  Whether the
+            // budget ran out or the formula was left undecided is the distinction callers make
+            // from elapsed time; z3's own reason is the only thing that explains the second case,
+            // so it is recorded for both rather than discarded.
             let elapsed_ms = started.elapsed().as_millis() as u64;
+            if let Some(reason) = solver.get_reason_unknown() {
+                eprintln!("smt: undecided after {elapsed_ms} ms (budget {timeout_ms} ms): {reason}");
+            }
             if elapsed_ms >= timeout_ms {
                 SmtResult::Timeout
             } else {
-                // Undecided without exhausting the budget is a statement about the formula, not
-                // about the clock, and the refinement treats both the same way — it stops the
-                // walk.  z3's own reason is the only thing that tells the two apart, so it is
-                // recorded rather than discarded.
-                if let Some(reason) = solver.get_reason_unknown() {
-                    eprintln!("smt: undecided after {elapsed_ms} ms: {reason}");
-                }
                 SmtResult::Unknown
             }
         } else if saw_sat {

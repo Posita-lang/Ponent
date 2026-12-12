@@ -2905,6 +2905,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     impl Drop for LevelOverrideGuard {
         fn drop(&mut self) {
             super::set_x86_level_override(self.0);
