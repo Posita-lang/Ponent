@@ -4729,7 +4729,7 @@ mod tests {
     /// runs the identical batch twice — once masking the budget-suppressed entries (what
     /// `humanize_and_emit_to` passes after skipping their humanization) and once unmasked (what it
     /// passed before) — and requires identical counters, filtered set and weights.  Divergence here
-    /// is the exact failure the review demanded a pin for.
+    /// is the exact failure this pin exists for.
     #[test]
     fn pre_pass_mask_agrees_with_phase1() {
         use crate::diagnostics::FilterVerdict;

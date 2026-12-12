@@ -1428,9 +1428,9 @@ fn flat_location(out: &mut String, file: &str, line: u64, col: u64) {
     out.reserve(file.len().saturating_add(44));
     out.push('"');
     // An **empty** file omits the colon entirely (`"3:5"`), never `":3:5"`: a consumer
-    // splitting this field on ':' must not meet an empty leading component.  (A review of this
-    // function reported the leading colon as a defect; the `is_empty` guard is what prevents it,
-    // and this note pins the shape as deliberate rather than incidental.)
+    // splitting this field on ':' must not meet an empty leading component.  The `is_empty`
+    // guard below is what keeps that true, and this note pins the shape as deliberate rather
+    // than incidental.
     if !file.is_empty() {
         push_json_escaped_str(out, file);
         out.push(':');

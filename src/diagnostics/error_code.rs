@@ -220,8 +220,8 @@ const fn code_slot_parts(prefix: u8, d1: u8, d2: u8, d3: u8) -> Option<usize> {
         b'W' => 1,
         _ => return None,
     };
-    // Three range checks, deliberately NOT the "one OR + one compare" branchless form a review
-    // proposed: `(d1 - b'0') | (d2 - b'0') | (d3 - b'0') > 9` is wrong, because ORing two digit
+    // Three range checks, deliberately NOT a "one OR + one compare" branchless form:
+    // `(d1 - b'0') | (d2 - b'0') | (d3 - b'0') > 9` is wrong, because ORing two digit
     // values can exceed 9 (`7 | 8 == 15`) — it fired on the registry's own codes during const
     // evaluation.  A correct branchless form would need a mask/compare pair per byte, i.e. the
     // same op count as these three predicated compares.
@@ -4078,6 +4078,50 @@ mod tests {
             offenders.is_empty(),
             "codes passed to `ErrCode::new`/`with_code_str` but missing from CODE_TABLE:\n{}",
             offenders.join("\n"),
+        );
+    }
+
+    /// `--explain` classifies a line as code by its indentation: **two spaces or one tab**
+    /// (`diagnostics::explain_line_is_code`).  A body line indented with exactly one space is
+    /// therefore *prose* to that predicate — so if a code block ever used a one-space indent it
+    /// would render word-wrapped and syntax-highlighted instead of verbatim, silently.
+    ///
+    /// The predicate's own unit test pins both spellings; this scan pins the *corpus* against the
+    /// predicate, so `error_codes/*.md` (the source of truth, generated into `CODE_TABLE.explain`)
+    /// and the renderer cannot drift apart.  It is deliberately stricter than "as intended": a
+    /// one-space indent has no defined meaning in this format, so any occurrence is ambiguous
+    /// rather than merely ugly, and the fix belongs in the document.
+    #[test]
+    fn no_explain_body_line_uses_a_single_space_indent() {
+        let mut offenders = Vec::new();
+        for entry in CODE_TABLE {
+            for (i, line) in entry.explain.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if line.starts_with(' ') && !line.starts_with("  ") {
+                    offenders.push(format!("{}:{}: {line:?}", entry.code, i + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "code blocks in `error_codes/*.md` must be indented with two spaces or one tab; a \
+             single leading space renders the line as prose:\n{}",
+            offenders.join("\n"),
+        );
+    }
+
+    /// The scan above is meaningful only if the predicate really reads the two-space form, so
+    /// pin the pair together: the corpus's code shape must classify as code.
+    #[test]
+    fn the_explain_predicate_agrees_with_the_body_format() {
+        use crate::diagnostics::explain_line_is_code;
+        assert!(explain_line_is_code("  let x = 1;"), "two spaces is code");
+        assert!(explain_line_is_code("\tlet x = 1;"), "one tab is code");
+        assert!(
+            !explain_line_is_code(" one space"),
+            "one space must stay prose, otherwise the scan above protects nothing"
         );
     }
 

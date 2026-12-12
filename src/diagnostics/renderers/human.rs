@@ -173,7 +173,7 @@ impl Renderer for HumanRenderer {
         // where any spanned entry is mapped because there is nothing to contradict it).
         let index_verified = first_primary.is_some()
             || anchor_file.is_none()
-            || diag.source_file().is_some();
+            || source_file.is_some();
         let idx = if needs_index && index_verified {
             src.map(|s| cx.line_index(s))
         } else {

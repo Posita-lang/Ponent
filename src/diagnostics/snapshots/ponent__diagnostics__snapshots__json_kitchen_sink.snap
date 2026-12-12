@@ -3,7 +3,7 @@ source: src/diagnostics/snapshots.rs
 expression: out
 ---
 {
-  "id": "0xd657218ec24d9bfc",
+  "id": "0x8619c472664db45f",
   "level": "error",
   "message": "return type mismatch",
   "code": "E030",

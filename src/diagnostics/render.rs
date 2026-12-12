@@ -7,6 +7,7 @@
 
 use super::SharedSourceTables;
 use crate::ast::FileId;
+use mayber::MaybeRef;
 use crate::diagnostics::glyph::SectionScratch;
 use crate::diagnostics::sink::DiagnosticSink;
 use crate::diagnostics::term::path_to_file_url;
@@ -53,7 +54,7 @@ fn line_columns_slot(line_ptr: usize, line_no: usize) -> usize {
 ///
 /// The slot count and the array length are deliberately the same symbol: a literal `4` in the
 /// `RenderCtx` field type would let a bump here produce an index past the array (a panic inside a
-/// render), and the review that found it is the reason the constant is referenced everywhere now.
+/// render), so the constant is referenced everywhere instead.
 /// 4 is the measured default (primary + one distant label); 8 needs the N-line probe
 /// (`perf_display_col_alternating_lines` extended past 2 lines) before it can be justified.
 const LINE_COLUMNS_SLOTS: usize = 4;
@@ -315,17 +316,36 @@ impl SharedSources {
 /// Scratch cell that either owns its value (a batch `RenderCtx`) or borrows a
 /// longer-lived one from the `Emitter` (the single-diagnostic `emit` path), so
 /// both shapes share the renderers' `cx.scratch.borrow_mut()` access pattern.
-pub(crate) enum CtxCell<'a, T> {
-    Owned(RefCell<T>),
-    Borrowed(&'a RefCell<T>),
-}
+///
+/// The ref-or-owned storage is [`mayber::MaybeRef`] — that crate exists for exactly this pair
+/// (`&'a RefCell<T>` or `RefCell<T>`, one `Deref` target), so the two-variant enum that used to
+/// live here is gone.  This newtype stays deliberately thin: it carries the *named* re-entrancy
+/// panic on the single accessor, which is a renderer invariant rather than a container concern.
+pub(crate) struct CtxCell<'a, T>(MaybeRef<'a, RefCell<T>>);
 
-impl<T> CtxCell<'_, T> {
+impl<'a, T> CtxCell<'a, T> {
+    /// Owning shape, for a batch `RenderCtx`.
+    pub(crate) fn owned(value: T) -> Self {
+        Self(MaybeRef::Owned(RefCell::new(value)))
+    }
+
+    /// Borrowing shape, for state hoisted into `SharedRenderState`.
+    pub(crate) fn borrowed(cell: &'a RefCell<T>) -> Self {
+        Self(MaybeRef::Ref(cell))
+    }
+
+    /// Hand the value back when this cell owns it; `None` when it borrows a longer-lived one.
+    pub(crate) fn into_owned(self) -> Option<T> {
+        match self.0 {
+            MaybeRef::Owned(cell) => Some(cell.into_inner()),
+            MaybeRef::Ref(_) => None,
+        }
+    }
+
     pub(crate) fn borrow_mut(&self) -> std::cell::RefMut<'_, T> {
-        let cell = match self {
-            CtxCell::Owned(c) => c,
-            CtxCell::Borrowed(c) => c,
-        };
+        // Both shapes reach the `RefCell` through `MaybeRef`'s single `Deref`, so the re-entry
+        // check has one path rather than one per variant.
+        let cell = &*self.0;
         // The section scratch is borrowed for exactly one render; a nested
         // render (foreign-file recursion) reaching it again is the invariant
         // violation.  `RefCell`'s generic "already borrowed" panic forces the
@@ -487,7 +507,7 @@ impl<'a> RenderCtx<'a> {
             line_columns: RefCell::new([const { None }; LINE_COLUMNS_SLOTS]),
             line_cache: None,
             file_urls: Arc::default(),
-            scratch: CtxCell::Owned(RefCell::new(SectionScratch::new())),
+            scratch: CtxCell::owned(SectionScratch::new()),
             shared: None,
             prebuilt: None,
         }
@@ -517,7 +537,7 @@ impl<'a> RenderCtx<'a> {
             line_columns: RefCell::new([const { None }; LINE_COLUMNS_SLOTS]),
             line_cache: Some(&shared.line_cache),
             file_urls: Arc::clone(&shared.file_urls),
-            scratch: CtxCell::Borrowed(&shared.scratch),
+            scratch: CtxCell::borrowed(&shared.scratch),
             shared: None,
             prebuilt: None,
         }
@@ -542,7 +562,7 @@ impl<'a> RenderCtx<'a> {
             line_columns: RefCell::new([const { None }; LINE_COLUMNS_SLOTS]),
             line_cache: Some(&shared.line_cache),
             file_urls: Arc::clone(&shared.file_urls),
-            scratch: CtxCell::Borrowed(&shared.scratch),
+            scratch: CtxCell::borrowed(&shared.scratch),
             shared: None,
             prebuilt: Some(prebuilt),
         }
@@ -1019,7 +1039,7 @@ impl<'a> RenderCtx<'a> {
         scratch: SectionScratch,
     ) -> Self {
         let mut cx = Self::new(opts, uri);
-        cx.scratch = CtxCell::Owned(RefCell::new(scratch));
+        cx.scratch = CtxCell::owned(scratch);
         cx.set_shared_sources(shared_sources);
         cx.set_file_urls(file_urls);
         // Validate the prebuild producer before seeding anything from it: a debug failure should be
@@ -1042,10 +1062,7 @@ impl<'a> RenderCtx<'a> {
     /// Called once per worker at the end of its loop; the returned scratch is emptied before pooling,
     /// so no diagnostic's bytes can reach the next batch.
     pub(crate) fn recycle_scratch(self) -> Option<SectionScratch> {
-        match self.scratch {
-            CtxCell::Owned(cell) => Some(cell.into_inner()),
-            CtxCell::Borrowed(_) => None,
-        }
+        self.scratch.into_owned()
     }
 
     /// Replace the `file://` URL cache with a caller-supplied (shared) map —

@@ -4388,7 +4388,7 @@ fn dispatch_request_meta(request_line: &str) -> (HttpResponse, bool) {
     // This arm **is** reachable: `parse_request_line` returns `None` for a malformed
     // three-token line (bad method token, missing target, junk version), and the caller
     // reaches here with the raw line after the UTF-8 check.  It is not a defensive `else`
-    // for an "impossible" case — a review of this function read it as unreachable; the
+    // for an "impossible" case.  It is reachable, and deliberately so: the
     // `invalid_utf8_and_syntax_errors_share_one_bad_request_shape` test exercises the
     // sibling early exit, and this one answers the same 400 shape.
     let Some(req) = parse_request_line(request_line) else {

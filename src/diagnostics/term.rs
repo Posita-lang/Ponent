@@ -1590,9 +1590,9 @@ fn format_file_url(path: &[u8], distro: Option<&[u8]>) -> String {
         // allows `:` in a segment (`pchar`), so the path-safe encoder is the correct one
         // and a host-safe set would rewrite bytes without fixing anything.  (`:`
         // unencoded is also what `wsl.localhost/U:buntu/...` needs to round-trip, since
-        // the distro name is opaque to the client.)  The review of this code read the
-        // position as "authority"; `a_colon_in_the_distro_stays_a_legal_path_segment`
-        // pins the real shape so a future edit cannot silently switch encoders.
+        // the distro name is opaque to the client.)  This position is a path segment, not an
+        // authority; `a_colon_in_the_distro_stays_a_legal_path_segment` pins that shape so a
+        // future edit cannot silently switch encoders.
         static WSL_PREFIX: std::sync::OnceLock<(Box<[u8]>, Box<[u8]>)> = std::sync::OnceLock::new();
         let cached = WSL_PREFIX.get_or_init(|| {
             let mut v: Vec<u8> = Vec::with_capacity(21 + distro.len() * 3);

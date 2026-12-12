@@ -11,6 +11,17 @@ use crate::hir::resolver::NameResolver;
 use crate::hir::types::{TypeData, reset_def_id_allocator};
 use crate::parser::Parser;
 
+/// Whether the SMT backend is usable.
+///
+/// The solver is **linked** into this binary (`z3`, `vendored`), so availability is no longer a
+/// question about the test host's `PATH`: a test that spawned `z3 --version` would skip on a
+/// machine where the compiler itself works perfectly.  This asks the backend, which runs its
+/// canary solve once per process and caches the verdict.
+fn smt_backend_available() -> bool {
+    crate::hir::smt::SmtSolver::new("z3").check_version()
+}
+
+
 /// Like `check_source`, but returns the HIR even when the checker rejects
 /// the program (the borrow-check post-pass's diagnostics) — the Polonius
 /// equivalence tests inspect the bodies of REJECTED programs (the error
@@ -10915,11 +10926,7 @@ fn test_loop_inference_integration() {
     let has_note = msgs.iter().any(|m| m.contains("inferred loop invariant"));
     // Hard-assert only when Z3 is actually available — CI without Z3 keeps
     // the fail-closed (silent) behavior; with Z3 the channel MUST fire.
-    let z3_available = std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let z3_available = smt_backend_available();
     if z3_available {
         assert!(
             has_note,
@@ -11092,11 +11099,7 @@ fn test_while_invariant_unprovable_rejected() {
 /// (the ∃∀ decrease check needs the solver; fail-closed otherwise).
 #[test]
 fn test_while_decreases_verified() {
-    let z3_available = std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let z3_available = smt_backend_available();
     if !z3_available {
         eprintln!("z3 unavailable — skipping test_while_decreases_verified");
         return;
@@ -11121,11 +11124,7 @@ fn test_while_decreases_verified() {
 /// with `i := i + 1`) must be REJECTED.
 #[test]
 fn test_while_decreases_not_decreasing_rejected() {
-    let z3_available = std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let z3_available = smt_backend_available();
     if !z3_available {
         eprintln!("z3 unavailable — skipping test_while_decreases_not_decreasing_rejected");
         return;
@@ -11199,11 +11198,7 @@ fn test_user_hint_assertion_unprovable_rejected() {
 /// the invariant is rejected.
 #[test]
 fn test_mixed_width_wrap_invariant_no_false_proof() {
-    let z3_available = std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let z3_available = smt_backend_available();
     if !z3_available {
         eprintln!("z3 unavailable — skipping test_mixed_width_wrap_invariant_no_false_proof");
         return;
@@ -11235,11 +11230,7 @@ fn test_mixed_width_wrap_invariant_no_false_proof() {
 /// NOT decrease → rejected.
 #[test]
 fn test_mixed_width_wrap_decreases_no_false_proof() {
-    let z3_available = std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let z3_available = smt_backend_available();
     if !z3_available {
         eprintln!("z3 unavailable — skipping test_mixed_width_wrap_decreases_no_false_proof");
         return;
@@ -11270,11 +11261,7 @@ fn test_mixed_width_wrap_decreases_no_false_proof() {
 /// closed (false rejection).
 #[test]
 fn test_mixed_width_compound_decreases_wrap_verified() {
-    let z3_available = std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let z3_available = smt_backend_available();
     if !z3_available {
         eprintln!("z3 unavailable — skipping test_mixed_width_compound_decreases_wrap_verified");
         return;
@@ -11328,11 +11315,7 @@ fn test_loop_vars_collected_from_assign_bodies() {
 /// untranslatable and the loop was rejected outright.
 #[test]
 fn test_wrap_condition_loop_translates() {
-    let z3_available = std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let z3_available = smt_backend_available();
     if !z3_available {
         eprintln!("z3 unavailable — skipping test_wrap_condition_loop_translates");
         return;
@@ -11361,11 +11344,7 @@ fn test_wrap_condition_loop_translates() {
 /// verifies — the guard provides the bound.
 #[test]
 fn test_loop_external_param_separated() {
-    let z3_available = std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let z3_available = smt_backend_available();
     if !z3_available {
         eprintln!("z3 unavailable — skipping test_loop_external_param_separated");
         return;
@@ -11390,11 +11369,7 @@ fn test_loop_external_param_separated() {
 /// BII path synthesizes and verifies, and the loop passes end-to-end.
 #[test]
 fn test_loop_if_branch_end_to_end() {
-    let z3_available = std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let z3_available = smt_backend_available();
     if !z3_available {
         eprintln!("z3 unavailable — skipping test_loop_if_branch_end_to_end");
         return;
@@ -11420,11 +11395,7 @@ fn test_loop_if_branch_end_to_end() {
 /// (UInt<8> MAX) and the BII includes the clamped value.
 #[test]
 fn test_saturate_loop_end_to_end() {
-    let z3_available = std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let z3_available = smt_backend_available();
     if !z3_available {
         eprintln!("z3 unavailable — skipping test_saturate_loop_end_to_end");
         return;
@@ -11449,11 +11420,7 @@ fn test_saturate_loop_end_to_end() {
 /// `set mut i: UInt<8> with overflow = saturate` clamps to 255.
 #[test]
 fn test_saturate_type_policy_end_to_end() {
-    let z3_available = std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let z3_available = smt_backend_available();
     if !z3_available {
         eprintln!("z3 unavailable — skipping test_saturate_type_policy_end_to_end");
         return;
@@ -11477,11 +11444,7 @@ fn test_saturate_type_policy_end_to_end() {
 /// wrap (BV semantics, no clamp, no trap obligation).
 #[test]
 fn test_saturate_type_policy_suffix_wrap() {
-    let z3_available = std::process::Command::new("z3")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let z3_available = smt_backend_available();
     if !z3_available {
         eprintln!("z3 unavailable — skipping test_saturate_type_policy_suffix_wrap");
         return;

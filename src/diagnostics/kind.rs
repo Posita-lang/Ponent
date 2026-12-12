@@ -549,7 +549,7 @@ pub trait Humanizer<'src> {
     ///
     /// This is the primitive; [`Self::labels`] is the collecting convenience.  `humanize`
     /// uses the streaming form so a language switch does not allocate an intermediate
-    /// container per diagnostic (the review's D1): the sink writes straight into the
+    /// container per diagnostic: the sink writes straight into the
     /// diagnostic's reusable `labels`/`spans` storage.
     ///
     /// **Labels are resolved eagerly**, against the `Lang` active at call time
@@ -1748,7 +1748,7 @@ impl<'src> DiagnosticKind<'src> {
     /// it would buy, not what production does today (it used to lead with the production
     /// framing, which is how a dead function gets "optimised" by mistake).
     ///
-    /// **Decision (review D6): keep it as the differential oracle, do not resurrect it.**
+    /// **Decision: keep it as the differential oracle, do not resurrect it.**
     /// Resurrecting it would mean `Diagnostic::humanize` consumes a clone of the kind
     /// (`Arc::make_mut`), which reintroduces the per-emit kind clone the borrowing path
     /// exists to avoid on the *cold* path where it would not pay.  The oracle's value is

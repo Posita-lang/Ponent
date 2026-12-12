@@ -6,8 +6,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::io::Write;
-use std::process::{Command, Stdio};
+// `Ast::simplify`/`get_sort` are trait methods: the linked solver's AST types only expose them
+// through this import.
+use z3::ast::Ast as _;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
@@ -48,13 +49,87 @@ static Z3_AVAILABILITY: LazyLock<Mutex<HashMap<Arc<str>, Z3Availability>>> =
 static Z3_WARNED_PATHS: LazyLock<Mutex<HashSet<Arc<str>>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// Parse a version out of either spelling: a `z3 --version` banner
+/// (`Z3 version 4.14.0 - 64 bit`) or the linked library's bare `4.14.0`
+/// (`z3::full_version`).  The first dotted numeric token wins.
 fn parse_z3_version(output: &str) -> Option<Vec<u64>> {
-    let version_str = output.split_whitespace().nth(2)?;
-    let parts: Vec<u64> = version_str
-        .split('.')
-        .filter_map(|p| p.parse::<u64>().ok())
-        .collect();
-    if parts.len() < 2 { None } else { Some(parts) }
+    output.split_whitespace().find_map(|token| {
+        let token = token.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        let parts: Vec<u64> = token.split('.').map(str::parse).collect::<Result<_, _>>().ok()?;
+        (parts.len() >= 2).then_some(parts)
+    })
+}
+
+/// Render a model in the SMT-LIB form the witness parser reads: one
+/// `(define-fun NAME () SORT VALUE)` per nullary interpretation.
+///
+/// `Model`'s own `Display` is z3's **compact** form (`l_0 -> 0`), which is not SMT-LIB — the
+/// spawned binary's `(get-model)` printed define-funs, and `parse_witness` parses those.  Bit-vector
+/// values are therefore re-spelled as `(_ bvN W)`: z3's own `#x..`/`#b..` numeral printing is not
+/// one of the forms `sexp_value_to_bigint` accepts, while `(_ bvN W)` is.  Non-numeric
+/// interpretations are skipped — nothing on the witness path reads them.
+fn model_define_funs(model: &z3::Model) -> String {
+    let mut out = String::new();
+    for decl in model.iter() {
+        if decl.arity() != 0 {
+            continue;
+        }
+        let nullary = decl.apply(&[]);
+        let Some(value) = model.get_const_interp(&nullary) else {
+            continue;
+        };
+        // The sort is derived from the value's own type rather than read off the declaration:
+        // `Dynamic` does not expose `get_sort` in this crate version, and these are exactly the two
+        // sorts a witness can have (`is_numeric_sort` accepts nothing else).
+        let (sort, rendered) = if let Some(int) = value.as_int() {
+            ("Int".to_string(), int.to_string())
+        } else if let Some(bv) = value.as_bv() {
+            // `to_int(false)` builds a `bv2int` *application* — its `Display` is
+            // `(bv2int #x05 false)`, not a numeral, which the witness parser rejects.  `simplify`
+            // folds that application to a decimal numeral, at any width (the tests use 128, past
+            // what `as_u64` can represent).
+            let unsigned = bv.to_int(false).simplify();
+            (
+                format!("(_ BitVec {})", bv.get_size()),
+                format!("(_ bv{} {})", unsigned, bv.get_size()),
+            )
+        } else {
+            continue;
+        };
+        swriteln!(out, "(define-fun {} () {} {})", decl.name(), sort, rendered);
+    }
+    out
+}
+
+/// Split an SMT-LIB script into its top-level commands.
+///
+/// The BII builders emit **several** `(check-sat)` commands per script (a candidate sweep, a leap
+/// query), and the binary answered each one as it read it.  Driving the library the same way — one
+/// command at a time, in order — is what keeps `run_raw_query`'s "last decisive line" contract and
+/// `parse_unicity_results`'s per-line counting honest.  Depth tracking, not a line split: an
+/// `(assert (and …))` spans lines.
+fn top_level_commands(script: &str) -> Vec<&str> {
+    let mut commands = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (i, c) in script.char_indices() {
+        match c {
+            '(' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && let Some(from) = start.take() {
+                    commands.push(&script[from..i + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    commands
 }
 
 fn z3_version_at_least(found: &[u64], min: &str) -> bool {
@@ -205,67 +280,18 @@ static UNICITY_PRELUDE: LazyLock<String> = LazyLock::new(|| {
 ///
 ///   C[τ!ζ] iff ∀φ, φ ⊢ [C[τ = g]] ⇒ shape(g) = ζ
 ///
-/// Z3 is resolved via `PATH` by default. To bundle Z3 into the final
-/// binary, add `z3 = { version = "0.20.2", features = ["vendored"] }`
-/// to Cargo.toml and replace this module's internals with the z3 crate API.
-/// RAII guard that kills the z3 child on drop — the cargo/rustc
-/// kill-on-drop pattern, written by hand because this toolchain's std
-/// lacks `Command::kill_on_drop`.  The child is reaped on every
-/// non-SIGINT exit path (stdin write failure, wait failure, early return
-/// via `?`, panic unwind).  On SIGINT the compiler process dies without
-/// running Drop, so the child can still outlive it — but z3 is bounded by
-/// the `:timeout`/`:memory_max_size` options set on the query, so the
-/// orphan exits on its own.
-struct KillOnDropChild(std::process::Child);
-
-impl KillOnDropChild {
-    /// Equivalent of `Child::wait_with_output` (reads the piped
-    /// stdout/stderr, then waits), but keeps the kill-on-drop guarantee:
-    /// std's method consumes `self`, which would bypass the guard's Drop
-    /// on the error path, so we reimplement it here.
-    fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
-        use std::io::Read;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        // Read BOTH pipes CONCURRENTLY: the sequential version (stdout to
-        // completion, then stderr) deadlocks when the child fills the
-        // stderr pipe buffer (~64 KB) while the parent is still draining
-        // stdout — the child blocks on the stderr write, the parent
-        // blocks on the stdout read.  (The standard `Child::wait_with_output`
-        // does the same; it cannot be used here because it consumes `self`
-        // and would bypass `KillOnDropChild::drop`.)
-        std::thread::scope(|s| {
-            let so = self.0.stdout.take();
-            let se = self.0.stderr.take();
-            let h1 = s.spawn(|| {
-                if let Some(mut so) = so {
-                    let _ = so.read_to_end(&mut stdout);
-                }
-            });
-            let h2 = s.spawn(|| {
-                if let Some(mut se) = se {
-                    let _ = se.read_to_end(&mut stderr);
-                }
-            });
-            let _ = h1.join();
-            let _ = h2.join();
-        });
-        let status = self.0.wait()?;
-        Ok(std::process::Output {
-            status,
-            stdout,
-            stderr,
-        })
-    }
-}
-
-impl Drop for KillOnDropChild {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-    }
-}
+/// The solver is the **linked** Z3 (`z3` with the `vendored` feature), not a `z3` binary on
+/// `PATH`: a compiler user cannot be asked to install one, and a spawned process put the solver's
+/// results behind a pipe (text classification, exit-code ambiguity, orphan management, a
+/// concurrent-stderr deadlock guard) that the library API does not need.  The `z3` crate is the
+/// same engine the binary shipped, so verdicts are unchanged; what changes is that the model text
+/// now comes from `Model`'s `Display`, which is the `(get-model)` payload the witness parser
+/// already reads.
 
 pub struct SmtSolver {
+    /// Label retained from the `PATH`-lookup era: it keys the availability cache and the error
+    /// messages, but **nothing is spawned** — the solver is linked into this binary, so the same
+    /// engine answers regardless of what this string says.
     solver_path: Arc<str>,
     /// Per-instance solver timeout in milliseconds (overrides the default
     /// `Z3_TIMEOUT_MS` for callers that need heavier quantified queries).
@@ -344,33 +370,44 @@ impl SmtSolver {
     }
 
     fn probe_availability_uncached(&self) -> Z3Availability {
-        let output = match Command::new(&*self.solver_path)
-            .arg("--version")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        {
-            Ok(o) if o.status.success() => o,
-            Ok(o) => {
-                let stderr = String::from_utf8_lossy(&o.stderr);
-                return Z3Availability::NotFound(format!("{}: {}", self.solver_path, stderr));
-            }
-            Err(e) => return Z3Availability::NotFound(format!("{}: {}", self.solver_path, e)),
+        // Z3 is linked into this binary, so "is a solver installed" is no longer a question about
+        // the user's machine — it is a property of the build.  What still has to be proved is that
+        // the *linked* solver works through this crate's parse -> solve path, which the canary
+        // below answers once per process (and which `Z3_AVAILABILITY` then caches).
+        let full = z3::full_version();
+        let Some(parts) = parse_z3_version(full) else {
+            return Z3Availability::NotFound(format!(
+                "vendored z3: could not parse its version ({full:?})"
+            ));
         };
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        match parse_z3_version(&stdout) {
-            Some(parts) if z3_version_at_least(&parts, Z3_MIN_VERSION) => Z3Availability::Available,
-            Some(parts) => Z3Availability::VersionTooOld {
-                found: parts
-                    .iter()
-                    .map(|p| p.to_string())
-                    .collect::<Vec<_>>()
-                    .join("."),
+        if !z3_version_at_least(&parts, Z3_MIN_VERSION) {
+            return Z3Availability::VersionTooOld {
+                found: parts.iter().map(u64::to_string).collect::<Vec<_>>().join("."),
                 required: Z3_MIN_VERSION.to_string(),
-            },
-            None => Z3Availability::NotFound(format!(
-                "{}: could not parse version from: {}",
-                self.solver_path, stdout
+            };
+        }
+        // The canary is a soundness guard, not a smoke test: `Solver::from_string` has no error
+        // return, so a script the parser rejects leaves an EMPTY solver, whose `check()` is `sat`.
+        // On a verification path that would mean "proved" from a formula that was never read.  A
+        // contradictory one-variable formula must come back `unsat`; anything else marks the
+        // backend unusable, and every query then fails closed through `ensure_available`.
+        let solver = z3::Solver::new();
+        solver.from_string(
+            "(declare-fun ponent_smt_canary () Int)\n\
+             (assert (= ponent_smt_canary 1))\n\
+             (assert (= ponent_smt_canary 2))"
+                .to_string(),
+        );
+        let installed = solver.get_assertions().len();
+        if installed != 2 {
+            return Z3Availability::NotFound(format!(
+                "vendored z3 installed {installed} of 2 canary assertions"
+            ));
+        }
+        match solver.check() {
+            z3::SatResult::Unsat => Z3Availability::Available,
+            other => Z3Availability::NotFound(format!(
+                "vendored z3 failed its self-check ({other:?}) — SMT queries would fail closed"
             )),
         }
     }
@@ -1342,120 +1379,171 @@ impl SmtSolver {
         }
     }
 
+    /// Solve one SMT-LIB2 script with the linked solver.
+    ///
+    /// The script is what callers build for a *driver* — declarations, assertions, and trailing
+    /// `(check-sat)` / `(get-model)` requests.  The driver commands are stripped and issued through
+    /// the API instead, so the formula is what the solver parses and the questions are ours.
     fn call_z3(&self, smt: &str) -> SmtResult {
         if smt.is_empty() {
             return SmtResult::Error("empty query".into());
         }
-
         if let Err(msg) = self.ensure_available() {
             return SmtResult::Error(msg);
         }
+        let timeout_ms = *self.timeout_ms.borrow();
 
-        // Build the SMT query with timeout and memory limit baked in.
-        let mut smt_with_limits = String::new();
-        swrite!(
-            smt_with_limits,
-            "(set-option :timeout {})\n",
-            *self.timeout_ms.borrow()
-        );
-        swrite!(
-            smt_with_limits,
-            "(set-option :memory_max_size {})\n",
-            Z3_MEMORY_LIMIT_MB
-        );
-        smt_with_limits.push_str(smt);
-
-        // Check the process-wide cache first — avoids spawning Z3 for identical
-        // queries across all solver instances. The full smt_with_limits string is
-        // the cache key so different timeouts produce independent entries.
-        {
-            let cache = SMT_RESULT_CACHE.lock().unwrap();
-            if let Some(cached) = cache.get(&smt_with_limits) {
-                return cached.clone();
-            }
+        // Same cache identity the spawned path used: the effective budget is part of the query,
+        // because a timeout under one budget may decide under another.
+        let cache_key = format!("t{};m{}\n{}", timeout_ms, Z3_MEMORY_LIMIT_MB, smt);
+        if let Some(cached) = SMT_RESULT_CACHE.lock().unwrap().get(&cache_key) {
+            return cached.clone();
         }
 
-        let mut child = match Command::new(&*self.solver_path)
-            .arg("-in")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        let wants_model = smt.contains("(get-model)");
+        // A plain, auto-configured solver, with the script's own `(set-logic …)` fed through the
+        // parser below: that is the configuration the SMT-LIB front end runs, and z3 then picks
+        // its tactic from the assertions.  `Solver::new_for_logic` is *not* equivalent — measured
+        // on captured drivers it replaces the auto-configured tactic with the logic's own, and a
+        // quantified-BV query the auto-configured solver decides in seconds does not decide at all
+        // under a 30 s budget.
+        let solver = z3::Solver::new();
         {
-            Ok(c) => KillOnDropChild(c),
-            Err(e) => {
-                return SmtResult::Error(format!("solver not found: {}", e));
-            }
-        };
-
-        if let Some(mut stdin) = child.0.stdin.take()
-            && stdin.write_all(smt_with_limits.as_bytes()).is_err()
-        {
-            // The guard's Drop kills the child on this return path.
-            return SmtResult::Error("stdin write failed".into());
+            let mut params = z3::Params::new();
+            params.set_u32("timeout", timeout_ms.min(u32::MAX as u64) as u32);
+            solver.set_params(&params);
         }
 
-        let output = match child.wait_with_output() {
-            Ok(o) => o,
-            // The guard's Drop kills the child on this return path too.
-            Err(e) => return SmtResult::Error(format!("wait failed: {}", e)),
-        };
-
-        let result = if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            // Exit code 0 does NOT imply sat: z3 prints `unknown`
-            // (undecided) with exit code 0.  Treat any undecided result
-            // line as `Unknown` so callers fail closed instead of
-            // misreading it as sat (a latent soundness hazard for
-            // quantified queries).
-            if stdout.lines().any(|l| l.trim() == "unknown") {
-                SmtResult::Unknown
-            } else {
-                SmtResult::Sat(stdout)
+        // Execute the transcript the way the binary did — in order, answering each request — and
+        // accumulate the same text it would have printed on stdout.
+        let mut raw = String::new();
+        let mut saw_sat = false;
+        let mut saw_unsat = false;
+        let mut saw_unknown = false;
+        let mut last_verdict: Option<z3::SatResult> = None;
+        let started = std::time::Instant::now();
+        // Declarations and assertions go in as one stream per request, not one command at a time:
+        // the binary read a single SMT-LIB stream, and the front end configures itself from the
+        // whole prefix it has seen (a `(set-logic …)` seen command-by-command does not configure
+        // the same way).  Requests — `(check-sat)`, `(get-model)`, `(push)`, `(pop n)` — flush the
+        // stream first, because each is an action on the solver rather than part of the formula.
+        let mut pending = String::new();
+        let flush = |solver: &z3::Solver, pending: &mut String| -> Option<SmtResult> {
+            if pending.trim().is_empty() {
+                pending.clear();
+                return None;
             }
-        } else {
-            // Non-zero exit is NOT always a real error: a query ending in
-            // `(get-model)` after an `unsat` answer makes z3 print
-            // `(error "model is not available")` and exit non-zero, but the
-            // DECISIVE result line is still in stdout. Classify from the
-            // text before giving up, so single-round-trip queries
-            // (`check-sat` + `get-model` in one script) work for `unsat`
-            // too.
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("timeout") {
-                SmtResult::Timeout
-            } else if stdout.lines().any(|l| l.trim() == "unknown") {
-                SmtResult::Unknown
-            } else {
-                match stdout.lines().rev().find_map(|l| match l.trim() {
-                    "sat" => Some(true),
-                    "unsat" => Some(false),
-                    _ => None,
-                }) {
-                    Some(true) => SmtResult::Sat(stdout),
-                    Some(false) => SmtResult::Unsat,
-                    // No decisive result line — a genuine solver error.
-                    None => SmtResult::Error(format!("z3 error: {}", stderr.trim())),
+            let asserts = pending.matches("(assert").count();
+            let before = solver.get_assertions().len();
+            solver.from_string(std::mem::take(pending));
+            // Fail closed when the parser did not install every assertion: a partially
+            // understood formula that answers `sat` is a soundness hole, not an error to
+            // ignore.
+            let installed = solver.get_assertions().len() - before;
+            if installed != asserts {
+                return Some(SmtResult::Error(format!(
+                    "vendored z3 installed {installed} of {asserts} assertions in this block"
+                )));
+            }
+            None
+        };
+        for command in top_level_commands(smt) {
+            let command = command.trim();
+            match command {
+                "(check-sat)" => {
+                    if let Some(err) = flush(&solver, &mut pending) {
+                        return err;
+                    }
+                    let verdict = solver.check();
+                    match verdict {
+                        z3::SatResult::Sat => {
+                            saw_sat = true;
+                            raw.push_str("sat\n");
+                        }
+                        z3::SatResult::Unsat => {
+                            saw_unsat = true;
+                            raw.push_str("unsat\n");
+                        }
+                        z3::SatResult::Unknown => {
+                            saw_unknown = true;
+                            raw.push_str("unknown\n");
+                        }
+                    }
+                    last_verdict = Some(verdict);
+                }
+                "(get-model)" => {
+                    if let Some(err) = flush(&solver, &mut pending) {
+                        return err;
+                    }
+                    // The binary printed `(error "model is not available")` after `unsat`; there is
+                    // nothing to add and the decisive line is already in `raw`.
+                    if wants_model
+                        && matches!(last_verdict, Some(z3::SatResult::Sat))
+                        && let Some(model) = solver.get_model()
+                    {
+                        raw.push_str(&model_define_funs(&model));
+                    }
+                }
+                "(push)" => {
+                    if let Some(err) = flush(&solver, &mut pending) {
+                        return err;
+                    }
+                    solver.push();
+                }
+                "(pop)" => {
+                    if let Some(err) = flush(&solver, &mut pending) {
+                        return err;
+                    }
+                    solver.pop(1);
+                }
+                _ if command.starts_with("(pop ") => {
+                    if let Some(err) = flush(&solver, &mut pending) {
+                        return err;
+                    }
+                    let n = command
+                        .trim_start_matches("(pop ")
+                        .trim_end_matches(')')
+                        .trim()
+                        .parse::<u32>()
+                        .unwrap_or(1);
+                    solver.pop(n);
+                }
+                // The per-query budget is a `Params` value, not part of the formula, and no driver
+                // emits solver options.
+                _ if command.starts_with("(set-option") => {}
+                _ => {
+                    pending.push_str(command);
+                    pending.push('\n');
                 }
             }
-        };
-
-        // Cache the result before returning so future identical queries hit the
-        // static cache instead of re-spawning Z3.
-        {
-            let mut cache = SMT_RESULT_CACHE.lock().unwrap();
-
-            // Simple bounded-cache policy: clear the whole cache when it grows too
-            // large. This avoids unbounded memory growth without introducing an
-            // LRU dependency.
-            if cache.len() >= SMT_RESULT_CACHE_LIMIT {
-                cache.clear();
-            }
-
-            cache.insert(smt_with_limits, result.clone());
+        }
+        if let Some(err) = flush(&solver, &mut pending) {
+            return err;
         }
 
+        let result = if saw_unknown {
+            // The binary printed `unknown` (undecided) with exit code 0; callers must fail closed
+            // instead of reading it as sat.
+            if started.elapsed().as_millis() as u64 >= timeout_ms {
+                SmtResult::Timeout
+            } else {
+                SmtResult::Unknown
+            }
+        } else if saw_sat {
+            SmtResult::Sat(raw)
+        } else if saw_unsat {
+            SmtResult::Unsat
+        } else {
+            return SmtResult::Error("no sat/unsat/unknown line in output".into());
+        };
+
+        let mut cache = SMT_RESULT_CACHE.lock().unwrap();
+        // Simple bounded-cache policy: clear the whole cache when it grows too large. This avoids
+        // unbounded memory growth without introducing an LRU dependency.
+        if cache.len() >= SMT_RESULT_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(cache_key, result.clone());
         result
     }
 
@@ -1880,5 +1968,77 @@ pub(crate) struct TimeoutGuard<'a> {
 impl<'a> Drop for TimeoutGuard<'a> {
     fn drop(&mut self) {
         self.solver.set_timeout(self.previous_ms);
+    }
+}
+
+#[cfg(test)]
+mod vendored_backend {
+    use super::*;
+
+    /// The linked solver must answer the two decisive verdicts on a trivial formula.
+    #[test]
+    fn linked_solver_decides_sat_and_unsat() {
+        let solver = SmtSolver::new("z3");
+        assert!(solver.check_version(), "the vendored solver self-checks");
+        let sat = solver.run_raw_query(
+            "(set-logic LIA)\n(declare-fun x () Int)\n(assert (= x 3))\n(check-sat)\n",
+        );
+        assert!(matches!(sat, RawQueryOutcome::Sat(_)), "got {sat:?}");
+        let unsat = solver.run_raw_query(
+            "(set-logic LIA)\n(declare-fun x () Int)\n(assert (= x 3))\n(assert (= x 4))\
+             \n(check-sat)\n",
+        );
+        assert!(matches!(unsat, RawQueryOutcome::Unsat), "got {unsat:?}");
+    }
+
+    /// A satisfiable query that requested a model must hand back the witness in SMT-LIB
+    /// `define-fun` form — the shape `parse_witness` parses, and *not* z3's compact `x -> 3`
+    /// printer, which `Model`'s own `Display` uses.
+    #[test]
+    fn sat_payload_carries_define_fun_witnesses() {
+        let solver = SmtSolver::new("z3");
+        let outcome = solver.run_raw_query(
+            "(set-logic LIA)\n(declare-fun l_0 () Int)\n(declare-fun u_0 () Int)\
+             \n(assert (and (>= l_0 0) (<= u_0 6) (<= l_0 u_0)))\n(check-sat)\n(get-model)\n",
+        );
+        let RawQueryOutcome::Sat(raw) = outcome else {
+            panic!("expected sat, got {outcome:?}");
+        };
+        assert!(
+            raw.contains("(define-fun l_0 () Int"),
+            "the witness must be SMT-LIB define-fun text: {raw}"
+        );
+        assert!(
+            raw.contains("(define-fun u_0 () Int"),
+            "the witness must be SMT-LIB define-fun text: {raw}"
+        );
+        assert!(
+            !raw.contains("l_0 ->"),
+            "z3's compact model printer is not SMT-LIB and must not leak through: {raw}"
+        );
+    }
+
+    /// A script the parser cannot install must fail closed: an empty solver answers `sat`, which
+    /// on a verification path would read as "proved" from a formula nobody parsed.
+    #[test]
+    fn a_rejected_script_fails_closed_instead_of_answering_sat() {
+        let solver = SmtSolver::new("z3");
+        let outcome = solver.run_raw_query(
+            "(set-logic LIA)\n(declare-fun x () Int)\n(assert (<=> x))\n(check-sat)\n",
+        );
+        assert!(
+            matches!(outcome, RawQueryOutcome::Error(_) | RawQueryOutcome::Unknown),
+            "a malformed script must never come back sat: {outcome:?}"
+        );
+    }
+
+    /// Empty input is an error, not a vacuous `sat`.
+    #[test]
+    fn empty_query_is_an_error() {
+        let solver = SmtSolver::new("z3");
+        assert!(matches!(
+            solver.run_raw_query(""),
+            RawQueryOutcome::Error(_)
+        ));
     }
 }

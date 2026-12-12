@@ -152,6 +152,10 @@ swallow-it = "0.1.0"
 to_method = "1.1.0"
 shrewd-rs = "0.1.0"
 simd-string-from-utf8 = "0.1.2"
+# `MaybeRef<'a, T>` = `&'a T` or `T`: the ref-or-owned pair `render::CtxCell` needs (a batch
+# `RenderCtx` owns its section scratch; the single-diagnostic `emit` path borrows the hoisted one).
+# The two shapes share one `Deref`, so the renderers keep one `borrow_mut` path.
+mayber = "0.2.0"
 
 # The AUTHORITATIVE Polonius R1-R8 engine (rustc's own), used as a
 # differential oracle in tests: our `evaluate_rules` must agree with it

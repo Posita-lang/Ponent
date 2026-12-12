@@ -465,9 +465,9 @@ impl SlotSet {
 /// One diagnostic's answer from a [`DiagFilter`], produced **once per emit**.
 ///
 /// The collector evaluates the filter before humanizing (a rejected diagnostic must pay no Fluent
-/// render) and the batch loop then needs the same answer; the review's rejected shape was a
-/// `pre_filtered` bit on the diagnostic, which can go stale when the filter changes between emits
-/// and whose staleness renders a dropped diagnostic.  A verdict cannot outlive the call that
+/// render) and the batch loop then needs the same answer.  A `pre_filtered` bit stored on the
+/// diagnostic is not an option: it goes stale when the filter changes between emits, and a stale
+/// bit renders a dropped diagnostic.  A verdict cannot outlive the call that
 /// produced it, and the batch loop's only way to skip the predicate is to be handed these — so "the
 /// filter runs once" is a property of the types rather than of two functions agreeing.
 ///
@@ -951,6 +951,17 @@ impl From<EmissionGuarantee> for EmissionGuaranteed {
     }
 }
 
+impl EmissionGuaranteed {
+    /// Returns `true` when the diagnostic behind this error was actually recorded, and `false`
+    /// when it was deliberately suppressed (a warning emitted while warnings are disabled).
+    ///
+    /// This is the distinction [`EmissionGuarantee::was_emitted`] describes; without it the
+    /// wrapper would be opaque to exactly the callers of [`DiagResult`].
+    pub fn was_emitted(&self) -> bool {
+        self.0.was_emitted()
+    }
+}
+
 /// A lazily-formatted diagnostic message, analogous to rustc's
 /// `DiagMessage`: the message is DATA until a renderer commits to a
 /// concrete string.
@@ -972,8 +983,9 @@ impl From<EmissionGuarantee> for EmissionGuaranteed {
 /// `Drop` of a nested `Joined` recurses through the box, and `Joined` is a
 /// public variant, so a caller-built deep nest that is *dropped* (not rendered)
 /// overflows the stack — a process abort outside the emitter's `catch_unwind`.
-/// This type's `Drop` dismantles the tree on an explicit worklist; the common
-/// flat case still allocates nothing.
+/// Construction flattens the tree to depth one (the fixpoint in `From`), so the
+/// derived drop is non-recursive and needs no worklist; the common flat case
+/// still allocates nothing.
 ///
 /// The `Option` is what lets [`Self::take`] move the parts out; a `Drop` type
 /// cannot be destructured by move.
@@ -997,9 +1009,31 @@ impl<'src> JoinedParts<'src> {
 }
 
 impl<'src> From<Box<[DiagMessage<'src>]>> for JoinedParts<'src> {
-    #[inline]
+    /// Flatten nested compositions to a **fixpoint**, depth-first and in order.
+    ///
+    /// Every `JoinedParts` is built here (the tuple field is private and `joined` delegates), so
+    /// doing it at construction makes "depth is 1" a property of the *type* rather than of one
+    /// constructor call site: a one-level loop used to leave `joined(joined(joined(..)))` at depth
+    /// 2, the render path recursed once per level, and `compute_stable_id` saw a deeper tag
+    /// sequence for identical output.  A work stack keeps the cost linear in the subtree.
+    ///
+    /// The flatten is also what lets `JoinedParts` use the plain derived `Drop`: with no nesting,
+    /// dismantling is a shallow drop rather than a recursive one.  The explicit worklist `Drop`
+    /// that duplicated this invariant is gone (one invariant, one enforcement point).
     fn from(parts: Box<[DiagMessage<'src>]>) -> Self {
-        Self(Some(parts))
+        let mut flat: Vec<DiagMessage<'src>> = Vec::with_capacity(parts.len());
+        let mut work = parts.into_vec();
+        work.reverse();
+        while let Some(part) = work.pop() {
+            match part {
+                DiagMessage::Joined(mut inner) => {
+                    let boxed = inner.take();
+                    work.extend(boxed.into_vec().into_iter().rev());
+                }
+                other => flat.push(other),
+            }
+        }
+        Self(Some(flat.into_boxed_slice()))
     }
 }
 
@@ -1011,29 +1045,6 @@ impl<'src> std::ops::Deref for JoinedParts<'src> {
     }
 }
 
-impl Drop for JoinedParts<'_> {
-    fn drop(&mut self) {
-        let Some(root) = self.0.take() else {
-            return;
-        };
-        // A flat `Joined` dismantles with no allocation; only a nested part
-        // allocates the worklist.  Each nested box is moved out and left empty,
-        // so its own `Drop` (and the per-part derived drop) is shallow.
-        let mut pending: Option<Vec<Box<[DiagMessage<'_>]>>> = None;
-        let mut parts = root;
-        loop {
-            for part in parts.into_vec() {
-                if let DiagMessage::Joined(mut inner) = part {
-                    pending.get_or_insert_with(Vec::new).push(inner.take());
-                }
-            }
-            match pending.as_mut().and_then(Vec::pop) {
-                Some(next) => parts = next,
-                None => break,
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub enum DiagMessage<'src> {
@@ -1076,27 +1087,9 @@ impl<'src> DiagMessage<'src> {
     /// sizing it for the whole subtree would need a recursive pre-pass whose own
     /// depth is user-controlled.
     pub fn joined(parts: Vec<DiagMessage<'src>>) -> Self {
-        // Flatten nested compositions to a **fixpoint**, depth-first and in order.  The
-        // previous one-level loop left `joined(joined(joined(..)))` at depth 2 while this
-        // comment claimed "depth is now 1 by construction": `joined` is public and nestable,
-        // the render path recursed once per level, and `compute_stable_id` saw a deeper tag
-        // sequence for identical output.  A work stack makes the claim true instead of
-        // softening it — every part is expanded once, so the cost stays linear in the subtree.
-        // (Ids for previously-nested-by-two-or-more input change once — the same latitude the
-        // accessor's "cross-run key, not persisted" contract granted the previous id changes.)
-        let mut flat: Vec<DiagMessage<'src>> = Vec::with_capacity(parts.len());
-        let mut work = parts;
-        work.reverse();
-        while let Some(part) = work.pop() {
-            match part {
-                DiagMessage::Joined(mut inner) => {
-                    let boxed = inner.take();
-                    work.extend(boxed.into_vec().into_iter().rev());
-                }
-                other => flat.push(other),
-            }
-        }
-        DiagMessage::Joined(JoinedParts::from(flat.into_boxed_slice()))
+        // The fixpoint flatten lives in `JoinedParts::from` (the single construction path), so
+        // this is a plain delegation and cannot drift from it.
+        DiagMessage::Joined(JoinedParts::from(parts.into_boxed_slice()))
     }
 
     /// Materialize into `out` (reusing its capacity across calls — the
@@ -1861,7 +1854,7 @@ pub struct Diagnostic<'src> {
     /// new language, the user block is preserved.  Labels are kind-derived
     /// first, then user-added — the same order the builders establish, since
     /// user builders only ever append.
-    kind_derived_labels: u32,
+    kind_derived_labels: LabelBoundary,
     /// Lifecycle of the derived view.  See [`Derivation`].
     derivation: Derivation,
     /// Views this diagnostic held before recent language switches — see [`SupersededView`].
@@ -1901,41 +1894,52 @@ static_assertions::assert_impl_all!(MultiSpan: Send, Sync);
 /// Stored language views = every language except the live one.
 ///
 /// The completeness argument for this cache is `live + stored == N_LANGS`: hold all of them and
-/// no rotation re-derives.  Deriving the count from `N_LANGS` makes a fourth language a **compile
-/// error** here instead of a silent LSP re-derive cliff (the failure the two-slot design already
-/// fixed once at `N_LANGS == 3`).
+/// no rotation re-derives.  Deriving the count from `N_LANGS` rather than hard-coding it means a
+/// fourth language widens the memo automatically instead of silently falling back to a re-derive
+/// per switch; the price is one more boxed slot (8 bytes) in `Diagnostic`, which the size guard
+/// below is the real tripwire for.
 const SUPERSEDED_SLOTS: usize = crate::diagnostics::i18n::N_LANGS - 1;
 const _: () = assert!(
     crate::diagnostics::i18n::N_LANGS == SUPERSEDED_SLOTS + 1,
     "the superseded-view memo must hold every language except the live one"
 );
 // `Derivation::Live/Poisoned` store the language discriminant in a `u8`
-// (`Lang::current() as u8`), and `i18n.rs` pins only that no language uses discriminant 0 —
-// not that the language *count* fits in a byte.  A 257th language would silently truncate
-// discriminants, so two languages alias and the superseded-view memo serves the wrong
-// language's view.  Pin the width where the type that depends on it is defined.
+// (`Lang::current() as u8`).  A 257th language would silently truncate discriminants, so two
+// languages alias and the superseded-view memo serves the wrong language's view.  `i18n.rs`
+// already pins `N_LANGS` against the byte range (next to the discriminants themselves); this pin
+// exists because the *dependent* type lives here, so widening `Lang` must fail at least once in
+// this file rather than only at a distance.  `i18n.rs` pins the non-zero discriminants and the
+// byte-range width; this pin restates the dependent-type obligation where the type lives.
 const _: () = assert!(
     crate::diagnostics::i18n::N_LANGS <= u8::MAX as usize + 1,
     "Derivation's language tag is a u8: it cannot represent every language discriminant"
 );
 
-/// Sentinel for [`Diagnostic::kind_derived_labels`]: the derived/user boundary is no longer a
-/// trustworthy count because the caller mutated `labels` through [`Diagnostic::labels_mut`].
+/// How many of [`Diagnostic::labels`] came from the kind's last derive.
 ///
 /// The boundary is normally a *count* (kind-derived labels first, user labels appended after),
-/// which is exact only while every mutation is an append.  A caller that inserts before or inside
-/// the derived block through the public `labels_mut` makes the count lie: the next `humanize`
-/// would treat inserted user labels as derived (dropping them) and re-append a real derived tail
-/// (duplicating it).  `labels_mut` therefore poisons the field, and `humanize` reconciles by
-/// **language-invariant identity** — `(span, kind)` — instead of position, never by
+/// which stays exact only while every mutation is an append.  A caller that inserts before or
+/// inside the derived block through [`Diagnostic::labels_mut`] makes the count lie: the next
+/// `humanize` would treat inserted user labels as derived (dropping them) and re-append a real
+/// derived tail (duplicating it).  `labels_mut` therefore records [`Self::Unknown`], and `humanize`
+/// reconciles by **language-invariant identity** — `(span, kind)` — instead of position, never by
 /// [`Label::dedup_key`] (which embeds the *localized* message, so a language switch between the
 /// surgery and the re-derive would duplicate every derived label).  A derived label re-derives to
 /// the same `(span, kind)` and is dropped and rebuilt in the current language, while every label
-/// whose `(span, kind)` the fresh block does not produce is user data and survives.  Deliberately
-/// `u32::MAX`: it also makes `can_swap_views`'s
-/// `labels.len() == kind_derived_labels` naturally false until the next derive, so no memo can be
-/// served across the surgery.
-const DERIVED_ALIGNMENT_UNKNOWN: u32 = u32::MAX;
+/// whose `(span, kind)` the fresh block does not produce is user data and survives.
+///
+/// This used to be a `u32` whose `u32::MAX` value meant "unknown", which made a two-state machine
+/// look like an integer: readers had to know the sentinel, `humanize` had to clamp before using it
+/// as a length, the invalid state was representable as `Exact(u32::MAX)`, and the memo guard below
+/// relied on `len == u32::MAX` being impossible.  The enum makes the two states the only two
+/// states; it costs 4 bytes of the `Diagnostic` size guard's headroom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LabelBoundary {
+    /// `labels[..n]` are the derived block; everything after is user data.
+    Exact(u32),
+    /// `labels_mut()` surgery invalidated the positional boundary: reconcile by `(span, kind)`.
+    Unknown,
+}
 
 /// One previous materialization of a diagnostic's kind-derived view.
 ///
@@ -1972,7 +1976,7 @@ struct SupersededView<'src> {
     labels: CovariantVec<'src, Label<'src>, 1>,
     help: Option<Cow<'src, str>>,
     suggestions: CovariantVec<'src, Suggestion<'src>, 1>,
-    kind_derived_labels: u32,
+    kind_derived_labels: LabelBoundary,
 }
 
 impl<'src> Clone for Diagnostic<'src> {
@@ -2144,8 +2148,8 @@ impl<'src> Diagnostic<'src> {
         // silently dropped as "derived", and the old derived tail re-appended as "user"
         // (duplicated).  Poison the count so the next `humanize` reconciles by `(span, kind)` —
         // language-invariant identity, not the localized `dedup_key` — instead of position; see
-        // `DERIVED_ALIGNMENT_UNKNOWN`.
-        self.kind_derived_labels = DERIVED_ALIGNMENT_UNKNOWN;
+        // `LabelBoundary::Unknown`.
+        self.kind_derived_labels = LabelBoundary::Unknown;
         &mut self.labels
     }
     pub fn related_errors_mut(&mut self) -> &mut Vec<RelatedError<'src>> {
@@ -2384,10 +2388,19 @@ impl<'src> Diagnostic<'src> {
                 feed_bytes!(&[1u8]);
                 // **Not** `span.file`: `FileId` is process-local (assignment varies with file-set
                 // order and LSP re-opens), so hashing it made the same finding carry different
-                // ids across runs — the opposite of this accessor's cross-run contract.  It also
-                // contributed nothing: for the first primary span `file_name_for(span.file)` is
-                // exactly `self.file_name()`, which is hashed below.  Ids change once (the
-                // accessor's documented latitude).
+                // ids across runs — the opposite of this accessor's cross-run contract.
+                //
+                // What is hashed instead is the *name* that file resolves to, through the same
+                // accessor the renderers use.  Relying on `self.file_name()` below alone was not
+                // enough: it is the constructor default `<input>` unless a producer set it, and an
+                // `augment`ed diagnostic can carry a span whose file's name lives in
+                // `foreign_sources`.  Two diagnostics from different files then hashed identically
+                // and merged in a tool's dedup set — the failure this accessor exists to prevent.
+                // Ids change once (the accessor's documented latitude).
+                match self.file_name_for(span.file) {
+                    Some(name) => feed_field!(name),
+                    None => feed_bytes!(&[0u8]),
+                }
                 feed_bytes!(&span.start.to_le_bytes());
                 feed_bytes!(&span.end.to_le_bytes());
             }
@@ -2753,7 +2766,21 @@ where
     let _in_flight = crate::diagnostics::i18n::EmitInFlight::new();
     /// A spawn costs ~50 µs, so chunking pays only once the unit count is well past it.
     const PARALLEL_HUMANIZE_MIN: usize = 64;
-    let threads = if diags.len() >= PARALLEL_HUMANIZE_MIN {
+    /// Where this pass actually goes parallel.
+    ///
+    /// `PARALLEL_HUMANIZE_MIN` is only a **necessary** floor: the claim loop needs `units / 2 >= 2`
+    /// units to keep two workers busy, i.e. `ceil(len / PARALLEL_STEAL_UNIT) >= 4`, i.e.
+    /// `len >= 3 * UNIT + 1` (= 97).  For `len ∈ [MIN, 96]` there is one unit per worker, so the
+    /// batch stays serial through the `else` below.  Naming the derived constant is what stops the
+    /// next tuning pass from "fixing" the comparison and silently reopening that window — a comment
+    /// defending an interaction does not survive an edit, a constant does.
+    const PARALLEL_EFFECTIVE_MIN: usize =
+        3 * PARALLEL_STEAL_UNIT + 1;
+    const _: () = assert!(
+        PARALLEL_HUMANIZE_MIN <= PARALLEL_EFFECTIVE_MIN,
+        "the derived cutoff must not be below its necessary floor"
+    );
+    let threads = if diags.len() >= PARALLEL_EFFECTIVE_MIN {
         // Gate on the **work granularity** ([`PARALLEL_STEAL_UNIT`]), not on the spawn cutoff: a
         // 100-diagnostic batch has 4 steal units and (say) 8 workers, but `len / MIN == 1` ran it
         // single-threaded — the claim loop never got units to balance.  Two units per worker keeps
@@ -2888,7 +2915,7 @@ impl<'src> Diagnostic<'src> {
             spans_user_set: false,
             help_user_set: false,
             suggestions_user_set: false,
-            kind_derived_labels: 0,
+            kind_derived_labels: LabelBoundary::Exact(0),
             stable_id_cache: AtomicU64::new(0),
         }
     }
@@ -3260,6 +3287,18 @@ impl<'src> Diagnostic<'src> {
     /// message, a stale derived-label count).  Spans and user-set structural fields are left
     /// alone — they are the diagnostic's identity — and the placeholder message is what makes
     /// the failure visible instead of empty.
+    ///
+    /// **Why `labels` is cleared even though `message`/`help`/`suggestions` are rendered into
+    /// locals first:** the label block is *not* rendered into a local.  `humanize` drains the
+    /// user tail into a local, truncates `self.labels` to zero, and then streams the fresh
+    /// derived block straight into `self.labels` through `kind.for_each_label` — which is the
+    /// label *renderer* (it runs Fluent and allocates each message).  A panic there leaves a
+    /// partial derived block in `self.labels` and the drained user tail dropped with the
+    /// unwinding local, so the old derived/user boundary is meaningless: keeping the survivors
+    /// would serve a truncated label set under the wrong provenance.  Clearing is the only
+    /// defined state.  The clear is load-bearing: the label surgery is not allocation-only —
+    /// `for_each_label` renders and allocates per label — and the pinned test below covers the
+    /// message path, not this one.
     fn poison_for_render(&mut self) {
         const PLACEHOLDER: &str = "<internal: diagnostic humanization panicked>";
         // A view stored before the panic describes fields this function is about to overwrite;
@@ -3283,7 +3322,7 @@ impl<'src> Diagnostic<'src> {
         if !self.suggestions_user_set {
             self.suggestions.clear();
         }
-        self.kind_derived_labels = 0;
+        self.kind_derived_labels = LabelBoundary::Exact(0);
         // Spans: leaving them alone is right only for `spans_user_set` (the caller's identity).
         // For a **kind-derived** set it is the one non-total field in this function's contract —
         // `with_kind` can swap the kind after a successful `humanize`, so the poisoned render would
@@ -3608,7 +3647,13 @@ impl<'src> Diagnostic<'src> {
         // unreachable in practice.  `min` below also tolerates external
         // mutation through `labels_mut()` that shrank the vector under our
         // bookkeeping.)
-        let prev_derived = (self.kind_derived_labels as usize).min(self.labels.len());
+        // Only `Exact` names a length; `Unknown` takes the identity-reconciliation branch below,
+        // where the positional value is unused.  (`labels_mut()` can still have shrunk the vector
+        // under our bookkeeping, hence the `min`.)
+        let prev_derived = match self.kind_derived_labels {
+            LabelBoundary::Exact(n) => (n as usize).min(self.labels.len()),
+            LabelBoundary::Unknown => 0,
+        };
         // Reuse both allocations instead of building fresh containers: move the
         // user-added tail aside (`drain` leaves the buffer's capacity intact),
         // truncate to zero, push the fresh derived block, then re-append the user
@@ -3621,7 +3666,7 @@ impl<'src> Diagnostic<'src> {
         // re-humanize.  This is a local type, so it does not touch `Diagnostic`'s
         // 384-byte footprint.
         let mut user: CovariantVec<'src, Label<'src>, 4> = CovariantVec::new();
-        let reconcile_unknown = self.kind_derived_labels == DERIVED_ALIGNMENT_UNKNOWN;
+        let reconcile_unknown = matches!(self.kind_derived_labels, LabelBoundary::Unknown);
         if reconcile_unknown {
             // `labels_mut` surgery invalidated the positional boundary.  Move every old label
             // aside; after the fresh block is materialized below, keep only those the fresh block
@@ -3649,7 +3694,7 @@ impl<'src> Diagnostic<'src> {
         }
         self.labels.truncate(0);
         // Stream the fresh derived block straight into the diagnostic's storage: no intermediate
-        // container per re-derive (the review's D1).  The sink writes `spans` for primary labels in
+        // container per re-derive.  The sink writes `spans` for primary labels in
         // the same pass, so labels are still walked exactly once.  The `kind` borrow is disjoint
         // from the two `&mut` field borrows the closure captures.
         {
@@ -3679,7 +3724,7 @@ impl<'src> Diagnostic<'src> {
             self.labels.len() <= (u32::MAX - 1) as usize,
             "kind derives more labels than the counter can represent"
         );
-        self.kind_derived_labels = self.labels.len() as u32;
+        self.kind_derived_labels = LabelBoundary::Exact(self.labels.len() as u32);
         for lbl in user.drain(..) {
             self.labels.push(lbl);
         }
@@ -3731,7 +3776,10 @@ impl<'src> Diagnostic<'src> {
         matches!(self.derivation, Derivation::Live { .. })
             && !self.help_user_set
             && !self.suggestions_user_set
-            && self.labels.len() == self.kind_derived_labels as usize
+            && matches!(
+                self.kind_derived_labels,
+                LabelBoundary::Exact(n) if n as usize == self.labels.len()
+            )
     }
 
     pub fn is_error(&self) -> bool {
@@ -3792,6 +3840,18 @@ impl<'src> Diagnostic<'src> {
                 self.spans.push(span);
             }
             self.spans_user_set = true;
+            self.invalidate_stable_id();
+        }
+        // The file name is the third part of the coordinate system the spans above now point
+        // into, so it moves with them.  `augment` used to copy spans and `(source, source_file)`
+        // but never the name: a diagnostic still carrying the constructor default `<input>` then
+        // rendered `┌─ <input>:LINE:COL` over `file.rs` coordinates — silently, because the
+        // renderers' pairing check compares source-with-file and `<input>` matched, and because
+        // `stable_id` hashed `<input>` as well, so distinct files collapsed in a dedup set.
+        // `--only-files` filtering was wrong for the same reason.
+        if !is_real_file_name(self.file_name()) && is_real_file_name(other.file_name()) {
+            self.file_name = other.file_name.clone();
+            // `stable_id` hashes the file name (see `invalidate_stable_id`'s coverage note).
             self.invalidate_stable_id();
         }
         if self.source.is_none() {
@@ -4674,7 +4734,7 @@ fn is_shaped_three(nb: &[u8]) -> bool {
 ///   2. longer common prefix with the input (so `E03` → `E030`, not `E003`)
 ///   3. lexicographically smaller code (stable, deterministic output)
 ///
-/// **Considered and rejected (2026 review, §3.2):** (a) a first-char × length bucket index over
+/// **Considered and rejected:** (a) a first-char × length bucket index over
 /// the 452-entry non-shaped scan — its own 4-comparison filter is already below timing resolution
 /// for a single CLI `--explain` typo; (b) banded OSA (Ukkonen width `2r+1`) for `max_dist ≥ 2`,
 /// which only applies to ≥6-char non-shaped needles and whose call frequency is near zero.
@@ -6185,34 +6245,69 @@ pub(crate) struct LinePrefixTables {
     trusted: usize,
 }
 
+/// The three states a packed `(off, len)` slot encodes.
+///
+/// The packing itself stays: 8 bytes per line instead of 12 keeps the table affordable at
+/// `entries < 2^16` scale.  What it must not also do is leave the *decoding* implicit — `get` and
+/// `is_trusted` both read the sentinel, and a third reader would have to re-derive which `len`
+/// values are legal.  One `match` with named arms is the definition; the collision guard lives in
+/// it, so a new consumer cannot forget it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineSlot {
+    /// A real sparse table at `entries[off..off + len]`.
+    Table { off: u32, len: u32 },
+    /// The scan proved the line ASCII: char column equals byte column, no table needed.
+    Ascii,
+    /// The high-byte gate cut this line short; the table is rebuilt on demand (`char_col`).
+    Unknown,
+}
+
 impl LinePrefixTables {
+    /// Decode one packed slot.  `(u32::MAX, 0)` is ASCII, `(u32::MAX, 1)` is "gate-cut"; any other
+    /// `u32::MAX` offset is a packing bug, and `close_line` asserts it cannot be produced (a real
+    /// offset is bounded by `MAX_PREFIX_HIGH_BYTES`).
+    #[inline]
+    fn decode_slot(slot: (u32, u32)) -> LineSlot {
+        match slot {
+            (u32::MAX, 0) => LineSlot::Ascii,
+            (u32::MAX, len) => {
+                debug_assert!(
+                    len <= 1,
+                    "unknown/ASCII sentinel must not carry a table length"
+                );
+                LineSlot::Unknown
+            }
+            (off, len) => LineSlot::Table { off, len },
+        }
+    }
+
     /// The authoritative sparse table for `line`, or `None` when the line is
     /// (proven) ASCII or has no slot at all.
     #[inline]
     pub(crate) fn get(&self, line: usize) -> Option<&[(u32, u32)]> {
-        let &(off, len) = self.spans.get(line)?;
-        if off == u32::MAX {
-            // `(MAX, 0)` is proven ASCII; `(MAX, 1)` is "the gate cut this line short".
-            // Both have no table; only the former is authoritative without a rebuild.
-            debug_assert!(
-                len <= 1,
-                "unknown/ASCII sentinel must not carry a table length"
-            );
-            return None;
+        match Self::decode_slot(*self.spans.get(line)?) {
+            LineSlot::Table { off, len } => {
+                Some(&self.entries[off as usize..off as usize + len as usize])
+            }
+            // Both sentinels mean "no table"; only `Ascii` is authoritative without a rebuild,
+            // which is `is_trusted`'s question, not this one's.
+            LineSlot::Ascii | LineSlot::Unknown => None,
         }
-        Some(&self.entries[off as usize..off as usize + len as usize])
     }
 
     /// Is this line's slot authoritative (a real table, or a proven-ASCII line)?
     ///
-    /// Past the frontier only the ASCII sentinel is authoritative: a line the gate cut
-    /// short carries `(MAX, 1)` and must take the on-demand rebuild.
+    /// Past the frontier only the ASCII slot is authoritative: a line the gate cut short carries
+    /// `(MAX, 1)` and must take the on-demand rebuild.
     #[inline]
     pub(crate) fn is_trusted(&self, line: usize) -> bool {
         if line < self.trusted {
             return true;
         }
-        matches!(self.spans.get(line), Some(&(u32::MAX, 0)))
+        matches!(
+            self.spans.get(line).copied().map(Self::decode_slot),
+            Some(LineSlot::Ascii)
+        )
     }
 
     #[inline]
@@ -7231,7 +7326,7 @@ mod tests {
             labels: Default::default(),
             help: None,
             suggestions: Default::default(),
-            kind_derived_labels: 0,
+            kind_derived_labels: LabelBoundary::Exact(0),
         };
         let mut d = Diagnostic::error("x");
         d.store_superseded(view(1));
@@ -7251,6 +7346,66 @@ mod tests {
         d.store_superseded(view(1));
         assert!(d.take_superseded(1).is_some());
         assert!(d.take_superseded(2).is_some());
+    }
+
+    /// `augment` copies the spans and the source they belong to, so it must copy the file name
+    /// too: the header renders `<file>:LINE:COL` from the name, `--only-files` filters on it and
+    /// `stable_id` hashes it.  The mislabel was silent — the renderers' pairing check compares
+    /// source-with-file, and the constructor default `<input>` satisfied it for any file.
+    #[test]
+    fn augment_adopts_the_other_diagnostics_real_file_name() {
+        let span = Span::new(FileId::DUMMY, 0, 1);
+        let mut other = Diagnostic::error("boom").with_span(span);
+        other.set_file_name("real.ps");
+
+        let mut target = Diagnostic::error("context");
+        assert_eq!(target.file_name(), "<input>", "constructor default");
+        target.augment(&other);
+        assert_eq!(
+            target.file_name(),
+            "real.ps",
+            "the name must travel with the spans it names"
+        );
+
+        // A real name is never replaced by an augmentation, and a synthetic one is never adopted.
+        let mut named = Diagnostic::error("context");
+        named.set_file_name("mine.ps");
+        named.augment(&other);
+        assert_eq!(named.file_name(), "mine.ps");
+
+        let mut synthetic = Diagnostic::error("synthetic");
+        synthetic.set_file_name("<generated>");
+        let mut from_default = Diagnostic::error("context");
+        from_default.augment(&synthetic);
+        assert_eq!(
+            from_default.file_name(),
+            "<input>",
+            "a synthetic name is not a file name"
+        );
+    }
+
+    /// Identical offsets and message, two different files, names reached only through
+    /// `foreign_sources`: the ids must differ.  They used to collide because the span arm hashed
+    /// nothing and the later field hashed the primary name, which is the constructor default
+    /// `<input>` for both — the exact cross-file merge this accessor exists to prevent.
+    #[test]
+    fn stable_id_separates_files_reached_through_foreign_sources() {
+        let fa = FileId::from_raw(1);
+        let fb = FileId::from_raw(2);
+        let mk = |file: FileId, name: &'static str| {
+            Diagnostic::error("same message")
+                .with_span(Span::new(file, 10, 20))
+                .with_foreign_source(file, name, "def f() {}")
+        };
+        let a = mk(fa, "a.ps");
+        let b = mk(fb, "b.ps");
+        assert_eq!(a.file_name(), "<input>");
+        assert_eq!(a.file_name_for(fa), Some("a.ps"));
+        assert_ne!(
+            a.stable_id(),
+            b.stable_id(),
+            "the same finding in two files must not share a dedup id"
+        );
     }
 
     /// The length-prefix discipline in `compute_stable_id` is what stops NUL-containing fields
@@ -7522,8 +7677,8 @@ mod tests {
         }
     }
 
-    /// A review claimed a poisoned diagnostic that was read via `stable_id()` keeps the
-    /// placeholder identity after a language-switch recovery.  It cannot: `compute_stable_id`
+    /// A poisoned diagnostic that was read via `stable_id()` must not keep the placeholder
+    /// identity after a language-switch recovery.  It does not: `compute_stable_id`
     /// feeds `kind.feed_identity()` (slug + argument values, language- and text-invariant), so
     /// the placeholder message never reaches an id.  This pins the real contract — a poisoned
     /// diagnostic and a healthy peer of the same kind already share an id, before and after
@@ -10266,7 +10421,8 @@ mod tests {
         // sorted-view cache (`OnceLock<Box<[Span]>>`, added so a dirty
         // `MultiSpan` sorts once per dirty epoch instead of on every
         // `primary()` read) + 8 B of padding for the `kind_derived_labels`
-        // bookkeeping field that makes `humanize` preserve user labels.
+        // bookkeeping boundary (now a two-variant enum, 4 bytes of payload + tag)
+        // that makes `humanize` preserve user labels.
     }
 
     #[test]
@@ -10786,7 +10942,7 @@ mod tests {
             user_span,
             "user label survives the re-derive"
         );
-        assert_eq!(diag.kind_derived_labels as usize, derived_len);
+        assert_eq!(diag.kind_derived_labels, LabelBoundary::Exact(derived_len as u32));
     }
 
     /// The same defect with the insertion INSIDE the derived block (not a prepend, not an
@@ -10814,7 +10970,7 @@ mod tests {
         assert_eq!(diag.labels[0].span, kind_span);
         assert_eq!(diag.labels[derived_len - 1].span, found_span);
         assert_eq!(diag.labels.last().unwrap().span, user_span);
-        assert_eq!(diag.kind_derived_labels as usize, derived_len);
+        assert_eq!(diag.kind_derived_labels, LabelBoundary::Exact(derived_len as u32));
     }
 
     /// The post-`labels_mut` reconciliation must be **language-invariant**.
@@ -10853,7 +11009,7 @@ mod tests {
             derived_len,
             "a language switch after `labels_mut` must re-derive, not append a second-language block"
         );
-        assert_eq!(diag.kind_derived_labels as usize, derived_len);
+        assert_eq!(diag.kind_derived_labels, LabelBoundary::Exact(derived_len as u32));
     }
 
     /// The `humanize` latch is keyed to [`Lang`]: a language change must

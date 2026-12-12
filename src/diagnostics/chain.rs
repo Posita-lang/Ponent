@@ -1642,9 +1642,8 @@ mod tests {
         chain.push(ChainEntry::new(ChainEntryKind::Call, None, ""));
         let out = chain.render_with_index(false, None, "", None, 40, 4);
         assert_eq!(out.lines().nth(1), Some("    : called from here"));
-        // Re-assert the indent numerically: a review of this file suspected the literal had lost
-        // three of its four spaces (it has not — this is the transcription that was doubted), and a
-        // numeric check cannot be defeated by whitespace mangling in the literal itself.
+        // Re-assert the indent numerically: the literal carries four spaces, and a numeric check
+        // cannot be defeated by whitespace mangling in the literal itself.
         let row = out.lines().nth(1).expect("second row");
         assert_eq!(
             row.len() - row.trim_start().len(),
