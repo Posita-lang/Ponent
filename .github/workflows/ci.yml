@@ -136,7 +136,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: aarch64-test
-      - run: sudo apt-get update && sudo -A apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user-static
+      # `qemu-user-static` no longer installs on Ubuntu 26.04 (resolute): it is
+      # now a *virtual* package provided by `qemu-user-binfmt`, which registers
+      # the binfmt handlers and pulls in `qemu-user`, the package that actually
+      # ships the emulation binaries.  `qemu-user-binfmt` is a real package on
+      # older images too (noble ships it as well, depending on the dynamic
+      # `qemu-user`), so one line works on both runner images.
+      - run: sudo apt-get update && sudo -A apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user-binfmt
       - run: cargo test --bin ponent --locked --target aarch64-unknown-linux-gnu -- ascii
         env:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
@@ -144,7 +150,13 @@ jobs:
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
           # `-L` supplies the aarch64 loader and libc for the dynamically linked
           # test binary; without it qemu exits with ENOENT on the interpreter.
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64-static -L /usr/aarch64-linux-gnu
+          #
+          # The runner is `qemu-aarch64`, the *un-suffixed* name.  Resolute's
+          # `qemu-user` dropped the `-static` suffix entirely (its binaries are
+          # all static; the deb contains no `qemu-*-static` entries), and older
+          # images ship a dynamically linked `qemu-aarch64` under that same
+          # name — so the bare name is the one that resolves on both.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
 
   # Target *checks* for the backends an x86 runner cannot see.
   #
