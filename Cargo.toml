@@ -189,6 +189,19 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 # build-script dependency graph.
 ponent-codegen = { path = "tools/codegen", version = "0.0.0", default-features = false }
 
+# Z3 is compiled by `z3-sys`'s build script through `cmake`, which infers `CMAKE_BUILD_TYPE`
+# from the *build script's* opt level — and at the dev profile's default 0 that is a Debug C++
+# build.  An unoptimised Z3 is not a debugging convenience here; it is a different solver in
+# practice.  MEASURED on a captured synthesis query that the official Release build answers in
+# 25 s: the Debug build does not finish inside a 120 s budget, which turned decidable queries
+# into `unknown` answers and truncated refinement to the any-time partial invariant.  Raising
+# the level for build scripts leaves the crate's own Rust code at its profile's setting.
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.test.build-override]
+opt-level = 3
+
 [profile.release]
 # Whole-program optimisation + a single codegen unit: better inlining
 # across the (large) parser / types / solver modules.

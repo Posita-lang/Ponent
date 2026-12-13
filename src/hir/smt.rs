@@ -1546,14 +1546,6 @@ impl SmtSolver {
             if let Some(reason) = solver.get_reason_unknown() {
                 eprintln!("smt: undecided after {elapsed_ms} ms (budget {timeout_ms} ms): {reason}");
             }
-            // Experiment: the first undecided query of the process is printed verbatim, so the
-            // exact script can be replayed through the reference front end and through this
-            // library outside the compiler.
-            static DUMPED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!("==== begin undecided query ====\n{smt}==== end undecided query ====");
-            }
             if elapsed_ms >= timeout_ms {
                 SmtResult::Timeout
             } else {
