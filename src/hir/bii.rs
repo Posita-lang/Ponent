@@ -82,7 +82,7 @@
 //!   one round-trip per query the raw count matches that bound, and
 //!   `query_budget_floor` sizes the checker's budget at `4W + 64`
 //!   accordingly. A wall-clock deadline (`BII_WALL_CLOCK_DEADLINE_MS`)
-//!   plus a 10 s per-query ceiling (`BII_QUERY_TIMEOUT_MS`) bound the
+//!   plus a per-query ceiling (`BII_QUERY_TIMEOUT_MS`) bound the
 //!   total synthesis time; both drivers return the any-time partial
 //!   invariant when either fires.
 //!
@@ -483,10 +483,10 @@ pub(crate) fn template_level_for(
 /// search on quantified bit-vector queries is slower than the standalone
 /// `z3` binary's on identical SMT-LIB text (the binary's auto-configured
 /// tactic decides, under a second, queries the library needs ~18–20 s for).
-/// At 10 s those decidable queries came back `unknown` and the drivers
-/// lost their synthesised invariants, so the worst measured case plus
-/// margin is the floor; the wall-clock deadline still bounds a run to
-/// 300 s plus at most one query over it.
+/// At a 10 s ceiling those decidable queries came back `unknown` and the
+/// drivers lost their synthesised invariants, so the worst measured case
+/// plus margin is the floor; the wall-clock deadline still bounds a run to
+/// `BII_WALL_CLOCK_DEADLINE_MS` plus at most one query over it.
 pub(crate) const BII_QUERY_TIMEOUT_MS: u64 = 120_000;
 
 /// Wall-clock budget for ONE synthesis driver run (both drivers). When it
@@ -951,8 +951,9 @@ pub(crate) fn synthesize_bitwise_bii(
     // BII refinement issues exists/forall bit-vector queries that are much
     // harder than plain discharge queries; give the solver a synthesis-grade
     // budget instead of the default, which makes these fail closed. The
-    // per-query ceiling is the 10 s synthesis budget; the wall-clock
-    // deadline below bounds the whole run.
+    // per-query ceiling is `BII_QUERY_TIMEOUT_MS`, raised rather than
+    // assigned so a caller's deliberately larger budget survives; the
+    // wall-clock deadline below bounds the whole run.
     let _guard = solver.with_timeout_raised(BII_QUERY_TIMEOUT_MS);
     let deadline = Deadline::started(BII_WALL_CLOCK_DEADLINE_MS);
     // Escalate the template level only as far as the row cap allows
