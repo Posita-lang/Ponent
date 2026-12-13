@@ -1409,6 +1409,14 @@ impl SmtSolver {
         {
             let mut params = z3::Params::new();
             params.set_u32("timeout", timeout_ms.min(u32::MAX as u64) as u32);
+            // These queries ask ∃∀ questions about a bit-vector transition.  E-matching answers
+            // them by instantiating the two quantifiers, and on the goals this layer emits that
+            // does not converge: a failing run records 1200 instantiations with 873 missed,
+            // 260 272 bit-blasted boolean variables and `rlimit` 1 591 630, where model-based
+            // instantiation reaches the same answer with five.  Measured on a known-slow instance:
+            // `rlimit` 4 336 111 and over 200 s with e-matching, 32 651 and 394 ms without it.
+            params.set_bool("ematching", false);
+            params.set_bool("mbqi", true);
             solver.set_params(&params);
         }
 
