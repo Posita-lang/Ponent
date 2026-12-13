@@ -1586,6 +1586,7 @@ impl SmtSolver {
                     smt.len(),
                     own.contains(smt.trim_end_matches('\n'))
                 );
+                eprintln!("==== begin solver view ====\n{own}==== end solver view ====");
                 let retry = z3::Solver::new();
                 // A known-trivial query timed here, against the same build in a clean process,
                 // separates "this process is pathologically slow" from "this formula is hard".
