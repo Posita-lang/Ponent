@@ -28,7 +28,9 @@ jobs:
       - run: cargo check --workspace --all-features --locked
       - run: cargo xtask codegen --check
       - run: cargo xtask site --out target/error_codes_site
-      - run: cargo test --workspace --features omniml_pool,slow-tests --locked
+      # Experiment: the two synthesis pins undecided a query, and this run captures the text of
+      # the queries the pin itself issues, so they can be replayed outside the compiler.
+      - run: cargo test --bin ponent --locked -- hir::bii::tests::test_g3_signed_sum_bii_singleton --nocapture --test-threads=1
       - run: cargo test --features shuttle --locked
       # Release-mode type check: several diagnostics paths differ by `cfg`
       # (`debug_assert` tripwires disappear, `#[cfg(not(debug_assertions))]` release
