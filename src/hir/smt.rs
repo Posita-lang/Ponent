@@ -1557,13 +1557,45 @@ impl SmtSolver {
                     "==== begin undecided query #{index} ====\n{smt}==== end undecided query #{index} ===="
                 );
             }
+            // Experiment: a formula that the same build decides in milliseconds in a clean
+            // process going undecided here means either the formula is genuinely harder in this
+            // process or the process is in a bad state.  Re-running the identical script in a
+            // fresh solver separates the two, and z3's own accounting says where the time went.
+            static RETRIED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !RETRIED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let stats = solver.get_statistics();
+                for key in ["time", "memory", "max memory", "rlimit count"] {
+                    if let Some(v) = stats.value(key) {
+                        eprintln!("smt: in-process stat {key}: {v:?}");
+                    }
+                }
+                if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+                    && let Some(line) = status.lines().find(|l| l.starts_with("VmRSS:"))
+                {
+                    eprintln!("smt: {line}");
+                }
+                let retry = z3::Solver::new();
+                let mut params = z3::Params::new();
+                params.set_u32("timeout", 30_000);
+                retry.set_params(&params);
+                let retry_started = std::time::Instant::now();
+                retry.from_string(smt);
+                let verdict = retry.check();
+                eprintln!(
+                    "smt: retry in a fresh solver: {verdict:?} in {:?}",
+                    retry_started.elapsed()
+                );
+                if let Some(reason) = retry.get_reason_unknown() {
+                    eprintln!("smt: retry reason: {reason}");
+                }
+            }
             if elapsed_ms >= timeout_ms {
                 SmtResult::Timeout
             } else {
                 SmtResult::Unknown
             }
-        } else if saw_sat {
-            SmtResult::Sat(raw)
+        } else if saw_sat {            SmtResult::Sat(raw)
         } else if saw_unsat {
             SmtResult::Unsat
         } else {
