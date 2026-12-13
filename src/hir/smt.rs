@@ -1428,19 +1428,17 @@ impl SmtSolver {
         // the same way).  Requests — `(check-sat)`, `(get-model)`, `(push)`, `(pop n)` — flush the
         // stream first, because each is an action on the solver rather than part of the formula.
         let mut pending = String::new();
-        let flush = |solver: &z3::Solver, pending: &mut String| -> Option<SmtResult> {
+        // The blocks this query feeds to the parser, kept so a failure can report them.  A single
+        // `from_string` of the whole script installs three assertions for this class of query;
+        // a per-block feed is the only thing that can make the solver hold more.
+        let mut fed_blocks: Vec<String> = Vec::new();
+        let mut flush = |solver: &z3::Solver, pending: &mut String| -> Option<SmtResult> {
             if pending.trim().is_empty() {
                 pending.clear();
                 return None;
             }
+            fed_blocks.push(pending.clone());
             let asserts = pending.matches("(assert").count();
-            // Experiment: the replays feed the whole script in one call, so this records the text
-            // the parser actually receives per block — the one thing the caller's script cannot
-            // show.
-            static FED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            if FED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
-                eprintln!("==== begin fed block ====\n{pending}==== end fed block ====");
-            }
             let before = solver.get_assertions().len();
             solver.from_string(std::mem::take(pending));
             // Fail closed when the parser did not install every assertion: a partially
@@ -1553,16 +1551,10 @@ impl SmtSolver {
             if let Some(reason) = solver.get_reason_unknown() {
                 eprintln!("smt: undecided after {elapsed_ms} ms (budget {timeout_ms} ms): {reason}");
             }
-            // Experiment: the first few undecided queries of the process are printed verbatim,
-            // so the exact scripts can be replayed through the reference front end and through
-            // this library outside the compiler.
-            static DUMPED: std::sync::atomic::AtomicUsize =
-                std::sync::atomic::AtomicUsize::new(0);
-            let index = DUMPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if index < 4 {
-                eprintln!(
-                    "==== begin undecided query #{index} ====\n{smt}==== end undecided query #{index} ===="
-                );
+            // The blocks this query fed to the parser: the only text that can explain a solver
+            // state larger than one `from_string` of the same script.
+            for (i, block) in fed_blocks.iter().enumerate() {
+                eprintln!("==== begin fed block #{i} ====\n{block}==== end fed block #{i} ====");
             }
             // Experiment: a formula that the same build decides in milliseconds in a clean
             // process going undecided here means either the formula is genuinely harder in this
