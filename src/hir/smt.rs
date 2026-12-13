@@ -1400,14 +1400,25 @@ impl SmtSolver {
         }
 
         let wants_model = smt.contains("(get-model)");
-        // A plain, auto-configured solver, with the script's own `(set-logic …)` fed through the
-        // parser below: that is the configuration the SMT-LIB front end runs, and z3 then picks
-        // its tactic from the assertions.  `Solver::new_for_logic` is *not* equivalent — measured
-        // on captured drivers it replaces the auto-configured tactic with the logic's own, and a
-        // quantified-BV query the auto-configured solver decides in seconds does not decide at all
-        // under a 30 s budget.
-        let solver = z3::Solver::new();
-        {
+        // A solver built for the script's declared logic is the configuration the SMT-LIB front
+        // end runs, and on captured drivers it is the only construction that decides quantified
+        // bit-vector goals quickly.  Its tactic must not be touched afterwards: installing a
+        // parameter through `set_params` replaces the logic-derived setup, and a goal the
+        // logic-configured solver decides in seconds then goes undecided for the whole budget.
+        // The budget is therefore enforced per call in the command loop below, which spends what
+        // is left of it before each `(check-sat)`.
+        let declared_logic = smt.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("(set-logic ")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        });
+        let solver = match declared_logic {
+            Some(logic) => z3::Solver::new_for_logic(logic).unwrap_or_else(z3::Solver::new),
+            None => z3::Solver::new(),
+        };
+        if declared_logic.is_none() {
             let mut params = z3::Params::new();
             params.set_u32("timeout", timeout_ms.min(u32::MAX as u64) as u32);
             solver.set_params(&params);
