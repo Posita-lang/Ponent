@@ -1434,6 +1434,13 @@ impl SmtSolver {
                 return None;
             }
             let asserts = pending.matches("(assert").count();
+            // Experiment: the replays feed the whole script in one call, so this records the text
+            // the parser actually receives per block — the one thing the caller's script cannot
+            // show.
+            static FED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            if FED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+                eprintln!("==== begin fed block ====\n{pending}==== end fed block ====");
+            }
             let before = solver.get_assertions().len();
             solver.from_string(std::mem::take(pending));
             // Fail closed when the parser did not install every assertion: a partially
