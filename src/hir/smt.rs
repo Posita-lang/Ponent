@@ -1563,11 +1563,9 @@ impl SmtSolver {
             static RETRIED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !RETRIED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                let stats = solver.get_statistics();
-                for key in ["time", "memory", "max memory", "rlimit count"] {
-                    if let Some(v) = stats.value(key) {
-                        eprintln!("smt: in-process stat {key}: {v:?}");
-                    }
+                let all_stats = solver.get_statistics();
+                for entry in all_stats.entries() {
+                    eprintln!("smt: stat {} = {:?}", entry.key, entry.value);
                 }
                 if let Ok(status) = std::fs::read_to_string("/proc/self/status")
                     && let Some(line) = status.lines().find(|l| l.starts_with("VmRSS:"))
