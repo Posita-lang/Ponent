@@ -1421,6 +1421,8 @@ impl SmtSolver {
         let mut saw_unknown = false;
         let mut last_verdict: Option<z3::SatResult> = None;
         let started = std::time::Instant::now();
+        // The budget installed on the solver, tracked so a later `(check-sat)` only lowers it.
+        let mut budget_set = timeout_ms;
         // Declarations and assertions go in as one stream per request, not one command at a time:
         // the binary read a single SMT-LIB stream, and the front end configures itself from the
         // whole prefix it has seen (a `(set-logic …)` seen command-by-command does not configure
@@ -1453,7 +1455,23 @@ impl SmtSolver {
                     if let Some(err) = flush(&solver, &mut pending) {
                         return err;
                     }
-                    let verdict = solver.check();
+                    // The budget bounds the *call*, not each check.  Reinstalling it per
+                    // `(check-sat)` let a transcript with several checks spend the whole budget
+                    // once per check — a 120 s query ran for 209 s — so each check gets what is
+                    // left, and a transcript that has spent it reports `unknown` without asking.
+                    let spent = started.elapsed().as_millis() as u64;
+                    let remaining = timeout_ms.saturating_sub(spent);
+                    let verdict = if remaining == 0 {
+                        z3::SatResult::Unknown
+                    } else {
+                        if remaining + 1_000 < budget_set {
+                            let mut params = z3::Params::new();
+                            params.set_u32("timeout", remaining.min(u32::MAX as u64) as u32);
+                            solver.set_params(&params);
+                            budget_set = remaining;
+                        }
+                        solver.check()
+                    };
                     match verdict {
                         z3::SatResult::Sat => {
                             saw_sat = true;
