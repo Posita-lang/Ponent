@@ -1587,6 +1587,17 @@ impl SmtSolver {
                     own.contains(smt.trim_end_matches('\n'))
                 );
                 let retry = z3::Solver::new();
+                // A known-trivial query timed here, against the same build in a clean process,
+                // separates "this process is pathologically slow" from "this formula is hard".
+                let baseline_started = std::time::Instant::now();
+                retry.from_string(
+                    "(declare-const b Int)\n(assert (> b 3))\n(check-sat)\n",
+                );
+                let baseline = retry.check();
+                eprintln!(
+                    "smt: baseline trivial query: {baseline:?} in {:?}",
+                    baseline_started.elapsed()
+                );
                 let mut params = z3::Params::new();
                 params.set_u32("timeout", 30_000);
                 retry.set_params(&params);
