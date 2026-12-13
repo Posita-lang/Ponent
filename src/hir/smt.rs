@@ -1400,12 +1400,26 @@ impl SmtSolver {
         }
 
         let wants_model = smt.contains("(get-model)");
-        // A plain, auto-configured solver, with the script's own `(set-logic …)` fed through the
-        // parser below.  Measured on captured drivers at the release this crate links, the
-        // auto-configured solver is the faster construction (0.34 s against 1.08 s for a solver
-        // built from the declared logic), and installing the budget parameter does not change its
-        // search (identical `rlimit` and `bv bit2core`).
-        let solver = z3::Solver::new();
+        // `Z3_set_logic` is a *context* operation and the crate's solvers share one thread-local
+        // context, so parsing the script's `(set-logic …)` commits that context for every later
+        // query in the same thread: the first logic seen in a thread then configures all of them.
+        // A thread that solves integer queries before a bit-vector one therefore runs the
+        // bit-vector script under integer settings, which is not a slower build of the same search
+        // but a different one — measured as `rlimit` 1 591 630 against 27 759 for the same script
+        // in a fresh context, and a query that decides in 112 ms going undecided for 135 s.
+        // The logic is applied to this query's solver at construction instead, and the command
+        // loop skips `(set-logic …)` when feeding the stream.
+        let declared_logic = smt.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix("(set-logic ")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        });
+        let solver = match declared_logic {
+            Some(logic) => z3::Solver::new_for_logic(logic).unwrap_or_else(z3::Solver::new),
+            None => z3::Solver::new(),
+        };
         {
             let mut params = z3::Params::new();
             params.set_u32("timeout", timeout_ms.min(u32::MAX as u64) as u32);
@@ -1524,6 +1538,9 @@ impl SmtSolver {
                         .unwrap_or(1);
                     solver.pop(n);
                 }
+                // See above: the logic configures the context, not this solver, so it must not be
+                // parsed into the stream.
+                _ if command.starts_with("(set-logic") => {}
                 // The per-query budget is a `Params` value, not part of the formula, and no driver
                 // emits solver options.
                 _ if command.starts_with("(set-option") => {}
