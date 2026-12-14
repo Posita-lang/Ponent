@@ -123,6 +123,15 @@ pub(crate) enum QuantifierEngine {
     ModelBased,
 }
 
+/// Work allowed to the preferred engine before the default engine takes over.
+///
+/// The bit-vector goals model-based instantiation decides cost 32 651–47 594 `rlimit` units, so this
+/// is roughly four times their cost.  A goal it cannot decide inside this budget is handed to
+/// e-matching with the caller's whole bound — the engine that finishes the rest — and because this is
+/// a count of solver work rather than a duration, the handover happens at the same point on every
+/// machine.
+pub(crate) const MODEL_BASED_RLIMIT: u32 = 200_000;
+
 fn top_level_commands(script: &str) -> Vec<&str> {
     let mut commands = Vec::new();
     let mut depth = 0usize;
@@ -1439,16 +1448,22 @@ impl SmtSolver {
         if let Err(msg) = self.ensure_available() {
             return SmtResult::Error(msg);
         }
-        // The caller declared the engine and the work bound, so this layer has nothing left to
-        // choose: one solve, under the declared engine, inside the caller's bound.  Clamping the
-        // declared engine to a smaller preference budget was wrong — it cancelled goals that the
-        // declared engine could have decided within the bound its own caller set.
-        self.run_script_here(
-            smt,
-            self.engine.get(),
-            *self.timeout_ms.borrow(),
-            self.query_rlimit.get(),
-        )
+        let budget = *self.timeout_ms.borrow();
+        let bound = self.query_rlimit.get();
+        if self.engine.get() == QuantifierEngine::Default {
+            return self.run_script_here(smt, QuantifierEngine::Default, budget, bound);
+        }
+        // The declared engine is *preferred*, not imposed: some goals of one encoding are decided by
+        // it (the bounded bit-vector templates cost 32 651–47 594 units under model-based
+        // instantiation) and others are finished only by e-matching.  The preference is bounded by
+        // `rlimit` — a count of solver work, not elapsed time — so the handover happens at the same
+        // point on every machine, and the fallback runs under the caller's own bound rather than
+        // whatever remained of a shorter preference budget.
+        let preferred = Some(MODEL_BASED_RLIMIT.min(bound.unwrap_or(u32::MAX)));
+        match self.run_script_here(smt, QuantifierEngine::ModelBased, budget, preferred) {
+            decided @ (SmtResult::Sat(_) | SmtResult::Unsat) => decided,
+            _ => self.run_script_here(smt, QuantifierEngine::Default, budget, bound),
+        }
     }
 
     /// Solve one SMT-LIB2 script under one quantifier engine, budget, and optional resource bound.
