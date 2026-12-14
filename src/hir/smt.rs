@@ -348,17 +348,6 @@ impl SmtSolver {
         *self.timeout_ms.borrow_mut() = timeout_ms;
     }
 
-    /// Temporarily raises the solver timeout and returns a guard that
-    /// restores the previous value on drop (including panic unwind).
-    pub(crate) fn with_timeout_raised<'a>(&'a self, ms: u64) -> TimeoutGuard<'a> {
-        let previous = *self.timeout_ms.borrow();
-        self.set_timeout(ms);
-        TimeoutGuard {
-            solver: self,
-            previous_ms: previous,
-        }
-    }
-
     /// Solve the queries issued through this solver under `engine` until the guard drops.
     ///
     /// The caller declares this because it chose the encoding: a bit-vector ∃∀ goal and an
@@ -2158,21 +2147,6 @@ mod tests {
             "no signed set → unsigned bvuge (got: {})",
             unsigned_out
         );
-    }
-}
-
-/// RAII guard that restores the solver's timeout to its previous value
-/// when dropped. Used by synthesis entry points that temporarily raise
-/// the budget for hard ∃∀ queries without leaking the elevation to
-/// subsequent callers of the same solver instance.
-pub(crate) struct TimeoutGuard<'a> {
-    solver: &'a SmtSolver,
-    previous_ms: u64,
-}
-
-impl<'a> Drop for TimeoutGuard<'a> {
-    fn drop(&mut self) {
-        self.solver.set_timeout(self.previous_ms);
     }
 }
 

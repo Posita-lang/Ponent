@@ -5372,7 +5372,7 @@ mod tests {
         assert!(
             matches!(
                 solver.run_raw_query(CAPTURED_BV_REFINE_QUERY),
-                crate::hir::smt::RawQueryOutcome::Sat
+                crate::hir::smt::RawQueryOutcome::Sat(_)
             ),
             "the model-based engine must decide the captured refine query"
         );
