@@ -1433,8 +1433,24 @@ impl SmtSolver {
         }
         // The goals this probe exists for are decided in ~0.4 s at -O0, so two seconds is decisive
         // and abandoning it costs the default engine very little of the query's budget.
-        let probed =
-            self.run_script_here(smt, QuantifierEngine::ModelBased, budget.min(MBQI_PROBE_MS));
+        //
+        // It runs on a thread of its own because z3's context is thread-local and accumulating:
+        // a warm context measured `rlimit` 38 709 against 27 743 for the same script, and the
+        // integer driver's queries sit close enough to their ceiling for that difference to decide
+        // them.  A probe thread leaves this thread's context untouched for the fallback.
+        let probe_budget = budget.min(MBQI_PROBE_MS);
+        let probe_script = smt.to_owned();
+        let probed = std::thread::spawn(move || {
+            let probed_solver = SmtSolver::new("z3");
+            *probed_solver.timeout_ms.borrow_mut() = probe_budget;
+            probed_solver.run_script_here(
+                &probe_script,
+                QuantifierEngine::ModelBased,
+                probe_budget,
+            )
+        })
+        .join()
+        .unwrap_or_else(|_| SmtResult::Error("smt probe thread panicked".into()));
         match probed {
             decided @ (SmtResult::Sat(_) | SmtResult::Unsat) => decided,
             _ => self.run_script_here(smt, QuantifierEngine::Default, budget),
