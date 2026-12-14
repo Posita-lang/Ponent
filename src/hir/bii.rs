@@ -506,25 +506,6 @@ pub(crate) const BII_QUERY_TIMEOUT_MS: u64 = 900_000;
 /// decides.
 pub(crate) const BII_QUERY_RLIMIT: u32 = 8_000_000;
 
-/// Template width, in variables, up to which a bit-vector goal prefers the model-based engine.
-///
-/// This separates the two bit-vector shapes by a property of the goal rather than by a clock.  A
-/// two-variable template's refine query costs 32 651–47 594 resource units under model-based
-/// instantiation and does not converge under e-matching (`rlimit` past 1 591 630); a three-variable
-/// template is the reverse — decided by e-matching, and cancelled at the whole 8 000 000-unit bound
-/// under model-based instantiation.  Both engines are sound, so a template on the wrong side of this
-/// threshold takes the slower path but still gets a correct answer.
-const MODEL_BASED_MAX_VARIABLES: usize = 2;
-
-/// The quantifier engine a driver's queries are solved under.
-fn engine_for(use_bv: bool, variables: usize) -> crate::hir::smt::QuantifierEngine {
-    if use_bv && variables <= MODEL_BASED_MAX_VARIABLES {
-        crate::hir::smt::QuantifierEngine::ModelBased
-    } else {
-        crate::hir::smt::QuantifierEngine::Default
-    }
-}
-
 // A single watchdog window must fit inside the run's watchdog: one query cannot be allowed to
 // outlive the deadline that is supposed to bound the run.  Convergence itself is decided by
 // `BII_QUERY_RLIMIT`, in units of solver work, so this relationship no longer decides anything —
@@ -1008,7 +989,16 @@ pub(crate) fn synthesize_bitwise_bii(
     // with nothing adopted: the support-three driver converged at the 120 s
     // ceiling and adopted nothing at 1800 s.
     let _guard = solver.with_timeout_raised(BII_QUERY_TIMEOUT_MS);
-    let _engine = solver.with_engine(engine_for(use_bv, vars.len()));
+    // The driver chose the encoding, so it declares the engine.  The bit-vector encoding produces
+    // the bounded goals the model-based configuration decides in tens of thousands of resource
+    // units, where e-matching unrolls them into hundreds of thousands of bit-blasted variables; the
+    // integer encoding produces the refutations e-matching proves.  Declaring it here keeps the
+    // choice out of the solver, so no query's path depends on a clock reading.
+    let _engine = solver.with_engine(if use_bv {
+        crate::hir::smt::QuantifierEngine::ModelBased
+    } else {
+        crate::hir::smt::QuantifierEngine::Default
+    });
     // Convergence is decided by work, not by time: a query stops at the same `rlimit` count on
     // every machine, so the driver's decisions no longer depend on how loaded the host is.  The
     // wall-clock deadline below stays as a watchdog for a genuinely wedged process.
@@ -3064,10 +3054,16 @@ pub(crate) fn synthesize_problem_bii(
     // Same synthesis-grade solver budget as the LoopInstr driver above:
     // a 10 s per-query ceiling, plus a wall-clock deadline on the run.
     let _guard = solver.with_timeout_raised(BII_QUERY_TIMEOUT_MS);
-    let _engine = solver.with_engine(engine_for(
-        use_bv,
-        problem.vars.len() + problem.params.len(),
-    ));
+    // The driver chose the encoding, so it declares the engine.  The bit-vector encoding produces
+    // the bounded goals the model-based configuration decides in tens of thousands of resource
+    // units, where e-matching unrolls them into hundreds of thousands of bit-blasted variables; the
+    // integer encoding produces the refutations e-matching proves.  Declaring it here keeps the
+    // choice out of the solver, so no query's path depends on a clock reading.
+    let _engine = solver.with_engine(if use_bv {
+        crate::hir::smt::QuantifierEngine::ModelBased
+    } else {
+        crate::hir::smt::QuantifierEngine::Default
+    });
     // Convergence is decided by work, not by time: a query stops at the same `rlimit` count on
     // every machine, so the driver's decisions no longer depend on how loaded the host is.  The
     // wall-clock deadline below stays as a watchdog for a genuinely wedged process.
