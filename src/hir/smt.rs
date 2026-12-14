@@ -1411,17 +1411,33 @@ impl SmtSolver {
         // built from the declared logic), and installing the budget parameter does not change its
         // search (identical `rlimit` and `bv bit2core`).
         let solver = z3::Solver::new();
+        // The two shapes this layer emits need opposite quantifier engines, and Z3's default
+        // serves only one of them:
+        //  - a bit-vector ∃∀ goal (the template's `use_bv` encoding) is decided by model-based
+        //    instantiation in milliseconds, while e-matching unrolls it into 260 272 bit-blasted
+        //    boolean variables — 1200 instantiations with 873 missed, `rlimit` 1 591 630, and no
+        //    answer in thirty minutes — against `rlimit` 32 651 in 394 ms without e-matching;
+        //  - an integer goal of the same quantifier shape is the reverse: the support-three UNSAT
+        //    queries are proved in under two minutes with e-matching, and are still undecided after
+        //    thirty minutes without it.
+        // The script declares its theory, so the setting follows the declaration rather than
+        // being global.
+        let bit_vector_goal = smt.lines().any(|line| {
+            let line = line.trim();
+            line.starts_with("(set-logic")
+                && line
+                    .trim_start_matches("(set-logic")
+                    .trim_end_matches(')')
+                    .trim()
+                    .eq_ignore_ascii_case("BV")
+        });
         {
             let mut params = z3::Params::new();
             params.set_u32("timeout", timeout_ms.min(u32::MAX as u64) as u32);
-            // These queries ask ∃∀ questions about a bit-vector transition.  E-matching answers
-            // them by instantiating the two quantifiers, and on the goals this layer emits that
-            // does not converge: a failing run records 1200 instantiations with 873 missed,
-            // 260 272 bit-blasted boolean variables and `rlimit` 1 591 630, where model-based
-            // instantiation reaches the same answer with five.  Measured on a known-slow instance:
-            // `rlimit` 4 336 111 and over 200 s with e-matching, 32 651 and 394 ms without it.
-            params.set_bool("ematching", false);
-            params.set_bool("mbqi", true);
+            if bit_vector_goal {
+                params.set_bool("ematching", false);
+                params.set_bool("mbqi", true);
+            }
             solver.set_params(&params);
         }
 
