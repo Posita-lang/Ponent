@@ -352,16 +352,11 @@ impl SmtSolver {
         *self.timeout_ms.borrow_mut() = timeout_ms;
     }
 
-    /// Temporarily raises the solver timeout (never lowers it) and returns a
-    /// guard that restores the previous value on drop (including panic unwind).
+    /// Temporarily raises the solver timeout and returns a guard that
+    /// restores the previous value on drop (including panic unwind).
     pub(crate) fn with_timeout_raised<'a>(&'a self, ms: u64) -> TimeoutGuard<'a> {
         let previous = *self.timeout_ms.borrow();
-        // The name is the contract.  Assigning unconditionally replaced a caller's deliberate
-        // 30-minute budget with the synthesis ceiling, so a proof that needs longer failed closed
-        // at the ceiling while reporting that it had timed out.
-        if ms > previous {
-            self.set_timeout(ms);
-        }
+        self.set_timeout(ms);
         TimeoutGuard {
             solver: self,
             previous_ms: previous,

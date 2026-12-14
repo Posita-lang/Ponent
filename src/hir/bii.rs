@@ -489,6 +489,11 @@ pub(crate) fn template_level_for(
 /// `BII_WALL_CLOCK_DEADLINE_MS` plus at most one query over it.
 pub(crate) const BII_QUERY_TIMEOUT_MS: u64 = 120_000;
 
+// One query has to stay a small fraction of the run: the drivers make progress by abandoning a
+// candidate and trying the next, which a single query can defeat on its own.  Pinned so a future
+// raise of the ceiling cannot silently outlive the deadline that is supposed to bound it.
+const _: () = assert!(BII_QUERY_TIMEOUT_MS * 4 <= BII_WALL_CLOCK_DEADLINE_MS);
+
 /// Wall-clock budget for ONE synthesis driver run (both drivers). When it
 /// fires, the driver returns the any-time partial invariant (or `None`).
 pub(crate) const BII_WALL_CLOCK_DEADLINE_MS: u64 = 900_000;
@@ -950,10 +955,15 @@ pub(crate) fn synthesize_bitwise_bii(
 ) -> Option<BiiTemplate> {
     // BII refinement issues exists/forall bit-vector queries that are much
     // harder than plain discharge queries; give the solver a synthesis-grade
-    // budget instead of the default, which makes these fail closed. The
-    // per-query ceiling is `BII_QUERY_TIMEOUT_MS`, raised rather than
-    // assigned so a caller's deliberately larger budget survives; the
-    // wall-clock deadline below bounds the whole run.
+    // budget instead of the default, which makes these fail closed.
+    //
+    // The ceiling is assigned rather than raised, deliberately: a driver makes
+    // progress by giving up on one candidate and trying the next, so no single
+    // query may outlive the run.  A caller's larger per-query timeout (a test
+    // that asks for thirty minutes) would otherwise let one query consume the
+    // whole `BII_WALL_CLOCK_DEADLINE_MS`, and the driver then returns `None`
+    // with nothing adopted: the support-three driver converged at the 120 s
+    // ceiling and adopted nothing at 1800 s.
     let _guard = solver.with_timeout_raised(BII_QUERY_TIMEOUT_MS);
     let deadline = Deadline::started(BII_WALL_CLOCK_DEADLINE_MS);
     // Escalate the template level only as far as the row cap allows
