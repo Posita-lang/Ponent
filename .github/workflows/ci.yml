@@ -63,11 +63,11 @@ jobs:
   # type-check on aarch64 is the cheapest way to keep that code from rotting
   # between the rare reports of a NEON-specific break.
   #
-  # wasm32 is deliberately **not** here: `z3 = { features = ["vendored"] }` needs
-  # a C++ toolchain for the target, and there is none for
-  # `wasm32-unknown-unknown`, so the check dies in `z3-sys`'s build script before
-  # any of this crate compiles.  Fixing that needs a non-vendored or feature-gated
-  # z3, not a CI line.
+  # wasm32 is deliberately **not** here: `z3` links a prebuilt release, and that
+  # backend serves only x86_64/aarch64 on linux/macos/windows — it panics for
+  # `wasm32-unknown-unknown` in `z3-sys`'s `retrieve_gh_release_z3`, so the check
+  # dies in the build script before any of this crate compiles.  Fixing that needs
+  # a wasm-capable solver, not a CI line.
   # A 32-bit target compiles the *fallback* tier (`classify_word8`,
   # `classify_swar_wide`) and every `usize`-width assumption (`u32::MAX/4` guards,
   # `SmallVec` inline sizes) with a different word size.  Nothing else in the matrix
@@ -83,7 +83,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: i686
-      # z3 is `vendored`, so its C/C++ sources need a 32-bit toolchain too.
+      # The prebuilt z3 release has no 32-bit asset (`z3-sys` panics for `x86`), so
+      # this target cannot link z3 as configured and now fails in the build script,
+      # ahead of the deliberate 32-bit `compile_error!` in `hir/query/dep_graph.rs`
+      # that already kept this job red.  The multilib toolchain stays installed so
+      # the type-check work below is ready once the backend can serve this target.
       - run: sudo apt-get update && sudo -A apt-get install -y gcc-multilib g++-multilib
       - run: cargo check --bin ponent --locked --target i686-unknown-linux-gnu
         env:
@@ -122,9 +126,9 @@ jobs:
   # tiers); the rest is arch-agnostic and already runs on x86.  Running all ~2.5k
   # tests under qemu would multiply the job's wall clock for no extra coverage.
   #
-  # wasm32 still cannot run here: `z3 = { features = ["vendored"] }` needs a C++
-  # toolchain for the target and none exists for `wasm32-unknown-unknown`
-  # (documented at `cross-platform` above).  The wasm tail arithmetic and its
+  # wasm32 still cannot run here: the prebuilt z3 backend panics for
+  # `wasm32-unknown-unknown` (documented at `cross-platform` above).  The wasm tail
+  # arithmetic and its
   # `bitmask & !((1 << skip) - 1)` mask are therefore covered on x86 by
   # `ascii::tests::tail_overlap_16_and_its_masks_cover_every_remainder`, which
   # re-derives both backends' masks from the same `skip`.
