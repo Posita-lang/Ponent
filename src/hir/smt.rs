@@ -108,6 +108,34 @@ fn model_define_funs(model: &z3::Model) -> String {
 /// command at a time, in order — is what keeps `run_raw_query`'s "last decisive line" contract and
 /// `parse_unicity_results`'s per-line counting honest.  Depth tracking, not a line split: an
 /// `(assert (and …))` spans lines.
+/// Quantifier engine a query is solved under.
+///
+/// Z3's default (e-matching) and the model-based configuration serve opposite shapes of the
+/// quantified goals this layer emits, so a query probes one and falls back to the other; see
+/// `SmtSolver::run_script`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum QuantifierEngine {
+    Default,
+    ModelBased,
+}
+
+/// Budget for the model-based probe on a bit-vector script.  The goals it exists for are decided
+/// in about 0.4 s at `-O0`, so this is decisive and cheap to abandon.
+const MBQI_PROBE_MS: u64 = 2_000;
+
+/// Whether the script declares `(set-logic BV)`.
+fn declares_bit_vector(script: &str) -> bool {
+    script.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("(set-logic")
+            && line
+                .trim_start_matches("(set-logic")
+                .trim_end_matches(')')
+                .trim()
+                .eq_ignore_ascii_case("BV")
+    })
+}
+
 fn top_level_commands(script: &str) -> Vec<&str> {
     let mut commands = Vec::new();
     let mut depth = 0usize;
@@ -1383,11 +1411,20 @@ impl SmtSolver {
         }
     }
 
-    /// Solve one SMT-LIB2 script with the linked solver.
+    /// Solve one SMT-LIB2 script with the linked solver, choosing the quantifier engine per query.
     ///
     /// The script is what callers build for a *driver* — declarations, assertions, and trailing
     /// `(check-sat)` / `(get-model)` requests.  The driver commands are stripped and issued through
     /// the API instead, so the formula is what the solver parses and the questions are ours.
+    ///
+    /// No property of the script separates the two shapes this layer emits: both declare
+    /// `(set-logic BV)` and both request a model, yet a bounded bit-vector goal is decided by
+    /// model-based instantiation in under half a second while e-matching unrolls it into 260 272
+    /// bit-blasted boolean variables (1200 instantiations, 873 missed, `rlimit` 1 591 630, thirty
+    /// minutes undecided) — and the wide support-three refutation is the reverse, proved in under
+    /// two minutes by e-matching and undecided after thirty without it.  The engine is therefore
+    /// chosen by outcome: a short model-based probe first, then the default engine with the rest of
+    /// the query's budget.
     fn run_script(&self, smt: &str) -> SmtResult {
         if smt.is_empty() {
             return SmtResult::Error("empty query".into());
@@ -1395,11 +1432,37 @@ impl SmtSolver {
         if let Err(msg) = self.ensure_available() {
             return SmtResult::Error(msg);
         }
-        let timeout_ms = *self.timeout_ms.borrow();
+        let budget = *self.timeout_ms.borrow();
+        if !declares_bit_vector(smt) {
+            return self.run_script_here(smt, QuantifierEngine::Default, budget);
+        }
+        // The goals this probe exists for are decided in ~0.4 s at -O0, so two seconds is decisive
+        // and abandoning it costs the default engine very little of the query's budget.
+        let probed =
+            self.run_script_here(smt, QuantifierEngine::ModelBased, budget.min(MBQI_PROBE_MS));
+        match probed {
+            decided @ (SmtResult::Sat(_) | SmtResult::Unsat) => decided,
+            _ => self.run_script_here(smt, QuantifierEngine::Default, budget),
+        }
+    }
+
+    /// Solve one SMT-LIB2 script under one quantifier engine and budget.
+    fn run_script_here(
+        &self,
+        smt: &str,
+        engine: QuantifierEngine,
+        timeout_ms: u64,
+    ) -> SmtResult {
+        if smt.is_empty() {
+            return SmtResult::Error("empty query".into());
+        }
+        if let Err(msg) = self.ensure_available() {
+            return SmtResult::Error(msg);
+        }
 
         // The effective budget is part of the cache identity: a query that times out under one
-        // budget may decide under another.
-        let cache_key = format!("t{};m{}\n{}", timeout_ms, Z3_MEMORY_LIMIT_MB, smt);
+        // budget — or under one engine — may decide under another.
+        let cache_key = format!("t{};m{};{engine:?}\n{}", timeout_ms, Z3_MEMORY_LIMIT_MB, smt);
         if let Some(cached) = SMT_RESULT_CACHE.lock().unwrap().get(&cache_key) {
             return cached.clone();
         }
@@ -1411,30 +1474,10 @@ impl SmtSolver {
         // built from the declared logic), and installing the budget parameter does not change its
         // search (identical `rlimit` and `bv bit2core`).
         let solver = z3::Solver::new();
-        // The two shapes this layer emits need opposite quantifier engines, and Z3's default
-        // serves only one of them:
-        //  - a bit-vector ∃∀ goal (the template's `use_bv` encoding) is decided by model-based
-        //    instantiation in milliseconds, while e-matching unrolls it into 260 272 bit-blasted
-        //    boolean variables — 1200 instantiations with 873 missed, `rlimit` 1 591 630, and no
-        //    answer in thirty minutes — against `rlimit` 32 651 in 394 ms without e-matching;
-        //  - an integer goal of the same quantifier shape is the reverse: the support-three UNSAT
-        //    queries are proved in under two minutes with e-matching, and are still undecided after
-        //    thirty minutes without it.
-        // The script declares its theory, so the setting follows the declaration rather than
-        // being global.
-        let bit_vector_goal = smt.lines().any(|line| {
-            let line = line.trim();
-            line.starts_with("(set-logic")
-                && line
-                    .trim_start_matches("(set-logic")
-                    .trim_end_matches(')')
-                    .trim()
-                    .eq_ignore_ascii_case("BV")
-        });
         {
             let mut params = z3::Params::new();
             params.set_u32("timeout", timeout_ms.min(u32::MAX as u64) as u32);
-            if bit_vector_goal {
+            if engine == QuantifierEngine::ModelBased {
                 params.set_bool("ematching", false);
                 params.set_bool("mbqi", true);
             }
