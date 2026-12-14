@@ -490,7 +490,7 @@ pub(crate) fn template_level_for(
 /// undecided at 120 404 ms under a 120 s ceiling, 181 720 ms under 180 s and 1 801 377 ms under
 /// 1800 s: its undecided time is whatever ceiling it is given.  That is precisely why work, and not
 /// time, has to bound these queries.
-pub(crate) const BII_QUERY_TIMEOUT_MS: u64 = 120_000;
+pub(crate) const BII_QUERY_TIMEOUT_MS: u64 = 900_000;
 
 /// Per-query resource bound for the BII drivers, in `rlimit` units.
 ///
@@ -514,7 +514,13 @@ const _: () = assert!(BII_QUERY_TIMEOUT_MS * 4 <= BII_WALL_CLOCK_DEADLINE_MS);
 
 /// Wall-clock budget for ONE synthesis driver run (both drivers). When it
 /// fires, the driver returns the any-time partial invariant (or `None`).
-pub(crate) const BII_WALL_CLOCK_DEADLINE_MS: u64 = 900_000;
+///
+/// This is the outer of the two watchdogs and, like its sibling, it no longer
+/// decides convergence: `BII_QUERY_RLIMIT` does that in units of solver work.
+/// It is sized so that a query spending the whole resource bound cannot be cut
+/// short by it — `BII_QUERY_TIMEOUT_MS` per query, four of them per run — so a
+/// run that fails, fails for a reason a different machine would also give.
+pub(crate) const BII_WALL_CLOCK_DEADLINE_MS: u64 = 3_600_000;
 
 /// Per-driver wall-clock deadline. Without it, a wide template under a
 /// generous query budget can silently burn hours (per-query timeout ×

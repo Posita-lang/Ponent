@@ -1504,7 +1504,9 @@ impl SmtSolver {
             smt,
             limited = rlimit.map_or(u32::MAX, |r| r)
         );
-        if let Some(cached) = SMT_RESULT_CACHE.lock().unwrap().get(&cache_key) {
+        if std::env::var_os("PONENT_SMT_RLIMIT_LOG").is_none()
+            && let Some(cached) = SMT_RESULT_CACHE.lock().unwrap().get(&cache_key)
+        {
             return cached.clone();
         }
 
