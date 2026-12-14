@@ -1723,6 +1723,26 @@ impl SmtSolver {
             return SmtResult::Error("no sat/unsat/unknown line in output".into());
         };
 
+        // Sizing data for the drivers' resource bounds: the units a query spends are a property of
+        // the goal, whereas the elapsed time the drivers currently gate on is a property of the
+        // machine.  Gated by an environment variable, so an ordinary run pays nothing for it.
+        if std::env::var_os("PONENT_SMT_RLIMIT_LOG").is_some() {
+            let stats = solver.get_statistics();
+            let mut line = String::from("smt: cost");
+            for key in [
+                "rlimit count",
+                "quant instantiations",
+                "missed quant instantiations",
+                "bv bit2core",
+            ] {
+                if let Some(value) = stats.value(key) {
+                    let _ = write!(line, " {key}={value:?}");
+                }
+            }
+            let _ = write!(line, " time={:?} engine={engine:?}", started.elapsed());
+            eprintln!("{line}");
+        }
+
         let mut cache = SMT_RESULT_CACHE.lock().unwrap();
         // Simple bounded-cache policy: clear the whole cache when it grows too large. This avoids
         // unbounded memory growth without introducing an LRU dependency.

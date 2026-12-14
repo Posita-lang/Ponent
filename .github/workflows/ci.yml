@@ -29,6 +29,10 @@ jobs:
       - run: cargo xtask codegen --check
       - run: cargo xtask site --out target/error_codes_site
       - run: cargo test --workspace --features omniml_pool,slow-tests --locked
+        env:
+          # Records the solver work each query spends, so the synthesis drivers can be bounded by
+          # resource units (machine-independent) instead of by elapsed time (machine-dependent).
+          PONENT_SMT_RLIMIT_LOG: 1
       - run: cargo test --features shuttle --locked
       # Release-mode type check: several diagnostics paths differ by `cfg`
       # (`debug_assert` tripwires disappear, `#[cfg(not(debug_assertions))]` release
