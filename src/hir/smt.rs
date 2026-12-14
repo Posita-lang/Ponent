@@ -2,6 +2,7 @@ use crate::ast::FileId;
 use crate::hir::infer::PrincipalShape;
 use crate::hir::types::*;
 use small_map::FxSmallMap;
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -111,30 +112,27 @@ fn model_define_funs(model: &z3::Model) -> String {
 /// Quantifier engine a query is solved under.
 ///
 /// Z3's default (e-matching) and the model-based configuration serve opposite shapes of the
-/// quantified goals this layer emits, so a query probes one and falls back to the other; see
-/// `SmtSolver::run_script`.
+/// quantified goals this layer emits: a bounded bit-vector goal is decided in tens of thousands of
+/// resource units by the model-based configuration, while e-matching unrolls it into hundreds of
+/// thousands of bit-blasted variables and never converges, and a wide refutation is the reverse.
+/// Which one a goal is follows from the encoding its caller chose, so the caller declares it rather
+/// than the solver guessing from the script text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum QuantifierEngine {
+pub(crate) enum QuantifierEngine {
     Default,
     ModelBased,
 }
 
-/// Budget for the model-based probe on a bit-vector script.  The goals it exists for are decided
-/// in about 0.4 s at `-O0`, so this is decisive and cheap to abandon.
-const MBQI_PROBE_MS: u64 = 2_000;
-
-/// Whether the script declares `(set-logic BV)`.
-fn declares_bit_vector(script: &str) -> bool {
-    script.lines().any(|line| {
-        let line = line.trim();
-        line.starts_with("(set-logic")
-            && line
-                .trim_start_matches("(set-logic")
-                .trim_end_matches(')')
-                .trim()
-                .eq_ignore_ascii_case("BV")
-    })
-}
+/// Resource bound for the preferred engine on a bit-vector goal.
+///
+/// `rlimit` counts solver work rather than elapsed time, so this bound makes the fallback
+/// decision a property of the goal: the same goal spends the same units on every machine and
+/// therefore takes the same path.  The bounded goals this exists for spend 32 651–47 594 units, so
+/// this is roughly three times their cost; a *wide* goal that would need more is handed to the
+/// default engine, which is the engine the wide refutations need anyway.  That is also what keeps
+/// the choice from perturbing a trajectory: a goal the preferred engine cannot reach inside this
+/// bound returns the same answer it would have returned without the preference.
+pub(crate) const MODEL_BASED_RLIMIT: u32 = 150_000;
 
 fn top_level_commands(script: &str) -> Vec<&str> {
     let mut commands = Vec::new();
@@ -326,6 +324,10 @@ pub struct SmtSolver {
     /// Interior mutability so `set_timeout` can re-tune a shared instance
     /// in place (e.g. the verifier gets a longer budget than synthesis).
     timeout_ms: RefCell<u64>,
+    /// Quantifier engine the caller declared for the queries it issues. The shape of a goal
+    /// follows from the encoding its caller chose, so this is a property of the call site rather
+    /// than something the solver infers from the text; see `with_engine`.
+    engine: Cell<QuantifierEngine>,
 }
 
 impl SmtSolver {
@@ -340,6 +342,7 @@ impl SmtSolver {
         SmtSolver {
             solver_path: Arc::from(solver_path),
             timeout_ms: RefCell::new(timeout_ms),
+            engine: Cell::new(QuantifierEngine::Default),
         }
         // Query caching is handled by the process-wide SMT_RESULT_CACHE static.
     }
@@ -360,6 +363,19 @@ impl SmtSolver {
         TimeoutGuard {
             solver: self,
             previous_ms: previous,
+        }
+    }
+
+    /// Solve the queries issued through this solver under `engine` until the guard drops.
+    ///
+    /// The caller declares this because it chose the encoding: a bit-vector ∃∀ goal and an
+    /// integer one of the same quantifier shape need opposite engines, and nothing in the script
+    /// text distinguishes them reliably (both declare a logic and both request a model).
+    pub(crate) fn with_engine<'a>(&'a self, engine: QuantifierEngine) -> EngineGuard<'a> {
+        let previous = self.engine.replace(engine);
+        EngineGuard {
+            solver: self,
+            previous,
         }
     }
 }
@@ -1428,41 +1444,34 @@ impl SmtSolver {
             return SmtResult::Error(msg);
         }
         let budget = *self.timeout_ms.borrow();
-        if !declares_bit_vector(smt) {
-            return self.run_script_here(smt, QuantifierEngine::Default, budget);
+        if self.engine.get() == QuantifierEngine::Default {
+            return self.run_script_here(smt, QuantifierEngine::Default, budget, None);
         }
-        // The goals this probe exists for are decided in ~0.4 s at -O0, so two seconds is decisive
-        // and abandoning it costs the default engine very little of the query's budget.
-        //
-        // It runs on a thread of its own because z3's context is thread-local and accumulating:
-        // a warm context measured `rlimit` 38 709 against 27 743 for the same script, and the
-        // integer driver's queries sit close enough to their ceiling for that difference to decide
-        // them.  A probe thread leaves this thread's context untouched for the fallback.
-        let probe_budget = budget.min(MBQI_PROBE_MS);
-        let probe_script = smt.to_owned();
-        let probed = std::thread::spawn(move || {
-            let probed_solver = SmtSolver::new("z3");
-            *probed_solver.timeout_ms.borrow_mut() = probe_budget;
-            probed_solver.run_script_here(
-                &probe_script,
-                QuantifierEngine::ModelBased,
-                probe_budget,
-            )
-        })
-        .join()
-        .unwrap_or_else(|_| SmtResult::Error("smt probe thread panicked".into()));
-        match probed {
+        // The caller declared the shape, so the preference is a property of the goal rather than a
+        // race: the model-based configuration decides a bounded bit-vector goal in tens of
+        // thousands of resource units, while e-matching unrolls the same goal into hundreds of
+        // thousands of bit-blasted variables and never converges.  A *resource* bound decides the
+        // fallback — `rlimit` counts solver work, not elapsed time, so the same goal takes the same
+        // path on every machine, and a goal the preferred engine cannot finish hands the default
+        // engine the whole budget instead of a remainder.
+        match self.run_script_here(
+            smt,
+            QuantifierEngine::ModelBased,
+            budget,
+            Some(MODEL_BASED_RLIMIT),
+        ) {
             decided @ (SmtResult::Sat(_) | SmtResult::Unsat) => decided,
-            _ => self.run_script_here(smt, QuantifierEngine::Default, budget),
+            _ => self.run_script_here(smt, QuantifierEngine::Default, budget, None),
         }
     }
 
-    /// Solve one SMT-LIB2 script under one quantifier engine and budget.
+    /// Solve one SMT-LIB2 script under one quantifier engine, budget, and optional resource bound.
     fn run_script_here(
         &self,
         smt: &str,
         engine: QuantifierEngine,
         timeout_ms: u64,
+        rlimit: Option<u32>,
     ) -> SmtResult {
         if smt.is_empty() {
             return SmtResult::Error("empty query".into());
@@ -1471,9 +1480,15 @@ impl SmtSolver {
             return SmtResult::Error(msg);
         }
 
-        // The effective budget is part of the cache identity: a query that times out under one
-        // budget — or under one engine — may decide under another.
-        let cache_key = format!("t{};m{};{engine:?}\n{}", timeout_ms, Z3_MEMORY_LIMIT_MB, smt);
+        // The effective budget and resource bound are part of the cache identity: a query that
+        // times out under one — or under one engine — may decide under another.
+        let cache_key = format!(
+            "t{};m{};{engine:?};r{limited}\n{}",
+            timeout_ms,
+            Z3_MEMORY_LIMIT_MB,
+            smt,
+            limited = rlimit.map_or(u32::MAX, |r| r)
+        );
         if let Some(cached) = SMT_RESULT_CACHE.lock().unwrap().get(&cache_key) {
             return cached.clone();
         }
@@ -1488,6 +1503,9 @@ impl SmtSolver {
         {
             let mut params = z3::Params::new();
             params.set_u32("timeout", timeout_ms.min(u32::MAX as u64) as u32);
+            if let Some(limit) = rlimit {
+                params.set_u32("rlimit", limit);
+            }
             if engine == QuantifierEngine::ModelBased {
                 params.set_bool("ematching", false);
                 params.set_bool("mbqi", true);
@@ -2136,6 +2154,18 @@ pub(crate) struct TimeoutGuard<'a> {
 impl<'a> Drop for TimeoutGuard<'a> {
     fn drop(&mut self) {
         self.solver.set_timeout(self.previous_ms);
+    }
+}
+
+/// Restores the previous quantifier engine when dropped (including panic unwind).
+pub(crate) struct EngineGuard<'a> {
+    solver: &'a SmtSolver,
+    previous: QuantifierEngine,
+}
+
+impl Drop for EngineGuard<'_> {
+    fn drop(&mut self) {
+        self.solver.engine.set(self.previous);
     }
 }
 

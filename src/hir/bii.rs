@@ -966,6 +966,16 @@ pub(crate) fn synthesize_bitwise_bii(
     // with nothing adopted: the support-three driver converged at the 120 s
     // ceiling and adopted nothing at 1800 s.
     let _guard = solver.with_timeout_raised(BII_QUERY_TIMEOUT_MS);
+    // The driver chose the encoding, so it declares the engine.  The bit-vector encoding produces
+    // the bounded goals the model-based configuration decides in tens of thousands of resource
+    // units, where e-matching unrolls them into hundreds of thousands of bit-blasted variables; the
+    // integer encoding produces the refutations e-matching proves.  Declaring it here keeps the
+    // choice out of the solver, so no query's path depends on a clock reading.
+    let _engine = solver.with_engine(if use_bv {
+        crate::hir::smt::QuantifierEngine::ModelBased
+    } else {
+        crate::hir::smt::QuantifierEngine::Default
+    });
     let deadline = Deadline::started(BII_WALL_CLOCK_DEADLINE_MS);
     // Escalate the template level only as far as the row cap allows
     // (`template_level_for`); the LoopInstr path carries no saturates.
@@ -3017,6 +3027,16 @@ pub(crate) fn synthesize_problem_bii(
     // Same synthesis-grade solver budget as the LoopInstr driver above:
     // a 10 s per-query ceiling, plus a wall-clock deadline on the run.
     let _guard = solver.with_timeout_raised(BII_QUERY_TIMEOUT_MS);
+    // The driver chose the encoding, so it declares the engine.  The bit-vector encoding produces
+    // the bounded goals the model-based configuration decides in tens of thousands of resource
+    // units, where e-matching unrolls them into hundreds of thousands of bit-blasted variables; the
+    // integer encoding produces the refutations e-matching proves.  Declaring it here keeps the
+    // choice out of the solver, so no query's path depends on a clock reading.
+    let _engine = solver.with_engine(if use_bv {
+        crate::hir::smt::QuantifierEngine::ModelBased
+    } else {
+        crate::hir::smt::QuantifierEngine::Default
+    });
     let deadline = Deadline::started(BII_WALL_CLOCK_DEADLINE_MS);
     // The template domain covers loop variables + external-symbol params
     // (read-only, enter the template rows). The template level escalates
