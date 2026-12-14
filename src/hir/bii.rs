@@ -482,12 +482,13 @@ pub(crate) fn template_level_for(
 /// The ceiling is sized from measurement, not taste: the linked solver's
 /// search on quantified queries is slower than the reference `z3` binary's on
 /// identical SMT-LIB text, and at a 10 s ceiling decidable queries came back
-/// `unknown` and the drivers lost their synthesised invariants.  The worst
-/// measured single query is the support-three integer refinement at 120.4 s,
-/// which the previous 120 s ceiling cut one third of a percent short, so the
-/// ceiling is that cost plus a margin; the wall-clock deadline still bounds a
+/// `unknown` and the drivers lost their synthesised invariants.  Some refinement
+/// queries are not decidable within any budget — measured: one goes undecided at
+/// 120 404 ms under a 120 s ceiling, 181 720 ms under 180 s and 1 801 377 ms under
+/// 1800 s, so the undecided time is the budget itself — and this ceiling bounds
+/// those rather than accommodating them.  The wall-clock deadline still bounds a
 /// run to `BII_WALL_CLOCK_DEADLINE_MS` plus at most one query over it.
-pub(crate) const BII_QUERY_TIMEOUT_MS: u64 = 180_000;
+pub(crate) const BII_QUERY_TIMEOUT_MS: u64 = 120_000;
 
 // One query has to stay a small fraction of the run: the drivers make progress by abandoning a
 // candidate and trying the next, which a single query can defeat on its own.  Pinned so a future
