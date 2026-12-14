@@ -124,11 +124,10 @@ from measurement rather than taste: the heaviest decidable query observed costs 
 thrashing configuration ran past 1 591 630 without deciding, so `BII_QUERY_RLIMIT = 8 000 000` sits
 roughly 5.5× above the worst decidable case.
 
-Clocks remain only as watchdogs, and the pairing is pinned so a query cannot outlive the run:
-
-```rust
-const _: () = assert!(BII_QUERY_TIMEOUT_MS * 4 <= BII_WALL_CLOCK_DEADLINE_MS);
-```
+An intermediate version kept the clocks as watchdogs above that bound. They were removed outright
+instead: compiling this language is expensive by design, so wiring a wall clock into a correctness
+decision is the wrong default even when it is unlikely to fire. The caller's own per-query budget now
+stays in force untouched, and the work bound is the only thing that stops a query early.
 
 ### 4.3 One solve per query
 
