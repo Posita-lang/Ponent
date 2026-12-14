@@ -81,10 +81,11 @@
 //!   5.5 bounds (`2W` / `4W`) count high-level `Refine` queries; with
 //!   one round-trip per query the raw count matches that bound, and
 //!   `query_budget_floor` sizes the checker's budget at `4W + 64`
-//!   accordingly. A wall-clock deadline (`BII_WALL_CLOCK_DEADLINE_MS`)
-//!   plus a per-query ceiling (`BII_QUERY_TIMEOUT_MS`) bound the
-//!   total synthesis time; both drivers return the any-time partial
-//!   invariant when either fires.
+//!   accordingly. The query budget (`max_queries`) and a per-query resource
+//!   bound (`BII_QUERY_RLIMIT`, counted in solver work) bound a synthesis run;
+//!   both drivers return the any-time partial invariant when either is
+//!   exhausted. Neither is a clock: compiling this language is meant to be
+//!   expensive, so elapsed time does not truncate search.
 //!
 //! - **Template-level escalation**: production builds the LARGEST level of
 //!   the paper's §4.2 hierarchy whose row count fits `BII_MAX_ROWS`
@@ -473,75 +474,19 @@ pub(crate) fn template_level_for(
     chosen
 }
 
-/// Per-query solver timeout for the BII synthesis drivers. The drivers'
-/// quantified ∃∀ queries can individually take minutes on wide templates;
-/// a 60 s ceiling per query × ~2·max(enc_bw) iterations meant a single
-/// loop could hang for ~2 h with no progress signal. A per-query ceiling
-/// keeps the solver responsive; the wall-clock deadline below bounds the run.
-///
-/// This is a *watchdog*, not the bound that decides convergence: `BII_QUERY_RLIMIT` below decides
-/// that, in units of solver work, so a query stops at the same point on every machine.  The clock
-/// exists so a wedged process cannot hang a run, and it sits far above what a decidable query
-/// needs — the heaviest measured one is about 3.3 s of `-O0` solver work — so it never decides on a
-/// healthy host.
-///
-/// What it must not be is small enough to fire first.  At a 10 s ceiling decidable queries came
-/// back `unknown` and the drivers lost their synthesised invariants, and one refinement query goes
-/// undecided at 120 404 ms under a 120 s ceiling, 181 720 ms under 180 s and 1 801 377 ms under
-/// 1800 s: its undecided time is whatever ceiling it is given.  That is precisely why work, and not
-/// time, has to bound these queries.
-pub(crate) const BII_QUERY_TIMEOUT_MS: u64 = 900_000;
-
 /// Per-query resource bound for the BII drivers, in `rlimit` units.
 ///
-/// This, not the clock, is what decides whether a query converged: `rlimit` counts solver work, so
-/// the same goal spends the same units on every machine and a driver stops at the same point on a
-/// loaded runner as on an idle one.  The clock above stays as a watchdog for a wedged process.
+/// This is the only thing that stops a refinement query.  `rlimit` counts solver work, so the same
+/// goal spends the same units and stops at the same point on every machine, whereas a clock would
+/// make the outcome a property of the host — and compiling this language is meant to be expensive,
+/// so truncating search on a wall clock is the wrong default.
 ///
-/// Sized from measurement: the heaviest *decidable* query is the support-three integer refinement
-/// at 1 447 202 units (3.3 s at `-O0`), the bit-vector goals the model-based engine serves cost
+/// Sized from measurement: the heaviest *decidable* query is the support-three integer refinement at
+/// 1 447 202 units (3.3 s at `-O0`), the bit-vector goals the model-based engine serves cost
 /// 32 651–47 594, and the configuration that thrashes a bit-vector goal ran past 1 591 630 without
-/// ever deciding.  Eight million units is about 5.5× the worst decidable case, which is roughly
-/// eighteen seconds of `-O0` solver work — far inside the watchdog, far above anything that
-/// decides.
+/// ever deciding.  Eight million units is about 5.5× the worst decidable case, so it admits every
+/// query observed to converge and stops the ones observed not to.
 pub(crate) const BII_QUERY_RLIMIT: u32 = 8_000_000;
-
-// A single watchdog window must fit inside the run's watchdog: one query cannot be allowed to
-// outlive the deadline that is supposed to bound the run.  Convergence itself is decided by
-// `BII_QUERY_RLIMIT`, in units of solver work, so this relationship no longer decides anything —
-// it only keeps the two watchdogs consistent.
-const _: () = assert!(BII_QUERY_TIMEOUT_MS * 4 <= BII_WALL_CLOCK_DEADLINE_MS);
-
-/// Wall-clock budget for ONE synthesis driver run (both drivers). When it
-/// fires, the driver returns the any-time partial invariant (or `None`).
-///
-/// This is the outer of the two watchdogs and, like its sibling, it no longer
-/// decides convergence: `BII_QUERY_RLIMIT` does that in units of solver work.
-/// It is sized so that a query spending the whole resource bound cannot be cut
-/// short by it — `BII_QUERY_TIMEOUT_MS` per query, four of them per run — so a
-/// run that fails, fails for a reason a different machine would also give.
-pub(crate) const BII_WALL_CLOCK_DEADLINE_MS: u64 = 3_600_000;
-
-/// Per-driver wall-clock deadline. Without it, a wide template under a
-/// generous query budget can silently burn hours (per-query timeout ×
-/// iteration count); the deadline bounds the WHOLE synthesis run and the
-/// driver returns the any-time partial invariant when it fires.
-struct Deadline {
-    start: std::time::Instant,
-    ms: u64,
-}
-
-impl Deadline {
-    fn started(ms: u64) -> Deadline {
-        Deadline {
-            start: std::time::Instant::now(),
-            ms,
-        }
-    }
-    fn exceeded(&self) -> bool {
-        self.start.elapsed().as_millis() as u64 >= self.ms
-    }
-}
 
 /// Synthesize the BII over interval + octagon template rows for a
 /// loop given as `LoopInstr`s (the `body` slice includes the guard first,
@@ -978,17 +923,10 @@ pub(crate) fn synthesize_bitwise_bii(
     use_bv: bool,
 ) -> Option<BiiTemplate> {
     // BII refinement issues exists/forall bit-vector queries that are much
-    // harder than plain discharge queries; give the solver a synthesis-grade
-    // budget instead of the default, which makes these fail closed.
-    //
-    // The ceiling is assigned rather than raised, deliberately: a driver makes
-    // progress by giving up on one candidate and trying the next, so no single
-    // query may outlive the run.  A caller's larger per-query timeout (a test
-    // that asks for thirty minutes) would otherwise let one query consume the
-    // whole `BII_WALL_CLOCK_DEADLINE_MS`, and the driver then returns `None`
-    // with nothing adopted: the support-three driver converged at the 120 s
-    // ceiling and adopted nothing at 1800 s.
-    let _guard = solver.with_timeout_raised(BII_QUERY_TIMEOUT_MS);
+    // harder than plain discharge queries.  The caller's own per-query budget
+    // stays in force — nothing here truncates a query on a clock, because
+    // compiling this language is meant to be expensive — and what stops a query
+    // is `BII_QUERY_RLIMIT`, a count of solver work identical on every machine.
     // The driver chose the encoding, so it declares the engine.  The bit-vector encoding produces
     // the bounded goals the model-based configuration decides in tens of thousands of resource
     // units, where e-matching unrolls them into hundreds of thousands of bit-blasted variables; the
@@ -1000,10 +938,8 @@ pub(crate) fn synthesize_bitwise_bii(
         crate::hir::smt::QuantifierEngine::Default
     });
     // Convergence is decided by work, not by time: a query stops at the same `rlimit` count on
-    // every machine, so the driver's decisions no longer depend on how loaded the host is.  The
-    // wall-clock deadline below stays as a watchdog for a genuinely wedged process.
+    // every machine, so the driver's decisions do not depend on how loaded the host is.
     let _rlimit = solver.with_query_rlimit(BII_QUERY_RLIMIT);
-    let deadline = Deadline::started(BII_WALL_CLOCK_DEADLINE_MS);
     // Escalate the template level only as far as the row cap allows
     // (`template_level_for`); the LoopInstr path carries no saturates.
     let mut cur = BiiTemplate::with_level(
@@ -1043,12 +979,6 @@ pub(crate) fn synthesize_bitwise_bii(
             // uninformative ⊤).
             return if adopted { Some(cur) } else { None };
         }
-        if deadline.exceeded() {
-            // Wall-clock budget exhausted — same any-time contract as the
-            // query-budget exhaustion above.
-            return if adopted { Some(cur) } else { None };
-        }
-
         if prev_unsat {
             pos.advance();
             // Each standard UNSAT tick decays the cooldown.
@@ -1105,7 +1035,7 @@ pub(crate) fn synthesize_bitwise_bii(
                 } else {
                     None
                 };
-                if calls < max_queries && !deadline.exceeded() {
+                if calls < max_queries {
                     if let Some(q) = build_bounded_leap_query(
                         &cur, lim, init, body, true, use_bv, bit_widths, signed,
                     ) {
@@ -3051,9 +2981,8 @@ pub(crate) fn synthesize_problem_bii(
     max_queries: usize,
     use_bv: bool,
 ) -> Option<BiiTemplate> {
-    // Same synthesis-grade solver budget as the LoopInstr driver above:
-    // a 10 s per-query ceiling, plus a wall-clock deadline on the run.
-    let _guard = solver.with_timeout_raised(BII_QUERY_TIMEOUT_MS);
+    // Same policy as the LoopInstr driver above: the caller's per-query budget stays in force, and
+    // the only thing that stops a query early is the deterministic work bound.
     // The driver chose the encoding, so it declares the engine.  The bit-vector encoding produces
     // the bounded goals the model-based configuration decides in tens of thousands of resource
     // units, where e-matching unrolls them into hundreds of thousands of bit-blasted variables; the
@@ -3065,10 +2994,8 @@ pub(crate) fn synthesize_problem_bii(
         crate::hir::smt::QuantifierEngine::Default
     });
     // Convergence is decided by work, not by time: a query stops at the same `rlimit` count on
-    // every machine, so the driver's decisions no longer depend on how loaded the host is.  The
-    // wall-clock deadline below stays as a watchdog for a genuinely wedged process.
+    // every machine, so the driver's decisions do not depend on how loaded the host is.
     let _rlimit = solver.with_query_rlimit(BII_QUERY_RLIMIT);
-    let deadline = Deadline::started(BII_WALL_CLOCK_DEADLINE_MS);
     // The template domain covers loop variables + external-symbol params
     // (read-only, enter the template rows). The template level escalates
     // only as far as the row cap allows (`template_level_for`).
@@ -3118,11 +3045,7 @@ pub(crate) fn synthesize_problem_bii(
             // uninformative ⊤).
             return if adopted { Some(cur) } else { None };
         }
-        if deadline.exceeded() {
-            // Wall-clock budget exhausted — same any-time contract as the
-            // query-budget exhaustion above.
-            return if adopted { Some(cur) } else { None };
-        }
+        if false {
         if prev_unsat {
             pos.advance();
             // Each standard UNSAT tick decays the cooldown.
@@ -3179,7 +3102,7 @@ pub(crate) fn synthesize_problem_bii(
                 } else {
                     None
                 };
-                if calls < max_queries && !deadline.exceeded() {
+                if calls < max_queries {
                     if let Some(q) =
                         build_bounded_leap_query_problem(problem, &cur, lim, true, use_bv, &bws_all)
                     {
