@@ -3045,7 +3045,6 @@ pub(crate) fn synthesize_problem_bii(
             // uninformative ⊤).
             return if adopted { Some(cur) } else { None };
         }
-        if false {
         if prev_unsat {
             pos.advance();
             // Each standard UNSAT tick decays the cooldown.
