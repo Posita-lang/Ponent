@@ -123,17 +123,6 @@ pub(crate) enum QuantifierEngine {
     ModelBased,
 }
 
-/// Resource bound for the preferred engine on a bit-vector goal.
-///
-/// `rlimit` counts solver work rather than elapsed time, so this bound makes the fallback
-/// decision a property of the goal: the same goal spends the same units on every machine and
-/// therefore takes the same path.  The bounded goals this exists for spend 32 651–47 594 units, so
-/// this is roughly three times their cost; a *wide* goal that would need more is handed to the
-/// default engine, which is the engine the wide refutations need anyway.  That is also what keeps
-/// the choice from perturbing a trajectory: a goal the preferred engine cannot reach inside this
-/// bound returns the same answer it would have returned without the preference.
-pub(crate) const MODEL_BASED_RLIMIT: u32 = 150_000;
-
 fn top_level_commands(script: &str) -> Vec<&str> {
     let mut commands = Vec::new();
     let mut depth = 0usize;
@@ -1461,23 +1450,16 @@ impl SmtSolver {
         if let Err(msg) = self.ensure_available() {
             return SmtResult::Error(msg);
         }
-        let budget = *self.timeout_ms.borrow();
-        let bound = self.query_rlimit.get();
-        if self.engine.get() == QuantifierEngine::Default {
-            return self.run_script_here(smt, QuantifierEngine::Default, budget, bound);
-        }
-        // The caller declared the shape, so the preference is a property of the goal rather than a
-        // race: the model-based configuration decides a bounded bit-vector goal in tens of
-        // thousands of resource units, while e-matching unrolls the same goal into hundreds of
-        // thousands of bit-blasted variables and never converges.  A *resource* bound decides the
-        // fallback — `rlimit` counts solver work, not elapsed time, so the same goal takes the same
-        // path on every machine, and a goal the preferred engine cannot finish hands the default
-        // engine the whole budget instead of a remainder.
-        let preferred = Some(MODEL_BASED_RLIMIT.min(bound.unwrap_or(u32::MAX)));
-        match self.run_script_here(smt, QuantifierEngine::ModelBased, budget, preferred) {
-            decided @ (SmtResult::Sat(_) | SmtResult::Unsat) => decided,
-            _ => self.run_script_here(smt, QuantifierEngine::Default, budget, bound),
-        }
+        // The caller declared the engine and the work bound, so this layer has nothing left to
+        // choose: one solve, under the declared engine, inside the caller's bound.  Clamping the
+        // declared engine to a smaller preference budget was wrong — it cancelled goals that the
+        // declared engine could have decided within the bound its own caller set.
+        self.run_script_here(
+            smt,
+            self.engine.get(),
+            *self.timeout_ms.borrow(),
+            self.query_rlimit.get(),
+        )
     }
 
     /// Solve one SMT-LIB2 script under one quantifier engine, budget, and optional resource bound.
