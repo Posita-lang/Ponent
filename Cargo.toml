@@ -62,7 +62,7 @@ mimalloc = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rayon = "1.10"
-z3 = { version = "0.21", features = ["vendored"] }
+z3 = { version = "0.21", features = ["gh-release"] }
 stacker = "0.1.25"
 num-bigint = "0.4"
 supports-hyperlinks = "3"
@@ -156,6 +156,8 @@ simd-string-from-utf8 = "0.1.2"
 # `RenderCtx` owns its section scratch; the single-diagnostic `emit` path borrows the hoisted one).
 # The two shapes share one `Deref`, so the renderers keep one `borrow_mut` path.
 mayber = "0.2.0"
+splr = "0.17.2"
+rustsat = "0.7.5"
 
 # The AUTHORITATIVE Polonius R1-R8 engine (rustc's own), used as a
 # differential oracle in tests: our `evaluate_rules` must agree with it
@@ -180,7 +182,10 @@ criterion = "0.5"
 # benchmark (crates.io, no hard-coded paths).
 [build-dependencies]
 flowlog-build = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "blocking",
+  "rustls-tls",
+] }
 # Error-code registry (`error_codes/codes.toml`) parsing for the CODE_TABLE
 # codegen, shared with the `cargo xtask` CLI (tools/codegen). Its internal
 # `toml` dep uses `preserve_order` so [codes.*] document order keeps the
@@ -188,6 +193,9 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 # default-features=false drops the site renderer (pulldown-cmark) from the
 # build-script dependency graph.
 ponent-codegen = { path = "tools/codegen", version = "0.0.0", default-features = false }
+
+[profile.test]
+debug = 0
 
 [profile.release]
 # Whole-program optimisation + a single codegen unit: better inlining
