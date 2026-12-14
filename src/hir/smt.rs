@@ -328,6 +328,9 @@ pub struct SmtSolver {
     /// follows from the encoding its caller chose, so this is a property of the call site rather
     /// than something the solver infers from the text; see `with_engine`.
     engine: Cell<QuantifierEngine>,
+    /// Per-query resource bound, in `rlimit` units, for callers that need convergence to be a
+    /// property of the goal rather than of the machine; see `with_query_rlimit`.
+    query_rlimit: Cell<Option<u32>>,
 }
 
 impl SmtSolver {
@@ -343,6 +346,7 @@ impl SmtSolver {
             solver_path: Arc::from(solver_path),
             timeout_ms: RefCell::new(timeout_ms),
             engine: Cell::new(QuantifierEngine::Default),
+            query_rlimit: Cell::new(None),
         }
         // Query caching is handled by the process-wide SMT_RESULT_CACHE static.
     }
@@ -374,6 +378,20 @@ impl SmtSolver {
     pub(crate) fn with_engine<'a>(&'a self, engine: QuantifierEngine) -> EngineGuard<'a> {
         let previous = self.engine.replace(engine);
         EngineGuard {
+            solver: self,
+            previous,
+        }
+    }
+
+    /// Bound every query issued through this solver by `rlimit` units of solver work until the
+    /// guard drops.
+    ///
+    /// A driver that stops on this bound stops at the same point on every machine, which is what a
+    /// convergence test has to assert if it is not to flip with the load on the runner.  The
+    /// wall-clock timeout stays in force beside it as a safety net.
+    pub(crate) fn with_query_rlimit<'a>(&'a self, rlimit: u32) -> RlimitGuard<'a> {
+        let previous = self.query_rlimit.replace(Some(rlimit));
+        RlimitGuard {
             solver: self,
             previous,
         }
@@ -1444,8 +1462,9 @@ impl SmtSolver {
             return SmtResult::Error(msg);
         }
         let budget = *self.timeout_ms.borrow();
+        let bound = self.query_rlimit.get();
         if self.engine.get() == QuantifierEngine::Default {
-            return self.run_script_here(smt, QuantifierEngine::Default, budget, None);
+            return self.run_script_here(smt, QuantifierEngine::Default, budget, bound);
         }
         // The caller declared the shape, so the preference is a property of the goal rather than a
         // race: the model-based configuration decides a bounded bit-vector goal in tens of
@@ -1454,14 +1473,10 @@ impl SmtSolver {
         // fallback — `rlimit` counts solver work, not elapsed time, so the same goal takes the same
         // path on every machine, and a goal the preferred engine cannot finish hands the default
         // engine the whole budget instead of a remainder.
-        match self.run_script_here(
-            smt,
-            QuantifierEngine::ModelBased,
-            budget,
-            Some(MODEL_BASED_RLIMIT),
-        ) {
+        let preferred = Some(MODEL_BASED_RLIMIT.min(bound.unwrap_or(u32::MAX)));
+        match self.run_script_here(smt, QuantifierEngine::ModelBased, budget, preferred) {
             decided @ (SmtResult::Sat(_) | SmtResult::Unsat) => decided,
-            _ => self.run_script_here(smt, QuantifierEngine::Default, budget, None),
+            _ => self.run_script_here(smt, QuantifierEngine::Default, budget, bound),
         }
     }
 
@@ -2186,6 +2201,18 @@ pub(crate) struct EngineGuard<'a> {
 impl Drop for EngineGuard<'_> {
     fn drop(&mut self) {
         self.solver.engine.set(self.previous);
+    }
+}
+
+/// Restores the previous per-query resource bound when dropped (including panic unwind).
+pub(crate) struct RlimitGuard<'a> {
+    solver: &'a SmtSolver,
+    previous: Option<u32>,
+}
+
+impl Drop for RlimitGuard<'_> {
+    fn drop(&mut self) {
+        self.solver.query_rlimit.set(self.previous);
     }
 }
 

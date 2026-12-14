@@ -479,20 +479,37 @@ pub(crate) fn template_level_for(
 /// loop could hang for ~2 h with no progress signal. A per-query ceiling
 /// keeps the solver responsive; the wall-clock deadline below bounds the run.
 ///
-/// The ceiling is sized from measurement, not taste: the linked solver's
-/// search on quantified queries is slower than the reference `z3` binary's on
-/// identical SMT-LIB text, and at a 10 s ceiling decidable queries came back
-/// `unknown` and the drivers lost their synthesised invariants.  Some refinement
-/// queries are not decidable within any budget — measured: one goes undecided at
-/// 120 404 ms under a 120 s ceiling, 181 720 ms under 180 s and 1 801 377 ms under
-/// 1800 s, so the undecided time is the budget itself — and this ceiling bounds
-/// those rather than accommodating them.  The wall-clock deadline still bounds a
-/// run to `BII_WALL_CLOCK_DEADLINE_MS` plus at most one query over it.
+/// This is a *watchdog*, not the bound that decides convergence: `BII_QUERY_RLIMIT` below decides
+/// that, in units of solver work, so a query stops at the same point on every machine.  The clock
+/// exists so a wedged process cannot hang a run, and it sits far above what a decidable query
+/// needs — the heaviest measured one is about 3.3 s of `-O0` solver work — so it never decides on a
+/// healthy host.
+///
+/// What it must not be is small enough to fire first.  At a 10 s ceiling decidable queries came
+/// back `unknown` and the drivers lost their synthesised invariants, and one refinement query goes
+/// undecided at 120 404 ms under a 120 s ceiling, 181 720 ms under 180 s and 1 801 377 ms under
+/// 1800 s: its undecided time is whatever ceiling it is given.  That is precisely why work, and not
+/// time, has to bound these queries.
 pub(crate) const BII_QUERY_TIMEOUT_MS: u64 = 120_000;
 
-// One query has to stay a small fraction of the run: the drivers make progress by abandoning a
-// candidate and trying the next, which a single query can defeat on its own.  Pinned so a future
-// raise of the ceiling cannot silently outlive the deadline that is supposed to bound it.
+/// Per-query resource bound for the BII drivers, in `rlimit` units.
+///
+/// This, not the clock, is what decides whether a query converged: `rlimit` counts solver work, so
+/// the same goal spends the same units on every machine and a driver stops at the same point on a
+/// loaded runner as on an idle one.  The clock above stays as a watchdog for a wedged process.
+///
+/// Sized from measurement: the heaviest *decidable* query is the support-three integer refinement
+/// at 1 447 202 units (3.3 s at `-O0`), the bit-vector goals the model-based engine serves cost
+/// 32 651–47 594, and the configuration that thrashes a bit-vector goal ran past 1 591 630 without
+/// ever deciding.  Eight million units is about 5.5× the worst decidable case, which is roughly
+/// eighteen seconds of `-O0` solver work — far inside the watchdog, far above anything that
+/// decides.
+pub(crate) const BII_QUERY_RLIMIT: u32 = 8_000_000;
+
+// A single watchdog window must fit inside the run's watchdog: one query cannot be allowed to
+// outlive the deadline that is supposed to bound the run.  Convergence itself is decided by
+// `BII_QUERY_RLIMIT`, in units of solver work, so this relationship no longer decides anything —
+// it only keeps the two watchdogs consistent.
 const _: () = assert!(BII_QUERY_TIMEOUT_MS * 4 <= BII_WALL_CLOCK_DEADLINE_MS);
 
 /// Wall-clock budget for ONE synthesis driver run (both drivers). When it
@@ -976,6 +993,10 @@ pub(crate) fn synthesize_bitwise_bii(
     } else {
         crate::hir::smt::QuantifierEngine::Default
     });
+    // Convergence is decided by work, not by time: a query stops at the same `rlimit` count on
+    // every machine, so the driver's decisions no longer depend on how loaded the host is.  The
+    // wall-clock deadline below stays as a watchdog for a genuinely wedged process.
+    let _rlimit = solver.with_query_rlimit(BII_QUERY_RLIMIT);
     let deadline = Deadline::started(BII_WALL_CLOCK_DEADLINE_MS);
     // Escalate the template level only as far as the row cap allows
     // (`template_level_for`); the LoopInstr path carries no saturates.
@@ -3037,6 +3058,10 @@ pub(crate) fn synthesize_problem_bii(
     } else {
         crate::hir::smt::QuantifierEngine::Default
     });
+    // Convergence is decided by work, not by time: a query stops at the same `rlimit` count on
+    // every machine, so the driver's decisions no longer depend on how loaded the host is.  The
+    // wall-clock deadline below stays as a watchdog for a genuinely wedged process.
+    let _rlimit = solver.with_query_rlimit(BII_QUERY_RLIMIT);
     let deadline = Deadline::started(BII_WALL_CLOCK_DEADLINE_MS);
     // The template domain covers loop variables + external-symbol params
     // (read-only, enter the template rows). The template level escalates
