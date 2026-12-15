@@ -129,19 +129,37 @@ instead: compiling this language is expensive by design, so wiring a wall clock 
 decision is the wrong default even when it is unlikely to fire. The caller's own per-query budget now
 stays in force untouched, and the work bound is the only thing that stops a query early.
 
-### 4.3 One solve per query
+### 4.3 The default engine goes first, and the declared engine rescues
 
-An earlier iteration raced two engines on a two-second wall clock: try the model-based configuration
-for 2 s, and if it does not answer, run the default engine with the full budget. That is wrong on two
-counts. It makes the engine — and therefore the witness, and therefore the driver's whole refinement
-trajectory — depend on how fast the host is; and it solves every bit-vector query twice. With the
-caller declaring the engine there is nothing to race, so `run_script` performs exactly one solve.
+An intermediate iteration raced two engines on a two-second wall clock: try the model-based
+configuration for 2 s, and if it does not answer, run the default engine with the full budget. That is
+wrong on two counts. It makes the engine — and therefore the witness, and therefore the driver's whole
+refinement trajectory — depend on how fast the host is; and it solves every bit-vector query twice.
 
-A related mistake was clamping that declared engine to a 150 000-unit preference budget, carried over
-from the racing design. Once the engine is declared there is no preference to arbitrate, so the clamp
-only cut goals short: the suite log shows queries cancelled after 340–434 ms with reason `canceled`,
-after which the fallback spent the whole 8 000 000-unit bound without converging. A declared engine
-now receives the bound its own caller set.
+What replaces it is an ordering, not a race. The **default engine is tried first**, so every goal it
+decides keeps exactly the answer it had before any of this existed; because the drivers are
+model-driven, a different engine means different witnesses and a different refinement path, and several
+tests that converged under the default engine stopped converging once it was bypassed. The declared
+engine is the **rescue** for the goals the default cannot decide — the bounded bit-vector refine goals,
+where e-matching unrolls the transition into hundreds of thousands of bit-blasted variables and never
+converges, while model-based instantiation decides it in 32 651–47 594 units.
+
+Both attempts are bounded by `rlimit`, so which one answers is a property of the goal rather than of the
+machine.
+
+A related mistake was clamping the declared engine to a small preference budget (150 000 units) carried
+over from the racing design. That cut goals short: the suite log shows queries cancelled after
+340–434 ms with reason `canceled`, after which the fallback spent the whole 8 000 000-unit bound without
+converging. A rescue attempt now receives its caller's bound.
+
+### 4.4 An undecided candidate is a back-off, not a verdict
+
+The leap branch of the refinement walk returned immediately when its query came back `unknown`, so one
+hopeless candidate ended the whole synthesis. The wall clock used to buy progress here by abandoning a
+slow query; with the clock gone, the answer itself has to carry that, so an undecided leap query now
+backs off to the bitwise search for a few iterations and the walk continues. An unparsable witness, by
+contrast, still returns immediately — and returns the any-time partial only when something was actually
+adopted, since an unvalidated template is not an invariant.
 
 ## 5. Falsified designs
 
