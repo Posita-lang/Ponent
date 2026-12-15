@@ -1052,14 +1052,24 @@ pub(crate) fn synthesize_bitwise_bii(
                                     pos = BitPositions::new(&cur);
                                     continue;
                                 }
-                                // Unparsable witness — fall through to the
-                                // any-time return below.
+                                // An unparsable witness is not an invariant: return the any-time
+                                // partial, and `None` when nothing was ever adopted, because an
+                                // unvalidated template is not something a caller may trust.
+                                return if adopted { Some(cur) } else { None };
                             }
-                            RawQueryOutcome::Unknown | RawQueryOutcome::Error(_) => {}
+                            RawQueryOutcome::Unknown | RawQueryOutcome::Error(_) => {
+                                // One hopeless candidate, not a verdict on the synthesis: back off to
+                                // the bitwise search so the walk can reach a candidate the solver
+                                // does decide.  This is the progress the removed wall clock used to
+                                // buy by abandoning a slow query, now driven by the answer instead of
+                                // by elapsed time.
+                                leap_cooldown = 5;
+                            }
                         }
                     }
                 }
-                return Some(cur);
+                // Fall through to the bitwise search instead of returning: the leap query produced no
+                // answer, so the walk continues rather than ending here.
             }
             pos.advance();
             continue;
@@ -3118,14 +3128,21 @@ pub(crate) fn synthesize_problem_bii(
                                     pos = BitPositions::new(&cur);
                                     continue;
                                 }
-                                // Unparsable witness — fall through to the
-                                // any-time return below.
+                                // An unparsable witness is not an invariant: return the any-time
+                                // partial, and `None` when nothing was ever adopted.
+                                return if adopted { Some(cur) } else { None };
                             }
-                            RawQueryOutcome::Unknown | RawQueryOutcome::Error(_) => {}
+                            RawQueryOutcome::Unknown | RawQueryOutcome::Error(_) => {
+                                // One hopeless candidate, not a verdict on the synthesis: back off to
+                                // the bitwise search so the walk can reach a candidate the solver
+                                // does decide.
+                                leap_cooldown = 5;
+                            }
                         }
                     }
                 }
-                return Some(cur);
+                // Fall through to the bitwise search instead of returning: the leap query produced no
+                // answer, so the walk continues rather than ending here.
             }
             pos.advance();
             continue;
