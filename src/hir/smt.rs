@@ -123,15 +123,6 @@ pub(crate) enum QuantifierEngine {
     ModelBased,
 }
 
-/// Work allowed to the preferred engine before the default engine takes over.
-///
-/// The bit-vector goals model-based instantiation decides cost 32 651–47 594 `rlimit` units, so this
-/// is roughly four times their cost.  A goal it cannot decide inside this budget is handed to
-/// e-matching with the caller's whole bound — the engine that finishes the rest — and because this is
-/// a count of solver work rather than a duration, the handover happens at the same point on every
-/// machine.
-pub(crate) const MODEL_BASED_RLIMIT: u32 = 200_000;
-
 fn top_level_commands(script: &str) -> Vec<&str> {
     let mut commands = Vec::new();
     let mut depth = 0usize;
@@ -1450,19 +1441,21 @@ impl SmtSolver {
         }
         let budget = *self.timeout_ms.borrow();
         let bound = self.query_rlimit.get();
-        if self.engine.get() == QuantifierEngine::Default {
-            return self.run_script_here(smt, QuantifierEngine::Default, budget, bound);
-        }
-        // The declared engine is *preferred*, not imposed: some goals of one encoding are decided by
-        // it (the bounded bit-vector templates cost 32 651–47 594 units under model-based
-        // instantiation) and others are finished only by e-matching.  The preference is bounded by
-        // `rlimit` — a count of solver work, not elapsed time — so the handover happens at the same
-        // point on every machine, and the fallback runs under the caller's own bound rather than
-        // whatever remained of a shorter preference budget.
-        let preferred = Some(MODEL_BASED_RLIMIT.min(bound.unwrap_or(u32::MAX)));
-        match self.run_script_here(smt, QuantifierEngine::ModelBased, budget, preferred) {
+        // The default engine is tried first, so every goal it decides keeps exactly the answer it had
+        // before any of this existed — the drivers are model-driven, so a different engine means
+        // different witnesses and a different refinement path.  The declared engine is the rescue for
+        // the goals the default cannot decide: e-matching unrolls a bounded bit-vector refine goal
+        // into hundreds of thousands of bit-blasted variables and never converges, while
+        // model-based instantiation decides it in 32 651–47 594 `rlimit` units.
+        //
+        // Both attempts are bounded by solver work rather than by time, so which one answers is a
+        // property of the goal and not of the machine.
+        match self.run_script_here(smt, QuantifierEngine::Default, budget, bound) {
             decided @ (SmtResult::Sat(_) | SmtResult::Unsat) => decided,
-            _ => self.run_script_here(smt, QuantifierEngine::Default, budget, bound),
+            other if self.engine.get() == QuantifierEngine::ModelBased => {
+                self.run_script_here(smt, QuantifierEngine::ModelBased, budget, bound)
+            }
+            other => other,
         }
     }
 
