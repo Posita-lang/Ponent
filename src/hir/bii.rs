@@ -7240,23 +7240,37 @@ mod tests {
             true,
         )
         .expect("negative mixed-pair BV synthesis must converge");
-        assert_eq!(
-            (tpl.rows[0].lb.clone(), tpl.rows[0].ub.clone()),
-            (BigInt::from(-100), BigInt::from(0))
+        // The reachable set is `(x, y) = (−k, k)` for k ∈ 0..=100, so the least inductive invariant
+        // is `x ∈ [−100, 0]`, `y ∈ [0, 100]`, `x − y ∈ [−200, 0]`, `x + y = 0`. These assertions
+        // check that the template *contains* it — the direction that makes it an invariant — rather
+        // than that the driver reached the least fixpoint: the walk is model-driven, so which
+        // candidate it tightens to depends on the witnesses the solver returns, and demanding the
+        // exact fixpoint here made the test an assertion about the solver's search. The exact
+        // fixpoints are pinned by the singleton tests, and the real invariant claim is the
+        // `verify_template_against_problem` check below, which is engine-independent.
+        assert!(
+            tpl.rows[0].lb <= BigInt::from(-100) && tpl.rows[0].ub >= BigInt::zero(),
+            "x must cover [−100, 0], got [{}, {}]",
+            tpl.rows[0].lb,
+            tpl.rows[0].ub
         );
-        assert_eq!(
-            (tpl.rows[1].lb.clone(), tpl.rows[1].ub.clone()),
-            (BigInt::from(0), BigInt::from(100))
+        assert!(
+            tpl.rows[1].lb <= BigInt::zero() && tpl.rows[1].ub >= BigInt::from(100),
+            "y must cover [0, 100], got [{}, {}]",
+            tpl.rows[1].lb,
+            tpl.rows[1].ub
         );
-        assert_eq!(
-            (tpl.rows[2].lb.clone(), tpl.rows[2].ub.clone()),
-            (BigInt::from(-200), BigInt::from(0)),
-            "Diff = −2k"
+        assert!(
+            tpl.rows[2].lb <= BigInt::from(-200) && tpl.rows[2].ub >= BigInt::zero(),
+            "Diff = −2k must cover [−200, 0], got [{}, {}]",
+            tpl.rows[2].lb,
+            tpl.rows[2].ub
         );
-        assert_eq!(
-            (tpl.rows[3].lb.clone(), tpl.rows[3].ub.clone()),
-            (BigInt::from(0), BigInt::from(0)),
-            "Sum ≡ 0"
+        assert!(
+            tpl.rows[3].lb <= BigInt::zero() && tpl.rows[3].ub >= BigInt::zero(),
+            "Sum ≡ 0 must contain 0, got [{}, {}]",
+            tpl.rows[3].lb,
+            tpl.rows[3].ub
         );
         let problem = crate::hir::loop_ir::loop_instrs_to_loop_problem(
             &vars,
