@@ -37,7 +37,7 @@ fn find_param_ref_in_type<'input>(
         Type::Slice(elem, _) => find_param_ref_in_type(elem, params),
         Type::Array(elem, _, _) => find_param_ref_in_type(elem, params),
         Type::Reference { inner, .. } => find_param_ref_in_type(inner, params),
-        Type::Pointer(inner, _) => find_param_ref_in_type(inner, params),
+        Type::Pointer(inner, _, _) => find_param_ref_in_type(inner, params),
         Type::Function {
             params: ps, ret, ..
         } => ps
@@ -123,7 +123,7 @@ fn rhs_is_provably_concrete<'input>(
         crate::ast::Type::Reference { inner, .. } => {
             rhs_is_provably_concrete(inner, exists_params, symbols)
         }
-        crate::ast::Type::Pointer(t, _) => rhs_is_provably_concrete(t, exists_params, symbols),
+        crate::ast::Type::Pointer(t, _, _) => rhs_is_provably_concrete(t, exists_params, symbols),
         crate::ast::Type::Slice(t, _) => rhs_is_provably_concrete(t, exists_params, symbols),
         crate::ast::Type::Array(t, size, _) => {
             rhs_is_provably_concrete(t, exists_params, symbols)
@@ -417,6 +417,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 where_clause,
                 is_comptime,
                 is_async,
+                is_pub,
                 contracts,
                 ..
             } => {
@@ -454,10 +455,12 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 let binding = FunctionBinding {
                     def_id,
                     signature: sig,
+                    is_pub: *is_pub,
                     is_comptime: *is_comptime,
                     is_async: *is_async,
                     is_pure,
                     is_ieee_contracts,
+                    is_extern: false,
                     hints,
                     contracts: contracts.to_vec(),
                     attributes: attributes.to_vec(),
@@ -490,6 +493,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                         mutable: false,
                         span: param.span,
                         def_id: self.allocate_def_id(),
+                        is_pub: false,
                     };
                     if let Err(diag) = self
                         .symbols
@@ -515,6 +519,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 name,
                 params,
                 definition,
+                is_pub,
                 ..
             } => {
                 let def_id = self.allocate_def_id();
@@ -962,6 +967,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
 
                 let binding = TypeBinding {
                     def_id,
+                    is_pub: *is_pub,
                     params: type_params.to_vec(),
                     kind,
                     span: *span,
@@ -1010,18 +1016,31 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
             Item::TraitDef {
                 span,
                 name,
+                type_params,
                 super_traits,
+                where_clause,
                 methods,
                 associated_types,
                 attributes,
+                is_pub,
                 ..
             } => {
                 let def_id = self.allocate_def_id();
-                // Set current_impl_for_type to a fresh generic param for Self,
-                // so that trait method signatures can reference `Self` in their
-                // parameter and return types (e.g. `def clone(self) -> Self`).
+                let prev_param_map = self.current_impl_type_params.take();
+                let prev_impl_for_type = self.current_impl_for_type;
+
+                // `Self` occupies GenericParam index 0. Trait parameters
+                // occupy 1.., matching the argument order used by
+                // `Predicate::Trait.args` and `ImplCandidate::trait_args`.
                 let self_param = self.ctx.generic_param(0, Symbol::intern("Self"));
                 self.current_impl_for_type = Some(self_param);
+                let mut param_map = HashMap::default();
+                for (i, tp) in type_params.iter().enumerate() {
+                    let ty_id = self.ctx.generic_param(i + 1, tp.name);
+                    param_map.insert(tp.name, ty_id);
+                }
+                self.current_impl_type_params = Some(param_map);
+
                 let mut method_bindings = Vec::new();
                 for method in methods.iter() {
                     // Own the signature so the `&mut self` borrow from
@@ -1030,14 +1049,44 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     let sig = self.collect_trait_method_signature(method).clone();
                     method_bindings.push((method.name, sig));
                 }
-                self.current_impl_for_type = None;
 
                 // A subtrait's implementations owe whatever the parent declared, so the declaration list is
-                // resolved to trait ids here rather than left empty.
-                let resolved_super_traits: Vec<DefId> = super_traits
+                // resolved to trait refs (including generic arguments) here rather than left empty.
+                let resolved_super_traits: Vec<ResolvedTraitRef> = super_traits
                     .iter()
-                    .filter_map(|super_trait| self.resolve_trait_path_from_bound(super_trait))
+                    .filter_map(|super_trait| self.resolve_trait_ref_from_type(super_trait))
                     .collect();
+
+                // Resolve bounds on the trait parameters (inline and where
+                // clause) into (subject, trait_id, args) triples. The checker
+                // substitutes them with each impl's trait arguments and carries
+                // them as sub-obligations of matching impls.
+                let mut where_bounds: Vec<(TypeId, DefId, Vec<TypeId>)> = Vec::new();
+                for (i, tp) in type_params.iter().enumerate() {
+                    if tp.bounds.is_empty() {
+                        continue;
+                    }
+                    let subject = self.ctx.generic_param(i + 1, tp.name);
+                    for bound in tp.bounds.iter() {
+                        if let Some(tr) = self.resolve_trait_ref_from_type(bound) {
+                            where_bounds.push((subject, tr.trait_id, tr.args));
+                        }
+                    }
+                }
+                if let Some(wc) = where_clause {
+                    for pred in wc.predicates.iter() {
+                        let subject = self.resolve_type_expr(&pred.ty);
+                        for bound in pred.bounds.iter() {
+                            if let Some(tr) = self.resolve_trait_ref_from_type(bound) {
+                                where_bounds.push((subject, tr.trait_id, tr.args));
+                            }
+                        }
+                    }
+                }
+
+                self.current_impl_for_type = prev_impl_for_type;
+                self.current_impl_type_params = prev_param_map;
+
                 let default_methods: Vec<crate::hir::symbol::DefaultMethod<'input>> = methods
                     .iter()
                     .filter_map(|method| {
@@ -1052,6 +1101,9 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     .collect();
                 let binding = TraitBinding {
                     def_id,
+                    is_pub: *is_pub,
+                    type_params: type_params.to_vec(),
+                    where_bounds,
                     methods: method_bindings,
                     default_methods,
                     associated_types: associated_types
@@ -1092,6 +1144,13 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     // Extract the path from the trait type for lookup.
                     match tp {
                         Type::Path(path, _) => self.resolve_trait_path(path),
+                        Type::Generic(base, _, _) => match base {
+                            Type::Path(path, _) => self.resolve_trait_path(path),
+                            _ => {
+                                let ty = self.resolve_type_expr(tp);
+                                self.ctx.get_def_id_for_type(ty)
+                            }
+                        },
                         _ => {
                             // For complex trait types (e.g. `Add<Int<32>>`),
                             // resolve as a type expression and get the DefId.
@@ -1276,6 +1335,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 params,
                 predicates,
                 span,
+                is_pub,
                 ..
             } => {
                 // Register type parameters so T resolves in constraint body.
@@ -1310,6 +1370,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     .collect();
                 self.current_impl_type_params = None;
                 let binding = ConstraintBinding {
+                    is_pub: *is_pub,
                     predicates: resolved_predicates,
                     params: params.to_vec(),
                     span: *span,
@@ -1325,6 +1386,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 return_type,
                 span,
                 attributes,
+                is_pub,
                 ..
             } => {
                 let def_id = self.allocate_def_id();
@@ -1343,10 +1405,12 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 let binding = FunctionBinding {
                     def_id,
                     signature: sig,
+                    is_pub: *is_pub,
                     is_comptime: false,
                     is_async: false,
                     is_pure: false,
                     is_ieee_contracts,
+                    is_extern: true,
                     hints,
                     contracts: Vec::new(),
                     attributes: attributes.to_vec(),
@@ -1361,6 +1425,50 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     self.resolve_stmt(stmt);
                 }
                 self.exit_scope();
+            }
+            Item::Const {
+                name,
+                ty,
+                value,
+                span,
+                is_pub,
+                ..
+            } => {
+                let ty_id = self.resolve_type_expr(ty);
+                let _ = self.resolve_expr(value);
+                let binding = VariableBinding {
+                    ty: ty_id,
+                    mutable: false,
+                    span: *span,
+                    def_id: self.allocate_def_id(),
+                    is_pub: *is_pub,
+                };
+                if let Err(diag) = self.symbols.insert_variable(*name, binding, *span) {
+                    self.diagnostics.push(diag);
+                }
+            }
+            Item::Static {
+                name,
+                ty,
+                value,
+                span,
+                is_pub,
+                ..
+            } => {
+                let ty_id = self.resolve_type_expr(ty);
+                if let Some(value) = value {
+                    let _ = self.resolve_expr(value);
+                }
+                let binding = VariableBinding {
+                    ty: ty_id,
+                    mutable: false,
+                    span: *span,
+                    def_id: self.allocate_def_id(),
+                    is_pub: *is_pub,
+                };
+                if let Err(diag) = self.symbols.insert_variable(*name, binding, *span) {
+                    self.diagnostics.push(diag);
+                }
             }
             _ => {
                 let stmt_span = item.span();
@@ -1414,6 +1522,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                         mutable: *mutable,
                         span: *span,
                         def_id: self.allocate_def_id(),
+                        is_pub: false,
                     };
                     // Pre-populate resolution map for the type checker
                     if let Err(diag) = self.symbols.insert_variable(*name, binding, *span) {
@@ -1435,6 +1544,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     // after inferring the expression's type.
                     let binding = TypeBinding {
                         def_id: cap_def_id,
+                        is_pub: false,
                         params: vec![],
                         kind: TypeKind::Alias,
                         span: *span,
@@ -1705,7 +1815,17 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 }
                 None
             }
-            Expr::StructLit { path, fields, .. } => {
+            Expr::StructLit { path, args, fields, .. } => {
+                for arg in *args {
+                    match arg {
+                        GenericArg::Positional(ty) | GenericArg::Named(_, ty) => {
+                            self.resolve_type_expr(ty);
+                        }
+                        GenericArg::Const(ac) => {
+                            self.resolve_expr(ac.value);
+                        }
+                    }
+                }
                 let def_id = self.resolve_type_path(path);
                 for (_, value) in *fields {
                     self.resolve_expr(value);
@@ -1782,6 +1902,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                         mutable: false,
                         span: param.span,
                         def_id: self.allocate_def_id(),
+                        is_pub: false,
                     };
                     if let Err(diag) = self
                         .symbols
@@ -1834,6 +1955,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                             mutable: false,
                             span: branch.span,
                             def_id: self.allocate_def_id(),
+                            is_pub: false,
                         };
                         if let Err(diag) = self.symbols.insert_variable(*bind, binding, branch.span)
                         {
@@ -1958,6 +2080,19 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 );
                 Some(self.ctx.error())
             }
+            Expr::GenericPath(_, args, _) => {
+                for arg in *args {
+                    match arg {
+                        GenericArg::Positional(ty) | GenericArg::Named(_, ty) => {
+                            self.resolve_type_expr(ty);
+                        }
+                        GenericArg::Const(ac) => {
+                            self.resolve_expr(ac.value);
+                        }
+                    }
+                }
+                Some(self.ctx.error())
+            }
             Expr::Error(..) => Some(self.ctx.error()),
             Expr::TypeInfo(ty, _) => {
                 // @typeInfo!(Type) — resolve the type argument, return Unit.
@@ -1993,6 +2128,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     mutable: false,
                     span: *span,
                     def_id: self.allocate_def_id(),
+                    is_pub: false,
                 };
                 if let Err(diag) = self.symbols.insert_variable(*name, binding, *span) {
                     self.diagnostics.push(diag);
@@ -2267,15 +2403,47 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                             .unwrap_or(16);
                         return self.ctx.rational(p as u8, q as u8);
                     } else if path[0].eq_str("Ptr") {
-                        let size = args
-                            .get(0)
-                            .map(|a| self.resolve_type_expr(a.ty().as_ref()))
-                            .unwrap_or(self.ctx.usize());
-                        let pointee = args
-                            .get(1)
-                            .map(|a| self.resolve_type_expr(a.ty().as_ref()))
-                            .unwrap_or(self.ctx.error());
-                        return self.ctx.ptr(size, pointee);
+                        let mut size = self.ctx.usize();
+                        let mut pointee = self.ctx.error();
+                        let mut mutable = false;
+                        let mut positional = 0usize;
+                        for arg in args.iter() {
+                            match arg {
+                                crate::ast::GenericArg::Named(name, ty)
+                                    if name.eq_str("size") =>
+                                {
+                                    size = self.resolve_type_expr(ty);
+                                }
+                                crate::ast::GenericArg::Named(name, ty)
+                                    if name.eq_str("pointee") =>
+                                {
+                                    pointee = self.resolve_type_expr(ty);
+                                }
+                                crate::ast::GenericArg::Named(name, ty)
+                                    if name.eq_str("mutability") =>
+                                {
+                                    if let Type::Path(parts, _) = ty {
+                                        mutable = parts
+                                            .first()
+                                            .is_some_and(|p| p.eq_str("mut"));
+                                    }
+                                }
+                                crate::ast::GenericArg::Positional(ty) => {
+                                    match positional {
+                                        0 => size = self.resolve_type_expr(ty),
+                                        1 => pointee = self.resolve_type_expr(ty),
+                                        _ => {}
+                                    }
+                                    positional += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        return if mutable {
+                            self.ctx.ptr_mut(size, pointee)
+                        } else {
+                            self.ctx.ptr(size, pointee)
+                        };
                     } else if path[0].eq_str("USize") {
                         return self.ctx.usize();
                     }
@@ -2326,9 +2494,13 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 // resolved type for the region solver.
                 self.ctx.reference_with_lifetime(inner, *mutable, *lifetime)
             }
-            Type::Pointer(ty, ..) => {
+            Type::Pointer(ty, mutable, ..) => {
                 let inner = self.resolve_type_expr(ty);
-                self.ctx.pointer(inner)
+                if *mutable {
+                    self.ctx.pointer_mut(inner)
+                } else {
+                    self.ctx.pointer(inner)
+                }
             }
             Type::Slice(ty, ..) => {
                 let inner = self.resolve_type_expr(ty);
@@ -2374,11 +2546,14 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 impl_type,
                 trait_path,
                 assoc_name: name,
-                span,
+                span: _,
             } => {
-                let _impl_ty = self.resolve_type_expr(impl_type);
-                let _trait_ty = self.resolve_type_expr(trait_path);
-                self.ctx.error()
+                let impl_ty = self.resolve_type_expr(impl_type);
+                let Some(trait_ref) = self.resolve_trait_ref_from_type(trait_path) else {
+                    return self.ctx.error();
+                };
+                self.ctx
+                    .associated_type(trait_ref.trait_id, *name, impl_ty, trait_ref.args)
             }
             Type::DynTrait(traits, ..) => {
                 let trait_ids: Vec<DefId> = traits
@@ -2457,18 +2632,35 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
         self.symbols.lookup_trait_by_path(path)
     }
 
-    /// Resolve a trait path from a bound `Type` (e.g. `Foo` or `Add<Int<32>>`).
-    /// Extracts the path from the `Type` and calls `resolve_trait_path`.
-    fn resolve_trait_path_from_bound(&mut self, bound: &Type<'input>) -> Option<DefId> {
-        let path = match bound {
-            Type::Path(path, _) => path,
-            Type::Generic(base, _, _) => match base {
-                Type::Path(path, _) => path,
+    /// Resolve a trait path from a bound `Type` (e.g. `Foo` or `Add<Int<32>>`)
+    /// to its declaration plus resolved positional generic arguments.
+    fn resolve_trait_ref_from_type(&mut self, bound: &Type<'input>) -> Option<ResolvedTraitRef> {
+        let (path, args) = match bound {
+            Type::Path(path, _) => (path, &[][..]),
+            Type::Generic(base, args, _) => match &**base {
+                Type::Path(path, _) => (path, *args),
                 _ => return None,
             },
             _ => return None,
         };
-        self.resolve_trait_path(path)
+        let trait_id = self.resolve_trait_path(path)?;
+        let mut resolved_args = Vec::new();
+        for arg in args {
+            match arg {
+                GenericArg::Positional(ty) => resolved_args.push(self.resolve_type_expr(ty)),
+                GenericArg::Const(ac) => {
+                    let expr_ty = Type::Expr(ac.value, ac.span);
+                    resolved_args.push(self.resolve_type_expr(&expr_ty));
+                }
+                // Named arguments are associated-type bindings, not trait
+                // generic parameters.
+                GenericArg::Named(..) => {}
+            }
+        }
+        Some(ResolvedTraitRef {
+            trait_id,
+            args: resolved_args,
+        })
     }
 
     fn extract_int_from_type(&self, ty: &Type<'input>) -> Option<u32> {
@@ -2677,11 +2869,12 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 lifetime: None,
                 span: *s,
             },
-            Type::Pointer(inner, s) => Type::Pointer(
+            Type::Pointer(inner, mutable, s) => Type::Pointer(
                 self.ctx
                     .arena
                     .expect("arena required for type construction")
                     .alloc(self.resolve_self_in_type(inner, self_ty)),
+                *mutable,
                 *s,
             ),
             Type::Generic(base, args, span) => {

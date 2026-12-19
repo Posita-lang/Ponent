@@ -613,11 +613,20 @@ impl<S: DiagnosticSink> DiagnosticSink for CoalescingSink<S> {
         // `total >= capacity` falls through to the sequential path, which owns oversized pieces
         // and multi-drain.  `total` is bounded by the address space of the slices themselves, and
         // the guard runs before it is added to `buf.len()`.
-        let total: usize = parts.iter().map(|p| p.len()).sum();
+        let Some(total) = parts
+            .iter()
+            .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+        else {
+            for p in parts {
+                self.write_str(p)?;
+            }
+            return Ok(());
+        };
         if total < self.capacity {
             if self.buf.len() + total > self.capacity {
                 self.drain()?;
             }
+            self.buf.reserve(total);
             for p in parts {
                 self.buf.push_str(p);
             }
@@ -855,6 +864,23 @@ fn broken_pipe() -> io::Error {
     io::Error::from(io::ErrorKind::BrokenPipe)
 }
 
+/// Shared "no bytes in, no frame out" × sticky-disconnect gate for both channel sinks.
+///
+/// Ordering is contractual: the empty check must precede the sticky `disconnected` flag, so an
+/// empty write stays `Ok` even on a dead channel.  The interpolated `write_fmt` arms deliberately
+/// do **not** use this helper — they format first, then decide, which is pinned by
+/// `empty_write_is_ok_before_and_after_disconnect`.
+#[inline]
+fn admit_nonempty(disconnected: bool, nonempty: bool) -> io::Result<bool> {
+    if !nonempty {
+        return Ok(false);
+    }
+    if disconnected {
+        return Err(broken_pipe());
+    }
+    Ok(true)
+}
+
 impl sealed::Sealed for ChannelSink {}
 
 impl ChannelSink {
@@ -875,11 +901,8 @@ impl DiagnosticSink for ChannelSink {
         // No bytes in, no frame out — and no error either: `write_all(&[])` on a generic
         // `io::Write` short-circuits without touching the writer, so an empty write must not
         // surface a dead channel ahead of real writes.  Checked before the sticky flag.
-        if s.is_empty() {
+        if !admit_nonempty(self.disconnected, !s.is_empty())? {
             return Ok(());
-        }
-        if self.disconnected {
-            return Err(broken_pipe());
         }
         self.send_owned(s.to_owned())
     }
@@ -891,11 +914,8 @@ impl DiagnosticSink for ChannelSink {
             // "No bytes in, no frame out" — the shape `write_str` and the all-empty
             // `write_parts` list both keep; the literal fast path used to send an empty frame,
             // and an empty write stays `Ok` even after disconnect (see `write_str`).
-            if s.is_empty() {
+            if !admit_nonempty(self.disconnected, !s.is_empty())? {
                 return Ok(());
-            }
-            if self.disconnected {
-                return Err(broken_pipe());
             }
             return self.send_owned(s.to_owned());
         }
@@ -926,11 +946,8 @@ impl DiagnosticSink for ChannelSink {
     }
 
     fn try_write_str(&mut self, s: &str) -> io::Result<()> {
-        if s.is_empty() {
+        if !admit_nonempty(self.disconnected, !s.is_empty())? {
             return Ok(());
-        }
-        if self.disconnected {
-            return Err(broken_pipe());
         }
         match self.tx.try_send(s.to_owned()) {
             Ok(()) => Ok(()),
@@ -950,11 +967,8 @@ impl DiagnosticSink for ChannelSink {
         // Per-`write_str` framing is explicitly not a contract, but "no bytes in, no frame out" is
         // the shape a consumer can reason about.  Checked before the sticky flag, matching
         // `write_str`.
-        if parts.iter().all(|p| p.is_empty()) {
+        if !admit_nonempty(self.disconnected, !parts.iter().all(|p| p.is_empty()))? {
             return Ok(());
-        }
-        if self.disconnected {
-            return Err(broken_pipe());
         }
         // One payload, one send: a per-`write_str` frame is explicitly not a
         // contract here (`BufferedChannelSink` already coalesces a whole batch into
@@ -967,7 +981,15 @@ impl DiagnosticSink for ChannelSink {
             }
             return Ok(());
         }
-        let total: usize = parts.iter().map(|p| p.len()).sum();
+        let Some(total) = parts
+            .iter()
+            .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "buffered channel payload length overflow",
+            ));
+        };
         let mut payload = String::with_capacity(total);
         for p in parts {
             payload.push_str(p);
@@ -1165,11 +1187,8 @@ impl DiagnosticSink for BufferedChannelSink {
         // after a disconnect — buffering `""` is a no-op, and the death surfaces at
         // `flush`/`send_buffered`, which is where a frame would have gone.  Checked before the
         // sticky flag so both channel sinks answer the same for the same call.
-        if s.is_empty() {
+        if !admit_nonempty(self.disconnected, !s.is_empty())? {
             return Ok(());
-        }
-        if self.disconnected {
-            return Err(broken_pipe());
         }
         self.buf.push_str(s);
         Ok(())
@@ -1183,11 +1202,8 @@ impl DiagnosticSink for BufferedChannelSink {
         // while `ChannelSink` returned `Ok` — the cross-sink divergence the empty-write contract
         // forbids.
         if let Some(s) = args.as_str() {
-            if s.is_empty() {
+            if !admit_nonempty(self.disconnected, !s.is_empty())? {
                 return Ok(());
-            }
-            if self.disconnected {
-                return Err(broken_pipe());
             }
             self.buf.push_str(s);
             return Ok(());
@@ -1229,11 +1245,8 @@ impl DiagnosticSink for BufferedChannelSink {
         // override in step with that invariant: if `write_str` ever learns to disconnect, this
         // must re-check per piece.  An all-empty call is the `write_parts(&["", ""])` shape
         // `ChannelSink` keeps as a no-op, so it must not surface a dead channel either.
-        if parts.iter().all(|p| p.is_empty()) {
+        if !admit_nonempty(self.disconnected, !parts.iter().all(|p| p.is_empty()))? {
             return Ok(());
-        }
-        if self.disconnected {
-            return Err(broken_pipe());
         }
         for p in parts {
             self.buf.push_str(p);
@@ -1333,6 +1346,18 @@ const MAX_RECYCLED_CAPACITY: usize = 64 * 1024;
 /// an oversize `recycle` concurrent with the occupant's `take` can set the drop flag after
 /// the occupant decided to keep, dropping one recyclable buffer — bounded and self-healing
 /// (the pool refills on the next drop), so no synchronization is warranted.
+/// Which accounting slot a pooled buffer was charged to at `recycle` time.
+///
+/// The old code re-derived this at `take` from `buf.capacity() > small_cap`; carrying the
+/// decision with the queue entry makes `take` unwind exactly what `recycle` charged even if a
+/// future policy or capacity mutation changes the rule, instead of relying on the two sites
+/// agreeing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BufferedSlot {
+    Small,
+    Oversize,
+}
+
 pub struct BufferPool {
     /// Bounded MPMC **FIFO queue** (not a stack — `ArrayQueue` appends at the tail and pops from
     /// the head, so `take` returns the oldest recycled buffer).  `push` fails when full, `pop`
@@ -1342,7 +1367,7 @@ pub struct BufferPool {
     /// Eager rather than `LazyLock`: `LazyLock<T>`'s `F` defaults to `fn() -> T`,
     /// so a *capturing* closure (the `slots` parameter) would not coerce — and a
     /// pool is constructed once per factory, not on a hot path.
-    queue: crossbeam_queue::ArrayQueue<String>,
+    queue: crossbeam_queue::ArrayQueue<(String, BufferedSlot)>,
     /// Retention policy: byte budget, oversize threshold and absolute ceiling.
     policy: PoolPolicy,
     /// Idle buffer capacity, so the budget can be enforced without walking the queue.  Approximate
@@ -1429,26 +1454,18 @@ impl BufferPool {
     #[must_use]
     pub fn take(&self, capacity: usize) -> String {
         let mut buf = match self.queue.pop() {
-            Some(buf) => {
-                // Release the byte budget this buffer was holding, and free the oversize slot when
-                // the buffer leaving *is* the oversize one.
-                //
-                // The two are **mutually exclusive**, mirroring `recycle`, which charges
-                // `retained_bytes` only for small buffers (an oversize buffer is deliberately outside
-                // the budget).  The unconditional `fetch_sub` this replaced underflowed the atomic the
-                // first time an oversize buffer was popped: atomics wrap silently, so `retained_bytes`
-                // became `u64::MAX` and every later small `recycle` computed `huge + cap > budget` and
-                // was *rejected* — the pool permanently stopped retaining small buffers, while
-                // `len()` (which counts the queue) looked healthy.  Silent, permanent, and reachable
-                // from production: one >`small_cap` render recycled into the oversize slot, popped by
-                // a worker in a later batch.
-                let cap = buf.capacity();
-                if self.policy.small_cap > 0 && cap > self.policy.small_cap {
-                    self.oversize
-                        .store(false, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    self.retained_bytes
-                        .fetch_sub(cap, std::sync::atomic::Ordering::Relaxed);
+            Some((buf, slot)) => {
+                // Release exactly the accounting the tagged recycle charged: small buffers hold
+                // the byte budget; the oversize buffer holds the single oversize slot.
+                match slot {
+                    BufferedSlot::Oversize => {
+                        self.oversize
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    BufferedSlot::Small => {
+                        self.retained_bytes
+                            .fetch_sub(buf.capacity(), std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 buf
             }
@@ -1488,30 +1505,35 @@ impl BufferPool {
             return;
         }
         let oversize = self.policy.small_cap > 0 && cap > self.policy.small_cap;
-        if oversize {
+        let slot = if oversize {
             // One oversize slot, deliberately **outside** the byte budget: the budget sizes the
             // small-buffer set, and charging a megabyte buffer against a 64 KiB budget would mean
             // the slot could never be used (the documented bound is budget + ceiling).
             if self.oversize.swap(true, Ordering::Relaxed) {
                 return;
             }
-        } else if self
-            .retained_bytes
-            .fetch_add(cap, Ordering::Relaxed)
-            .saturating_add(cap)
-            > self.policy.budget
-        {
-            self.retained_bytes.fetch_sub(cap, Ordering::Relaxed);
-            return;
-        }
+            BufferedSlot::Oversize
+        } else {
+            if self
+                .retained_bytes
+                .fetch_add(cap, Ordering::Relaxed)
+                .saturating_add(cap)
+                > self.policy.budget
+            {
+                self.retained_bytes.fetch_sub(cap, Ordering::Relaxed);
+                return;
+            }
+            BufferedSlot::Small
+        };
         // Fails (and drops `buf`) when the pool is full — the queue's capacity is
         // the count bound, so there is no separate length check to drift.
-        if self.queue.push(buf).is_err() {
+        if self.queue.push((buf, slot)).is_err() {
             // Roll the bookkeeping back, or a full pool silently drifts its budget to zero.
-            if oversize {
-                self.oversize.store(false, Ordering::Relaxed);
-            } else {
-                self.retained_bytes.fetch_sub(cap, Ordering::Relaxed);
+            match slot {
+                BufferedSlot::Oversize => self.oversize.store(false, Ordering::Relaxed),
+                BufferedSlot::Small => {
+                    self.retained_bytes.fetch_sub(cap, Ordering::Relaxed);
+                }
             }
         }
     }

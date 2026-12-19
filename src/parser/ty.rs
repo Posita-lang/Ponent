@@ -32,6 +32,171 @@ impl<'src, 'input> Parser<'src, 'input> {
         result
     }
 
+    pub(super) fn parse_generic_arg_list(
+        &mut self,
+        bump: &'input bumpalo::Bump,
+    ) -> Result<Vec<GenericArg<'input>>, Diagnostic<'src>> {
+        let mut args = Vec::new();
+        loop {
+            let arg = if matches!(self.peek(), Some(Token::Ident(_)))
+                && matches!(self.peek_next(), Some(Token::Assign))
+            {
+                let name = match self.advance() {
+                    Some(Token::Ident(n)) => n,
+                    _ => unreachable!(),
+                };
+                self.advance();
+                let value = if self.check_const_arg() {
+                    let expr = self.with_restrictions(ParseRestrictions::NO_COMPARISON, |this| {
+                        this.parse_expr(bump)
+                    })?;
+                    let span = expr.span();
+                    Type::Expr(Self::alloc_shared(bump, expr), span)
+                } else {
+                    self.parse_type(bump)?
+                };
+                GenericArg::Named(name, value)
+            } else if self.check_const_arg() {
+                let anon = self.parse_const_arg(bump)?;
+                GenericArg::Const(anon)
+            } else {
+                let cp = self.checkpoint();
+                match self.parse_type(bump) {
+                    Ok(ty) => {
+                        let next_is_shr = matches!(self.peek(), Some(Token::Shr))
+                            && matches!(
+                                self.peek_next(),
+                                Some(Token::IntLiteral(_))
+                                    | Some(Token::FloatLiteral(_))
+                                    | Some(Token::True)
+                                    | Some(Token::False)
+                                    | Some(Token::CharLiteral(_))
+                                    | Some(Token::ByteCharLiteral(_))
+                                    | Some(Token::StringLiteral(_))
+                                    | Some(Token::ByteStringLiteral(_))
+                                    | Some(Token::Ident(_))
+                                    | Some(Token::LParen)
+                                    | Some(Token::LBracket)
+                                    | Some(Token::Minus)
+                                    | Some(Token::Plus)
+                                    | Some(Token::Bang)
+                                    | Some(Token::Tilde)
+                            );
+                        if next_is_shr
+                            || matches!(
+                                self.peek(),
+                                Some(Token::Plus)
+                                    | Some(Token::Minus)
+                                    | Some(Token::Star)
+                                    | Some(Token::Slash)
+                                    | Some(Token::Percent)
+                                    | Some(Token::Shl)
+                                    | Some(Token::Ampersand)
+                                    | Some(Token::Pipe)
+                                    | Some(Token::Caret)
+                                    | Some(Token::LParen)
+                                    | Some(Token::LBracket)
+                                    | Some(Token::Dot)
+                                    | Some(Token::Apostrophe)
+                                    | Some(Token::Bang)
+                            )
+                        {
+                            self.restore(cp);
+                            let expr = self.with_restrictions(
+                                ParseRestrictions::NO_COMPARISON,
+                                |this| this.parse_expr(bump),
+                            )?;
+                            if !Self::is_simple_const_expr(&expr) {
+                                let span = expr.span();
+                                return Err(Diagnostic::error(
+                                    "complex const generic argument must be wrapped in `{ }`",
+                                )
+                                .with_code_str(ErrCode::E004)
+                                .with_help(
+                                    "wrap the expression in braces — e.g. `<{ N + 1 }>` instead of `<N + 1>`",
+                                )
+                                .with_suggestion(
+                                    "add `{` before and `}` after the expression",
+                                )
+                                .with_span(span));
+                            }
+                            let span = expr.span();
+                            GenericArg::Const(AnonConst {
+                                value: Self::alloc_shared(bump, expr),
+                                span,
+                            })
+                        } else {
+                            GenericArg::Positional(ty)
+                        }
+                    }
+                    Err(_) => {
+                        self.restore(cp);
+                        let expr = self.with_restrictions(
+                            ParseRestrictions::NO_COMPARISON,
+                            |this| this.parse_expr(bump),
+                        )?;
+                        if !Self::is_simple_const_expr(&expr) {
+                            let span = expr.span();
+                            return Err(Diagnostic::error(
+                                "complex const generic argument must be wrapped in `{ }`",
+                            )
+                            .with_code_str(ErrCode::E004)
+                            .with_help(
+                                "wrap the expression in braces — e.g. `<{ N + 1 }>` instead of `<N + 1>`",
+                            )
+                            .with_suggestion("add `{` before and `}` after the expression")
+                            .with_span(span));
+                        }
+                        let span = expr.span();
+                        GenericArg::Const(AnonConst {
+                            value: Self::alloc_shared(bump, expr),
+                            span,
+                        })
+                    }
+                }
+            };
+            args.push(arg);
+            match self.peek() {
+                Some(Token::Comma) => {
+                    self.advance();
+                    // Trailing comma: `Vec<A, B,>`.  Without this the next
+                    // iteration fell into the `_` arm at `>` and reported
+                    // "expected ',' or '>' in type parameters" — the def-site
+                    // loop already had the equivalent loop-top check, so the two
+                    // sites disagreed on the same grammar.
+                    if matches!(self.peek(), Some(Token::Gt) | Some(Token::Shr)) {
+                        self.expect_gt()?;
+                        break;
+                    }
+                }
+                Some(Token::Gt) | Some(Token::Shr) => {
+                    self.expect_gt()?;
+                    break;
+                }
+                Some(Token::Assign) => {
+                    self.advance();
+                    let _eq_ty = self.parse_type(bump)?;
+                    self.expect_gt()?;
+                    break;
+                }
+                _ => {
+                    return Err(
+                        Diagnostic::error("expected ',' or '>' in type parameters")
+                            .with_code_str(ErrCode::E004)
+                            .with_help(
+                                "generic type parameters use `<T, U>` syntax — separate with `,` and close with `>`",
+                            )
+                            .with_suggestion(
+                                "add `>` to close the generic type, or `,` to add another type argument",
+                            )
+                            .with_span(self.span()),
+                    );
+                }
+            }
+        }
+        Ok(args)
+    }
+
     // -------------------------------------------------------------------------
     // Inner type parser (Pratt‑style)
     // -------------------------------------------------------------------------
@@ -124,9 +289,36 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
             Some(Token::Star) => {
                 self.advance();
+                let (mutable, explicit) = match self.peek() {
+                    Some(Token::Const) => {
+                        self.advance();
+                        (false, true)
+                    }
+                    Some(Token::Mut) => {
+                        self.advance();
+                        (true, true)
+                    }
+                    _ => (false, false),
+                };
+                let pointer_span = Span::new(self.file_id, start, self.span().end);
                 let ty = self.parse_type(bump)?;
                 let end = self.span().end;
-                Ok(Type::Pointer(Self::alloc_shared(bump, ty), Span::new(self.file_id, start, end)))
+                if !explicit {
+                    self.warnings.push(
+                        Diagnostic::warning(
+                            "bare `*T` is deprecated; write `*const T` or `*mut T`",
+                        )
+                        .with_span(pointer_span)
+                        .with_help(
+                            "use `*const T` for read-only raw pointers or `*mut T` for mutable raw pointers",
+                        ),
+                    );
+                }
+                Ok(Type::Pointer(
+                    Self::alloc_shared(bump, ty),
+                    mutable,
+                    Span::new(self.file_id, start, end),
+                ))
             }
             Some(Token::LBracket) => {
                 self.advance();
@@ -259,98 +451,57 @@ impl<'src, 'input> Parser<'src, 'input> {
                     }
                     if matches!(self.peek(), Some(Token::Lt)) {
                         self.advance();
-                        let mut args = Vec::new();
-                        loop {
-                            let arg = if matches!(self.peek(), Some(Token::Ident(_))) && matches!(self.peek_next(), Some(Token::Assign)) {
-                                let name = match self.advance() {
-                                    Some(Token::Ident(n)) => n,
-                                    _ => unreachable!(),
-                                };
-                                self.advance(); // consume =
-                                let value = if self.check_const_arg() {
-                                    let expr = self.with_restrictions(ParseRestrictions::NO_COMPARISON, |this| this.parse_expr(bump))?;
-                                    let span = expr.span();
-                                    Type::Expr(Self::alloc_shared(bump, expr), span)
-                                } else {
-                                    self.parse_type(bump)?
-                                };
-                                GenericArg::Named(name, value)
-                            } else if self.check_const_arg() {
-                                let anon = self.parse_const_arg(bump)?;
-                                GenericArg::Const(anon)
-                            } else {
-                                let cp = self.checkpoint();
-                                match self.parse_type(bump) {
-                                    Ok(ty) => {
-                                        let next_is_shr = matches!(self.peek(), Some(Token::Shr)) && matches!(self.peek_next(),
-                                            Some(Token::IntLiteral(_)) | Some(Token::FloatLiteral(_)) | Some(Token::True) | Some(Token::False)
-                                            | Some(Token::CharLiteral(_)) | Some(Token::ByteCharLiteral(_)) | Some(Token::StringLiteral(_)) | Some(Token::ByteStringLiteral(_))
-                                            | Some(Token::Ident(_)) | Some(Token::LParen) | Some(Token::LBracket)
-                                            | Some(Token::Minus) | Some(Token::Plus) | Some(Token::Bang) | Some(Token::Tilde));
-                                        if next_is_shr || matches!(self.peek(),
-                                            Some(Token::Plus) | Some(Token::Minus) | Some(Token::Star) | Some(Token::Slash) | Some(Token::Percent)
-                                            | Some(Token::Shl) | Some(Token::Ampersand) | Some(Token::Pipe) | Some(Token::Caret)
-                                            | Some(Token::LParen) | Some(Token::LBracket) | Some(Token::Dot) | Some(Token::Apostrophe) | Some(Token::Bang))
-                                        {
-                                            self.restore(cp);
-                                            let expr = self.with_restrictions(ParseRestrictions::NO_COMPARISON, |this| this.parse_expr(bump))?;
-                                            if !Self::is_simple_const_expr(&expr) {
-                                                let span = expr.span();
-                                                return Err(Diagnostic::error("complex const generic argument must be wrapped in `{ }`")
-                                                    .with_code_str(ErrCode::E004)
-                                                    .with_help("wrap the expression in braces — e.g. `<{ N + 1 }>` instead of `<N + 1>`")
-                                                    .with_suggestion("add `{` before and `}` after the expression")
-                                                    .with_span(span));
-                                            }
-                                            let span = expr.span();
-                                            GenericArg::Const(AnonConst { value: Self::alloc_shared(bump, expr), span })
-                                        } else {
-                                            GenericArg::Positional(ty)
-                                        }
-                                    }
-                                    Err(_) => {
-                                        self.restore(cp);
-                                        let expr = self.with_restrictions(ParseRestrictions::NO_COMPARISON, |this| this.parse_expr(bump))?;
-                                        if !Self::is_simple_const_expr(&expr) {
-                                            let span = expr.span();
-                                            return Err(Diagnostic::error("complex const generic argument must be wrapped in `{ }`")
-                                                .with_code_str(ErrCode::E004)
-                                                .with_help("wrap the expression in braces — e.g. `<{ N + 1 }>` instead of `<N + 1>`")
-                                                .with_suggestion("add `{` before and `}` after the expression")
-                                                .with_span(span));
-                                        }
-                                        let span = expr.span();
-                                        GenericArg::Const(AnonConst { value: Self::alloc_shared(bump, expr), span })
-                                    }
+                        let mut args = self.parse_generic_arg_list(bump)?;
+                        let is_ptr = path.len() == 1 && path[0].eq_str("Ptr");
+                        if is_ptr && matches!(self.peek(), Some(Token::With)) {
+                            self.advance();
+                            let key = match self.advance() {
+                                Some(Token::Ident(name)) if name.eq_str("mutability") => name,
+                                Some(tok) => {
+                                    return Err(Diagnostic::error(format!(
+                                        "expected `mutability` after `with`, found {:?}",
+                                        tok
+                                    ))
+                                    .with_code_str(ErrCode::E004)
+                                    .with_help(
+                                        "pointer mutability uses `with mutability = const | mut`",
+                                    )
+                                    .with_span(self.span()));
+                                }
+                                None => {
+                                    return Err(Diagnostic::error(
+                                        "expected `mutability` after `with`",
+                                    )
+                                    .with_code_str(ErrCode::E002)
+                                    .with_span(self.span()));
                                 }
                             };
-                            args.push(arg);
-                            match self.peek() {
-                                Some(Token::Comma) => {
-                                    self.advance();
-                                    // Trailing comma: `Vec<A, B,>`.  Without this the next
-                                    // iteration fell into the `_` arm at `>` and reported
-                                    // "expected ',' or '>' in type parameters" — the def-site
-                                    // loop already had the equivalent loop-top check, so the two
-                                    // sites disagreed on the same grammar.
-                                    if matches!(self.peek(), Some(Token::Gt) | Some(Token::Shr)) {
-                                        self.expect_gt()?;
-                                        break;
-                                    }
-                                }
-                                Some(Token::Gt) | Some(Token::Shr) => { self.expect_gt()?; break; }
-                                Some(Token::Assign) => {
-                                    self.advance();
-                                    let _eq_ty = self.parse_type(bump)?;
-                                    self.expect_gt()?;
-                                    break;
-                                }
-                                _ => return Err(Diagnostic::error("expected ',' or '>' in type parameters")
+                            self.expect(Token::Assign)?;
+                            let value = match self.advance() {
+                                Some(Token::Const) => Symbol::intern("const"),
+                                Some(Token::Mut) => Symbol::intern("mut"),
+                                Some(tok) => {
+                                    return Err(Diagnostic::error(format!(
+                                        "expected `const` or `mut` for pointer mutability, found {:?}",
+                                        tok
+                                    ))
                                     .with_code_str(ErrCode::E004)
-                                    .with_help("generic type parameters use `<T, U>` syntax — separate with `,` and close with `>`")
-                                    .with_suggestion("add `>` to close the generic type, or `,` to add another type argument")
-                                    .with_span(self.span())),
-                            }
+                                    .with_span(self.span()));
+                                }
+                                None => {
+                                    return Err(Diagnostic::error(
+                                        "expected `const` or `mut` for pointer mutability",
+                                    )
+                                    .with_code_str(ErrCode::E002)
+                                    .with_span(self.span()));
+                                }
+                            };
+                            let value_span =
+                                Span::new(self.file_id, start, self.span().end);
+                            args.push(GenericArg::Named(
+                                key,
+                                Type::Path(bump.alloc_slice_clone(&[value]), value_span),
+                            ));
                         }
                         let end = self.span().end;
                         Ok(Type::Generic(

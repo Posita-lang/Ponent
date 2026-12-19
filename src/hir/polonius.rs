@@ -44,7 +44,7 @@
 
 use crate::ast::FileId;
 use crate::ast::UnaryOp;
-use crate::hir::cfg_graph::{BlockId, CfgGraph, Point, collect_borrow_data};
+use crate::hir::cfg_graph::{BlockId, CfgGraph, Point, Terminator, collect_borrow_data};
 use crate::hir::hir::{HirExpr, HirStmt};
 use crate::hir::place::place_is_prefix_of;
 use crate::hir::types::{FrozenPlace, LoanKind, SignatureFacts, TypeData, TypeId};
@@ -386,6 +386,14 @@ pub fn extract_cross_function_with<'input>(
             })?;
             collect_call_sites(stmt, pt, registry, &mut facts, infos.len() as u32);
         }
+        if let Some(Terminator::Branch { cond, .. }) = &blk.terminator {
+            let pt = point_id(Point {
+                block: BlockId(bi),
+                stmt: blk.stmts.len(),
+                expr: 0,
+            })?;
+            walk_call_expr(cond, pt, registry, &mut facts, infos.len() as u32);
+        }
     }
     Ok((facts, infos))
 }
@@ -409,6 +417,95 @@ fn collect_call_sites<'input>(
     };
     for e in exprs {
         walk_call_expr(e, pt, registry, facts, base);
+    }
+}
+
+fn collect_nested_stmt_calls<'input>(
+    stmt: &HirStmt<'input>,
+    pt: u64,
+    registry: &[(Symbol, bool, Option<TypeId>, Vec<usize>, SignatureFacts)],
+    facts: &mut PoloniusFacts,
+    base: u32,
+) {
+    match stmt {
+        HirStmt::Expression(e) => walk_call_expr(e, pt, registry, facts, base),
+        HirStmt::VariableDef { value: Some(v), .. } => {
+            walk_call_expr(v, pt, registry, facts, base)
+        }
+        HirStmt::Assign { target, value, .. } => {
+            walk_call_expr(target, pt, registry, facts, base);
+            walk_call_expr(value, pt, registry, facts, base);
+        }
+        HirStmt::Return { value: Some(v), .. } => walk_call_expr(v, pt, registry, facts, base),
+        HirStmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        }
+        | HirStmt::IfLet {
+            scrutinee: cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            walk_call_expr(cond, pt, registry, facts, base);
+            for s in then_branch {
+                collect_nested_stmt_calls(s, pt, registry, facts, base);
+            }
+            if let Some(eb) = else_branch {
+                for s in eb {
+                    collect_nested_stmt_calls(s, pt, registry, facts, base);
+                }
+            }
+        }
+        HirStmt::While { cond, body, .. }
+        | HirStmt::WhileLet {
+            scrutinee: cond,
+            body,
+            ..
+        } => {
+            walk_call_expr(cond, pt, registry, facts, base);
+            for s in body {
+                collect_nested_stmt_calls(s, pt, registry, facts, base);
+            }
+        }
+        HirStmt::For { iterable, body, .. } => {
+            walk_call_expr(iterable, pt, registry, facts, base);
+            for s in body {
+                collect_nested_stmt_calls(s, pt, registry, facts, base);
+            }
+        }
+        HirStmt::Loop { body, .. }
+        | HirStmt::Unsafe { body, .. }
+        | HirStmt::Isolate { body, .. }
+        | HirStmt::ComptimeBlock { body, .. } => {
+            for s in body {
+                collect_nested_stmt_calls(s, pt, registry, facts, base);
+            }
+        }
+        HirStmt::ScopeCleanup {
+            when_condition,
+            body,
+            ..
+        } => {
+            if let Some(cond) = when_condition {
+                walk_call_expr(cond, pt, registry, facts, base);
+            }
+            for s in body {
+                collect_nested_stmt_calls(s, pt, registry, facts, base);
+            }
+        }
+        HirStmt::GhostVariableDef { inner, .. } => {
+            collect_nested_stmt_calls(inner, pt, registry, facts, base);
+        }
+        HirStmt::Const { value, .. } => walk_call_expr(value, pt, registry, facts, base),
+        HirStmt::Static { value, .. } => {
+            if let Some(value) = value {
+                walk_call_expr(value, pt, registry, facts, base);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -496,6 +593,86 @@ fn walk_call_expr<'input>(
         }
         HirExpr::UnaryOp { expr, .. } => {
             walk_call_expr(expr, pt, registry, facts, base);
+        }
+        HirExpr::FieldAccess { base: inner, .. } | HirExpr::AttrAccess { base: inner, .. } => {
+            walk_call_expr(inner, pt, registry, facts, base);
+        }
+        HirExpr::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                walk_call_expr(p, pt, registry, facts, base);
+            }
+        }
+        HirExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        }
+        | HirExpr::IfLet {
+            scrutinee: cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            walk_call_expr(cond, pt, registry, facts, base);
+            for s in then_branch {
+                collect_nested_stmt_calls(s, pt, registry, facts, base);
+            }
+            if let Some(eb) = else_branch {
+                for s in eb {
+                    collect_nested_stmt_calls(s, pt, registry, facts, base);
+                }
+            }
+        }
+        HirExpr::Match { scrutinee, arms, .. } => {
+            walk_call_expr(scrutinee, pt, registry, facts, base);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    walk_call_expr(g, pt, registry, facts, base);
+                }
+                walk_call_expr(&arm.body, pt, registry, facts, base);
+            }
+        }
+        HirExpr::Block(stmts, _, _) | HirExpr::UnsafeBlock { body: stmts, .. } => {
+            for s in stmts {
+                collect_nested_stmt_calls(s, pt, registry, facts, base);
+            }
+        }
+        HirExpr::Closure { body, .. } | HirExpr::Task { block: body, .. } => {
+            for s in body {
+                collect_nested_stmt_calls(s, pt, registry, facts, base);
+            }
+        }
+        HirExpr::Catch { expr, branches, .. } => {
+            walk_call_expr(expr, pt, registry, facts, base);
+            for b in branches {
+                for s in &b.body {
+                    collect_nested_stmt_calls(s, pt, registry, facts, base);
+                }
+            }
+        }
+        HirExpr::Cast { expr, .. }
+        | HirExpr::TypeAnnotated { expr, .. }
+        | HirExpr::Try { expr, .. }
+        | HirExpr::Await { expr, .. }
+        | HirExpr::LeaveWith { expr, .. }
+        | HirExpr::Return { value: expr, .. }
+        | HirExpr::PolyBox { expr, .. }
+        | HirExpr::PolyUnbox { expr, .. }
+        | HirExpr::Old { expr, .. } => {
+            walk_call_expr(expr, pt, registry, facts, base);
+        }
+        HirExpr::Range { start, end, .. } => {
+            if let Some(s) = start {
+                walk_call_expr(s, pt, registry, facts, base);
+            }
+            if let Some(e) = end {
+                walk_call_expr(e, pt, registry, facts, base);
+            }
+        }
+        HirExpr::Quantified { range, body, .. } => {
+            walk_call_expr(range, pt, registry, facts, base);
+            walk_call_expr(body, pt, registry, facts, base);
         }
         _ => {}
     }

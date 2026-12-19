@@ -90,16 +90,68 @@ impl<'input> CfgGraph<'input> {
     ) -> CfgGraph<'input> {
         let mut b = CfgBuilder::new();
         // The entry is the FIRST block (build_seq always starts a new block
-        // for the sequence).  The return value of build_seq is the JOIN
-        // point (or None when the sequence ended in return/leave), NOT the
-        // entry.
-        b.build_seq(body, None);
-        b.attach_finally(finally);
-        b.finish(BlockId(0))
+        // for the sequence).  The return value of build_seq is `(entry, exit)`:
+        // the entry is block 0 and the exit is the fallthrough block (`None`
+        // when the sequence ends in return/leave).
+        let (entry, exit) = b.build_seq(body, None);
+        b.attach_finally(finally, exit);
+        b.finish(entry)
     }
 
     pub fn entry(&self) -> BlockId {
         self.entry
+    }
+
+    /// Validate the graph's structural invariants: every edge target exists,
+    /// the stored successor/predecessor tables mirror the terminators exactly,
+    /// and back edges name real forward edges.
+    pub fn validate(&self) -> Result<(), String> {
+        let n = self.blocks.len();
+        if self.entry.0 >= n {
+            return Err(format!("entry {:?} is out of range for {} blocks", self.entry, n));
+        }
+        if self.successors.len() != n || self.predecessors.len() != n {
+            return Err(format!(
+                "edge tables ({}, {}) do not match block count {}",
+                self.successors.len(),
+                self.predecessors.len(),
+                n
+            ));
+        }
+        let mut reverse: Vec<Vec<BlockId>> = vec![Vec::new(); n];
+        for (i, block) in self.blocks.iter().enumerate() {
+            let Some(term) = &block.terminator else {
+                return Err(format!("block {i} has no terminator"));
+            };
+            let expected: Vec<BlockId> = match term {
+                Terminator::Goto(t) => vec![*t],
+                Terminator::Branch { then_, else_, .. } | Terminator::Switch { then_, else_ } => {
+                    vec![*then_, *else_]
+                }
+                Terminator::Return | Terminator::Leave | Terminator::Unreachable => Vec::new(),
+            };
+            if expected != self.successors[i] {
+                return Err(format!(
+                    "block {i} successors {:?} do not match terminator {:?}",
+                    self.successors[i], expected
+                ));
+            }
+            for &s in &expected {
+                if s.0 >= n {
+                    return Err(format!("block {i} has out-of-range edge target {s:?}"));
+                }
+                reverse[s.0].push(BlockId(i));
+            }
+        }
+        if reverse != self.predecessors {
+            return Err("predecessor table does not mirror successor edges".to_string());
+        }
+        for &(from, to) in &self.back_edges {
+            if from.0 >= n || to.0 >= n || !self.successors[from.0].contains(&to) {
+                return Err(format!("back edge {:?} -> {:?} is not a real edge", from, to));
+            }
+        }
+        Ok(())
     }
 
     pub fn blocks(&self) -> &[BasicBlock<'input>] {
@@ -470,6 +522,13 @@ pub(crate) fn check_cfg_moves(
                 &mut Vec::new(),
                 &consts,
             );
+            check_terminator_moves(
+                cfg.blocks[b].terminator.as_ref(),
+                &mut out,
+                &mut block_non_copy[b].clone(),
+                &mut Vec::new(),
+                &consts,
+            );
             if out != block_moved[b] {
                 block_moved[b] = out;
                 changed = true;
@@ -489,6 +548,13 @@ pub(crate) fn check_cfg_moves(
         let mut out = in_set.clone();
         check_block_moves(
             &cfg.blocks[b].stmts,
+            &mut out,
+            &mut block_non_copy[b].clone(),
+            &mut errs,
+            &consts,
+        );
+        check_terminator_moves(
+            cfg.blocks[b].terminator.as_ref(),
             &mut out,
             &mut block_non_copy[b].clone(),
             &mut errs,
@@ -602,6 +668,40 @@ fn collect_const_index_env(cfg: &CfgGraph, facts: &crate::hir::polonius::Binding
         }
     }
     out
+}
+
+fn check_expr_moves<'input>(
+    expr: &HirExpr<'input>,
+    moved: &mut HashSet<FrozenPlace>,
+    non_copy: &mut HashSet<Symbol>,
+    errs: &mut Vec<String>,
+    consts: &ConstIndexEnv,
+) {
+    let mut read_places = Vec::new();
+    collect_read_places_into(expr, &mut read_places, consts);
+    for read_place in &read_places {
+        if moved
+            .iter()
+            .any(|mp| move_conflicts(mp, read_place, false))
+        {
+            let mut place_str = String::new();
+            format_frozen_place(read_place, &mut place_str);
+            errs.push(format!("use of moved value: `{}`", place_str));
+        }
+    }
+    mark_value_consumed(expr, non_copy, moved, consts);
+}
+
+fn check_terminator_moves<'input>(
+    terminator: Option<&Terminator<'input>>,
+    moved: &mut HashSet<FrozenPlace>,
+    non_copy: &mut HashSet<Symbol>,
+    errs: &mut Vec<String>,
+    consts: &ConstIndexEnv,
+) {
+    if let Some(Terminator::Branch { cond, .. }) = terminator {
+        check_expr_moves(cond, moved, non_copy, errs, consts);
+    }
 }
 
 fn check_block_moves<'input>(
@@ -857,7 +957,7 @@ fn check_stmt_moves<'input>(
             // negative).
             let mut pre = moved.clone();
             mark_value_consumed(scrutinee, non_copy, &mut pre, consts);
-            let mut merged: HashSet<FrozenPlace> = HashSet::new();
+            let mut merged: HashSet<FrozenPlace> = pre.clone();
             for arm in arms {
                 let mut am = pre.clone();
                 let mut nc_arm = non_copy.clone();
@@ -889,6 +989,12 @@ fn check_stmt_moves<'input>(
                 }),
                 _ => None,
             };
+            // The RHS of an assignment CONSUMES the value — `b = a`
+            // moves `a` (previously unrecorded → double moves passed).
+            // Consume BEFORE clearing the target: for a self-assignment
+            // (`arr = move arr`) the target's reinitialization must clear
+            // the mark that the RHS consumption just inserted.
+            mark_value_consumed(value, non_copy, moved, consts);
             if let Some(target_place) = hir_expr_place_with(target, consts) {
                 moved.remove(&target_place);
                 // If target is a Root (whole-variable assignment), clear all
@@ -898,9 +1004,6 @@ fn check_stmt_moves<'input>(
                         .retain(|mp| !place_is_prefix_of(&target_place, mp) && *mp != target_place);
                 }
             }
-            // The RHS of an assignment CONSUMES the value — `b = a`
-            // moves `a` (previously unrecorded → double moves passed).
-            mark_value_consumed(value, non_copy, moved, consts);
             // A whole-value move into an ASSIGNMENT target re-binds the
             // aggregate too (`t = move arr`, `t[0] = move arr`): carry arr's
             // element holes onto the destination sub-place.
@@ -926,16 +1029,100 @@ fn check_stmt_moves<'input>(
     }
 }
 
+fn is_control_flow_expr(expr: &HirExpr<'_>) -> bool {
+    let mut expr = expr;
+    while let HirExpr::TypeAnnotated { expr: inner, .. } = expr {
+        expr = inner.as_ref();
+    }
+    matches!(
+        expr,
+        HirExpr::If { .. }
+            | HirExpr::IfLet { .. }
+            | HirExpr::Match { .. }
+            | HirExpr::Block(..)
+            | HirExpr::UnsafeBlock { .. }
+    )
+}
+
+/// Replace a branch's tail expression statement with the enclosing
+/// VariableDef/Assign template so borrows in the value stay bound to the
+/// destination name.
+fn wrap_tail_stmt<'input>(
+    template: &HirStmt<'input>,
+    tail: HirExpr<'input>,
+) -> HirStmt<'input> {
+    match template {
+        HirStmt::VariableDef {
+            kind,
+            mutable,
+            name,
+            pattern,
+            ty,
+            else_branch,
+            span,
+            type_captures,
+            ..
+        } => HirStmt::VariableDef {
+            kind: *kind,
+            mutable: *mutable,
+            name: *name,
+            pattern: pattern.clone(),
+            ty: *ty,
+            value: Some(Box::new(tail)),
+            else_branch: else_branch.clone(),
+            span: *span,
+            type_captures: type_captures.clone(),
+        },
+        HirStmt::Assign {
+            target, op, span, ..
+        } => HirStmt::Assign {
+            target: target.clone(),
+            op: *op,
+            value: Box::new(tail),
+            span: *span,
+        },
+        _ => unreachable!("tail template must be VariableDef or Assign"),
+    }
+}
+
+fn rewrite_branch_tail<'input>(
+    branch: &[HirStmt<'input>],
+    template: Option<&HirStmt<'input>>,
+) -> Vec<HirStmt<'input>> {
+    let mut out = branch.to_vec();
+    if let Some(template) = template
+        && let Some(HirStmt::Expression(tail)) = out.last()
+    {
+        let tail = tail.as_ref().clone();
+        *out.last_mut().expect("branch is non-empty") = wrap_tail_stmt(template, tail);
+    }
+    out
+}
+
 fn used_vars_in_stmt<'input>(stmt: &HirStmt<'input>) -> Vec<Symbol> {
     let mut out = Vec::new();
     match stmt {
-        HirStmt::VariableDef { value, .. } => {
+        HirStmt::VariableDef { value, else_branch, .. } => {
             if let Some(v) = value {
                 used_vars_in_expr_into(v, &mut out);
             }
+            if let Some(else_branch) = else_branch {
+                for s in else_branch {
+                    out.extend(used_vars_in_stmt(s));
+                }
+            }
         }
-        HirStmt::Assign { target, value, .. } => {
-            used_vars_in_expr_into(target, &mut out);
+        HirStmt::Assign {
+            target,
+            op,
+            value,
+            ..
+        } => {
+            if op.is_some() {
+                used_vars_in_expr_into(target, &mut out);
+            } else {
+                used_vars_in_write_target(target, &mut out);
+            }
             used_vars_in_expr_into(value, &mut out);
         }
         HirStmt::Return { value, .. } => {
@@ -996,6 +1183,34 @@ fn used_vars_in_stmt<'input>(stmt: &HirStmt<'input>) -> Vec<Symbol> {
         HirStmt::Loop { body, .. } => {
             for s in body {
                 out.extend(used_vars_in_stmt(s));
+            }
+        }
+        HirStmt::ComptimeBlock { body, .. }
+        | HirStmt::Unsafe { body, .. }
+        | HirStmt::Isolate { body, .. } => {
+            for s in body {
+                out.extend(used_vars_in_stmt(s));
+            }
+        }
+        HirStmt::ScopeCleanup {
+            when_condition,
+            body,
+            ..
+        } => {
+            if let Some(cond) = when_condition {
+                used_vars_in_expr_into(cond, &mut out);
+            }
+            for s in body {
+                out.extend(used_vars_in_stmt(s));
+            }
+        }
+        HirStmt::GhostVariableDef { inner, .. } => {
+            out.extend(used_vars_in_stmt(inner));
+        }
+        HirStmt::Const { value, .. } => used_vars_in_expr_into(value, &mut out),
+        HirStmt::Static { value, .. } => {
+            if let Some(value) = value {
+                used_vars_in_expr_into(value, &mut out);
             }
         }
         _ => {}
@@ -1901,11 +2116,12 @@ fn collect_stmt<'input>(
                     place,
                     Some(*n),
                     borrow_kind(op),
-                    pt,
+                    vpt,
                     *span,
                     false,
                     matches!(op, UnaryOp::Ro),
                 ));
+                *next += 1;
             } else if let Some(n) = name
                 // `set r = &mut self.x` — the HIR is
                 // `FieldAccess(base: UnaryOp(RefMut, self), x)`: the borrow
@@ -1923,11 +2139,12 @@ fn collect_stmt<'input>(
                     FrozenPlace::Field(Box::new(p), *field),
                     Some(*n),
                     borrow_kind(op),
-                    pt,
+                    vpt,
                     *span,
                     false,
                     matches!(op, UnaryOp::Ro),
                 ));
+                *next += 1;
             } else if let Some(n) = name
                 // `set r: &mut T = &mut arr[1]` — the HIR is
                 // `Index(base: UnaryOp(RefMut, arr), 1)`: the borrow is on
@@ -1953,6 +2170,7 @@ fn collect_stmt<'input>(
                     false,
                     matches!(op, UnaryOp::Ro),
                 ));
+                *next += 1;
                 // Traverse the index expression — reads/temporary loans there must
                 // be observed (the top-level borrow operand itself is not re-walked).
                 collect_expr(
@@ -2183,6 +2401,7 @@ fn collect_stmt<'input>(
             // target reads come first.
             collect_target_reads(target, pt, next, None, loans, events, kills, registry, ctx);
             // If the value is a NEW borrow — bind it to the target.
+            let mut bound_borrow = false;
             if let HirExpr::UnaryOp {
                 op,
                 expr,
@@ -2196,19 +2415,27 @@ fn collect_stmt<'input>(
                     _ => None,
                 }
             {
+                let bpt = Point { expr: *next, ..pt };
+                *next += 1;
                 loans.push((
                     place,
                     Some(name),
                     borrow_kind(op),
-                    Point { expr: *next, ..pt },
+                    bpt,
                     *vspan,
                     false,
                     matches!(op, UnaryOp::Ro),
                 ));
+                // The borrow operand itself is not an ordinary read; still
+                // walk its place sub-expressions (e.g. an index read).
+                collect_target_reads(expr, pt, next, None, loans, events, kills, registry, ctx);
+                bound_borrow = true;
             }
-            collect_expr(
-                value, pt, next, false, None, loans, events, kills, registry, ctx,
-            );
+            if !bound_borrow {
+                collect_expr(
+                    value, pt, next, false, None, loans, events, kills, registry, ctx,
+                );
+            }
             // The WRITE event + the kills at the statement's FINAL
             // expression point (the synthetic write node — after the
             // value's evaluation): the expression-level ordering makes a
@@ -2264,8 +2491,7 @@ fn collect_stmt<'input>(
         | HirStmt::Isolate { body, .. }
         | HirStmt::Unsafe { body, .. } => {
             for stmt in body {
-                let mut next2 = 1usize;
-                collect_stmt(stmt, pt, &mut next2, loans, events, kills, registry, ctx);
+                collect_stmt(stmt, pt, next, loans, events, kills, registry, ctx);
             }
         }
         HirStmt::ScopeCleanup {
@@ -2274,14 +2500,12 @@ fn collect_stmt<'input>(
             ..
         } => {
             if let Some(cond) = when_condition {
-                let mut next2 = 1usize;
                 collect_expr(
-                    cond, pt, &mut next2, false, None, loans, events, kills, registry, ctx,
+                    cond, pt, next, false, None, loans, events, kills, registry, ctx,
                 );
             }
             for stmt in body {
-                let mut next2 = 1usize;
-                collect_stmt(stmt, pt, &mut next2, loans, events, kills, registry, ctx);
+                collect_stmt(stmt, pt, next, loans, events, kills, registry, ctx);
             }
         }
         HirStmt::GhostVariableDef { inner, .. } => {
@@ -2329,14 +2553,12 @@ fn collect_expr<'input>(
         // them via check_stmt).
         HirExpr::Closure { body, .. } => {
             for stmt in body {
-                let mut next2 = 1usize;
-                collect_stmt(stmt, pt, &mut next2, loans, events, kills, registry, ctx);
+                collect_stmt(stmt, pt, next, loans, events, kills, registry, ctx);
             }
         }
         HirExpr::Task { block, .. } => {
             for stmt in block {
-                let mut next2 = 1usize;
-                collect_stmt(stmt, pt, &mut next2, loans, events, kills, registry, ctx);
+                collect_stmt(stmt, pt, next, loans, events, kills, registry, ctx);
             }
         }
         HirExpr::Ident(name, _, span) => {
@@ -2585,13 +2807,11 @@ fn collect_expr<'input>(
                 cond, pt, next, false, bind, loans, events, kills, registry, ctx,
             );
             for s in then_branch {
-                let mut next2 = 1usize;
-                collect_stmt(s, pt, &mut next2, loans, events, kills, registry, ctx);
+                collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
             }
             if let Some(e) = else_branch {
                 for s in e {
-                    let mut next2 = 1usize;
-                    collect_stmt(s, pt, &mut next2, loans, events, kills, registry, ctx);
+                    collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
                 }
             }
         }
@@ -2605,13 +2825,11 @@ fn collect_expr<'input>(
                 scrutinee, pt, next, false, bind, loans, events, kills, registry, ctx,
             );
             for s in then_branch {
-                let mut next2 = 1usize;
-                collect_stmt(s, pt, &mut next2, loans, events, kills, registry, ctx);
+                collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
             }
             if let Some(e) = else_branch {
                 for s in e {
-                    let mut next2 = 1usize;
-                    collect_stmt(s, pt, &mut next2, loans, events, kills, registry, ctx);
+                    collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
                 }
             }
         }
@@ -2628,15 +2846,13 @@ fn collect_expr<'input>(
             );
             for b in branches {
                 for s in &b.body {
-                    let mut next2 = 1usize;
-                    collect_stmt(s, pt, &mut next2, loans, events, kills, registry, ctx);
+                    collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
                 }
             }
         }
         HirExpr::Block(stmts, _, _) => {
             for s in stmts {
-                let mut next2 = 1usize;
-                collect_stmt(s, pt, &mut next2, loans, events, kills, registry, ctx);
+                collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
             }
         }
         // Aggregates and other expression forms: recurse so loans/events
@@ -2702,8 +2918,7 @@ fn collect_expr<'input>(
         }
         HirExpr::UnsafeBlock { body, .. } => {
             for s in body {
-                let mut next2 = 1usize;
-                collect_stmt(s, pt, &mut next2, loans, events, kills, registry, ctx);
+                collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
             }
         }
         _ => {}
@@ -2826,12 +3041,15 @@ impl<'input> CfgBuilder<'input> {
         }
     }
 
-    /// Wire a `finally` block onto every function-exit edge: each block
-    /// whose terminator is a function exit (`Return` — the `leave with`
-    /// exit is `Leave`) jumps into the finally block FIRST, which then
-    /// terminates the function (SYNTAX.md §finally — "at scope exit on
-    /// all paths").
-    fn attach_finally(&mut self, finally: &[HirStmt<'input>]) {
+    /// Wire a `finally` block onto every function-exit edge: each explicit
+    /// `Return`/`Leave` block and the normal fallthrough exit block jump into
+    /// a freshly built finally sequence FIRST, which then resumes with the
+    /// original exit kind (SYNTAX.md §finally — "at scope exit on all paths").
+    fn attach_finally(
+        &mut self,
+        finally: &[HirStmt<'input>],
+        normal_exit: Option<BlockId>,
+    ) {
         if finally.is_empty() {
             return;
         }
@@ -2839,7 +3057,7 @@ impl<'input> CfgBuilder<'input> {
         // the ORIGINAL exit kind — a single shared sequence cannot
         // preserve `leave with` (error) vs `return` (success) distinctions
         // (a shared tail hardcoded to `Return` would swallow error exits).
-        let exits: Vec<(BlockId, Terminator<'input>)> = self
+        let mut exits: Vec<(BlockId, Terminator<'input>)> = self
             .blocks
             .iter()
             .enumerate()
@@ -2848,6 +3066,16 @@ impl<'input> CfgBuilder<'input> {
                 _ => None,
             })
             .collect();
+        // The normal fallthrough exit has no explicit terminator yet (finish
+        // would turn it into Unreachable).  It is still a function return
+        // path, so `finally` must run before leaving the function.
+        if let Some(exit) = normal_exit {
+            if self.blocks[exit.0].terminator.is_none()
+                && !exits.iter().any(|(blk, _)| *blk == exit)
+            {
+                exits.push((exit, Terminator::Unreachable));
+            }
+        }
         for (blk, original_term) in exits {
             // A FRESH finally sequence per exit path, so each path can
             // resume with its own exit kind afterwards.
@@ -2880,6 +3108,174 @@ impl<'input> CfgBuilder<'input> {
             "block {blk:?} already terminated"
         );
         self.blocks[blk.0].terminator = Some(term);
+    }
+
+    fn build_if_join(
+        &mut self,
+        cur: BlockId,
+        cond: &HirExpr<'input>,
+        then_branch: &[HirStmt<'input>],
+        else_branch: Option<&[HirStmt<'input>]>,
+        loop_head: Option<BlockId>,
+        bind_template: Option<&HirStmt<'input>>,
+    ) -> Option<BlockId> {
+        let then_stmts = rewrite_branch_tail(then_branch, bind_template);
+        let else_stmts = else_branch.map(|branch| rewrite_branch_tail(branch, bind_template));
+        let (then_, then_exit) = self.build_seq(&then_stmts, loop_head);
+        let (else_, else_exit) = match else_stmts.as_deref() {
+            Some(branch) => self.build_seq(branch, loop_head),
+            None => {
+                let b = self.new_block();
+                (b, Some(b))
+            }
+        };
+        self.set_terminator(
+            cur,
+            Terminator::Branch {
+                cond: Box::new(cond.clone()),
+                then_,
+                else_,
+            },
+        );
+        if then_exit.is_none() && else_exit.is_none() {
+            return None;
+        }
+        let join = self.new_block();
+        for exit in [then_exit, else_exit].into_iter().flatten() {
+            if self.blocks[exit.0].terminator.is_none() {
+                self.blocks[exit.0].terminator = Some(Terminator::Goto(join));
+            }
+        }
+        Some(join)
+    }
+
+    fn build_match_join(
+        &mut self,
+        scrutinee_block: BlockId,
+        arms: &[crate::hir::hir::HirMatchArm<'input>],
+        loop_head: Option<BlockId>,
+        bind_template: Option<&HirStmt<'input>>,
+    ) -> Option<BlockId> {
+        let mut arm_entries = Vec::with_capacity(arms.len());
+        let mut arm_exits = Vec::with_capacity(arms.len());
+        for arm in arms {
+            let arm_stmt = match bind_template {
+                Some(template) => wrap_tail_stmt(template, arm.body.as_ref().clone()),
+                None => HirStmt::Expression(arm.body.clone()),
+            };
+            let (arm_entry, arm_exit) = self.build_seq(&[arm_stmt], loop_head);
+            arm_entries.push(arm_entry);
+            arm_exits.push(arm_exit);
+        }
+        let mut else_target: Option<BlockId> = None;
+        for (idx, arm) in arms.iter().enumerate().rev() {
+            let then_ = arm_entries[idx];
+            let else_ = else_target.unwrap_or_else(|| self.new_block());
+            let test_block = if idx == 0 {
+                scrutinee_block
+            } else {
+                self.new_block()
+            };
+            if let Some(guard) = &arm.guard {
+                // A guard is evaluated after the pattern matches; if it is
+                // false the arm fails and later arms still execute.  Treat
+                // the guard branch as refutable regardless of the pattern.
+                self.set_terminator(
+                    test_block,
+                    Terminator::Branch {
+                        cond: guard.clone(),
+                        then_,
+                        else_,
+                    },
+                );
+            } else {
+                match arm.pattern {
+                    crate::hir::hir::HirPattern::Ident(..)
+                    | crate::hir::hir::HirPattern::Wildcard(_) => {
+                        self.set_terminator(test_block, Terminator::Goto(then_));
+                    }
+                    _ => {
+                        self.set_terminator(test_block, Terminator::Switch { then_, else_ });
+                    }
+                }
+            }
+            else_target = Some(test_block);
+        }
+        let mut join: Option<BlockId> = None;
+        for exit in arm_exits.into_iter().flatten() {
+            let j = match join {
+                Some(j) => j,
+                None => {
+                    let j = self.new_block();
+                    join = Some(j);
+                    j
+                }
+            };
+            if self.blocks[exit.0].terminator.is_none() {
+                self.blocks[exit.0].terminator = Some(Terminator::Goto(j));
+            }
+        }
+        join
+    }
+
+    fn build_control_flow_expr(
+        &mut self,
+        cur: BlockId,
+        expr: &HirExpr<'input>,
+        loop_head: Option<BlockId>,
+        bind_template: Option<&HirStmt<'input>>,
+    ) -> Option<BlockId> {
+        let mut expr = expr;
+        while let HirExpr::TypeAnnotated { expr: inner, .. } = expr {
+            expr = inner.as_ref();
+        }
+        match expr {
+            HirExpr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => self.build_if_join(
+                cur,
+                cond.as_ref(),
+                then_branch,
+                else_branch.as_deref(),
+                loop_head,
+                bind_template,
+            ),
+            HirExpr::IfLet {
+                scrutinee,
+                then_branch,
+                else_branch,
+                ..
+            } => self.build_if_join(
+                cur,
+                scrutinee.as_ref(),
+                then_branch,
+                else_branch.as_deref(),
+                loop_head,
+                bind_template,
+            ),
+            HirExpr::Match { scrutinee, arms, .. } => {
+                self.blocks[cur.0]
+                    .stmts
+                    .push(HirStmt::Expression(scrutinee.clone()));
+                self.build_match_join(cur, arms, loop_head, bind_template)
+            }
+            HirExpr::Block(stmts, _, _) => {
+                let rewritten = rewrite_branch_tail(stmts, bind_template);
+                let (entry, exit) = self.build_seq(&rewritten, loop_head);
+                self.set_terminator(cur, Terminator::Goto(entry));
+                exit
+            }
+            HirExpr::UnsafeBlock { body, .. } => {
+                let rewritten = rewrite_branch_tail(body, bind_template);
+                let (entry, exit) = self.build_seq(&rewritten, loop_head);
+                self.set_terminator(cur, Terminator::Goto(entry));
+                exit
+            }
+            _ => unreachable!("build_control_flow_expr called on non-control-flow expression"),
+        }
     }
 
     /// Build the CFG for a statement sequence.  Returns the block after the
@@ -2917,32 +3313,17 @@ impl<'input> CfgBuilder<'input> {
                         } => (scrutinee, then_branch, else_branch),
                         _ => unreachable!(),
                     };
-                    // Terminate the current block with a branch.
-                    let (then_, then_exit) = self.build_seq(then_branch, loop_head);
-                    let (else_, else_exit) = match else_branch.as_deref() {
-                        Some(e) => self.build_seq(e, loop_head),
-                        None => {
-                            let b = self.new_block();
-                            (b, Some(b))
-                        }
-                    };
-                    let cond = Box::new(cond.as_ref().clone());
-                    self.set_terminator(cur, Terminator::Branch { cond, then_, else_ });
-                    // The join block after the if: the arms' EXITS flow
-                    // into it (unless an arm already ends in return/leave).
-                    // Wiring the ENTRIES would skip arms with nested control
-                    // flow (the entry already carries a Branch terminator)
-                    // and orphan their true exit — a severed CFG edge
-                    //   — false acceptance).
-                    let join = self.new_block();
-                    for arm_exit in [then_exit, else_exit] {
-                        if let Some(exit) = arm_exit {
-                            if self.blocks[exit.0].terminator.is_none() {
-                                self.blocks[exit.0].terminator = Some(Terminator::Goto(join));
-                            }
-                        }
+                    match self.build_if_join(
+                        cur,
+                        cond.as_ref(),
+                        then_branch,
+                        else_branch.as_deref(),
+                        loop_head,
+                        None,
+                    ) {
+                        Some(join) => cur = join,
+                        None => return (entry, None),
                     }
-                    cur = join;
                 }
                 HirStmt::While { label, body, .. }
                 | HirStmt::WhileLet { label, body, .. }
@@ -3021,6 +3402,49 @@ impl<'input> CfgBuilder<'input> {
                     self.set_terminator(exit, Terminator::Goto(after_loop));
                     cur = after_loop;
                 }
+                HirStmt::VariableDef {
+                    value: Some(value), ..
+                } if is_control_flow_expr(value.as_ref()) => {
+                    match self.build_control_flow_expr(cur, value.as_ref(), loop_head, Some(stmt)) {
+                        Some(join) => cur = join,
+                        None => return (entry, None),
+                    }
+                }
+                HirStmt::Assign { value, .. } if is_control_flow_expr(value.as_ref()) => {
+                    match self.build_control_flow_expr(cur, value.as_ref(), loop_head, Some(stmt)) {
+                        Some(join) => cur = join,
+                        None => return (entry, None),
+                    }
+                }
+                HirStmt::Return {
+                    value: Some(value),
+                    labels,
+                    span,
+                } if is_control_flow_expr(value.as_ref()) => {
+                    match self.build_control_flow_expr(cur, value.as_ref(), loop_head, None) {
+                        Some(join) => {
+                            cur = join;
+                            self.blocks[cur.0].stmts.push(HirStmt::Return {
+                                value: Some(Box::new(HirExpr::Error(*span))),
+                                labels: labels.clone(),
+                                span: *span,
+                            });
+                            self.set_terminator(cur, Terminator::Return);
+                            return (entry, None);
+                        }
+                        None => return (entry, None),
+                    }
+                }
+                HirStmt::Unsafe { body, .. }
+                | HirStmt::Isolate { body, .. }
+                | HirStmt::ComptimeBlock { body, .. } => {
+                    let (inner_entry, inner_exit) = self.build_seq(body, loop_head);
+                    self.set_terminator(cur, Terminator::Goto(inner_entry));
+                    match inner_exit {
+                        Some(exit) => cur = exit,
+                        None => return (entry, None),
+                    }
+                }
                 HirStmt::Return { .. } => {
                     // Keep the Return STATEMENT (with its value expression)
                     // in the block's statements — the return value's
@@ -3058,6 +3482,7 @@ impl<'input> CfgBuilder<'input> {
                     return (entry, None);
                 }
                 HirStmt::Continue { label, .. } => {
+                    self.blocks[cur.0].stmts.push(stmt.clone());
                     // Resolve the continue target: a labeled
                     // `continue 'l;` jumps to the enclosing loop whose
                     // label matches `l` (SYNTAX.md §Loops — "continue to
@@ -3107,168 +3532,11 @@ impl<'input> CfgBuilder<'input> {
                     self.set_terminator(cur, Terminator::Leave);
                     return (entry, None);
                 }
-                // A MATCH expression is a control-flow node: each arm gets
-                // its OWN block so loans inside one arm are not conflated
-                // with another arm's (the previous folding
-                // previous folding forced arm-local liveness into a single
-                // point, over-freezing across arms).
-                HirStmt::Expression(e) if matches!(e.as_ref(), HirExpr::Match { .. }) => {
-                    let HirExpr::Match {
-                        scrutinee, arms, ..
-                    } = e.as_ref()
-                    else {
-                        unreachable!()
-                    };
-                    self.blocks[cur.0]
-                        .stmts
-                        .push(HirStmt::Expression(scrutinee.clone()));
-                    let mut arm_entries = Vec::new();
-                    let mut arm_exits = Vec::new();
-                    for arm in arms {
-                        let (arm_entry, arm_exit) =
-                            self.build_seq(&[HirStmt::Expression(arm.body.clone())], loop_head);
-                        arm_entries.push(arm_entry);
-                        if let Some(exit) = arm_exit {
-                            arm_exits.push(exit);
-                        }
+                HirStmt::Expression(e) if is_control_flow_expr(e.as_ref()) => {
+                    match self.build_control_flow_expr(cur, e.as_ref(), loop_head, None) {
+                        Some(join) => cur = join,
+                        None => return (entry, None),
                     }
-                    // Chain the conditional Branches from the LAST arm
-                    // backwards: a Literal pattern gets a precise
-                    // `scrutinee == literal` condition (then_ = this arm,
-                    // else_ = the previous arm in the chain / match exit);
-                    // Ident/Wildcard (and destructuring) are treated as
-                    // trivially true — the arm stays isolated either way.
-                    //
-                    // Chain invariant: arm k's ELSE falls through to arm
-                    // k-1's TEST BLOCK (arms are tested in source order —
-                    // arm 0 first, whose test block is the scrutinee block
-                    // itself).  Each non-first arm gets a fresh test block;
-                    // the last arm's else is the match exit.
-                    let scrutinee_block = cur;
-                    let mut else_target: Option<BlockId> = None;
-                    for (idx, arm) in arms.iter().enumerate().rev() {
-                        let then_ = arm_entries[idx];
-                        let else_ = else_target.unwrap_or_else(|| self.new_block());
-                        // Arm 0 is tested in the scrutinee block; every
-                        // later arm gets its own dispatch block.
-                        let test_block = if idx == 0 {
-                            scrutinee_block
-                        } else {
-                            self.new_block()
-                        };
-                        // Three-way dispatch on the pattern's refutability:
-                        //  - Literal: a precise `scrutinee == lit` boolean
-                        //    condition (then_ = this arm, else_ = fall-through).
-                        //  - Ident / Wildcard: IRREFUTABLE — always matches,
-                        //    so an unconditional Goto into the arm body is
-                        //    sound (no else_ path exists).
-                        //  - Any other REFUTABLE pattern (Enum / Struct /
-                        //    Tuple / Or / Slice): no boolean HIR condition
-                        //    can be synthesized, but the pattern may match
-                        //    OR fail — emit a conservative dual-edge
-                        //    `Switch` so BOTH the arm body and the fall-
-                        //    through (later arms / match exit) stay
-                        //    reachable.  (These previously fell into the
-                        //    `_ => None` catch-all and got `Goto(then_)`,
-                        //    severing the edge to every later arm and
-                        //    hiding their moves/borrows from the
-                        //    flow-sensitive analyses.)
-                        match arm.pattern {
-                            crate::hir::hir::HirPattern::Literal(ref lit, _) => {
-                                let scrut_ty = scrutinee.ty();
-                                self.set_terminator(
-                                    test_block,
-                                    Terminator::Branch {
-                                        cond: Box::new(HirExpr::BinaryOp {
-                                            left: scrutinee.clone(),
-                                            op: crate::ast::BinOp::Eq,
-                                            right: lit.clone(),
-                                            ty: scrut_ty,
-                                            span: arm.span,
-                                        }),
-                                        then_,
-                                        else_,
-                                    },
-                                );
-                            }
-                            crate::hir::hir::HirPattern::Ident(..)
-                            | crate::hir::hir::HirPattern::Wildcard(_) => {
-                                self.set_terminator(test_block, Terminator::Goto(then_));
-                            }
-                            _ => {
-                                self.set_terminator(
-                                    test_block,
-                                    Terminator::Switch { then_, else_ },
-                                );
-                            }
-                        }
-                        // The NEXT (earlier) arm falls through to THIS
-                        // arm's test block — not to this arm's else
-                        // (storing `else_` here orphaned every non-last
-                        // dispatch block and inverted the test order).
-                        else_target = Some(test_block);
-                    }
-                    // The match's arms join at the exit; if there are no
-                    // exits (all arms diverge), the current block is
-                    // unreachable.
-                    if let Some(&first_exit) = arm_exits.first() {
-                        for &exit in arm_exits.iter() {
-                            if exit != first_exit {
-                                self.set_terminator(exit, Terminator::Goto(first_exit));
-                            }
-                        }
-                        cur = first_exit;
-                    } else {
-                        // ALL arms diverge: the scrutinee block is ALREADY
-                        // terminated (the dispatch chain) — a following
-                        // control-flow statement would set_terminator on
-                        // it (debug ICE / release silent overwrite of the
-                        // dispatch chain).  Start a FRESH dead block
-                        // instead (finish terminalizes it Unreachable),
-                        // matching the `Return` arm's stop semantics.
-                        cur = self.new_block();
-                    }
-                }
-                HirStmt::Expression(e) if matches!(e.as_ref(), HirExpr::If { .. }) => {
-                    // The IF EXPRESSION (`let y = if c { .. } else { .. }`)
-                    // gets the SAME block splitting as the if STATEMENT:
-                    // the then/else branch bodies become independent CFG
-                    // blocks.  Previously the whole expression fell to
-                    // `_ =>` — pushed into the current block — so the
-                    // branch bodies' moves were never tracked by the
-                    // block-level dataflow and a use-after-move inside an
-                    // expression-position branch slipped through.
-                    let HirExpr::If {
-                        cond,
-                        then_branch,
-                        else_branch,
-                        ..
-                    } = e.as_ref()
-                    else {
-                        unreachable!()
-                    };
-                    let (then_, then_exit) = self.build_seq(then_branch, loop_head);
-                    let (else_, else_exit) = match else_branch.as_deref() {
-                        Some(e) => self.build_seq(e, loop_head),
-                        None => {
-                            let b = self.new_block();
-                            (b, Some(b))
-                        }
-                    };
-                    let cond = Box::new(cond.as_ref().clone());
-                    self.set_terminator(cur, Terminator::Branch { cond, then_, else_ });
-                    // The join block after the if expression: the arms'
-                    // EXITS flow into it (unless an arm already ends in
-                    // return/leave) — mirroring the if-statement wiring.
-                    let join = self.new_block();
-                    for arm_exit in [then_exit, else_exit] {
-                        if let Some(exit) = arm_exit {
-                            if self.blocks[exit.0].terminator.is_none() {
-                                self.blocks[exit.0].terminator = Some(Terminator::Goto(join));
-                            }
-                        }
-                    }
-                    cur = join;
                 }
                 _ => self.blocks[cur.0].stmts.push(stmt.clone()),
             }
@@ -3333,13 +3601,19 @@ impl<'input> CfgBuilder<'input> {
                 &mut back_edges,
             );
         }
-        CfgGraph {
+        let graph = CfgGraph {
             blocks: self.blocks,
             entry,
             successors,
             predecessors,
             back_edges,
-        }
+        };
+        debug_assert!(
+            graph.validate().is_ok(),
+            "CFG construction produced an invalid graph: {:?}",
+            graph.validate().err()
+        );
+        graph
     }
 }
 
@@ -3376,7 +3650,7 @@ mod tests {
         let leave_blk = builder.new_block();
         builder.set_terminator(ret_blk, Terminator::Return);
         builder.set_terminator(leave_blk, Terminator::Leave);
-        builder.attach_finally(&fin_body);
+        builder.attach_finally(&fin_body, None);
         // Follow each exit's Goto chain: the finally sequence's tail must
         // terminate with the ORIGINAL exit kind.
         for (start, expected) in [
@@ -3531,6 +3805,20 @@ mod tests {
     /// severed the path to every later arm and hid their moves/borrows
     /// from the flow-sensitive analyses.
     #[test]
+    fn cfg_graph_validate_accepts_built_graphs_and_rejects_broken_edges() {
+        let body = first_body(
+            "def f(c: Bool) -> Int<32> {
+                 if c { return 1; }
+                 return 0;
+             }",
+        );
+        let mut cfg = CfgGraph::build_function(&body, &[]);
+        assert!(cfg.validate().is_ok(), "built CFG must satisfy invariants: {:?}", cfg.validate());
+        cfg.successors[0].push(BlockId(99));
+        assert!(cfg.validate().is_err(), "out-of-range edge must be rejected");
+    }
+
+    #[test]
     fn test_cfg_match_refutable_arm_keeps_fallthrough() {
         // NOTE: the match must be a BARE expression statement
         // (`match x { ... };`) — build_seq's match branch only fires for
@@ -3620,6 +3908,171 @@ mod tests {
                 "irrefutable wildcard arm must not emit Switch"
             );
         }
+    }
+
+    /// Regression: a function's normal fallthrough exit (no explicit
+    /// `return`) must still execute the `finally` block.
+    #[test]
+    fn test_attach_finally_runs_on_fallthrough() {
+        let span = crate::ast::Span::new(FileId::DUMMY, 0, 0);
+        let body = vec![HirStmt::Edition("body".to_string(), span)];
+        let fin = vec![HirStmt::Edition("finally".to_string(), span)];
+        let cfg = CfgGraph::build_function(&body, &fin);
+        let entry = cfg.entry();
+        let Some(Terminator::Goto(fentry)) = cfg.block(entry).terminator else {
+            panic!("normal fallthrough must route through finally");
+        };
+        assert!(
+            cfg.block(fentry)
+                .stmts
+                .iter()
+                .any(|s| matches!(s, HirStmt::Edition(text, _) if text == "finally")),
+            "finally block must contain the finally statements"
+        );
+        assert!(matches!(
+            cfg.block(fentry).terminator,
+            Some(Terminator::Unreachable)
+        ));
+        assert!(reachable_from(&cfg, entry).contains(&fentry));
+    }
+
+    /// Regression: a guarded match arm must keep the fall-through edge and
+    /// the guard expression must be visible to liveness.
+    #[test]
+    fn test_match_guard_keeps_fallthrough_and_guard_use() {
+        let span = crate::ast::Span::new(FileId::DUMMY, 0, 0);
+        let ty = crate::hir::types::TypeId::NONE;
+        let scrutinee = Symbol::intern("scrutinee");
+        let guard = Symbol::intern("guard");
+        let arm_body_0 = Symbol::intern("body0");
+        let arm_body_1 = Symbol::intern("body1");
+        let arms = vec![
+            crate::hir::hir::HirMatchArm {
+                pattern: crate::hir::hir::HirPattern::Wildcard(span),
+                guard: Some(Box::new(HirExpr::Ident(guard, ty, span))),
+                body: Box::new(HirExpr::Ident(arm_body_0, ty, span)),
+                span,
+            },
+            crate::hir::hir::HirMatchArm {
+                pattern: crate::hir::hir::HirPattern::Wildcard(span),
+                guard: None,
+                body: Box::new(HirExpr::Ident(arm_body_1, ty, span)),
+                span,
+            },
+        ];
+        let body = vec![HirStmt::Expression(Box::new(HirExpr::Match {
+            scrutinee: Box::new(HirExpr::Ident(scrutinee, ty, span)),
+            arms,
+            ty,
+            span,
+        }))];
+        let cfg = CfgGraph::build_function(&body, &[]);
+        let entry = cfg.entry();
+        let (then_, else_) = match cfg.block(entry).terminator.as_ref() {
+            Some(Terminator::Branch { cond, then_, else_ }) => {
+                assert!(
+                    matches!(cond.as_ref(), HirExpr::Ident(name, _, _) if *name == guard),
+                    "guard expression must be the branch condition"
+                );
+                (*then_, *else_)
+            }
+            other => panic!("guarded match arm must branch, got {other:?}"),
+        };
+        assert!(
+            matches!(cfg.block(else_).terminator, Some(Terminator::Goto(_))),
+            "guard-false edge must reach the next arm test"
+        );
+        let reachable = reachable_from(&cfg, entry);
+        assert!(reachable.contains(&then_));
+        assert!(reachable.contains(&else_));
+        let live = cfg.compute_var_liveness();
+        assert!(live.is_live_at(guard, entry));
+    }
+
+    /// Regression: expression-position `if`/`match` under a binding/lvalue
+    /// must become real CFG branches, not remain straight-line statements.
+    #[test]
+    fn test_nested_if_in_variable_def_builds_branches() {
+        let span = crate::ast::Span::new(FileId::DUMMY, 0, 0);
+        let ty = crate::hir::types::TypeId::NONE;
+        let c = Symbol::intern("c");
+        let a = Symbol::intern("a");
+        let b = Symbol::intern("b");
+        let x = Symbol::intern("x");
+        let value = Box::new(HirExpr::If {
+            cond: Box::new(HirExpr::Ident(c, ty, span)),
+            then_branch: vec![HirStmt::Expression(Box::new(HirExpr::Ident(a, ty, span)))],
+            else_branch: Some(vec![HirStmt::Expression(Box::new(HirExpr::Ident(
+                b, ty, span,
+            )))]),
+            is_expression: true,
+            ty,
+            span,
+        });
+        let body = vec![HirStmt::VariableDef {
+            kind: crate::ast::VariableKind::Set,
+            mutable: false,
+            name: Some(x),
+            pattern: None,
+            ty,
+            value: Some(value),
+            else_branch: None,
+            span,
+            type_captures: Vec::new(),
+        }];
+        let cfg = CfgGraph::build_function(&body, &[]);
+        let succ = cfg.successors(cfg.entry());
+        assert_eq!(succ.len(), 2, "nested if value must branch");
+        for branch in succ {
+            assert!(
+                cfg.block(*branch).stmts.iter().any(|s| matches!(
+                    s,
+                    HirStmt::VariableDef { name: Some(n), .. } if *n == x
+                )),
+                "branch must retain the outer binding target"
+            );
+        }
+    }
+
+    /// Regression: a borrow inside an expression-position `if` assigned to
+    /// a variable stays bound to that variable, so a later mutation while
+    /// the reference is still used is rejected.
+    #[test]
+    fn test_borrow_in_if_value_keeps_binding() {
+        let result = check_source(
+            "def main() -> Int<32> {
+                 set mut a = 0;
+                 set c = true;
+                 set r: &mut Int<32> = if c { &mut a } else { &mut a };
+                 a = 5;
+                 let x = *r;
+                 return x;
+             }",
+        );
+        assert!(
+            result.is_err(),
+            "mutation of `a` while `r` (borrow bound through if value) is used later must be rejected: {:?}",
+            result
+        );
+    }
+
+    /// Regression: a plain assignment target is a write, not a read of the
+    /// target root, so it does not extend the target's liveness.
+    #[test]
+    fn test_assign_target_is_not_a_read() {
+        let span = crate::ast::Span::new(FileId::DUMMY, 0, 0);
+        let ty = crate::hir::types::TypeId::NONE;
+        let a = Symbol::intern("a");
+        let b = Symbol::intern("b");
+        let stmt = HirStmt::Assign {
+            target: Box::new(HirExpr::Ident(a, ty, span)),
+            op: None,
+            value: Box::new(HirExpr::Ident(b, ty, span)),
+            span,
+        };
+        let used = used_vars_in_stmt(&stmt);
+        assert!(!used.contains(&a), "write target must not be a read");
+        assert!(used.contains(&b), "rhs is a read");
     }
 
     /// Variable liveness (the mechanism behind loan liveness): after the
@@ -3957,6 +4410,15 @@ fn mark_consumed_places<'input>(
             op: UnaryOp::RefMut | UnaryOp::Ro | UnaryOp::Ref,
             ..
         } => {}
+        HirExpr::UnaryOp { op, expr, .. } => {
+            if matches!(op, UnaryOp::Deref) && hir_expr_place(expr).is_some() {
+                // `*r` reads through the reference/place; it does not move
+                // the reference binding `r` itself.  Only non-place operands
+                // (temporary expressions) need their own consumption checked.
+            } else {
+                mark_consumed_places(expr, non_copy, moved)
+            }
+        }
 
         // Aggregate values: each child is consumed.
         HirExpr::Tuple(elems, _, _) => mark_all(elems, non_copy, moved),
@@ -3980,7 +4442,12 @@ fn mark_consumed_places<'input>(
             // previously discarded by `..` — a use-after-move false
             // negative.
             mark_consumed_places(scrutinee, non_copy, moved);
-            mark_all(arms.iter().map(|a| a.body.as_ref()), non_copy, moved);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    mark_consumed_places(guard, non_copy, moved);
+                }
+                mark_consumed_places(&arm.body, non_copy, moved);
+            }
         }
 
         // An explicit `move a` CONSUMES `a` exactly like a plain `a`
@@ -3997,30 +4464,48 @@ fn mark_consumed_places<'input>(
             mark_consumed_places(e, non_copy, moved);
         }
         HirExpr::Cast { expr: e, .. }
+        | HirExpr::TypeAnnotated { expr: e, .. }
         | HirExpr::Try { expr: e, .. }
-        | HirExpr::Await { expr: e, .. } => {
+        | HirExpr::Await { expr: e, .. }
+        | HirExpr::Old { expr: e, .. }
+        | HirExpr::PolyBox { expr: e, .. }
+        | HirExpr::PolyUnbox { expr: e, .. }
+        | HirExpr::AttrAccess { base: e, .. } => {
             mark_consumed_places(e, non_copy, moved);
         }
-
-        // `if`/`if-let` expressions: a branch's tail value consumes.
         HirExpr::If {
+            cond,
             then_branch,
             else_branch,
             ..
         }
         | HirExpr::IfLet {
+            scrutinee: cond,
             then_branch,
             else_branch,
             ..
         } => {
-            let branches = [Some(then_branch.as_slice()), else_branch.as_deref()];
-            for branch in branches.into_iter().flatten() {
-                if let Some(t) = branch.last()
-                    && let HirStmt::Expression(expr) = t
-                {
-                    mark_consumed_places(expr.as_ref(), non_copy, moved);
+            mark_consumed_places(cond, non_copy, moved);
+            for branch in [Some(then_branch.as_slice()), else_branch.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                for s in branch {
+                    mark_consumed_stmt(s, non_copy, moved);
                 }
             }
+        }
+        HirExpr::Range { start, end, .. } => {
+            if let Some(s) = start {
+                mark_consumed_places(s, non_copy, moved);
+            }
+            if let Some(e) = end {
+                mark_consumed_places(e, non_copy, moved);
+            }
+        }
+        HirExpr::Quantified { range, body, .. } => {
+            mark_consumed_places(range, non_copy, moved);
+            mark_consumed_places(body, non_copy, moved);
         }
         // A block expression: ALL statements may consume (a `move` or a
         // `VariableDef` whose value moves) — not just the tail expression,
@@ -4099,8 +4584,91 @@ fn mark_consumed_stmt<'a>(
 ) {
     match s {
         HirStmt::Expression(expr) => mark_consumed_places(expr.as_ref(), non_copy, moved),
-        HirStmt::VariableDef { value: Some(v), .. } => {
+        HirStmt::VariableDef {
+            value: Some(v),
+            else_branch,
+            ..
+        } => {
+            mark_consumed_places(v.as_ref(), non_copy, moved);
+            if let Some(else_branch) = else_branch {
+                for stmt in else_branch {
+                    mark_consumed_stmt(stmt, non_copy, moved);
+                }
+            }
+        }
+        HirStmt::Assign { value, .. } => {
+            mark_consumed_places(value.as_ref(), non_copy, moved)
+        }
+        HirStmt::Return { value: Some(v), .. } => {
             mark_consumed_places(v.as_ref(), non_copy, moved)
+        }
+        HirStmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        }
+        | HirStmt::IfLet {
+            scrutinee: cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            mark_consumed_places(cond.as_ref(), non_copy, moved);
+            for stmt in then_branch {
+                mark_consumed_stmt(stmt, non_copy, moved);
+            }
+            if let Some(else_branch) = else_branch {
+                for stmt in else_branch {
+                    mark_consumed_stmt(stmt, non_copy, moved);
+                }
+            }
+        }
+        HirStmt::While { cond, body, .. }
+        | HirStmt::WhileLet {
+            scrutinee: cond,
+            body,
+            ..
+        } => {
+            mark_consumed_places(cond.as_ref(), non_copy, moved);
+            for stmt in body {
+                mark_consumed_stmt(stmt, non_copy, moved);
+            }
+        }
+        HirStmt::For { iterable, body, .. } => {
+            mark_consumed_places(iterable.as_ref(), non_copy, moved);
+            for stmt in body {
+                mark_consumed_stmt(stmt, non_copy, moved);
+            }
+        }
+        HirStmt::Loop { body, .. }
+        | HirStmt::Unsafe { body, .. }
+        | HirStmt::Isolate { body, .. }
+        | HirStmt::ComptimeBlock { body, .. } => {
+            for stmt in body {
+                mark_consumed_stmt(stmt, non_copy, moved);
+            }
+        }
+        HirStmt::ScopeCleanup {
+            when_condition,
+            body,
+            ..
+        } => {
+            if let Some(cond) = when_condition {
+                mark_consumed_places(cond.as_ref(), non_copy, moved);
+            }
+            for stmt in body {
+                mark_consumed_stmt(stmt, non_copy, moved);
+            }
+        }
+        HirStmt::GhostVariableDef { inner, .. } => {
+            mark_consumed_stmt(inner, non_copy, moved);
+        }
+        HirStmt::Const { value, .. } => mark_consumed_places(value, non_copy, moved),
+        HirStmt::Static { value, .. } => {
+            if let Some(value) = value {
+                mark_consumed_places(value, non_copy, moved);
+            }
         }
         _ => {}
     }

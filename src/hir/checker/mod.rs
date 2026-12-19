@@ -621,6 +621,12 @@ pub struct TypeChecker<'a, 'src, 'input> {
     /// analysis so the `&ro` freeze keys by identity, not by text.
     binding_uses: Vec<(crate::ast::Span, Symbol, crate::hir::types::BindingId)>,
     binding_defs: Vec<(crate::ast::Span, Symbol, crate::hir::types::BindingId)>,
+    /// Concrete `TypeId`s of checked bindings whose values require Drop
+    /// elaboration; consumed into `HirProgram::drop_type_ids`.
+    drop_type_ids: Vec<TypeId>,
+    /// Field-level drop metadata for aggregate types without their own Drop
+    /// impl; consumed into `HirProgram::drop_fields`.
+    drop_fields: Vec<(TypeId, Vec<(Symbol, TypeId)>)>,
     /// The `finally` blocks of the pending functions (name → block
     /// statements): passed to `borrow_check_function` so the finally
     /// statements participate in the borrow check (SYNTAX.md §finally —
@@ -743,6 +749,17 @@ pub struct TypeChecker<'a, 'src, 'input> {
     /// inspection makes the visibility exactly as wide as the source states; keeping it in one value (see
     /// [`DeclarationCtx`]) makes installing and restoring it one operation instead of three.
     declaration_ctx: Option<DeclarationCtx<'input>>,
+    /// Trait bounds on rigid generic parameters in the body currently being
+    /// checked, as `(subject_ty, trait_id, trait_args)`. Used by method
+    /// resolution to find trait methods on a receiver whose type is a generic
+    /// parameter (e.g. `x.get()` where `T: Getter<Int<32>>`).
+    generic_method_bounds: Vec<(TypeId, DefId, Vec<TypeId>)>,
+    /// Associated-type equality assumptions from where clauses in the body
+    /// currently being checked:
+    /// `(subject_ty, trait_id, trait_args, assoc_name, value_ty)`.
+    /// Used to normalize rigid projections such as `<T as Trait<Args>>::Assoc`
+    /// via `where T: Trait<Args, Assoc = U>`.
+    generic_projection_bounds: Vec<(TypeId, DefId, Vec<TypeId>, Symbol, TypeId)>,
     /// SCAP-style guarantee chain: tracks outstanding postconditions that must
     /// be discharged on function return (Feng & Shao 2006 §4).
     guarantee_chain: GuaranteeChain<'input>,
@@ -1128,6 +1145,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             pending_runtime_checks: Vec::new(),
             binding_uses: Vec::new(),
             binding_defs: Vec::new(),
+            drop_type_ids: Vec::new(),
+            drop_fields: Vec::new(),
             function_finally: BTreeMap::new(),
             pending_gadt_constructs: Vec::new(),
             method_cache: HashMap::new(),
@@ -1151,6 +1170,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             local_variable_spans: Rc::new(RefCell::new(vec![HashMap::new()])),
             local_type_param_cache: FxSmallMap::new(),
             declaration_ctx: None,
+            generic_method_bounds: Vec::new(),
+            generic_projection_bounds: Vec::new(),
             resolution_map: resolution_map.into(),
             guarantee_chain: GuaranteeChain::new(),
             ghost_var_scopes: Rc::new(RefCell::new(Vec::new())),
@@ -1613,6 +1634,16 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         self.residual_trait_obligations
                             .extend(facts.residual_obligations);
                         self.trait_obligations.extend(facts.trait_obligations);
+                        for ty in facts.drop_type_ids {
+                            if !self.drop_type_ids.contains(&ty) {
+                                self.drop_type_ids.push(ty);
+                            }
+                        }
+                        for (ty, fields) in facts.drop_fields {
+                            if !self.drop_fields.iter().any(|(recorded, _)| *recorded == ty) {
+                                self.drop_fields.push((ty, fields));
+                            }
+                        }
                         self.diagnostics.extend(facts.diagnostics);
                         results[i] = Some(Ok(facts.hir));
                     }
@@ -1695,6 +1726,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 &self.proj_cache,
                 &[], // no caller bounds at top level
             );
+            selcx.match_branches = self.infer.match_branches();
             let mut fulfill = FulfillmentContext::new(&mut selcx);
             fulfill.set_infer_data_from(&self.infer);
             for (obl_span, bound) in &top_obligations {
@@ -1880,6 +1912,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         &self.proj_cache,
                         &[],
                     );
+                    selcx.match_branches = self.infer.match_branches();
                     let mut fulfill = FulfillmentContext::new(&mut selcx);
                     fulfill.set_infer_data_from(&self.infer);
                     for (obl_span, bound) in &top_obligations {
@@ -1940,6 +1973,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         let prog = HirProgram {
             items,
             span: program.span,
+            drop_type_ids: self.drop_type_ids.clone(),
+            drop_fields: self.drop_fields.clone(),
         };
         if self.diagnostics.has_errors() {
             // Keep the fully-built HIR accessible even when the
@@ -2715,295 +2750,156 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         span: crate::ast::Span,
         use_bv: bool,
     ) {
-        let Some(arena) = self.ctx.arena else {
+        let widths: Vec<u8> = vars
+            .iter()
+            .map(|sym| {
+                self.local_variable_types
+                    .get(*sym)
+                    .and_then(|ty| self.ctx.bits_of_int(ty))
+                    .map(|b| u8::try_from(b).unwrap_or(u8::MAX))
+                    .unwrap_or(64)
+            })
+            .collect();
+        let signed: Vec<bool> = vars
+            .iter()
+            .map(|sym| {
+                self.local_variable_types
+                    .get(*sym)
+                    .map(|ty| self.ctx.is_signed(ty))
+                    .unwrap_or(false)
+            })
+            .collect();
+        // Reuse the Bii transition IR/lowering so decreases verification
+        // covers every LoopInstr form (TestGe, If, AddSat, CopyAddVar, ...)
+        // instead of silently dropping instructions from the query.
+        let Some(problem) = crate::hir::loop_ir::loop_instrs_to_loop_problem(
+            vars, &[], body, &widths, &signed, &[], !use_bv,
+        ) else {
             self.reject_unverified_decreases(dec, span);
             return;
         };
-        // Primed copy of the decreases expr: `i` → `i_p`, so the query can
-        // compare `dec(X') < dec(X)`.
-        let mut dec_p = dec;
-        for sym in vars {
-            let primed = Symbol::intern(&format!("{}_p", sym.as_str()));
-            dec_p = crate::ast::visit::replace_ident_in_expr(arena, dec_p, *sym, primed);
-        }
-        // Synthesis/verification agreement (same routing as
-        // `obligation_provable`): a wrap-around loop (`use_bv`) proves
-        // `dec(X') < dec(X)` under BIT-VECTOR semantics (modular
-        // `bvadd`/`bvsub`, signed `bvslt`) — LIA's unbounded integers
-        // cannot model the wrap that the loop actually executes.
-        if use_bv {
-            // Per-variable bit-widths, index-aligned with `vars` (each
-            // `Int<N>`/`UInt<N>` variable declares at its OWN width; a
-            // variable of unknown width defaults to 64 — the checker's
-            // default).  A uniform width (the first variable's) would
-            // truncate mixed-width loops and misjudge their guards.
-            let widths: Vec<u8> = vars
-                .iter()
-                .map(|sym| {
-                    self.local_variable_types
-                        .get(*sym)
-                        .and_then(|ty| self.ctx.bits_of_int(ty))
-                        .map(|b| u8::try_from(b).unwrap_or(u8::MAX))
-                        .unwrap_or(64)
-                })
-                .collect();
-            // `widths_map` carries BOTH `i` and its primed copy `i_p`:
-            // the decreases expression is re-encoded with
-            // `replace_ident_in_expr` (i → i_p), so a compound measure
-            // like `10 - i` becomes `10 - i_p` — WITHOUT the primed
-            // entry the literal `10` stays 64-bit (the checker default)
-            // while `i_p` declares at its own width (e.g. 8), Z3 rejects
-            // the sort mismatch, and every compound `decreases` on a
-            // non-64-bit loop fails closed.  The primed entry mirrors
-            // the declared `_p` constant (same width).
-            let widths_map: FxSmallMap<32, Symbol, u8> = vars
-                .iter()
-                .copied()
-                .zip(widths.iter().copied())
-                .flat_map(|(sym, w)| {
-                    [
-                        (sym, w),
-                        (Symbol::intern(&format!("{}_p", sym.as_str())), w),
-                    ]
-                })
-                .collect();
-            // Signedness set: `Int<N>` variables compare with `bvslt`.
-            // The primed copies (`i_p`) take the same signedness — they
-            // appear as sub-expressions of the re-encoded decreases
-            // measure and must compare consistently with the unprimed
-            // side.
-            let signed: std::collections::HashSet<&'static str> = vars
-                .iter()
-                .filter_map(|sym| {
-                    let ty = self.local_variable_types.get(*sym)?;
-                    if self.ctx.is_signed(ty) {
-                        Some(sym.as_str())
+        let Some(edge) = problem.back_edges.first() else {
+            self.reject_unverified_decreases(dec, span);
+            return;
+        };
+        let Some(step) = crate::hir::bii::encode_edge_transition(
+            &problem, edge, use_bv, &widths,
+        ) else {
+            self.reject_unverified_decreases(dec, span);
+            return;
+        };
+
+        // Encode the source AST (candidates and the measure at both the
+        // current and next state) under the Bii IR's canonical variable
+        // names x_i / xp_i. Width and signedness maps stay keyed by the
+        // original symbols.
+        let name_of = |sym: Symbol, next: bool| -> String {
+            vars.iter()
+                .position(|v| *v == sym)
+                .map(|i| {
+                    if next {
+                        format!("xp_{i}")
                     } else {
-                        None
+                        format!("x_{i}")
                     }
                 })
-                .flat_map(|s| {
-                    [
-                        s,
-                        crate::symbol::Symbol::intern(&format!("{}_p", s)).as_str(),
-                    ]
-                })
-                .collect();
-            let mut smt = String::new();
+                .unwrap_or_else(|| sym.as_str().to_string())
+        };
+        let widths_map: FxSmallMap<32, Symbol, u8> =
+            vars.iter().copied().zip(widths.iter().copied()).collect();
+        let signed_names: std::collections::HashSet<&'static str> = vars
+            .iter()
+            .filter(|sym| {
+                self.local_variable_types
+                    .get(**sym)
+                    .is_some_and(|ty| self.ctx.is_signed(ty))
+            })
+            .map(|sym| sym.as_str())
+            .collect();
+
+        let mut smt = String::new();
+        if use_bv {
             smt.push_str("(set-logic BV)\n");
-            for (idx, sym) in vars.iter().enumerate() {
-                swrite!(
-                    smt,
-                    "(declare-const {} (_ BitVec {}))\n",
-                    sym.as_str(),
-                    widths[idx]
-                );
-                swrite!(
-                    smt,
-                    "(declare-const {}_p (_ BitVec {}))\n",
-                    sym.as_str(),
-                    widths[idx]
-                );
+            for (i, w) in widths.iter().enumerate() {
+                swrite!(smt, "(declare-const x_{i} (_ BitVec {}))\n", w);
+                swrite!(smt, "(declare-const xp_{i} (_ BitVec {}))\n", w);
             }
-            // Declare the SSA intermediate variables `xs_{step}_{i}` used
-            // by the sequential transition BEFORE any assert references
-            // them — the previous code asserted them without declaring,
-            // so Z3 rejected the query ("unknown constant xs_0_0") and
-            // every wrap-loop `decreases` verification failed closed.
-            let mut decl_step = 0usize;
-            for instr in body {
-                match instr {
-                    crate::hir::loop_infer::LoopInstr::AddVar(i, _)
-                    | crate::hir::loop_infer::LoopInstr::ConstVar(i, _)
-                    | crate::hir::loop_infer::LoopInstr::CopyVar(i, _) => {
-                        swrite!(
-                            smt,
-                            "(declare-const xs_{}_{} (_ BitVec {}))\n",
-                            decl_step,
-                            i,
-                            widths[*i]
-                        );
-                        decl_step += 1;
-                    }
-                    _ => {}
-                }
+        } else {
+            smt.push_str("(set-logic LIA)\n");
+            for i in 0..vars.len() {
+                swrite!(smt, "(declare-const x_{i} Int)\n");
+                swrite!(smt, "(declare-const xp_{i} Int)\n");
             }
-            // Candidates encode at the VARIABLES' signedness
-            // (per-expression via `expr_to_smt_bv`: an expression over
-            // `Int<N>` variables compares bvsge/bvsle, over `UInt<N>`
-            // bvuge/bvule). The old `rows_unsigned` policy — BII rows
-            // forced unsigned — predates the signed-row refactor, since
-            // when signed rows carry TRUE signed bounds validated with
-            // bvsle (`row_ge_le` / `template_formula`). A signed interval
-            // like [-127, 0] forced-unsigned becomes
-            // bvuge(x, 129) ∧ bvule(x, 0) — an EMPTY premise, and an
-            // empty premise makes the negation query vacuously unsat
-            // ("verified"): the false acceptance that flipped
-            // test_set_in_loop_body_is_assignment once the A′-1 guard
-            // fix stopped the BV synthesis from collapsing the BII to
-            // the init singleton (the swap loop's false `decreases i` —
-            // i goes -127 → 0 — started passing). The old
-            // sign-boundary-crossing concern ([127, 129] rows) is OBE:
-            // a signed Interval row's tops are exactly
-            // [-2^(bw-1), 2^(bw-1)-1], so it never crosses, and rows
-            // over unsigned variables pick unsigned comparators on
-            // their own. Diff/Sum rows with |bound| ≥ 2^(bw-1) still
-            // fail closed (the diff in-bounds guard / the literal-width
-            // rejection) — the conservative direction.
-            let candidate_signed = Some(&signed);
-            for c in candidates {
-                let mut e = String::new();
-                if !crate::hir::smt::expr_to_smt_bv(c, &mut e, &widths_map, candidate_signed) {
-                    // Candidate involves a Diff row whose bound exceeds
-                    // the variable's native bit-width (computed at the
-                    // synthesis-side value-preserving lift width).  Such a bound is
-                    // trivially true at the variable's width (the
-                    // difference is always within range), so skipping
-                    // the candidate is safe — it adds no useful
-                    // constraint to the premise.
-                    continue;
-                }
-                swrite!(smt, "(assert {})\n", e);
-            }
-            // Guard + transition (sequential SSA with intermediate vars).
-            // Guards encode via the value-preserving lift (same source of truth as the
-            // synthesis side in bii.rs): each operand is lifted to a
-            // signed-faithful representation, sign-extended to a common
-            // width, and compared with SIGNED predicates.  This replaces
-            // the old direct bvsle/bvule encoding which used different
-            // widths for synthesis vs. verification when operands were
-            // extended to different bit-widths.
-            // cond_to_smt / encode_cmp_bv emit positional names (x_0,
-            // x_1, …) for variables; remap them to the actual names
-            // declared in this query (i, j, …).  Sort by descending
-            // index so longer names (x_10) are replaced before shorter
-            // ones (x_1) to avoid partial-match corruption.
-            let remap_vars = |s: &str| -> String {
-                let mut out = s.to_string();
-                for idx in (0..vars.len()).rev() {
-                    let from = format!("x_{idx}");
-                    let to = vars[idx].as_str();
-                    out = out.replace(&from, &to);
-                }
-                out
-            };
-            let signed_vec: Vec<bool> = vars
-                .iter()
-                .map(|sym| signed.contains(sym.as_str()))
-                .collect();
-            let mut cur: Vec<String> = (0..vars.len())
-                .map(|i| format!("{}", vars[i].as_str()))
-                .collect();
-            let mut step = 0usize;
-            for instr in body {
-                match instr {
-                    crate::hir::loop_infer::LoopInstr::TestLe(i, c) => {
-                        let cond = crate::hir::loop_ir::Cond::Cmp {
-                            op: crate::hir::loop_ir::CmpOp::Le,
-                            lhs: Box::new(crate::hir::loop_ir::ScalarExpr::Var(*i)),
-                            rhs: Box::new(crate::hir::loop_ir::ScalarExpr::Const(BigInt::from(*c))),
-                            signed: signed_vec[*i],
-                        };
-                        match crate::hir::bii::cond_to_smt(
-                            &cond,
-                            true,
-                            &widths,
-                            &signed_vec,
-                            vars.len(),
-                        ) {
-                            Some(g) => swrite!(smt, "(assert {})\n", remap_vars(&g)),
-                            None => {
-                                self.reject_unverified_decreases(dec, span);
-                                return;
-                            }
-                        }
-                    }
-                    crate::hir::loop_infer::LoopInstr::TestDiffLe(i, j, c) => {
-                        let cond = crate::hir::loop_ir::Cond::Cmp {
-                            op: crate::hir::loop_ir::CmpOp::Le,
-                            lhs: Box::new(crate::hir::loop_ir::ScalarExpr::Sub(
-                                Box::new(crate::hir::loop_ir::ScalarExpr::Var(*i)),
-                                Box::new(crate::hir::loop_ir::ScalarExpr::Var(*j)),
-                                crate::hir::loop_ir::ArithSem::Wrap,
-                            )),
-                            rhs: Box::new(crate::hir::loop_ir::ScalarExpr::Const(BigInt::from(*c))),
-                            signed: signed_vec[*i] || signed_vec[*j],
-                        };
-                        match crate::hir::bii::cond_to_smt(
-                            &cond,
-                            true,
-                            &widths,
-                            &signed_vec,
-                            vars.len(),
-                        ) {
-                            Some(g) => swrite!(smt, "(assert {})\n", remap_vars(&g)),
-                            None => {
-                                self.reject_unverified_decreases(dec, span);
-                                return;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for instr in body {
-                match instr {
-                    crate::hir::loop_infer::LoopInstr::AddVar(i, c) => {
-                        let name = format!("xs_{}_{}", step, i);
-                        step += 1;
-                        swrite!(
-                            smt,
-                            "(assert (= {} (bvadd {} {})))\n",
-                            name,
-                            cur[*i],
-                            crate::hir::smt::bv_const_pub(*c, widths[*i])
-                        );
-                        cur[*i] = name;
-                    }
-                    crate::hir::loop_infer::LoopInstr::ConstVar(i, c) => {
-                        let name = format!("xs_{}_{}", step, i);
-                        step += 1;
-                        swrite!(
-                            smt,
-                            "(assert (= {} {}))\n",
-                            name,
-                            crate::hir::smt::bv_const_pub(*c, widths[*i])
-                        );
-                        cur[*i] = name;
-                    }
-                    crate::hir::loop_infer::LoopInstr::CopyVar(i, j) => {
-                        let name = format!("xs_{}_{}", step, i);
-                        step += 1;
-                        swrite!(smt, "(assert (= {} {}))\n", name, cur[*j]);
-                        cur[*i] = name;
-                    }
-                    _ => {}
-                }
-            }
-            for (i, cur_name) in cur.iter().enumerate() {
-                swrite!(smt, "(assert (= {}_p {}))\n", vars[i].as_str(), cur_name);
-            }
-            let mut dec_cur = String::new();
-            let mut dec_next = String::new();
-            if !crate::hir::smt::expr_to_smt_bv(dec, &mut dec_cur, &widths_map, Some(&signed))
-                || !crate::hir::smt::expr_to_smt_bv(
-                    dec_p,
-                    &mut dec_next,
+        }
+
+        let encode = |e: &crate::ast::Expr<'input>,
+                      out: &mut String,
+                      next: bool|
+         -> bool {
+            let mapper = |sym: Symbol| name_of(sym, next);
+            if use_bv {
+                crate::hir::smt::expr_to_smt_bv_named(
+                    e,
+                    out,
                     &widths_map,
-                    Some(&signed),
+                    Some(&signed_names),
+                    &mapper,
                 )
-            {
+            } else {
+                crate::hir::smt::expr_to_smt_named(e, out, &mapper)
+            }
+        };
+
+        for c in candidates {
+            let mut e = String::new();
+            if !encode(c, &mut e, false) {
                 self.reject_unverified_decreases(dec, span);
                 return;
             }
-            // The decrease comparison itself is signedness-aware: a
-            // decreases expression over `Int<N>` variables compares signed
-            // (`bvslt`); over `UInt<N>` variables, unsigned (`bvult`).
-            let dec_cmp = if crate::hir::smt::expr_involves_signed(dec, &signed) {
-                "bvslt"
+            swrite!(smt, "(assert {})\n", e);
+        }
+        swrite!(smt, "(assert {})\n", step);
+
+        let mut dec_cur = String::new();
+        let mut dec_next = String::new();
+        if !encode(dec, &mut dec_cur, false) || !encode(dec, &mut dec_next, true) {
+            self.reject_unverified_decreases(dec, span);
+            return;
+        }
+        // SYNTAX.md requires a non-negative measure as well as strict
+        // decrease. Build the non-negativity query from the same
+        // candidates + edge step premise before adding the strict-decrease
+        // negation. Unsigned BV measures are non-negative by construction.
+        let nonneg_smt = if use_bv {
+            if crate::hir::smt::expr_involves_signed(dec, &signed_names) {
+                let width = match crate::hir::smt::expr_bv_width(dec, &widths_map) {
+                    Ok(Some(w)) => w,
+                    Ok(None) => 64,
+                    Err(()) => {
+                        self.reject_unverified_decreases(dec, span);
+                        return;
+                    }
+                };
+                let mut s = smt.clone();
+                swrite!(s, "(assert (bvslt {} (_ bv0 {})))\n", dec_cur, width);
+                s.push_str("(check-sat)\n");
+                Some(s)
             } else {
-                "bvult"
-            };
+                None
+            }
+        } else {
+            let mut s = smt.clone();
+            swrite!(s, "(assert (< {} 0))\n", dec_cur);
+            s.push_str("(check-sat)\n");
+            Some(s)
+        };
+        if use_bv {
+            let dec_cmp =
+                if crate::hir::smt::expr_involves_signed(dec, &signed_names) {
+                    "bvslt"
+                } else {
+                    "bvult"
+                };
             swrite!(
                 smt,
                 "(assert (not ({} {} {})))\n",
@@ -3011,154 +2907,61 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 dec_next,
                 dec_cur
             );
-            smt.push_str("(check-sat)\n");
-            let smt_solver = self
-                .smt_solver
-                .get_or_insert_with(|| crate::hir::smt::SmtSolver::new("z3"));
-            match smt_solver.run_raw_query(&smt) {
-                crate::hir::smt::RawQueryOutcome::Unsat => { /* strictly decreasing — verified */
-                }
-                crate::hir::smt::RawQueryOutcome::Sat(m) => {
-                    eprintln!(
-                        "[verify_loop_decreases BV] SAT witness found — \
-                         decreases `{:?}` unprovable: {}",
-                        dec,
-                        &m[..m.len().min(512)]
-                    );
-                    self.reject_unverified_decreases(dec, span);
-                }
-                crate::hir::smt::RawQueryOutcome::Unknown => {
-                    eprintln!(
-                        "[verify_loop_decreases BV] z3 returned unknown — \
-                         decreases `{:?}` inconclusive (fail closed)",
-                        dec
-                    );
-                    self.reject_unverified_decreases(dec, span);
-                }
-                crate::hir::smt::RawQueryOutcome::Error(e) => {
-                    eprintln!("[verify_loop_decreases BV] SMT error: {}", e);
-                    self.reject_unverified_decreases(dec, span);
-                }
-            }
-            return;
+        } else {
+            swrite!(smt, "(assert (not (< {} {})))\n", dec_next, dec_cur);
         }
-        let mut smt = String::new();
-        smt.push_str("(set-logic LIA)\n");
-        for sym in vars {
-            swrite!(smt, "(declare-const {} Int)\n", sym.as_str());
-            swrite!(smt, "(declare-const {}_p Int)\n", sym.as_str());
-        }
-        // The inferred invariant candidates as the premise.
-        for c in candidates {
-            let mut e = String::new();
-            if !crate::hir::smt::expr_to_smt(c, &mut e) {
-                self.reject_unverified_decreases(dec, span);
-                return;
-            }
-            swrite!(smt, "(assert {})\n", e);
-        }
-        // Guard + transition from the body instructions.
-        let mut assigned = vec![false; vars.len()];
-        for instr in body {
-            match instr {
-                crate::hir::loop_infer::LoopInstr::TestLe(i, c) => {
-                    swrite!(smt, "(assert (<= {} {}))\n", vars[*i].as_str(), c);
-                }
-                crate::hir::loop_infer::LoopInstr::TestDiffLe(i, j, c) => {
-                    swrite!(
-                        smt,
-                        "(assert (<= (- {} {}) {}))\n",
-                        vars[*i].as_str(),
-                        vars[*j].as_str(),
-                        c
-                    );
-                }
-                _ => {}
-            }
-        }
-        // Guard + transition from the body instructions.  `cur[i]` tracks
-        // the CURRENT value name of variable `i` (its `_p` primed name once
-        // assigned) so a later `CopyVar` reads the post-update value —
-        // sequential read-after-write semantics, matching the BV path and
-        // `encode_sequential_transition` (bii.rs).
-        let mut cur: Vec<String> = vars.iter().map(|s| s.as_str().to_string()).collect();
-        for instr in body {
-            match instr {
-                crate::hir::loop_infer::LoopInstr::AddVar(i, c) => {
-                    swrite!(
-                        smt,
-                        "(assert (= {}_p (+ {} {})))\n",
-                        vars[*i].as_str(),
-                        cur[*i],
-                        c
-                    );
-                    cur[*i] = format!("{}_p", vars[*i].as_str());
-                    assigned[*i] = true;
-                }
-                crate::hir::loop_infer::LoopInstr::ConstVar(i, c) => {
-                    swrite!(smt, "(assert (= {}_p {}))\n", vars[*i].as_str(), c);
-                    cur[*i] = format!("{}_p", vars[*i].as_str());
-                    assigned[*i] = true;
-                }
-                crate::hir::loop_infer::LoopInstr::CopyVar(i, j) => {
-                    // Sequential read-after-write: `t := t + 1; a := t`
-                    // gives `a_p` the CURRENT (post-update) `t`, not the
-                    // pre-state value — the old code read `vars[*j]`
-                    // directly, mis-modeling the transition when `j` was
-                    // assigned earlier in the body.
-                    swrite!(smt, "(assert (= {}_p {}))\n", vars[*i].as_str(), cur[*j]);
-                    cur[*i] = format!("{}_p", vars[*i].as_str());
-                    assigned[*i] = true;
-                }
-                _ => {}
-            }
-        }
-        // Unassigned variables keep their value across the transition.
-        for (i, a) in assigned.iter().enumerate() {
-            if !a {
-                swrite!(
-                    smt,
-                    "(assert (= {}_p {}))\n",
-                    vars[i].as_str(),
-                    vars[i].as_str()
-                );
-            }
-        }
-        // The negation of `dec(X') < dec(X)` — expect `unsat`.
-        let mut dec_cur = String::new();
-        let mut dec_next = String::new();
-        if !crate::hir::smt::expr_to_smt(dec, &mut dec_cur)
-            || !crate::hir::smt::expr_to_smt(dec_p, &mut dec_next)
-        {
-            self.reject_unverified_decreases(dec, span);
-            return;
-        }
-        swrite!(smt, "(assert (not (< {} {})))\n", dec_next, dec_cur);
         smt.push_str("(check-sat)\n");
         let smt_solver = self
             .smt_solver
             .get_or_insert_with(|| crate::hir::smt::SmtSolver::new("z3"));
-        match smt_solver.run_raw_query(&smt) {
+        let strict_outcome = smt_solver.run_raw_query(&smt);
+        let nonneg_outcome = nonneg_smt
+            .as_deref()
+            .map(|query| smt_solver.run_raw_query(query));
+        match strict_outcome {
             crate::hir::smt::RawQueryOutcome::Unsat => { /* strictly decreasing — verified */ }
             crate::hir::smt::RawQueryOutcome::Sat(m) => {
                 eprintln!(
-                    "[verify_loop_decreases LIA] SAT witness found — \
-                     decreases `{:?}` unprovable: {}",
+                    "[verify_loop_decreases] SAT witness found — decreases `{:?}` unprovable: {}",
+                    dec,
+                    &m[..m.len().min(512)]
+                );
+                self.reject_unverified_decreases(dec, span);
+                return;
+            }
+            crate::hir::smt::RawQueryOutcome::Unknown => {
+                eprintln!(
+                    "[verify_loop_decreases] z3 returned unknown — decreases `{:?}` inconclusive (fail closed)",
+                    dec
+                );
+                self.reject_unverified_decreases(dec, span);
+                return;
+            }
+            crate::hir::smt::RawQueryOutcome::Error(e) => {
+                eprintln!("[verify_loop_decreases] SMT error: {}", e);
+                self.reject_unverified_decreases(dec, span);
+                return;
+            }
+        }
+        match nonneg_outcome {
+            None | Some(crate::hir::smt::RawQueryOutcome::Unsat) => {}
+            Some(crate::hir::smt::RawQueryOutcome::Sat(m)) => {
+                eprintln!(
+                    "[verify_loop_decreases] SAT witness found — decreases `{:?}` may be negative: {}",
                     dec,
                     &m[..m.len().min(512)]
                 );
                 self.reject_unverified_decreases(dec, span);
             }
-            crate::hir::smt::RawQueryOutcome::Unknown => {
+            Some(crate::hir::smt::RawQueryOutcome::Unknown) => {
                 eprintln!(
-                    "[verify_loop_decreases LIA] z3 returned unknown — \
-                     decreases `{:?}` inconclusive (fail closed)",
+                    "[verify_loop_decreases] z3 returned unknown — decreases `{:?}` non-negativity inconclusive (fail closed)",
                     dec
                 );
                 self.reject_unverified_decreases(dec, span);
             }
-            crate::hir::smt::RawQueryOutcome::Error(e) => {
-                eprintln!("[verify_loop_decreases LIA] SMT error: {}", e);
+            Some(crate::hir::smt::RawQueryOutcome::Error(e)) => {
+                eprintln!("[verify_loop_decreases] SMT error (non-negativity): {}", e);
                 self.reject_unverified_decreases(dec, span);
             }
         }
@@ -3922,16 +3725,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             }
             Stmt::Isolate { body, span, .. } => {
                 // Push an Isolate context frame so that the body can be
-                // verified to not access external mutable state.
-                // ── TODO: complete tracking ───────────────────────────
-                // The current check only flags calls to @trusted/@io/mutating
-                // functions inside the isolate block.  A complete tracking pass
-                // should also verify that:
-                //   - No writes occur through &mut references from outside
-                //   - No `isolate`-captured variables are mutated
-                //   - Calls to `unsafe` / extern functions are rejected
-                // Full implementation deferred to a follow-up pass.
-                // ───────────────────────────────────────────────────────
+                // verified to not access external mutable state: calls to
+                // @trusted/@io/extern/unsafe-effect functions, mutable globals,
+                // captured assignments, and mutable-reference argument escapes
+                // are all rejected with E093.
                 self.push_ctx(CtxKind::Isolate, *span, None);
                 // A fresh per-frame set of variables declared
                 // INSIDE this isolate block; the Assign arm rejects writes
@@ -4197,45 +3994,36 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     .with_help("comptime code is sandboxed and cannot access mutable global state"),
                 );
             }
-            // Mutable globals are also forbidden inside isolate blocks
-            if self.shared.mutable_globals.read().contains(name) && self.is_in_isolate() {
+        }
+        // Assignment through a field/index/deref still writes the root place.
+        // Inside an isolate block every written root must be declared in the
+        // block; mutable globals and captured variables are external state.
+        if self.is_in_isolate()
+            && let Some(root) = place_root_ast(target.expr())
+        {
+            if self.shared.mutable_globals.read().contains(&root) {
                 self.diagnostics.push(
                     Diagnostic::error(format!(
                         "cannot assign to mutable global `{}` inside isolate block",
-                        name,
+                        root,
                     ))
                     .with_code_str(ErrCode::E093)
                     .with_span(*span)
                     .with_help("isolate blocks must not access external mutable state"),
                 );
-            }
-            // Assigning to a CAPTURED outer mutable
-            // local (or a parameter) inside an isolate block
-            // mutates external mutable state — SYNTAX.md §Task
-            // Isolation ("does not access any external mutable
-            // state").  Variables declared INSIDE the block
-            // (`isolate_declared` — recorded by the VariableDef
-            // arm) are internal and may be mutated; anything else
-            // is captured and must be frozen.
-            if self.is_in_isolate() {
-                let internal = self
-                    .isolate_declared
-                    .last()
-                    .map_or(false, |frame| frame.contains(name));
-                if !internal {
-                    self.diagnostics.push(
-                        Diagnostic::error(format!(
-                            "cannot assign to captured variable `{}` inside isolate block",
-                            name,
-                        ))
-                        .with_code_str(ErrCode::E093)
-                        .with_span(*span)
-                        .with_help(
-                            "isolate blocks must not mutate captured outer state — \
-                             declare the variable inside the block instead",
-                        ),
-                    );
-                }
+            } else if self.isolate_root_is_external(root) {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "cannot assign to captured variable `{}` inside isolate block",
+                        root,
+                    ))
+                    .with_code_str(ErrCode::E093)
+                    .with_span(*span)
+                    .with_help(
+                        "isolate blocks must not mutate captured outer state — \
+                         declare the variable inside the block instead",
+                    ),
+                );
             }
         }
         // An assign TARGET is written, not read — the
@@ -4249,6 +4037,22 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // legality rests on the reference's own type-level mutability +
         // borrow check, not on binding `r`.
         if let Some(root) = assign_target_root(target.expr()) {
+            if !self.shared.mutable_globals.read().contains(&root)
+                && let Some(binding) = self.symbols.lookup_variable(root, *span)
+                && !binding.mutable
+            {
+                self.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "cannot assign to immutable top-level binding `{}`",
+                        root,
+                    ))
+                    .with_code_str(ErrCode::E045)
+                    .with_span(*span)
+                    .with_help(
+                        "top-level `const` and `static` bindings are immutable; use `Global<T, P>` for controlled shared mutation",
+                    ),
+                );
+            }
             let is_mutable_global = self.shared.mutable_globals.read().contains(&root);
             if !is_mutable_global && self.local_variable_types.get(root).is_some() {
                 let is_direct = matches!(target.expr(), Expr::Ident(_, _));
@@ -4299,6 +4103,162 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             value: Box::new(value_hir),
             span: *span,
         })
+    }
+
+    fn is_compile_time_constant_expr(&self, expr: &Expr<'input>) -> bool {
+        match expr {
+            Expr::Literal(..)
+            | Expr::Error(_)
+            | Expr::Path(..)
+            | Expr::TypeInfo(..)
+            | Expr::LayoutOf(..) => true,
+            Expr::Ident(name, span) => self.symbols.lookup_variable(*name, *span).is_some(),
+            Expr::TypeAnnotated { expr, .. }
+            | Expr::UnaryOp { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Move(expr, _) => self.is_compile_time_constant_expr(expr),
+            Expr::BinaryOp { left, right, .. } => {
+                self.is_compile_time_constant_expr(left)
+                    && self.is_compile_time_constant_expr(right)
+            }
+            Expr::Call {
+                callee,
+                args,
+                comptime,
+                ..
+            } => {
+                let global_new = match &**callee {
+                    Expr::Path(path, _) if path.len() >= 2 => {
+                        path[path.len() - 2].eq_str("Global")
+                            && (path[path.len() - 1].eq_str("new")
+                                || path[path.len() - 1].eq_str("uninit"))
+                    }
+                    _ => false,
+                };
+                (*comptime || global_new)
+                    && args.iter().all(|arg| self.is_compile_time_constant_expr(arg))
+            }
+            Expr::Range { start, end, .. } => {
+                let start_ok = match start {
+                    Some(e) => self.is_compile_time_constant_expr(e),
+                    None => true,
+                };
+                let end_ok = match end {
+                    Some(e) => self.is_compile_time_constant_expr(e),
+                    None => true,
+                };
+                start_ok && end_ok
+            }
+            Expr::Tuple(elems, _) | Expr::Array(elems, _) => elems
+                .iter()
+                .all(|elem| self.is_compile_time_constant_expr(elem)),
+            Expr::StructLit { fields, .. } => fields
+                .iter()
+                .all(|(_, value)| self.is_compile_time_constant_expr(value)),
+            Expr::EnumLit { payload, .. } => match payload {
+                Some(value) => self.is_compile_time_constant_expr(value),
+                None => true,
+            },
+            Expr::AttrAccess { attr, .. } => attr.eq_str("default"),
+            _ => false,
+        }
+    }
+
+    fn check_top_level_binding(
+        &mut self,
+        name: Symbol,
+        ty: &Type<'input>,
+        value: Option<&Expr<'input>>,
+        is_static: bool,
+        span: Span,
+        attributes: &[Attribute<'input>],
+    ) -> Result<HirStmt<'input>, Diagnostic<'src>> {
+        let declared_ty = self.resolve_type(ty)?;
+        if let Some(value) = value
+            && !self.is_compile_time_constant_expr(value)
+        {
+            return Err(Diagnostic::error(format!(
+                "{} `{}` initializer is not a compile-time constant",
+                if is_static { "static" } else { "const" },
+                name,
+            ))
+            .with_code_str(ErrCode::E121)
+            .with_span(span)
+            .with_help(
+                "top-level bindings are initialized before runtime; use literals, other top-level bindings, `T'default`, or a comptime call `f!()`",
+            )
+            .with_suggestion(
+                "use `Global<T, Once>` with an `@init` function for runtime initialization",
+            ));
+        }
+        let value_hir = match value {
+            Some(value) => {
+                let hir = self.check_expr(
+                    value,
+                    Expectation::HasType(declared_ty),
+                    TypingContext::None,
+                )?;
+                let inferred_ty = hir.ty();
+                self.unify_with(declared_ty, inferred_ty, span, TypingContext::None)?;
+                Some(Box::new(hir))
+            }
+            None => {
+                if !is_static {
+                    return Err(
+                        Diagnostic::error(format!("constant `{name}` requires an initializer"))
+                            .with_code_str(ErrCode::E016)
+                            .with_span(span)
+                            .with_help("write `const NAME: Type = expr;`"),
+                    );
+                }
+                match self.default_expr_for_type_annotation(Some(ty), declared_ty, span)? {
+                    Some(default_expr) => {
+                        if !self.is_compile_time_constant_expr(&default_expr) {
+                            return Err(Diagnostic::error(format!(
+                                "static `{name}` default initializer is not a compile-time constant"
+                            ))
+                            .with_code_str(ErrCode::E121)
+                            .with_span(span)
+                            .with_help(
+                                "type default values used by `static` must be compile-time constants; use a literal, another top-level binding, or a comptime call `f!()`",
+                            ));
+                        }
+                        let hir = self.check_expr(
+                            &default_expr,
+                            Expectation::HasType(declared_ty),
+                            TypingContext::None,
+                        )?;
+                        let inferred_ty = hir.ty();
+                        self.unify_with(
+                            declared_ty,
+                            inferred_ty,
+                            span,
+                            TypingContext::None,
+                        )?;
+                        Some(Box::new(hir))
+                    }
+                    None => None,
+                }
+            }
+        };
+        let attributes = attributes.to_vec();
+        if is_static {
+            Ok(HirStmt::Static {
+                span,
+                attributes,
+                name,
+                ty: declared_ty,
+                value: value_hir,
+            })
+        } else {
+            Ok(HirStmt::Const {
+                span,
+                attributes,
+                name,
+                ty: declared_ty,
+                value: value_hir.expect("const initializer checked above"),
+            })
+        }
     }
 
     fn check_comptime_block_item(
@@ -4461,6 +4421,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 name,
                 attributes,
                 span,
+                ..
             } => {
                 // Layout alias definitions are handled by the resolver.
                 // The checker just passes them through.
@@ -4480,16 +4441,69 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 // The checker simply passes it through.
                 Ok(HirStmt::Edition(version.clone(), *span))
             }
+            Item::Const {
+                name,
+                ty,
+                value,
+                span,
+                attributes,
+                ..
+            } => self.check_top_level_binding(
+                *name,
+                ty,
+                Some(value),
+                false,
+                *span,
+                attributes,
+            ),
+            Item::Static {
+                name,
+                ty,
+                value,
+                span,
+                attributes,
+                ..
+            } => self.check_top_level_binding(
+                *name,
+                ty,
+                value.as_ref().copied(),
+                true,
+                *span,
+                attributes,
+            ),
             Item::TraitDef {
                 span,
+                name,
+                type_params,
+                where_clause,
                 methods,
-                super_traits,
                 ..
             } => {
                 // The *declaration* is registered by the resolver, but a default body is real code: an error
                 // inside it must be reported at its own span instead of surfacing only when some
                 // implementation inherits the behaviour.
                 let self_ty = self.ctx.generic_param(0, Symbol::intern("Self"));
+                let (mut resolved_super_traits, trait_where_bounds) = self
+                    .symbols
+                    .lookup_trait(*name)
+                    .map(|binding| (binding.super_traits.clone(), binding.where_bounds.clone()))
+                    .unwrap_or_default();
+                for super_trait in &mut resolved_super_traits {
+                    super_trait.args = self.check_trait_ref_arity(
+                        super_trait.trait_id,
+                        std::mem::take(&mut super_trait.args),
+                        *span,
+                    );
+                }
+                for (_, bound_trait_id, bound_args) in trait_where_bounds {
+                    let _ = self.check_trait_ref_arity(bound_trait_id, bound_args, *span);
+                }
+                let mut saved_trait_param_bindings = Vec::new();
+                for (i, tp) in type_params.iter().enumerate() {
+                    let generic_id = self.ctx.generic_param(i + 1, tp.name);
+                    saved_trait_param_bindings
+                        .push((tp.name, self.local_type_param_cache.insert(tp.name, generic_id)));
+                }
                 // `Self` must resolve *inside* the declaration too — in a written parameter or return type,
                 // nested or not — so it is bound for the duration of the bodies.
 
@@ -4500,6 +4514,15 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 // `Self` has to be bound *before* the capability set is built: a method's written `self`
                 // parameter is literally the type `Self`, so resolving it is the first thing the set needs.
                 let displaced = self.enter_declaration_ctx(self_ty, Vec::new());
+                let trait_bounds_len = self.generic_method_bounds.len();
+                let trait_bounds =
+                    self.collect_generic_method_bounds(type_params, where_clause.as_ref(), 1);
+                self.generic_method_bounds.extend(trait_bounds);
+                let trait_projection_bounds_len = self.generic_projection_bounds.len();
+                let trait_projection_bounds =
+                    self.collect_generic_projection_bounds(type_params, where_clause.as_ref(), 1);
+                self.generic_projection_bounds
+                    .extend(trait_projection_bounds);
                 let declared = {
                     let mut declared = Vec::new();
                     for method in methods.iter() {
@@ -4538,34 +4561,62 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                             has_auto_deref: false,
                         });
                     }
-                    let mut pending: Vec<crate::hir::types::DefId> = super_traits
+                    let mut pending: Vec<(
+                        crate::hir::types::DefId,
+                        Vec<crate::hir::types::TypeId>,
+                    )> = resolved_super_traits
                         .iter()
-                        .filter_map(|super_trait| self.resolve_trait_path(super_trait))
+                        .map(|super_trait| (super_trait.trait_id, super_trait.args.clone()))
                         .collect();
-                    let mut visited: Vec<crate::hir::types::DefId> = Vec::new();
-                    while let Some(super_id) = pending.pop() {
-                        if visited.contains(&super_id) {
+                    let mut visited: Vec<(
+                        crate::hir::types::DefId,
+                        Vec<crate::hir::types::TypeId>,
+                    )> = Vec::new();
+                    while let Some((super_id, super_args)) = pending.pop() {
+                        if visited
+                            .iter()
+                            .any(|(id, args)| *id == super_id && *args == super_args)
+                        {
                             continue;
                         }
-                        visited.push(super_id);
-                        let Some(super_binding) = self.symbols.lookup_trait_by_def_id(super_id)
-                        else {
+                        visited.push((super_id, super_args.clone()));
+                        let super_subst = Self::trait_ref_subst(self_ty, &super_args);
+                        let super_binding = self
+                            .symbols
+                            .lookup_trait_by_def_id(super_id)
+                            .cloned();
+                        let Some(super_binding) = super_binding else {
                             continue;
                         };
                         for (name, signature) in &super_binding.methods {
+                            let param_tys: SmallVec<[TypeId; 4]> = signature
+                                .params
+                                .iter()
+                                .map(|param| self.ctx.subst(param.ty, &super_subst))
+                                .collect();
+                            let ret_ty = self
+                                .ctx
+                                .subst(signature.return_type.get(), &super_subst);
                             declared.push(crate::hir::traits::MethodInfo {
                                 def_id: crate::hir::types::alloc_def_id(),
                                 name: *name,
                                 param_names: signature.params.iter().map(|p| p.name).collect(),
-                                param_tys: signature.params.iter().map(|p| p.ty).collect(),
-                                ret_ty: signature.return_type.get(),
+                                param_tys,
+                                ret_ty,
                                 span: super_binding.span,
                                 attributes: Vec::new(),
                                 contracts: signature.contracts.clone(),
                                 has_auto_deref: false,
                             });
                         }
-                        pending.extend(super_binding.super_traits.iter().copied());
+                        for super_trait in &super_binding.super_traits {
+                            let args = super_trait
+                                .args
+                                .iter()
+                                .map(|&arg| self.ctx.subst(arg, &super_subst))
+                                .collect();
+                            pending.push((super_trait.trait_id, args));
+                        }
                     }
                     declared
                 };
@@ -4608,6 +4659,19 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     self.leave_return_type(prev_return_ty);
                     self.pop_ctx();
                 }
+                for (name, previous) in saved_trait_param_bindings {
+                    match previous {
+                        Some(previous) => {
+                            self.local_type_param_cache.insert(name, previous);
+                        }
+                        None => {
+                            self.local_type_param_cache.remove(&name);
+                        }
+                    }
+                }
+                self.generic_projection_bounds
+                    .truncate(trait_projection_bounds_len);
+                self.generic_method_bounds.truncate(trait_bounds_len);
                 self.leave_declaration_ctx(displaced);
                 Ok(HirStmt::Stripped { span: *span })
             }
@@ -4633,6 +4697,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 return_type,
                 span,
                 attributes,
+                ..
             } => {
                 let ret_ty = self.resolve_type(return_type)?;
                 let mut hir_params = Vec::new();
@@ -4666,6 +4731,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 params,
                 predicates,
                 span,
+                ..
             } => {
                 let resolved_bounds: Vec<TypeId> = predicates
                     .iter()
@@ -4699,6 +4765,66 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             )
             .with_span(*span)),
             Item::Error(span) => Err(Diagnostic::error("parse error in item").with_span(*span)),
+        }
+    }
+
+    fn record_drop_type(&mut self, ty: TypeId) {
+        if !self.ctx.type_has_drop(ty) {
+            return;
+        }
+        if !self.drop_type_ids.contains(&ty) {
+            self.drop_type_ids.push(ty);
+        }
+        if self.drop_fields.iter().any(|(recorded, _)| *recorded == ty) {
+            return;
+        }
+        let fields = self.compute_drop_fields(ty);
+        self.drop_fields.push((ty, fields.clone()));
+        for (_, field_ty) in fields {
+            self.record_drop_type(field_ty);
+        }
+    }
+
+    fn compute_drop_fields(&self, ty: TypeId) -> Vec<(Symbol, TypeId)> {
+        let resolved = self.ctx.resolve_binding(ty);
+        match self.ctx.get(resolved) {
+            TypeData::Adt { def_id, args, .. } => {
+                let Some(def) = self.ctx.adt_def(*def_id) else {
+                    return Vec::new();
+                };
+                if def.has_drop {
+                    return Vec::new();
+                }
+                let Some(binding) = self.symbols.lookup_type_by_def_id(*def_id) else {
+                    return Vec::new();
+                };
+                if !matches!(binding.kind, crate::hir::symbol::TypeKind::Struct) {
+                    return Vec::new();
+                }
+                let mut out = Vec::new();
+                for (field_binding, field_ty) in binding.fields.iter().zip(def.fields.iter()) {
+                    let instantiated = match self.ctx.get(self.ctx.resolve_binding(*field_ty)) {
+                        TypeData::GenericParam { index, .. } => {
+                            args.get(*index).copied().unwrap_or(*field_ty)
+                        }
+                        _ => *field_ty,
+                    };
+                    if self.ctx.type_has_drop(instantiated) {
+                        out.push((field_binding.name, instantiated));
+                    }
+                }
+                out
+            }
+            TypeData::Tuple { elems } => elems
+                .iter()
+                .enumerate()
+                .filter_map(|(index, elem)| {
+                    self.ctx.type_has_drop(*elem).then(|| {
+                        (Symbol::intern(&index.to_string()), *elem)
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -4855,33 +4981,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     (Some(hir), ty)
                 }
             } else {
-                // No explicit initializer: try type's default value.
-                // The default may live on the ALIAS binding (`type
-                // MyInt = Int<32> with default = 5` — SYNTAX.md §535)
-                // — the ADT-only lookup below cannot see it because
-                // the alias resolves THROUGH to its base type.  Look
-                // up the annotation path's binding directly first.
-                let default_expr = if let Some(crate::ast::Type::Path(p, _)) = ty {
-                    match self
-                        .symbols
-                        .lookup_type_by_path(p)
-                        .and_then(|d| self.symbols.lookup_type_by_def_id(d))
-                    {
-                        Some(b) if b.no_default => {
-                            self.diagnostics.push(
-                                Diagnostic::error(
-                                    "type forbids implicit initialization (no_default)",
-                                )
-                                .with_span(*span),
-                            );
-                            None
-                        }
-                        Some(b) => b.default_value.clone(),
-                        None => self.lookup_type_default_expr(declared_ty, *span)?,
-                    }
-                } else {
-                    self.lookup_type_default_expr(declared_ty, *span)?
-                };
+                // No explicit initializer: try the type's default value.
+                let default_expr = self.default_expr_for_type_annotation(
+                    ty.as_ref().map(|t| *t),
+                    declared_ty,
+                    *span,
+                )?;
                 if let Some(default_expr) = default_expr {
                     let hir = self.check_expr(
                         &default_expr,
@@ -5127,6 +5232,11 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         b.attributes.iter().any(|a| a.name.eq_str("must_handle"))
                     })
                 }
+                Expr::GenericPath(path, _, _) if path.len() >= 2 => {
+                    self.symbols.lookup_function(path[1]).map_or(false, |b| {
+                        b.attributes.iter().any(|a| a.name.eq_str("must_handle"))
+                    })
+                }
                 Expr::FieldAccess { field, .. } => {
                     // Method call — look up `@must_handle` through
                     // the receiver type's impl blocks (mirror of the
@@ -5186,6 +5296,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         {
             self.binding_defs.push((*span, *n, ident));
         }
+        self.record_drop_type(final_ty);
         Ok(HirStmt::VariableDef {
             kind: *kind,
             mutable: *mutable,
@@ -5271,6 +5382,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             let generic_id = self.ctx.generic_param(i, tp.name);
             self.local_type_param_cache.insert(tp.name, generic_id);
         }
+        let impl_method_bounds =
+            self.collect_generic_method_bounds(type_params, where_clause.as_ref(), 0);
+        let impl_projection_bounds =
+            self.collect_generic_projection_bounds(type_params, where_clause.as_ref(), 0);
         if let Some(tp) = &trait_path {
             // ── Trait impl block ─────────────────────────────────
             // Resolve the trait path to get its DefId.
@@ -5285,6 +5400,26 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     // to avoid builtin trait interference, but the
                     // path-based lookup is correct for trait impls.
                     match self.symbols.lookup_trait_by_path(path) {
+                        Some(id) => id,
+                        None => {
+                            self.diagnostics.push(
+                                Diagnostic::error("trait not found")
+                                    .with_code_str(ErrCode::E100)
+                                    .with_span(span),
+                            );
+                            return Ok(HirStmt::Error);
+                        }
+                    }
+                }
+                Type::Generic(base, _, _) => {
+                    let resolved = match base {
+                        Type::Path(path, _) => self.symbols.lookup_trait_by_path(path),
+                        _ => {
+                            let trait_ty = self.resolve_type(tp).ok();
+                            trait_ty.and_then(|ty| self.ctx.get_def_id_for_type(ty))
+                        }
+                    };
+                    match resolved {
                         Some(id) => id,
                         None => {
                             self.diagnostics.push(
@@ -5311,8 +5446,13 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     }
                 }
             };
+            let raw_trait_args = self
+                .resolve_trait_ref(tp)
+                .map(|(_, args)| args)
+                .unwrap_or_default();
+            let trait_args = self.check_trait_ref_arity(trait_id, raw_trait_args, span);
             let trait_binding = match self.symbols.lookup_trait_by_def_id(trait_id) {
-                Some(b) => b,
+                Some(b) => b.clone(),
                 None => {
                     self.diagnostics.push(
                         Diagnostic::error("trait not found")
@@ -5354,6 +5494,21 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
 
             // Resolve the for_type
             let for_ty = self.resolve_type(for_type)?;
+
+            // A trait parameter name is in scope inside materialized default
+            // method signatures/bodies. Map it to the concrete trait argument
+            // while checking this impl; impl-level generic parameters already
+            // present in the cache keep precedence on a name collision.
+            let mut saved_trait_param_bindings = Vec::new();
+            for (i, tp) in trait_binding.type_params.iter().enumerate() {
+                if self.local_type_param_cache.contains_key(&tp.name) {
+                    continue;
+                }
+                let arg = trait_args.get(i).copied().unwrap_or(self.ctx.error());
+                saved_trait_param_bindings
+                    .push((tp.name, self.local_type_param_cache.insert(tp.name, arg)));
+            }
+            let trait_subst = Self::trait_ref_subst(for_ty, &trait_args);
 
             // Check that all required trait methods are provided
             let auto_deref = attributes.iter().any(|a| a.name.eq_str("auto_deref"));
@@ -5465,15 +5620,23 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 {
                     continue;
                 }
-                // The receiver is the base expression, not a call argument, so the declared `self` slot is
-                // dropped here: the entry then matches what an impl-declared method entry carries.
-                let callable = match trait_sig.params.first() {
-                    Some(first) if first.name.eq_str("self") => &trait_sig.params[1..],
-                    _ => &trait_sig.params[..],
+                // The receiver is the base expression, not a call argument, but
+                // the MethodInfo parameter list still carries the declared
+                // `self` slot (all method-call paths skip index 0), matching
+                // impl-declared method entries.
+                let callable = &trait_sig.params[..];
+                // The declaration's signature is written against `Self` and
+                // the trait's generic parameters; at this impl they are the
+                // implementing type and the resolved trait arguments.
+                let mut substituted_param_tys: SmallVec<[TypeId; 4]> = SmallVec::new();
+                for param in callable {
+                    let ty = self.ctx.subst(param.ty, &trait_subst);
+                    substituted_param_tys.push(self.normalize_projection_type(ty));
+                }
+                let substituted_ret_ty = {
+                    let ty = self.ctx.subst(trait_sig.return_type.get(), &trait_subst);
+                    self.normalize_projection_type(ty)
                 };
-                // The declaration's signature is written against `Self`; at this call site `Self` *is* this
-                // implementation's type. Substituting it here is what makes an inherited `-> Self` method
-                // return the concrete type instead of the declaration's type parameter.
                 method_infos.push(crate::hir::traits::MethodInfo {
                     def_id: self
                         .ctx
@@ -5485,8 +5648,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         .unwrap_or_else(crate::hir::types::alloc_def_id),
                     name: *trait_method_name,
                     param_names: callable.iter().map(|param| param.name).collect(),
-                    param_tys: callable.iter().map(|param| param.ty).collect(),
-                    ret_ty: trait_sig.return_type.get(),
+                    param_tys: substituted_param_tys,
+                    ret_ty: substituted_ret_ty,
                     span: trait_binding.span,
                     attributes: Vec::new(),
                     contracts: trait_sig.contracts.clone(),
@@ -5546,49 +5709,28 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     ctx_tys
                 },
                 arity: type_params.len(),
-                trait_args: {
-                    // ── Resolve trait generic args from the trait_path ──
-                    // For `impl Add<Int<32>> for MyType`, trait_path is
-                    // `Type::Generic(Path(["Add"]), [Positional(Int<32>)])`.
-                    // Extract positional args and resolve them to TypeIds.
-                    let mut args = Vec::new();
-                    if let Some(tp) = &trait_path
-                        && let Type::Generic(_, generic_args, _) = tp
-                    {
-                        for arg in generic_args.iter() {
-                            if let GenericArg::Positional(ty) = arg {
-                                match self.resolve_type(ty) {
-                                    Ok(resolved) => args.push(resolved),
-                                    Err(diag) => {
-                                        self.diagnostics.push(diag);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    args
-                },
+                trait_args: trait_args.clone(),
                 where_clause_bounds: {
                     // Populate where-clause bounds for sub-obligation generation.
-                    // Each bound `T: Foo` becomes (T, Foo, args) in where_clause_bounds.
+                    // Each bound `T: Foo<Args>` becomes (T, Foo, args) in
+                    // where_clause_bounds. Trait declaration parameter bounds
+                    // are included after substituting this impl's trait args,
+                    // so matching the impl also owes them.
                     let mut bounds = Vec::new();
                     // Extract from where clause predicates
                     if let Some(wc) = where_clause {
                         for pred in wc.predicates {
                             if let Ok(subject_ty) = self.resolve_type(&pred.ty) {
                                 for bound in pred.bounds {
-                                    if let Some(trait_id) = self.resolve_trait_path(bound) {
-                                        let mut bound_args = Vec::new();
-                                        if let Type::Generic(_, args, _) = bound {
-                                            for arg in args.iter() {
-                                                if let GenericArg::Positional(ty) = arg
-                                                    && let Ok(resolved) = self.resolve_type(ty)
-                                                {
-                                                    bound_args.push(resolved);
-                                                }
-                                            }
-                                        }
-                                        bounds.push((subject_ty, trait_id, bound_args));
+                                    if let Some((bound_trait_id, bound_args)) =
+                                        self.resolve_trait_ref(bound)
+                                    {
+                                        let bound_args = self.check_trait_ref_arity(
+                                            bound_trait_id,
+                                            bound_args,
+                                            pred.span,
+                                        );
+                                        bounds.push((subject_ty, bound_trait_id, bound_args));
                                     }
                                 }
                             }
@@ -5599,21 +5741,28 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         if !tp.bounds.is_empty() {
                             let param_id = self.ctx.generic_param(i, tp.name);
                             for bound in tp.bounds {
-                                if let Some(trait_id) = self.resolve_trait_path(bound) {
-                                    let mut bound_args = Vec::new();
-                                    if let Type::Generic(_, args, _) = bound {
-                                        for arg in args.iter() {
-                                            if let GenericArg::Positional(ty) = arg
-                                                && let Ok(resolved) = self.resolve_type(ty)
-                                            {
-                                                bound_args.push(resolved);
-                                            }
-                                        }
-                                    }
-                                    bounds.push((param_id, trait_id, bound_args));
+                                if let Some((bound_trait_id, bound_args)) =
+                                    self.resolve_trait_ref(bound)
+                                {
+                                    let bound_args = self.check_trait_ref_arity(
+                                        bound_trait_id,
+                                        bound_args,
+                                        tp.span,
+                                    );
+                                    bounds.push((param_id, bound_trait_id, bound_args));
                                 }
                             }
                         }
+                    }
+                    // Trait-declaration parameter bounds, substituted at this
+                    // impl's trait arguments (and `Self` -> for_type).
+                    for (subject, bound_trait_id, bound_args) in &trait_binding.where_bounds {
+                        let subject = self.ctx.subst(*subject, &trait_subst);
+                        let args = bound_args
+                            .iter()
+                            .map(|&arg| self.ctx.subst(arg, &trait_subst))
+                            .collect();
+                        bounds.push((subject, *bound_trait_id, args));
                     }
                     bounds
                 },
@@ -5653,6 +5802,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     &impl_param_names,
                     &const_param_names,
                     &const_param_value_types,
+                    &impl_method_bounds,
+                    &impl_projection_bounds,
                 )?;
             }
 
@@ -5662,6 +5813,16 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             // `&Box<T>`), which needs the impl's type params still in
             // the cache.  Clearing first made every generic trait impl
             // with methods fail with "type 'T' not found".
+            for (name, previous) in saved_trait_param_bindings {
+                match previous {
+                    Some(previous) => {
+                        self.local_type_param_cache.insert(name, previous);
+                    }
+                    None => {
+                        self.local_type_param_cache.remove(&name);
+                    }
+                }
+            }
             for name in &impl_param_names {
                 self.local_type_param_cache.remove(name);
             }
@@ -5684,6 +5845,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     span: trait_binding.span,
                 });
             }
+            let is_drop = self
+                .symbols
+                .lookup_trait(Symbol::intern("Drop"))
+                .is_some_and(|binding| binding.def_id == trait_id);
             Ok(HirStmt::ImplBlock {
                 span,
                 attributes: attributes.to_vec(),
@@ -5691,6 +5856,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 for_type: for_ty,
                 methods: impl_methods,
                 associated_types: Vec::new(),
+                is_drop,
             })
         } else {
             // Inherent impl block: resolve the type and register methods
@@ -5764,6 +5930,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     &impl_param_names,
                     &const_param_names,
                     &const_param_value_types,
+                    &impl_method_bounds,
+                    &impl_projection_bounds,
                 )?;
             }
             // ── Clean up generic parameter cache for inherent impl ──
@@ -5779,6 +5947,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 for_type: for_ty,
                 methods: methods.to_vec(),
                 associated_types: Vec::new(),
+                is_drop: false,
             })
         }
     }
@@ -5914,6 +6083,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             pending_gadt: std::mem::take(&mut self.pending_gadt_constructs),
             residual_obligations: std::mem::take(&mut self.residual_trait_obligations),
             trait_obligations: std::mem::take(&mut self.trait_obligations),
+            drop_type_ids: std::mem::take(&mut self.drop_type_ids),
+            drop_fields: std::mem::take(&mut self.drop_fields),
             diagnostics: std::mem::take(&mut self.diagnostics).into_inner(),
         }
     }
@@ -6107,6 +6278,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             }
         }
 
+        let function_projection_bounds =
+            self.collect_generic_projection_bounds(type_params, where_clause.as_ref(), 0);
+        let function_projection_bounds_len = self.generic_projection_bounds.len();
+        self.generic_projection_bounds
+            .extend(function_projection_bounds);
+
         // ── Where-equality given constraints ────────────
         // `where T == U` / `where T == Int<32>` establish a given
         // equivalence within the function body:
@@ -6157,11 +6334,19 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         let mut hir_params = Vec::new();
         for param in *params {
             let param_ty = if let Some(ty) = &param.ty {
-                self.resolve_type(ty)?
+                match self.resolve_type(ty) {
+                    Ok(ty) => ty,
+                    Err(diag) => {
+                        self.generic_projection_bounds
+                            .truncate(function_projection_bounds_len);
+                        return Err(diag);
+                    }
+                }
             } else {
                 self.ctx.error()
             };
             self.require_type_sized(param_ty, param.span);
+            self.record_drop_type(param_ty);
             hir_params.push(HirParam {
                 name: param.name,
                 ty: param_ty,
@@ -6187,11 +6372,16 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         let symbols_ptr = std::ptr::addr_of!(self.symbols);
         let ctx_ptr = std::ptr::addr_of!(self.ctx);
 
-        let guard = ScopeGuard::new(self);
+        let mut guard = ScopeGuard::new(self);
+        guard.set_generic_projection_bounds_len(function_projection_bounds_len);
         guard.checker.current_function = Some(DefId(0));
         guard.checker.current_function_trusted =
             attributes.iter().any(|a| a.name.eq_str("trusted"));
         guard.checker.current_function_pure = attributes.iter().any(|a| a.name.eq_str("pure"));
+        let function_bounds = guard
+            .checker
+            .collect_generic_method_bounds(type_params, where_clause.as_ref(), 0);
+        guard.checker.generic_method_bounds.extend(function_bounds);
 
         // ── Proof obligation check (strict mode) ────────────────
         // In strict mode, all @trusted functions must have @link_proof
@@ -6509,7 +6699,9 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
 
                 for bound in pred.bounds {
                     // ── Direct trait bound ──────────────────────────
-                    if let Some(trait_id) = guard.checker.resolve_trait_path(bound) {
+                    if let Some((trait_id, trait_args)) =
+                        guard.checker.resolve_trait_ref(bound)
+                    {
                         if subject_tys.len() > 1 {
                             // A single trait bound applied to multiple
                             // types is ambiguous — reject it.
@@ -6523,33 +6715,11 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                                 .with_span(pred.span),
                             );
                         } else {
-                            // ── Extract trait generic args from the bound ──
-                            // For `T: Add<Int<32>>`, the bound is parsed as
-                            // `Type::Generic(Path(["Add"]), [Positional(Int<32>)])`.
-                            // We extract positional args here and resolve them
-                            // to TypeIds for the new solver's TraitPredicate.
-                            let mut trait_args: Vec<TypeId> = Vec::new();
-                            if let Type::Generic(_, args, _) = bound {
-                                for arg in args.iter() {
-                                    match arg {
-                                        GenericArg::Positional(ty) => {
-                                            match guard.checker.resolve_type(ty) {
-                                                Ok(resolved) => trait_args.push(resolved),
-                                                Err(diag) => {
-                                                    guard.checker.diagnostics.push(diag);
-                                                }
-                                            }
-                                        }
-                                        GenericArg::Named(_, _) => {
-                                            // Handled below as ProjectionEq
-                                        }
-                                        GenericArg::Const(_) => {
-                                            // Const generic args are handled by
-                                            // comptime evaluation, not type resolution.
-                                        }
-                                    }
-                                }
-                            }
+                            let trait_args = guard.checker.check_trait_ref_arity(
+                                trait_id,
+                                trait_args,
+                                pred.span,
+                            );
 
                             // Register with the new trait solver via caller_bounds
                             // (already done above — this is a no-op placeholder).
@@ -6559,7 +6729,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                             caller_bounds.push(TraitPredicate::Trait {
                                 trait_id,
                                 self_ty: subject_tys[0],
-                                args: trait_args,
+                                args: trait_args.clone(),
                             });
 
                             // ── Extract associated type constraints (Named args) ──
@@ -6581,6 +6751,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                                                         TraitPredicate::ProjectionEq {
                                                             trait_id,
                                                             self_ty: subject_tys[0],
+                                                            args: trait_args.clone(),
                                                             assoc_name: *assoc_name,
                                                             value: assoc_ty_id,
                                                         },
@@ -6958,8 +7129,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             let ensures_labels: Vec<Symbol> = contracts
                 .iter()
                 .filter_map(|c| match c {
-                    Contract::Ensures { expr, .. } => {
-                        let labels = extract_labels_from_expr(expr);
+                    Contract::Ensures { expr, labels, .. } => {
+                        let labels = if labels.is_empty() {
+                            extract_labels_from_expr(expr)
+                        } else {
+                            labels.clone()
+                        };
                         if labels.is_empty() {
                             None
                         } else {
@@ -6971,37 +7146,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 .flatten()
                 .collect();
             if !ensures_labels.is_empty() {
-                // Collect all labels from return statements in the body,
-                // recursively walking nested blocks (if, while, for, etc.).
-                fn collect_return_labels<'input>(stmts: &[HirStmt<'input>]) -> Vec<Symbol> {
-                    let mut labels = Vec::new();
-                    for s in stmts {
-                        match s {
-                            HirStmt::Return { labels: l, .. } => {
-                                labels.extend(l.iter().copied());
-                            }
-                            HirStmt::If {
-                                then_branch,
-                                else_branch,
-                                ..
-                            } => {
-                                labels.extend(collect_return_labels(then_branch));
-                                if let Some(else_stmts) = else_branch {
-                                    labels.extend(collect_return_labels(else_stmts));
-                                }
-                            }
-                            HirStmt::While { body, .. }
-                            | HirStmt::WhileLet { body, .. }
-                            | HirStmt::For { body, .. }
-                            | HirStmt::Loop { body, .. } => {
-                                labels.extend(collect_return_labels(body));
-                            }
-                            _ => {}
-                        }
-                    }
-                    labels
+                let mut return_labels = Vec::new();
+                for stmt in body_stmts {
+                    collect_return_labels_stmt(stmt, &mut return_labels);
                 }
-                let return_labels = collect_return_labels(body_stmts);
                 // Check: every ensures label must appear on at least one return.
                 for label in &ensures_labels {
                     if !return_labels.contains(label) {
@@ -7086,6 +7234,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 &guard.checker.proj_cache,
                 &solver_caller_bounds, // only where-clause bounds on generic-param types as assumptions
             );
+            selcx.match_branches = guard.checker.infer.match_branches();
             let mut fulfill = FulfillmentContext::new(&mut selcx);
             // Pass inference variable data for the defaulting step.
             fulfill.set_infer_data_from(&guard.checker.infer);
@@ -7111,11 +7260,13 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         TraitPredicate::ProjectionEq {
                             trait_id,
                             self_ty,
+                            args,
                             assoc_name,
                             value,
                         } => crate::hir::traits::solver::Predicate::ProjectionEq {
                             trait_id: *trait_id,
                             self_ty: *self_ty,
+                            args: args.clone(),
                             assoc_name: *assoc_name,
                             value: *value,
                         },
@@ -7415,6 +7566,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 &self.proj_cache,
                 &solver_caller_bounds,
             );
+            selcx.match_branches = self.infer.match_branches();
             let mut fulfill = FulfillmentContext::new(&mut selcx);
             // Pass inference variable data for the defaulting step.
             fulfill.set_infer_data_from(&self.infer);
@@ -7444,11 +7596,13 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         TraitPredicate::ProjectionEq {
                             trait_id,
                             self_ty,
+                            args,
                             assoc_name,
                             value,
                         } => crate::hir::traits::solver::Predicate::ProjectionEq {
                             trait_id: *trait_id,
                             self_ty: *self_ty,
+                            args: args.clone(),
                             assoc_name: *assoc_name,
                             value: *value,
                         },
@@ -8020,6 +8174,33 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
     /// definition.  (Previously method bodies were only registered as
     /// signatures — they were never type-checked.)
     fn check_method_body(
+        &mut self,
+        m: &crate::ast::ImplMethod<'input>,
+        self_ty: &crate::ast::Type<'input>,
+        impl_param_names: &[Symbol],
+        const_param_names: &[Symbol],
+        const_param_value_types: &FxSmallMap<16, Symbol, TypeId>,
+        method_bounds: &[(TypeId, DefId, Vec<TypeId>)],
+        method_projection_bounds: &[(TypeId, DefId, Vec<TypeId>, Symbol, TypeId)],
+    ) -> Result<(), Diagnostic<'src>> {
+        let method_bounds_len = self.generic_method_bounds.len();
+        self.generic_method_bounds.extend_from_slice(method_bounds);
+        let projection_bounds_len = self.generic_projection_bounds.len();
+        self.generic_projection_bounds
+            .extend_from_slice(method_projection_bounds);
+        let result = self.check_method_body_inner(
+            m,
+            self_ty,
+            impl_param_names,
+            const_param_names,
+            const_param_value_types,
+        );
+        self.generic_projection_bounds.truncate(projection_bounds_len);
+        self.generic_method_bounds.truncate(method_bounds_len);
+        result
+    }
+
+    fn check_method_body_inner(
         &mut self,
         m: &crate::ast::ImplMethod<'input>,
         self_ty: &crate::ast::Type<'input>,
@@ -8712,7 +8893,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 }
             }
             for super_trait in &binding.super_traits {
-                pending.push(*super_trait);
+                pending.push(super_trait.trait_id);
             }
         }
         collected
@@ -9010,8 +9191,14 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         expected_ty: TypeId,
     ) -> Result<HirPattern<'input>, Diagnostic<'src>> {
         let exist_depth = self.ctx.gadt.exist_skolems.read().len();
-        let mut fc = FnCtxt::new(self);
-        fc.check_pattern(pattern, expected_ty, exist_depth)
+        let result = {
+            let mut fc = FnCtxt::new(self);
+            fc.check_pattern(pattern, expected_ty, exist_depth)
+        };
+        if let Ok(ref hir_pattern) = result {
+            self.note_isolate_pattern_bindings(hir_pattern);
+        }
+        result
     }
 
     /// The post-solve GADT validation phase (solve → default → validate):
@@ -9194,11 +9381,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 lifetime: None,
                 span: *s,
             },
-            Type::Pointer(inner, s) => Type::Pointer(
+            Type::Pointer(inner, mutable, s) => Type::Pointer(
                 self.ctx
                     .arena
                     .expect("arena required for type construction")
                     .alloc(self.resolve_self_ty(inner, self_ty)),
+                *mutable,
                 *s,
             ),
             Type::Generic(base, args, span) => {
@@ -9924,60 +10112,6 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         Ok(())
     }
 
-    fn check_cast(
-        &mut self,
-        from: TypeId,
-        to: TypeId,
-        safe: bool,
-        span: Span,
-    ) -> Result<TypeId, Diagnostic<'src>> {
-        if safe {
-            if (self.ctx.is_numeric(from) && self.ctx.is_numeric(to))
-                || (self.ctx.is_bool(from) && self.ctx.is_integer(to))
-                || (self.ctx.is_integer(from) && self.ctx.is_bool(to))
-            {
-                Ok(to)
-            } else if self.ctx.is_reference(from) {
-                Err(Diagnostic::error(
-                    "safe cast from reference type requires explicit dereference or unsafe cast",
-                )
-                .with_code_str(ErrCode::E601)
-                .with_span(span)
-                .with_suggestion("consider dereferencing first: `*expr as TargetType`")
-                .with_suggestion("or use `as!` for an unsafe bitcast"))
-            } else {
-                Err(
-                    Diagnostic::error("safe cast only allowed between numeric and boolean types")
-                        .with_code_str(ErrCode::E601)
-                        .with_span(span)
-                        .with_suggestion("use `From` trait for non-primitive type conversions"),
-                )
-            }
-        } else {
-            if (self.ctx.is_numeric(from) && self.ctx.is_numeric(to))
-                || (self.ctx.is_reference(from) && self.ctx.is_pointer(to))
-                || (self.ctx.is_pointer(from) && self.ctx.is_reference(to))
-            {
-                Ok(to)
-            } else if let (TypeData::Ptr { .. }, TypeData::Ptr { .. }) =
-                (self.ctx.get(from), self.ctx.get(to))
-            {
-                Ok(to)
-            } else if self.ctx.is_reference(from) && self.ctx.is_integer(to) {
-                Err(
-                    Diagnostic::error("unsafe cast from reference to integer not yet supported")
-                        .with_code_str(ErrCode::E601)
-                        .with_span(span)
-                        .with_suggestion("consider using `*expr as usize` via a pointer cast"),
-                )
-            } else {
-                Err(Diagnostic::error("unsafe cast requires compatible types (numeric<->numeric, ref<->ptr, ptr<->ptr)")
-                    .with_code_str(ErrCode::E601)
-                    .with_span(span))
-            }
-        }
-    }
-
     /// Check that a type satisfies the `Sized` bound.
     /// Concrete types are implicitly `Sized`.  Type parameters are assumed
     /// sized by default (the standard conservative choice).  Unresolved
@@ -10053,6 +10187,88 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             return Ok((args[0], args[1]));
         }
         Err(Diagnostic::error("catch requires Result type").with_span(span))
+    }
+
+    fn resolve_error_conversion(
+        &mut self,
+        source_ty: TypeId,
+        span: Span,
+    ) -> Result<Option<crate::hir::hir::HirErrorConversion>, Diagnostic<'src>> {
+        let source = self.ctx.resolve_binding(source_ty);
+        let Some(return_ty) = self.current_return_type else {
+            return Err(Diagnostic::error(
+                "error propagation requires the enclosing function to return Result",
+            )
+            .with_span(span));
+        };
+        let return_ty = self.ctx.resolve_binding(return_ty);
+        let (_, target_ty) = self
+            .extract_result_types(return_ty, span)
+            .map_err(|_| {
+                Diagnostic::error(
+                    "error propagation requires the enclosing function to return Result",
+                )
+                .with_span(span)
+            })?;
+        let target = self.ctx.resolve_binding(target_ty);
+        if source == target {
+            return Ok(None);
+        }
+        let Some(from_id) = self
+            .symbols
+            .lookup_trait(Symbol::intern("From"))
+            .map(|binding| binding.def_id)
+        else {
+            return Err(Self::missing_error_conversion_diagnostic(
+                source, target, span, self,
+            ));
+        };
+        let exact = self.trait_env.all_impls().iter().any(|candidate| {
+            candidate.trait_id == from_id
+                && candidate.trait_args.len() == 1
+                && self.ctx.resolve_binding(candidate.for_type) == target
+                && self.ctx.resolve_binding(candidate.trait_args[0]) == source
+        });
+        if exact {
+            return Ok(Some(crate::hir::hir::HirErrorConversion {
+                from: source_ty,
+                to: target_ty,
+            }));
+        }
+        if let Some((candidate, subst)) = self.trait_env.lookup_impl_generic(
+            from_id,
+            target,
+            &mut self.ctx,
+            self.symbols,
+        ) {
+            if candidate.trait_args.len() == 1 {
+                let cand_source = self.ctx.subst(candidate.trait_args[0], &subst);
+                if self.ctx.resolve_binding(cand_source) == source {
+                    return Ok(Some(crate::hir::hir::HirErrorConversion {
+                        from: source_ty,
+                        to: target_ty,
+                    }));
+                }
+            }
+        }
+        Err(Self::missing_error_conversion_diagnostic(
+            source, target, span, self,
+        ))
+    }
+
+    fn missing_error_conversion_diagnostic(
+        source: TypeId,
+        target: TypeId,
+        span: Span,
+        checker: &TypeChecker<'a, 'src, 'input>,
+    ) -> Diagnostic<'src> {
+        Diagnostic::error(format!(
+            "no `From` conversion from error type {:?} to {:?}",
+            checker.ctx.get(source),
+            checker.ctx.get(target)
+        ))
+        .with_span(span)
+        .with_help("implement `From<SourceError> for TargetError` or propagate to the same error type")
     }
 
     fn known_def_id(&self, name: Symbol) -> Option<DefId> {
@@ -10148,6 +10364,288 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             _ => return None,
         };
         self.symbols.lookup_trait_by_path(path)
+    }
+
+    /// Resolve a trait reference in a bound or impl header to its declaration
+    /// and positional generic arguments.
+    fn resolve_trait_ref(&mut self, bound: &Type<'input>) -> Option<(DefId, Vec<TypeId>)> {
+        let trait_id = self.resolve_trait_path(bound)?;
+        let mut args = Vec::new();
+        if let Type::Generic(_, generic_args, _) = bound {
+            for arg in generic_args.iter() {
+                match arg {
+                    GenericArg::Positional(ty) => match self.resolve_type(ty) {
+                        Ok(resolved) => args.push(resolved),
+                        Err(diag) => {
+                            self.diagnostics.push(diag);
+                        }
+                    },
+                    GenericArg::Const(ac) => {
+                        let expr_ty = Type::Expr(ac.value, ac.span);
+                        match self.resolve_type(&expr_ty) {
+                            Ok(resolved) => args.push(resolved),
+                            Err(diag) => {
+                                self.diagnostics.push(diag);
+                            }
+                        }
+                    }
+                    // Named arguments are associated-type bindings.
+                    GenericArg::Named(..) => {}
+                }
+            }
+        }
+        Some((trait_id, args))
+    }
+
+    /// Validate a trait reference's generic arity and pad/truncate it to the
+    /// declaration's parameter count so downstream substitution never indexes
+    /// past the trait's parameters.
+    fn check_trait_ref_arity(
+        &mut self,
+        trait_id: DefId,
+        mut args: Vec<TypeId>,
+        span: Span,
+    ) -> Vec<TypeId> {
+        let expected = self
+            .symbols
+            .lookup_trait_by_def_id(trait_id)
+            .map_or(0, |binding| binding.type_params.len());
+        if args.len() != expected {
+            let trait_name = self
+                .symbols
+                .trait_name_by_def_id(trait_id)
+                .map(|name| name.as_str().to_string())
+                .unwrap_or_else(|| "?".to_string());
+            self.diagnostics.push(
+                Diagnostic::error(format!(
+                    "trait `{}` expects {} type argument(s), found {}",
+                    trait_name,
+                    expected,
+                    args.len()
+                ))
+                .with_code_str(ErrCode::E004)
+                .with_span(span)
+                .with_help("supply the trait's generic parameters in declaration order"),
+            );
+            while args.len() < expected {
+                args.push(self.ctx.error());
+            }
+            args.truncate(expected);
+        }
+        args
+    }
+
+    /// Build the GenericParam substitution for a trait reference:
+    /// index 0 (`Self`) maps to `self_ty`, and trait parameters 1.. map to
+    /// the positional trait arguments.
+    fn trait_ref_subst(self_ty: TypeId, args: &[TypeId]) -> Subst {
+        let mut subst = Subst::new();
+        subst.insert(0, self_ty);
+        for (i, &arg) in args.iter().enumerate() {
+            subst.insert(i + 1, arg);
+        }
+        subst
+    }
+
+    /// Normalize a top-level associated type projection if its self type and
+    /// trait arguments identify a concrete impl. Returns the original type
+    /// when the projection is deferred or has no matching impl yet.
+    pub(crate) fn normalize_projection_type(&mut self, ty: TypeId) -> TypeId {
+        let resolved = self.ctx.resolve_binding(ty);
+        let projection = match self.ctx.get(resolved) {
+            TypeData::AssociatedType {
+                trait_id,
+                name,
+                self_ty,
+                args,
+            } => Some((*trait_id, *name, *self_ty, args.clone())),
+            _ => None,
+        };
+        let Some((trait_id, name, self_ty, args)) = projection else {
+            return ty;
+        };
+        let resolved_self = self.ctx.resolve_binding(self_ty);
+        let resolved_args: Vec<TypeId> = args
+            .iter()
+            .map(|&arg| self.ctx.resolve_binding(arg))
+            .collect();
+        let mut assumed_value = None;
+        for (bound_self, bound_trait, bound_args, bound_name, bound_value) in
+            self.generic_projection_bounds.iter().rev()
+        {
+            if *bound_trait == trait_id
+                && *bound_name == name
+                && bound_args.len() == resolved_args.len()
+                && self.ctx.resolve_binding(*bound_self) == resolved_self
+                && bound_args
+                    .iter()
+                    .zip(resolved_args.iter())
+                    .all(|(&a, &b)| self.ctx.resolve_binding(a) == b)
+            {
+                assumed_value = Some(*bound_value);
+                break;
+            }
+        }
+        if let Some(value) = assumed_value {
+            return self.ctx.resolve_binding(value);
+        }
+        let proj = crate::hir::traits::solver::ProjectionTy {
+            trait_id,
+            self_ty,
+            args,
+            assoc_name: name,
+        };
+        let result = crate::hir::traits::solver::project::normalize_projection(
+            &proj,
+            self.trait_env,
+            self.ctx,
+            &self.proj_cache,
+            self.symbols,
+        );
+        match result {
+            crate::hir::traits::solver::project::ProjectionResult::Normalized(normalized) => {
+                self.ctx.resolve_binding(normalized)
+            }
+            _ => ty,
+        }
+    }
+
+    /// Resolve the trait bounds on generic parameters visible in the body
+    /// currently being checked. `index_base` is the Signature GenericParam
+    /// index assigned to the first parameter (`0` for functions/impls, `1`
+    /// for traits whose implicit `Self` occupies index 0).
+    fn collect_generic_method_bounds(
+        &mut self,
+        type_params: &[crate::ast::TypeParam<'input>],
+        where_clause: Option<&crate::ast::WhereClause<'input>>,
+        index_base: usize,
+    ) -> Vec<(TypeId, DefId, Vec<TypeId>)> {
+        let mut out = Vec::new();
+        for (i, tp) in type_params.iter().enumerate() {
+            let subject = self
+                .local_type_param_cache
+                .get(&tp.name)
+                .copied()
+                .unwrap_or_else(|| self.ctx.generic_param(index_base + i, tp.name));
+            for bound in tp.bounds.iter() {
+                if let Some((trait_id, args)) = self.resolve_trait_ref(bound) {
+                    out.push((subject, trait_id, args));
+                }
+            }
+        }
+        if let Some(wc) = where_clause {
+            for pred in wc.predicates.iter() {
+                let Ok(subject) = self.resolve_type(&pred.ty) else {
+                    continue;
+                };
+                for bound in pred.bounds.iter() {
+                    if let Some((trait_id, args)) = self.resolve_trait_ref(bound) {
+                        out.push((subject, trait_id, args));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Collect associated-type equality assumptions (`T: Trait<Args, Assoc = U>`)
+    /// from generic parameter bounds and where-clause predicates.
+    fn collect_generic_projection_bounds(
+        &mut self,
+        type_params: &[crate::ast::TypeParam<'input>],
+        where_clause: Option<&crate::ast::WhereClause<'input>>,
+        index_base: usize,
+    ) -> Vec<(TypeId, DefId, Vec<TypeId>, Symbol, TypeId)> {
+        let mut out = Vec::new();
+        for (i, tp) in type_params.iter().enumerate() {
+            let subject = self
+                .local_type_param_cache
+                .get(&tp.name)
+                .copied()
+                .unwrap_or_else(|| self.ctx.generic_param(index_base + i, tp.name));
+            for bound in tp.bounds.iter() {
+                self.collect_projection_bounds_for_bound(subject, bound, &mut out);
+            }
+        }
+        if let Some(wc) = where_clause {
+            for pred in wc.predicates.iter() {
+                let Ok(subject) = self.resolve_type(&pred.ty) else {
+                    continue;
+                };
+                for bound in pred.bounds.iter() {
+                    self.collect_projection_bounds_for_bound(subject, bound, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_projection_bounds_for_bound(
+        &mut self,
+        subject: TypeId,
+        bound: &Type<'input>,
+        out: &mut Vec<(TypeId, DefId, Vec<TypeId>, Symbol, TypeId)>,
+    ) {
+        let Type::Generic(_, args, _) = bound else {
+            return;
+        };
+        let Some((trait_id, trait_args)) = self.resolve_trait_ref(bound) else {
+            return;
+        };
+        for arg in args.iter() {
+            if let GenericArg::Named(assoc_name, assoc_ty) = arg
+                && let Ok(value) = self.resolve_type(assoc_ty)
+            {
+                out.push((subject, trait_id, trait_args.clone(), *assoc_name, value));
+            }
+        }
+    }
+
+    /// Resolve a method from a trait bound on a rigid generic parameter,
+    /// following supertraits with their substituted generic arguments.
+    /// The returned `param_tys` includes the receiver (`self`) slot, matching
+    /// all other method-resolution paths.
+    fn lookup_trait_bound_method(
+        &mut self,
+        receiver_ty: TypeId,
+        trait_id: DefId,
+        trait_args: &[TypeId],
+        name: Symbol,
+    ) -> Option<(SmallVec<[TypeId; 4]>, TypeId, DefId)> {
+        let mut pending: Vec<(DefId, Vec<TypeId>)> = vec![(trait_id, trait_args.to_vec())];
+        let mut visited: Vec<(DefId, Vec<TypeId>)> = Vec::new();
+        while let Some((current_trait, current_args)) = pending.pop() {
+            if visited
+                .iter()
+                .any(|(id, args)| *id == current_trait && *args == current_args)
+            {
+                continue;
+            }
+            visited.push((current_trait, current_args.clone()));
+            let Some(binding) = self.symbols.lookup_trait_by_def_id(current_trait).cloned()
+            else {
+                continue;
+            };
+            let subst = Self::trait_ref_subst(receiver_ty, &current_args);
+            if let Some((_, signature)) = binding.methods.iter().find(|(n, _)| *n == name) {
+                let param_tys: SmallVec<[TypeId; 4]> = signature
+                    .params
+                    .iter()
+                    .map(|param| self.ctx.subst(param.ty, &subst))
+                    .collect();
+                let ret_ty = self.ctx.subst(signature.return_type.get(), &subst);
+                return Some((param_tys, ret_ty, crate::hir::types::alloc_def_id()));
+            }
+            for super_trait in &binding.super_traits {
+                let args: Vec<TypeId> = super_trait
+                    .args
+                    .iter()
+                    .map(|&arg| self.ctx.subst(arg, &subst))
+                    .collect();
+                pending.push((super_trait.trait_id, args));
+            }
+        }
+        None
     }
 
     /// Extract the name from a bound `Type` for constraint alias lookup.
@@ -10439,7 +10937,28 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
 
         // Apply the resolved substitution to the return type
         let final_ret = self.ctx.subst(ret, &final_subst);
+        let final_params: Vec<TypeId> = param_tys
+            .iter()
+            .map(|&pt| self.ctx.subst(pt, &final_subst))
+            .collect();
         self.infer.commit_snapshot(self.ctx, _snap);
+        match callee_hir {
+            HirExpr::Ident(callee_name, _, _) => {
+                let callee_name = *callee_name;
+                FnCtxt::new(self).check_call_preconditions(
+                    callee_name,
+                    &final_params,
+                    args,
+                    span,
+                );
+            }
+            HirExpr::FieldAccess { base, field, .. } => {
+                let base_ty = base.ty();
+                let field = *field;
+                FnCtxt::new(self).check_method_contracts(base_ty, field, args, span);
+            }
+            _ => {}
+        }
         Ok(Some((
             HirExpr::Call {
                 callee: Box::new(callee_hir.clone()),
@@ -10493,8 +11012,11 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 }
                 Self::collect_generic_param_indices(*ret, ctx, out, bound);
             }
-            TypeData::AssociatedType { self_ty, .. } => {
-                Self::collect_generic_param_indices(*self_ty, ctx, out, bound)
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                Self::collect_generic_param_indices(*self_ty, ctx, out, bound);
+                for &arg in args {
+                    Self::collect_generic_param_indices(arg, ctx, out, bound);
+                }
             }
             TypeData::Forall {
                 param_index, body, ..
@@ -10602,8 +11124,11 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             TypeData::Array { elem, .. } | TypeData::Slice { elem } => {
                 Self::type_var_in_problematic_position(*elem, vars, ctx)
             }
-            TypeData::AssociatedType { self_ty, .. } => {
+            TypeData::AssociatedType { self_ty, args, .. } => {
                 Self::type_var_in_problematic_position(*self_ty, vars, ctx)
+                    || args.iter().any(|&arg| {
+                        Self::type_var_in_problematic_position(arg, vars, ctx)
+                    })
             }
             TypeData::Exists { base, .. } => {
                 Self::type_var_in_problematic_position(*base, vars, ctx)
@@ -10639,8 +11164,11 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     .any(|&p| Self::type_tree_contains(p, target, ctx))
                     || Self::type_tree_contains(*ret, target, ctx)
             }
-            TypeData::AssociatedType { self_ty, .. } => {
+            TypeData::AssociatedType { self_ty, args, .. } => {
                 Self::type_tree_contains(*self_ty, target, ctx)
+                    || args
+                        .iter()
+                        .any(|&arg| Self::type_tree_contains(arg, target, ctx))
             }
             TypeData::Exists { base, .. } => Self::type_tree_contains(*base, target, ctx),
             TypeData::Poly { body, .. } => Self::type_tree_contains(*body, target, ctx),
@@ -10936,6 +11464,19 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         }
 
         for current_ty in chain {
+            let bound_refs: Vec<(DefId, Vec<TypeId>)> = self
+                .generic_method_bounds
+                .iter()
+                .filter(|(subject, _, _)| *subject == current_ty)
+                .map(|(_, trait_id, args)| (*trait_id, args.clone()))
+                .collect();
+            for (trait_id, args) in bound_refs {
+                if let Some(hit) =
+                    self.lookup_trait_bound_method(current_ty, trait_id, &args, name)
+                {
+                    return Some(hit);
+                }
+            }
             // What a *declaration* promises for this very type — a trait's `Self`, and the methods a body
             // written against it may therefore call. Consulted before the impl paths because the
             // declaration is where the capability comes from, and it never takes part in coherence.
@@ -11040,6 +11581,38 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         }
     }
 
+    /// Resolve the implicit default expression for a type annotation.
+    ///
+    /// The default may live on the ALIAS binding (`type MyInt = Int<32>
+    /// with default = 5`), whose resolved `TypeId` is the underlying type,
+    /// so look up the annotation path's binding before falling back to the
+    /// ADT-based lookup.
+    fn default_expr_for_type_annotation(
+        &mut self,
+        ty: Option<&Type<'input>>,
+        declared_ty: TypeId,
+        span: Span,
+    ) -> Result<Option<Expr<'input>>, Diagnostic<'src>> {
+        if let Some(crate::ast::Type::Path(p, _)) = ty
+            && let Some(def_id) = self.symbols.lookup_type_by_path(p)
+            && let Some(binding) = self.symbols.lookup_type_by_def_id(def_id)
+        {
+            if binding.no_default {
+                self.diagnostics.push(
+                    Diagnostic::error("type forbids implicit initialization (no_default)")
+                        .with_code_str(ErrCode::E016)
+                        .with_span(span),
+                );
+                return Ok(None);
+            }
+            if let Some(ref default_expr) = binding.default_value {
+                return Ok(Some(default_expr.clone()));
+            }
+            return Ok(None);
+        }
+        self.lookup_type_default_expr(declared_ty, span)
+    }
+
     fn lookup_type_default_expr(
         &mut self,
         ty_id: TypeId,
@@ -11053,6 +11626,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             if binding.no_default {
                 self.diagnostics.push(
                     Diagnostic::error("type forbids implicit initialization (no_default)")
+                        .with_code_str(ErrCode::E016)
                         .with_span(span),
                 );
                 return Ok(None);
@@ -11750,6 +12324,228 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
     /// be registered into the arm).  Equalities whose RHS contains an
     /// existential skolem are always accepted (opacity semantics — the
     /// witness equation is inert regardless of satisfiability).
+    /// Pure structural compatibility probe for GADT reachability/nested
+    /// satisfiability. It treats GenericParam/InferVar/SkolemVar as
+    /// potentially unifiable (the arm equation may refine them) without
+    /// writing bindings into the global table, so it never trips the GADT
+    /// seal and never depends on a parameter having been polluted to an
+    /// InferVar earlier. Definite structural mismatches return false.
+    fn gadt_probe_compatible(&self, a: TypeId, b: TypeId) -> bool {
+        let a = self.ctx.resolve_binding(a);
+        let b = self.ctx.resolve_binding(b);
+        if a == b {
+            return true;
+        }
+        use TypeData::*;
+        match (self.ctx.get(a), self.ctx.get(b)) {
+            (Error, _) | (_, Error) => true,
+            (GenericParam { .. }, _)
+            | (_, GenericParam { .. })
+            | (InferVar { .. }, _)
+            | (_, InferVar { .. })
+            | (SkolemVar { .. }, _)
+            | (_, SkolemVar { .. }) => true,
+            (
+                Int {
+                    bits: b1,
+                    signed: s1,
+                    overflow_policy: p1,
+                },
+                Int {
+                    bits: b2,
+                    signed: s2,
+                    overflow_policy: p2,
+                },
+            ) => b1 == b2 && s1 == s2 && p1 == p2,
+            (
+                UInt {
+                    bits: b1,
+                    overflow_policy: p1,
+                },
+                UInt {
+                    bits: b2,
+                    overflow_policy: p2,
+                },
+            ) => b1 == b2 && p1 == p2,
+            (Float { bits: b1 }, Float { bits: b2 }) => b1 == b2,
+            (Rational { int_bits: i1, frac_bits: f1 }, Rational { int_bits: i2, frac_bits: f2 }) => {
+                i1 == i2 && f1 == f2
+            }
+            (Regex { pattern: p1 }, Regex { pattern: p2 }) => p1 == p2,
+            (Bool, Bool)
+            | (Char, Char)
+            | (Byte, Byte)
+            | (USize, USize)
+            | (Never, Never)
+            | (Unit, Unit)
+            | (Type, Type) => true,
+            (
+                Adt {
+                    def_id: d1,
+                    args: a1,
+                    ..
+                },
+                Adt {
+                    def_id: d2,
+                    args: a2,
+                    ..
+                },
+            ) => {
+                d1 == d2
+                    && a1.len() == a2.len()
+                    && a1
+                        .iter()
+                        .zip(a2.iter())
+                        .all(|(&x, &y)| self.gadt_probe_compatible(x, y))
+            }
+            (Tuple { elems: e1 }, Tuple { elems: e2 })
+            | (Coproduct { alternatives: e1 }, Coproduct { alternatives: e2 }) => {
+                e1.len() == e2.len()
+                    && e1
+                        .iter()
+                        .zip(e2.iter())
+                        .all(|(&x, &y)| self.gadt_probe_compatible(x, y))
+            }
+            (Array { elem: e1, size: s1 }, Array { elem: e2, size: s2 }) => {
+                s1 == s2 && self.gadt_probe_compatible(*e1, *e2)
+            }
+            (Slice { elem: e1 }, Slice { elem: e2 }) => self.gadt_probe_compatible(*e1, *e2),
+            (
+                Ref {
+                    ty: t1,
+                    mutable: m1,
+                    lifetime: l1,
+                },
+                Ref {
+                    ty: t2,
+                    mutable: m2,
+                    lifetime: l2,
+                },
+            ) => {
+                m1 == m2
+                    && (l1.is_none() || l2.is_none() || l1 == l2)
+                    && self.gadt_probe_compatible(*t1, *t2)
+            }
+            (
+                Pointer {
+                    ty: t1,
+                    mutable: m1,
+                },
+                Pointer {
+                    ty: t2,
+                    mutable: m2,
+                },
+            ) => m1 == m2 && self.gadt_probe_compatible(*t1, *t2),
+            (
+                Ptr {
+                    size: s1,
+                    pointee: p1,
+                    mutable: m1,
+                },
+                Ptr {
+                    size: s2,
+                    pointee: p2,
+                    mutable: m2,
+                },
+            ) => {
+                m1 == m2
+                    && self.gadt_probe_compatible(*s1, *s2)
+                    && self.gadt_probe_compatible(*p1, *p2)
+            }
+            (Fn { params: p1, ret: r1 }, Fn { params: p2, ret: r2 }) => {
+                p1.len() == p2.len()
+                    && p1
+                        .iter()
+                        .zip(p2.iter())
+                        .all(|(&x, &y)| self.gadt_probe_compatible(x, y))
+                    && self.gadt_probe_compatible(*r1, *r2)
+            }
+            (DynTrait { traits: t1 }, DynTrait { traits: t2 }) => t1 == t2,
+            (
+                AssociatedType {
+                    trait_id: id1,
+                    name: n1,
+                    self_ty: s1,
+                    args: a1,
+                },
+                AssociatedType {
+                    trait_id: id2,
+                    name: n2,
+                    self_ty: s2,
+                    args: a2,
+                },
+            ) => {
+                id1 == id2
+                    && n1 == n2
+                    && self.gadt_probe_compatible(*s1, *s2)
+                    && a1.len() == a2.len()
+                    && a1
+                        .iter()
+                        .zip(a2.iter())
+                        .all(|(&x, &y)| self.gadt_probe_compatible(x, y))
+            }
+            (
+                Exists {
+                    param_index: i1,
+                    base: b1,
+                    ..
+                },
+                Exists {
+                    param_index: i2,
+                    base: b2,
+                    ..
+                },
+            )
+            | (
+                Forall {
+                    param_index: i1,
+                    body: b1,
+                    ..
+                },
+                Forall {
+                    param_index: i2,
+                    body: b2,
+                    ..
+                },
+            )
+            | (
+                Mu {
+                    param_index: i1,
+                    body: b1,
+                    ..
+                },
+                Mu {
+                    param_index: i2,
+                    body: b2,
+                    ..
+                },
+            )
+            | (
+                Nu {
+                    param_index: i1,
+                    body: b1,
+                    ..
+                },
+                Nu {
+                    param_index: i2,
+                    body: b2,
+                    ..
+                },
+            ) => i1 == i2 && self.gadt_probe_compatible(*b1, *b2),
+            (Poly { quantifiers: q1, body: b1 }, Poly { quantifiers: q2, body: b2 }) => {
+                q1 == q2 && self.gadt_probe_compatible(*b1, *b2)
+            }
+            (Opaque { def_id: d1, hidden: h1 }, Opaque { def_id: d2, hidden: h2 }) => {
+                d1 == d2
+                    && match (h1, h2) {
+                        (Some(x), Some(y)) => self.gadt_probe_compatible(*x, *y),
+                        _ => true,
+                    }
+            }
+            _ => false,
+        }
+    }
+
     fn nested_eq_satisfiable(
         &mut self,
         binding: &TypeBinding<'input>,
@@ -11792,17 +12588,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // and the probe correctly rejects it.
         let d = self.ctx.resolve_binding(d);
         let a = self.ctx.resolve_binding(a);
-        // Transactional satisfiability probe (same discipline as
-        // `is_gadt_variant_reachable`).
-        let saved_seen = self.ctx.save_unify_seen();
-        self.ctx.begin_transaction();
-        let ok = self
-            .ctx
-            .try_unify(d, a, Some(&self.infer.region_tree))
-            .is_ok();
-        self.ctx.rollback_transaction();
-        self.ctx.restore_unify_seen(saved_seen);
-        ok
+        self.gadt_probe_compatible(d, a)
     }
 
     /// or-pattern GADT refinement intersection (rules 1-6): a type
@@ -12266,7 +13052,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             }
             TypeData::Exists { base, .. } => self.type_has_unresolved_vars(*base),
             TypeData::Forall { body, .. } => self.type_has_unresolved_vars(*body),
-            TypeData::AssociatedType { self_ty, .. } => self.type_has_unresolved_vars(*self_ty),
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                self.type_has_unresolved_vars(*self_ty)
+                    || args
+                        .iter()
+                        .any(|&arg| self.type_has_unresolved_vars(arg))
+            }
             TypeData::Coproduct { alternatives } => alternatives
                 .iter()
                 .any(|&a| self.type_has_unresolved_vars(a)),
@@ -12567,12 +13358,11 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 });
                 Some(result)
             }
-            Type::Pointer(inner, _) => {
+            Type::Pointer(inner, mutable, _) => {
                 let inner_ty = self.resolve_type_with_skolems(inner, exist_params, skolems)?;
-                // The `*T` surface sugar is `*const` — mutable: false.
                 Some(self.ctx.alloc(TypeData::Pointer {
                     ty: inner_ty,
-                    mutable: false,
+                    mutable: *mutable,
                 }))
             }
             Type::Tuple(elems, _) => {
@@ -12674,6 +13464,39 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         self.region_tree
             .iter_frames_rev()
             .any(|f| matches!(f.kind, CtxKind::Isolate))
+    }
+
+    /// Whether `root` is an external (captured) place for the innermost
+    /// isolate block. Mutable globals are external as well, but callers
+    /// diagnose them separately with a global-specific message.
+    pub(crate) fn isolate_root_is_external(&self, root: Symbol) -> bool {
+        if !self.is_in_isolate() {
+            return false;
+        }
+        !self
+            .isolate_declared
+            .last()
+            .is_some_and(|frame| frame.contains(&root))
+    }
+
+    /// Record every variable bound by a pattern checked inside an isolate
+    /// block as internal state of that block. Without this, assigning to a
+    /// destructuring/loop/match binding would be misreported as mutating a
+    /// captured outer variable.
+    pub(crate) fn note_isolate_pattern_bindings(
+        &mut self,
+        pattern: &crate::hir::hir::HirPattern<'input>,
+    ) {
+        if !self.is_in_isolate() {
+            return;
+        }
+        let mut bindings = Vec::new();
+        crate::hir::checker::fn_ctxt::collect_pattern_bindings(pattern, &mut bindings);
+        if let Some(frame) = self.isolate_declared.last_mut() {
+            for (name, _, _) in bindings {
+                frame.insert(name);
+            }
+        }
     }
 
     // ── Literal value scope helpers ─────────────────────────────
@@ -12815,7 +13638,9 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             | Item::ExternFunction { attributes, .. }
             | Item::LayoutDef { attributes, .. }
             | Item::ComptimeBlock { attributes, .. }
-            | Item::Generate { attributes, .. } => attributes,
+            | Item::Generate { attributes, .. }
+            | Item::Const { attributes, .. }
+            | Item::Static { attributes, .. } => attributes,
             _ => {
                 // A future attribute-bearing `Item<'input>` variant must not
                 // silently bypass the `@auto_ro`/`@auto_coerce` placement
@@ -12862,7 +13687,9 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             | Item::ExternFunction { attributes, .. }
             | Item::LayoutDef { attributes, .. }
             | Item::ComptimeBlock { attributes, .. }
-            | Item::Generate { attributes, .. } => attributes,
+            | Item::Generate { attributes, .. }
+            | Item::Const { attributes, .. }
+            | Item::Static { attributes, .. } => attributes,
             _ => return false,
         };
         for attr in attributes.iter() {
@@ -12908,6 +13735,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             }
             | Item::Generate {
                 attributes, span, ..
+            }
+            | Item::Const {
+                attributes, span, ..
+            }
+            | Item::Static {
+                attributes, span, ..
             } => (attributes, *span),
             _ => return,
         };
@@ -12947,49 +13780,208 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
 
 fn extract_labels_from_expr<'input>(e: &Expr<'input>) -> Vec<Symbol> {
     let mut labels = Vec::new();
-    match e {
-        Expr::Ident(name, _) if name.as_str().starts_with('@') => {
-            labels.push(*name);
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            labels.extend(extract_labels_from_expr(left));
-            labels.extend(extract_labels_from_expr(right));
-        }
-        Expr::UnaryOp { expr, .. } => {
-            labels.extend(extract_labels_from_expr(expr));
-        }
-        Expr::Call { callee, args, .. } => {
-            labels.extend(extract_labels_from_expr(callee));
-            for arg in *args {
-                labels.extend(extract_labels_from_expr(arg));
+    crate::ast::collect_path_labels_in_expr(e, &mut labels);
+    labels
+}
+
+fn collect_return_labels_stmt<'input>(stmt: &HirStmt<'input>, out: &mut Vec<Symbol>) {
+    let push_all = |labels: &[Symbol], out: &mut Vec<Symbol>| {
+        for label in labels {
+            if !out.contains(label) {
+                out.push(*label);
             }
         }
-        Expr::If {
+    };
+    match stmt {
+        HirStmt::Return { labels, value, .. } => {
+            push_all(labels, out);
+            if let Some(value) = value {
+                collect_return_labels_expr(value, out);
+            }
+        }
+        HirStmt::If {
             cond,
             then_branch,
             else_branch,
             ..
         } => {
-            labels.extend(extract_labels_from_expr(cond));
-            for stmt in *then_branch {
-                labels.extend(extract_labels_from_stmt(stmt));
+            collect_return_labels_expr(cond, out);
+            for stmt in then_branch {
+                collect_return_labels_stmt(stmt, out);
             }
-            if let Some(stmts) = else_branch {
-                for stmt in *stmts {
-                    labels.extend(extract_labels_from_stmt(stmt));
+            if let Some(else_stmts) = else_branch {
+                for stmt in else_stmts {
+                    collect_return_labels_stmt(stmt, out);
                 }
             }
         }
+        HirStmt::IfLet {
+            scrutinee,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_return_labels_expr(scrutinee, out);
+            for stmt in then_branch {
+                collect_return_labels_stmt(stmt, out);
+            }
+            if let Some(else_stmts) = else_branch {
+                for stmt in else_stmts {
+                    collect_return_labels_stmt(stmt, out);
+                }
+            }
+        }
+        HirStmt::While { cond, body, .. } => {
+            collect_return_labels_expr(cond, out);
+            for stmt in body {
+                collect_return_labels_stmt(stmt, out);
+            }
+        }
+        HirStmt::WhileLet {
+            scrutinee, body, ..
+        } => {
+            collect_return_labels_expr(scrutinee, out);
+            for stmt in body {
+                collect_return_labels_stmt(stmt, out);
+            }
+        }
+        HirStmt::For {
+            iterable, body, ..
+        } => {
+            collect_return_labels_expr(iterable, out);
+            for stmt in body {
+                collect_return_labels_stmt(stmt, out);
+            }
+        }
+        HirStmt::Loop { body, .. }
+        | HirStmt::ComptimeBlock { body, .. }
+        | HirStmt::Unsafe { body, .. }
+        | HirStmt::Isolate { body, .. } => {
+            for stmt in body {
+                collect_return_labels_stmt(stmt, out);
+            }
+        }
+        HirStmt::ScopeCleanup {
+            when_condition,
+            body,
+            ..
+        } => {
+            if let Some(cond) = when_condition {
+                collect_return_labels_expr(cond, out);
+            }
+            for stmt in body {
+                collect_return_labels_stmt(stmt, out);
+            }
+        }
+        HirStmt::VariableDef {
+            value,
+            else_branch,
+            ..
+        } => {
+            if let Some(value) = value {
+                collect_return_labels_expr(value, out);
+            }
+            if let Some(else_branch) = else_branch {
+                for stmt in else_branch {
+                    collect_return_labels_stmt(stmt, out);
+                }
+            }
+        }
+        HirStmt::Assign { target, value, .. } => {
+            collect_return_labels_expr(target, out);
+            collect_return_labels_expr(value, out);
+        }
+        HirStmt::Expression(expr) => collect_return_labels_expr(expr, out),
+        HirStmt::GhostVariableDef { inner, .. } => collect_return_labels_stmt(inner, out),
         _ => {}
     }
-    labels
 }
 
-fn extract_labels_from_stmt<'input>(s: &Stmt<'input>) -> Vec<Symbol> {
-    match s {
-        Stmt::Expression(e) => extract_labels_from_expr(e),
-        Stmt::Return { value: Some(v), .. } => extract_labels_from_expr(v),
-        _ => Vec::new(),
+fn collect_return_labels_expr<'input>(expr: &HirExpr<'input>, out: &mut Vec<Symbol>) {
+    match expr {
+        HirExpr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_return_labels_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    collect_return_labels_expr(guard, out);
+                }
+                collect_return_labels_expr(&arm.body, out);
+            }
+        }
+        HirExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_return_labels_expr(cond, out);
+            for stmt in then_branch {
+                collect_return_labels_stmt(stmt, out);
+            }
+            if let Some(else_branch) = else_branch {
+                for stmt in else_branch {
+                    collect_return_labels_stmt(stmt, out);
+                }
+            }
+        }
+        HirExpr::IfLet {
+            scrutinee,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_return_labels_expr(scrutinee, out);
+            for stmt in then_branch {
+                collect_return_labels_stmt(stmt, out);
+            }
+            if let Some(else_branch) = else_branch {
+                for stmt in else_branch {
+                    collect_return_labels_stmt(stmt, out);
+                }
+            }
+        }
+        HirExpr::Block(stmts, _, _) => {
+            for stmt in stmts {
+                collect_return_labels_stmt(stmt, out);
+            }
+        }
+        HirExpr::UnsafeBlock { body, .. } => {
+            for stmt in body {
+                collect_return_labels_stmt(stmt, out);
+            }
+        }
+        HirExpr::Catch {
+            expr, branches, ..
+        } => {
+            collect_return_labels_expr(expr, out);
+            for branch in branches {
+                for stmt in &branch.body {
+                    collect_return_labels_stmt(stmt, out);
+                }
+            }
+        }
+        HirExpr::Return { value, .. } => collect_return_labels_expr(value, out),
+        HirExpr::TypeAnnotated { expr, .. }
+        | HirExpr::UnaryOp { expr, .. }
+        | HirExpr::PolyBox { expr, .. }
+        | HirExpr::PolyUnbox { expr, .. }
+        | HirExpr::Old { expr, .. }
+        | HirExpr::Await { expr, .. }
+        | HirExpr::Try { expr, .. }
+        | HirExpr::LeaveWith { expr, .. } => collect_return_labels_expr(expr, out),
+        HirExpr::BinaryOp { left, right, .. } => {
+            collect_return_labels_expr(left, out);
+            collect_return_labels_expr(right, out);
+        }
+        HirExpr::Call { callee, args, .. } => {
+            collect_return_labels_expr(callee, out);
+            for arg in args {
+                collect_return_labels_expr(arg, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -14536,7 +15528,7 @@ fn assign_target_root(e: &crate::ast::Expr) -> Option<Symbol> {
 
 /// The AST-level return-place root (the counterpart of the HIR
 /// `place_root` in `polonius.rs`).
-fn place_root_ast(e: &crate::ast::Expr) -> Option<Symbol> {
+pub(crate) fn place_root_ast(e: &crate::ast::Expr) -> Option<Symbol> {
     match e {
         crate::ast::Expr::Ident(name, _) => Some(*name),
         crate::ast::Expr::FieldAccess { base, .. } => place_root_ast(base),

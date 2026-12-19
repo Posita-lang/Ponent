@@ -141,7 +141,14 @@ pub fn visit_type_children<'input, F: FnMut(TypeId)>(
             f(*size);
             f(*pointee);
         }
-        TypeData::AssociatedType { self_ty, .. } => f(*self_ty),
+        TypeData::AssociatedType {
+            self_ty, args, ..
+        } => {
+            f(*self_ty);
+            for arg in args {
+                f(*arg);
+            }
+        }
         TypeData::Opaque {
             hidden: Some(h), ..
         } => f(*h),
@@ -259,9 +266,14 @@ fn is_type_volatile_inner(data: &TypeData, types: Option<&boxcar::Vec<Arc<TypeDa
             .any(|a| is_type_volatile_inner_by_id(*a, types)),
         TypeData::Mu { body, .. } => is_type_volatile_inner_by_id(*body, types),
         TypeData::Nu { body, .. } => is_type_volatile_inner_by_id(*body, types),
-        // Recurse into self_ty: a `T::Assoc` whose self type is still
-        // being inferred is itself volatile (mirrors `type_is_volatile`).
-        TypeData::AssociatedType { self_ty, .. } => is_type_volatile_inner_by_id(*self_ty, types),
+        // Recurse into self_ty and trait args: a `T::Assoc<A>` whose self
+        // type or trait argument is still being inferred is itself volatile.
+        TypeData::AssociatedType { self_ty, args, .. } => {
+            is_type_volatile_inner_by_id(*self_ty, types)
+                || args
+                    .iter()
+                    .any(|arg| is_type_volatile_inner_by_id(*arg, types))
+        }
     }
 }
 
@@ -298,8 +310,11 @@ fn is_type_volatile_inner_by_id(ty: TypeId, types: Option<&boxcar::Vec<Arc<TypeD
                 TypeData::DynTrait { .. } => false,
                 // Recurse into self_ty (mirrors `type_is_volatile` at the
                 // method level and every other composite arm below).
-                TypeData::AssociatedType { self_ty, .. } => {
+                TypeData::AssociatedType { self_ty, args, .. } => {
                     is_type_volatile_inner_by_id(*self_ty, Some(types))
+                        || args
+                            .iter()
+                            .any(|arg| is_type_volatile_inner_by_id(*arg, Some(types)))
                 }
                 // Composite types: recurse into children.
                 TypeData::Adt { args, .. } => args
@@ -912,7 +927,10 @@ impl<'input> TypeContext<'input> {
             TypeData::Coproduct { alternatives } => {
                 alternatives.iter().any(|&a| self.type_is_volatile_by_id(a))
             }
-            TypeData::AssociatedType { self_ty, .. } => self.type_is_volatile_by_id(*self_ty),
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                self.type_is_volatile_by_id(*self_ty)
+                    || args.iter().any(|arg| self.type_is_volatile_by_id(*arg))
+            }
             TypeData::DynTrait { .. } => false,
         }
     }
@@ -940,6 +958,42 @@ impl<'input> TypeContext<'input> {
             return false;
         }
         self.type_is_volatile(&self.slot(resolved.index()))
+    }
+
+    /// Whether values of `ty` require destructor elaboration (directly or
+    /// through aggregate fields).
+    pub(crate) fn type_has_drop(&self, ty: TypeId) -> bool {
+        self.type_has_drop_depth(ty, 0)
+    }
+
+    fn type_has_drop_depth(&self, ty: TypeId, depth: usize) -> bool {
+        if depth > 32 {
+            return false;
+        }
+        let resolved = self.resolve_binding(ty);
+        match self.get(resolved) {
+            TypeData::Adt { def_id, args, .. } => match self.adt_def(*def_id) {
+                Some(def) => {
+                    if def.has_drop {
+                        return true;
+                    }
+                    def.fields.iter().any(|field| match self.get(*field) {
+                        TypeData::GenericParam { index, .. } => args
+                            .get(*index)
+                            .is_some_and(|arg| self.type_has_drop_depth(*arg, depth + 1)),
+                        _ => self.type_has_drop_depth(*field, depth + 1),
+                    })
+                }
+                None => false,
+            },
+            TypeData::Tuple { elems } => elems
+                .iter()
+                .any(|elem| self.type_has_drop_depth(*elem, depth + 1)),
+            TypeData::Array { elem, .. } | TypeData::Slice { elem, .. } => {
+                self.type_has_drop_depth(*elem, depth + 1)
+            }
+            _ => false,
+        }
     }
 
     /// The Copy determination (§Copy): the scalars are Copy; the function
@@ -976,7 +1030,13 @@ impl<'input> TypeContext<'input> {
             // The §Copy derivation for ADTs (SYNTAX.md §Value Semantics):
             // no Drop impl + all fields recursively Copy — the definition
             // table is populated by the resolver (def_id → fields + Drop).
-            TypeData::Adt { def_id, args, .. } => self.adt_is_copy(*def_id, args),
+            TypeData::Adt { def_id, args, .. } => {
+                if *def_id == DefId::SENTINEL_RANGE && args.len() == 1 {
+                    self.type_is_copy(args[0])
+                } else {
+                    self.adt_is_copy(*def_id, args)
+                }
+            }
             // Fail closed: the remaining types
             // (Coproduct, Exists, Poly, DynTrait, Opaque, Mu, Nu,
             // AssociatedType, ...) default to non-Copy unless proven
@@ -2010,8 +2070,11 @@ impl<'input> TypeContext<'input> {
                     .any(|param| self.mentions_generic_param(*param, index))
                     || self.mentions_generic_param(*ret, index)
             }
-            TypeData::AssociatedType { self_ty, .. } => {
+            TypeData::AssociatedType { self_ty, args, .. } => {
                 self.mentions_generic_param(*self_ty, index)
+                    || args
+                        .iter()
+                        .any(|arg| self.mentions_generic_param(*arg, index))
             }
             TypeData::Exists {
                 param_index, base, ..
@@ -2403,8 +2466,11 @@ impl<'input> TypeContext<'input> {
                 locally_bound.pop();
                 open
             }
-            TypeData::AssociatedType { self_ty, .. } => {
+            TypeData::AssociatedType { self_ty, args, .. } => {
                 self.poly_body_is_open_inner(*self_ty, quantifiers, locally_bound)
+                    || args.iter().any(|arg| {
+                        self.poly_body_is_open_inner(*arg, quantifiers, locally_bound)
+                    })
             }
             TypeData::Coproduct { alternatives } => alternatives
                 .iter()
@@ -2656,9 +2722,14 @@ impl<'input> TypeContext<'input> {
                 trait_id,
                 name,
                 self_ty,
+                args,
             } => {
                 let new_self = self.replace_generic(*self_ty, param_index, replacement);
-                self.associated_type(*trait_id, *name, new_self)
+                let new_args = args
+                    .iter()
+                    .map(|&arg| self.replace_generic(arg, param_index, replacement))
+                    .collect();
+                self.associated_type(*trait_id, *name, new_self, new_args)
             }
             TypeData::Tuple { elems } => {
                 let new_elems: SmallVec<[TypeId; 4]> = elems
@@ -2714,11 +2785,18 @@ impl<'input> TypeContext<'input> {
         self.alloc(TypeData::GenericParam { index, name })
     }
 
-    pub fn associated_type(&mut self, trait_id: DefId, name: Symbol, self_ty: TypeId) -> TypeId {
+    pub fn associated_type(
+        &mut self,
+        trait_id: DefId,
+        name: Symbol,
+        self_ty: TypeId,
+        args: Vec<TypeId>,
+    ) -> TypeId {
         self.alloc(TypeData::AssociatedType {
             trait_id,
             name,
             self_ty,
+            args,
         })
     }
 
@@ -2768,7 +2846,10 @@ impl<'input> TypeContext<'input> {
             TypeData::Forall { body, .. }
             | TypeData::Mu { body, .. }
             | TypeData::Nu { body, .. } => self.occurs_check(param, *body),
-            TypeData::AssociatedType { self_ty, .. } => self.occurs_check(param, *self_ty),
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                self.occurs_check(param, *self_ty)
+                    || args.iter().any(|arg| self.occurs_check(param, *arg))
+            }
             TypeData::GenericParam { .. } | TypeData::InferVar { .. } => false,
             // A revealed Opaque's hidden type participates in the occurs
             // check (aligned with `visit_type_children`) — a param living
@@ -2968,8 +3049,14 @@ impl<'input> TypeContext<'input> {
             | TypeData::Mu { body, .. }
             | TypeData::Nu { body, .. }
             | TypeData::Poly { body, .. } => self.check_skolem_escape(*body, max_universe),
-            TypeData::AssociatedType { self_ty, .. } => {
-                self.check_skolem_escape(*self_ty, max_universe)
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                let mut max = self.check_skolem_escape(*self_ty, max_universe);
+                for &arg in args {
+                    if let Some(u) = self.check_skolem_escape(arg, max_universe) {
+                        max = Some(max.map_or(u, |m| m.max(u)));
+                    }
+                }
+                max
             }
             // A revealed TAIT's hidden type participates in every other
             // escape/occurrence walk (visit_type_children, occurs_check,
@@ -3335,9 +3422,11 @@ impl<'input> TypeContext<'input> {
                 trait_id,
                 name,
                 self_ty,
+                args,
             } => {
                 let new_self = self.subst(*self_ty, subst);
-                self.associated_type(*trait_id, *name, new_self)
+                let new_args = args.iter().map(|&arg| self.subst(arg, subst)).collect();
+                self.associated_type(*trait_id, *name, new_self, new_args)
             }
             // A revealed Opaque's hidden type participates in substitution:
             // a GenericParam living only inside a revealed TAIT hidden type
@@ -3564,12 +3653,18 @@ impl<'input> TypeContext<'input> {
                 trait_id,
                 name,
                 self_ty,
+                args,
             } => {
                 let s = self.replace_type_ids(*self_ty, replacements);
+                let new_args = args
+                    .iter()
+                    .map(|&arg| self.replace_type_ids(arg, replacements))
+                    .collect();
                 self.alloc(TypeData::AssociatedType {
                     trait_id: *trait_id,
                     name: *name,
                     self_ty: s,
+                    args: new_args,
                 })
             }
             TypeData::DynTrait { .. }
@@ -3667,11 +3762,13 @@ impl<'input> TypeContext<'input> {
         trait_id: DefId,
         name: Symbol,
         self_ty: TypeId,
+        args: Vec<TypeId>,
     ) -> Option<TypeId> {
         self.find_type(&TypeData::AssociatedType {
             trait_id,
             name,
             self_ty,
+            args,
         })
     }
 
@@ -3773,7 +3870,9 @@ impl<'input> TypeContext<'input> {
             }
             TypeData::Mu { body, .. } | TypeData::Nu { body, .. } => self.contains_error(*body),
             TypeData::Poly { body, .. } => self.contains_error(*body),
-            TypeData::AssociatedType { self_ty, .. } => self.contains_error(*self_ty),
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                self.contains_error(*self_ty) || args.iter().any(|arg| self.contains_error(*arg))
+            }
             TypeData::Coproduct { alternatives } => {
                 alternatives.iter().any(|a| self.contains_error(*a))
             }
@@ -3834,7 +3933,14 @@ impl<'input> TypeContext<'input> {
                     .unwrap_or(0)
                     .max(self.type_constructor_depth(*ret))
             }
-            TypeData::AssociatedType { self_ty, .. } => 1 + self.type_constructor_depth(*self_ty),
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                1 + args
+                    .iter()
+                    .map(|&arg| self.type_constructor_depth(arg))
+                    .max()
+                    .unwrap_or(0)
+                    .max(self.type_constructor_depth(*self_ty))
+            }
             TypeData::Exists { base, .. } => 1 + self.type_constructor_depth(*base),
             TypeData::Poly {
                 quantifiers: _,
@@ -3952,7 +4058,9 @@ impl<'input> TypeContext<'input> {
             TypeData::Forall { body, .. }
             | TypeData::Mu { body, .. }
             | TypeData::Nu { body, .. } => self.contains_regex(*body),
-            TypeData::AssociatedType { self_ty, .. } => self.contains_regex(*self_ty),
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                self.contains_regex(*self_ty) || args.iter().any(|arg| self.contains_regex(*arg))
+            }
             // An opaque type with a revealed hidden type can carry a
             // Regex inside — recurse (hidden: None falls to the leaf list).
             TypeData::Opaque {

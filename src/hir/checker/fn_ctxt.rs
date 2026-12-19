@@ -610,7 +610,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             }
             crate::ast::Type::Reference { inner, .. }
             | crate::ast::Type::Slice(inner, _)
-            | crate::ast::Type::Pointer(inner, _) => {
+            | crate::ast::Type::Pointer(inner, _, _) => {
                 self.collect_ast_param_indices(inner, params, out);
             }
             crate::ast::Type::Array(elem, _, _) => {
@@ -815,8 +815,11 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                     bound.remove(&idx);
                 }
             }
-            TypeData::AssociatedType { self_ty, .. } => {
-                Self::collect_generic_indices(*self_ty, ctx, out, bound)
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                Self::collect_generic_indices(*self_ty, ctx, out, bound);
+                for &arg in args {
+                    Self::collect_generic_indices(arg, ctx, out, bound);
+                }
             }
             TypeData::Coproduct { alternatives } => {
                 for &a in alternatives {
@@ -907,6 +910,65 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         Ok(false)
     }
 
+    fn isolate_captured_root(&self, e: &Expr<'input>) -> Option<Symbol> {
+        if !self.checker.is_in_isolate() {
+            return None;
+        }
+        let root = crate::hir::checker::place_root_ast(e)?;
+        if self.checker.shared.mutable_globals.read().contains(&root) {
+            return Some(root);
+        }
+        if self.checker.isolate_root_is_external(root) {
+            Some(root)
+        } else {
+            None
+        }
+    }
+
+    /// Reject a call argument that hands an external place (or a reference
+    /// derived from one) to a `&mut` parameter inside an isolate block.
+    fn reject_isolate_mutable_arg(
+        &mut self,
+        arg: &Expr<'input>,
+        expected: TypeId,
+        span: Span,
+    ) -> bool {
+        if !self.checker.is_in_isolate() {
+            return false;
+        }
+        let expected = self.checker.ctx.resolve_binding(expected);
+        if !matches!(
+            self.checker.ctx.get(expected),
+            TypeData::Ref { mutable: true, .. }
+        ) {
+            return false;
+        }
+        let place = match arg {
+            Expr::UnaryOp {
+                op:
+                    crate::ast::UnaryOp::Ref
+                    | crate::ast::UnaryOp::RefMut
+                    | crate::ast::UnaryOp::Ro,
+                expr,
+                ..
+            } => &**expr,
+            _ => arg,
+        };
+        let Some(root) = self.isolate_captured_root(place) else {
+            return false;
+        };
+        self.checker.diagnostics.push(
+            Diagnostic::error(format!(
+                "cannot pass captured variable `{}` as a mutable reference inside isolate block",
+                root,
+            ))
+            .with_code_str(ErrCode::E093)
+            .with_span(span)
+            .with_help("isolate blocks must not mutate external state through `&mut` arguments"),
+        );
+        true
+    }
+
     fn infer_call_expr(
         &mut self,
         expr: &Expr<'input>,
@@ -929,6 +991,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             // on a static method would silently bypass the strict error-accountability
             // check (SYNTAX.md — accountability covers ALL call sites).
             Expr::Path(path, _) if path.len() >= 2 => Some(path[1]),
+            Expr::GenericPath(path, _, _) if path.len() >= 2 => Some(path[1]),
             _ => None,
         };
         let name_str = callee_name
@@ -1026,38 +1089,61 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             ) {
                 return Ok(e);
             }
-            // Check if the callee (transitively) touches a mutable
-            // global.  The pre-computed `effect_of` map covers
-            // INDIRECT access too — A calls B, B reads a mutable
-            // global ⇒ A's label carries MUTABLE_GLOBAL and is
-            // rejected here, not just direct access (the dynamic
-            // `functions_accessing_mutables` set remains as the
+            // Check whether the callee is an extern declaration or its
+            // transitive effect label carries mutable-global or unsafe state.
+            // The pre-computed `effect_of` map covers INDIRECT access too — A
+            // calls B, B reads a mutable global ⇒ A's label carries
+            // MUTABLE_GLOBAL and is rejected here, not just direct access (the
+            // dynamic `functions_accessing_mutables` set remains as the
             // order-independent-during-checking counterpart).
-            if let Some(name) = callee_name
-                && let Some(binding) = self.checker.symbols.lookup_function(name)
-                && (self
-                    .checker
-                    .shared
-                    .effect_of
-                    .get(&binding.def_id)
-                    .is_some_and(|e| e.contains(EffectSet::MUTABLE_GLOBAL))
-                    || self
-                        .checker
-                        .shared
-                        .functions_accessing_mutables
-                        .read()
-                        .contains(&binding.def_id))
-            {
-                self.checker.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "cannot call function `{}` inside isolate block: it accesses mutable global state",
-                                name_str,
-                            ))
-                            .with_code_str(ErrCode::E093)
-                            .with_span(*span)
-                            .with_help("isolate blocks guarantee no external mutable state access; this function reads or writes mutable globals")
-                        );
-                return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
+            if let Some(name) = callee_name {
+                let (is_extern, accesses_mutables, has_unsafe) =
+                    match self.checker.symbols.lookup_function(name) {
+                        Some(binding) => {
+                            let effect = self.checker.shared.effect_of.get(&binding.def_id);
+                            (
+                                binding.is_extern,
+                                effect.is_some_and(|e| e.contains(EffectSet::MUTABLE_GLOBAL))
+                                    || self
+                                        .checker
+                                        .shared
+                                        .functions_accessing_mutables
+                                        .read()
+                                        .contains(&binding.def_id),
+                                effect.is_some_and(|e| e.contains(EffectSet::UNSAFE)),
+                            )
+                        }
+                        None => (false, false, false),
+                    };
+                if is_extern {
+                    self.checker.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "cannot call extern function `{}` inside isolate block",
+                            name_str,
+                        ))
+                        .with_code_str(ErrCode::E093)
+                        .with_span(*span)
+                        .with_help("isolate blocks must not call external/foreign functions"),
+                    );
+                    return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
+                }
+                if accesses_mutables || has_unsafe {
+                    let reason = if has_unsafe {
+                        "it has an unsafe effect"
+                    } else {
+                        "it accesses mutable global state"
+                    };
+                    self.checker.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "cannot call function `{}` inside isolate block: {}",
+                            name_str, reason,
+                        ))
+                        .with_code_str(ErrCode::E093)
+                        .with_span(*span)
+                        .with_help("isolate blocks guarantee no external mutable state access"),
+                    );
+                    return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
+                }
             }
         }
 
@@ -1145,16 +1231,24 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             if let Some((_, _, method_def_id)) = self.checker.lookup_method(base_ty, *field)
                 && let Some(eff) = self.checker.shared.method_effect_of.get(&method_def_id)
             {
-                if self.checker.is_in_isolate() && eff.contains(EffectSet::MUTABLE_GLOBAL) {
+                if self.checker.is_in_isolate()
+                    && (eff.contains(EffectSet::MUTABLE_GLOBAL)
+                        || eff.contains(EffectSet::UNSAFE))
+                {
+                    let reason = if eff.contains(EffectSet::UNSAFE) {
+                        "it has an unsafe effect"
+                    } else {
+                        "it accesses mutable global state"
+                    };
                     self.checker.diagnostics.push(
-                                Diagnostic::error(format!(
-                                    "cannot call method `{}` inside isolate block: it accesses mutable global state",
-                                    field,
-                                ))
-                                .with_code_str(ErrCode::E093)
-                                .with_span(*span)
-                                .with_help("isolate blocks guarantee no external mutable state access; this method reads or writes mutable globals"),
-                            );
+                        Diagnostic::error(format!(
+                            "cannot call method `{}` inside isolate block: {}",
+                            field, reason,
+                        ))
+                        .with_code_str(ErrCode::E093)
+                        .with_span(*span)
+                        .with_help("isolate blocks guarantee no external mutable state access"),
+                    );
                     return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
                 }
                 if self.checker.current_function_pure
@@ -1184,6 +1278,27 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             if let Some((param_tys, ret_ty, _method_def_id)) =
                 self.checker.lookup_method(base_ty, *field)
             {
+                if self.checker.is_in_isolate()
+                    && param_tys.first().is_some_and(|&pt| {
+                        let pt = self.checker.ctx.resolve_binding(pt);
+                        matches!(
+                            self.checker.ctx.get(pt),
+                            TypeData::Ref { mutable: true, .. }
+                        )
+                    })
+                    && let Some(root) = self.isolate_captured_root(base)
+                {
+                    self.checker.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "cannot call mutating method `{}` on captured variable `{}` inside isolate block",
+                            field, root,
+                        ))
+                        .with_code_str(ErrCode::E093)
+                        .with_span(*span)
+                        .with_help("isolate blocks must not mutate captured outer state"),
+                    );
+                    return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
+                }
                 // The range iterator's `next` is a *sentinel* method: it has no source body, so its body is
                 // expanded here, at the call site —
                 //
@@ -1396,6 +1511,13 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         .with_span(*span),
                     );
                 }
+                if self.checker.is_in_isolate() {
+                    for (arg, expected) in args.iter().zip(explicit_param_tys.iter()) {
+                        if self.reject_isolate_mutable_arg(arg, *expected, *span) {
+                            return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
+                        }
+                    }
+                }
                 // `@auto_ro`'s `&mut T → &T` relaxation applies ONLY
                 // at call sites (SYNTAX.md) — mark this arg-check as
                 // a call-site unification.
@@ -1452,36 +1574,47 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         }
 
         // Check if this is a static method call: `Type::method(args)`
+        // or a generic static call `Type<Args>::method(args)`.
         //
         // `self.a(...)` also parses as a path, but its first segment is the *receiver value*, not a type:
         // routing it here would compare the method's full parameter list (including the `self` slot) against
         // the call's arguments and reject a perfectly good call. The receiver path below skips that slot.
-        if let Expr::Path(path, _) = callee
-            && path.len() >= 2
-            && !path[0].eq_str("self")
-        {
-            // Resolve the type from the first path segment.
-            let type_name = path[0];
-            let method_name = path[1];
-            let type_path = Type::Path(
-                self.checker
+        let static_target: Option<(TypeId, Symbol)> = match callee {
+            Expr::Path(path, _) if path.len() >= 2 && !path[0].eq_str("self") => {
+                let type_name = path[0];
+                let type_path = Type::Path(
+                    self.checker
+                        .ctx
+                        .arena
+                        .expect("arena required for type construction")
+                        .alloc_slice_copy(&[type_name]),
+                    *span,
+                );
+                self.resolve_type(&type_path).ok().map(|ty| (ty, path[1]))
+            }
+            Expr::GenericPath(path, gargs, _)
+                if path.len() >= 2 && !path[0].eq_str("self") =>
+            {
+                let arena = self
+                    .checker
                     .ctx
                     .arena
-                    .expect("arena required for type construction")
-                    .alloc_slice_copy(&[type_name]),
-                *span,
-            );
-            if let Ok(ty) = self.resolve_type(&type_path) {
-                // Look up the method on the resolved type.
-                // lookup_method also handles inherent methods.
-                if let Some((param_tys, ret_ty, method_def_id)) =
-                    self.checker.lookup_method(ty, method_name)
-                {
-                    // ── Static method sandbox checks ──────────────────
-                    // Mirror the FieldAccess path: look up the method's
-                    // attributes through inherent impl blocks (which
-                    // `lookup_function` cannot find for methods).
-                    if self.checker.is_in_comptime() || self.checker.is_in_isolate() {
+                    .expect("arena required for type construction");
+                let base = arena.alloc(Type::Path(arena.alloc_slice_copy(&[path[0]]), *span));
+                let type_path = Type::Generic(base, *gargs, *span);
+                self.resolve_type(&type_path).ok().map(|ty| (ty, path[1]))
+            }
+            _ => None,
+        };
+        if let Some((ty, method_name)) = static_target {
+            if let Some((param_tys, ret_ty, method_def_id)) =
+                self.checker.lookup_method(ty, method_name)
+            {
+                // ── Static method sandbox checks ──────────────────
+                // Mirror the FieldAccess path: look up the method's
+                // attributes through inherent impl blocks (which
+                // `lookup_function` cannot find for methods).
+                if self.checker.is_in_comptime() || self.checker.is_in_isolate() {
                         for method in self
                             .checker
                             .trait_env
@@ -1531,15 +1664,23 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                     }
                     // ── Isolate / pure-effect check via method_effect_of ──
                     if let Some(eff) = self.checker.shared.method_effect_of.get(&method_def_id) {
-                        if self.checker.is_in_isolate() && eff.contains(EffectSet::MUTABLE_GLOBAL) {
+                        if self.checker.is_in_isolate()
+                            && (eff.contains(EffectSet::MUTABLE_GLOBAL)
+                                || eff.contains(EffectSet::UNSAFE))
+                        {
+                            let reason = if eff.contains(EffectSet::UNSAFE) {
+                                "it has an unsafe effect"
+                            } else {
+                                "it accesses mutable global state"
+                            };
                             self.checker.diagnostics.push(
                                 Diagnostic::error(format!(
-                                    "cannot call method `{}` inside isolate block: it accesses mutable global state",
-                                    method_name,
+                                    "cannot call method `{}` inside isolate block: {}",
+                                    method_name, reason,
                                 ))
                                 .with_code_str(ErrCode::E093)
                                 .with_span(*span)
-                                .with_help("isolate blocks guarantee no external mutable state access; this method reads or writes mutable globals"),
+                                .with_help("isolate blocks guarantee no external mutable state access"),
                             );
                             return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
                         }
@@ -1579,6 +1720,13 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                             .with_span(*span),
                         );
                     }
+                    if self.checker.is_in_isolate() {
+                        for (arg, expected) in args.iter().zip(param_tys.iter()) {
+                            if self.reject_isolate_mutable_arg(arg, *expected, *span) {
+                                return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
+                            }
+                        }
+                    }
                     let hir_args = self.check_call_args(args, &param_tys, *span)?;
                     // A method call owes its preconditions and yields its postconditions exactly like a free
                     // function call: the contract lives on the callee, not on the call syntax.
@@ -1594,7 +1742,6 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         },
                         ret_ty,
                     ));
-                }
             }
             // If type resolution or method lookup fails, fall through to
             // normal call handling — infer_expr(Path) will produce a
@@ -1674,6 +1821,13 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                     ))
                     .with_span(*span),
                 );
+            }
+            if self.checker.is_in_isolate() {
+                for (arg, expected) in args.iter().zip(param_tys.iter()) {
+                    if self.reject_isolate_mutable_arg(arg, *expected, *span) {
+                        return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
+                    }
+                }
             }
             let hir_args = self.check_call_args(args, &param_tys, *span)?;
             if let Some(callee) = callee_name {
@@ -2567,6 +2721,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 // on a static method would silently bypass the strict error-accountability
                 // check (SYNTAX.md — accountability covers ALL call sites).
                 Expr::Path(path, _) if path.len() >= 2 => Some(path[1]),
+                Expr::GenericPath(path, _, _) if path.len() >= 2 => Some(path[1]),
                 _ => None,
             },
             _ => None,
@@ -2688,10 +2843,16 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         }
 
         let ok_ty = self.checker.check_result_type(ty, *span)?;
+        let (_, error_ty) = self.checker.extract_result_types(ty, *span)?;
+        let error_conversion = self
+            .checker
+            .resolve_error_conversion(error_ty, *span)?;
         Ok((
             HirExpr::Try {
                 expr: Box::new(hir),
                 ty: ok_ty,
+                error_ty,
+                error_conversion,
                 span: *span,
             },
             ok_ty,
@@ -2726,6 +2887,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 // on a static method would silently bypass the strict error-accountability
                 // check (SYNTAX.md — accountability covers ALL call sites).
                 Expr::Path(path, _) if path.len() >= 2 => Some(path[1]),
+                Expr::GenericPath(path, _, _) if path.len() >= 2 => Some(path[1]),
                 _ => None,
             },
             _ => None,
@@ -2940,11 +3102,25 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             });
             // scope drops here — removes pattern + body bindings
         }
+        let catch_all = branches.iter().any(|branch| {
+            matches!(
+                branch.pattern,
+                crate::ast::Pattern::Wildcard(_) | crate::ast::Pattern::Ident(..)
+            )
+        });
+        let error_conversion = if catch_all {
+            None
+        } else {
+            self.checker
+                .resolve_error_conversion(error_ty, *span)?
+        };
         Ok((
             HirExpr::Catch {
                 expr: Box::new(expr_hir),
                 branches: hir_branches,
                 ty: ok_ty,
+                error_ty,
+                error_conversion,
                 span: *span,
             },
             ok_ty,
@@ -3671,15 +3847,26 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                     ty,
                 ))
             }
-            Expr::StructLit { path, fields, span } => {
-                let resolved_ty = self.resolve_type(&Type::Path(
-                    self.checker
+            Expr::StructLit {
+                path,
+                args,
+                fields,
+                span,
+            } => {
+                let resolved_ty = {
+                    let arena = self
+                        .checker
                         .ctx
                         .arena
-                        .expect("arena required for type construction")
-                        .alloc_slice_copy(path),
-                    *span,
-                ))?;
+                        .expect("arena required for type construction");
+                    let type_path = if args.is_empty() {
+                        Type::Path(arena.alloc_slice_copy(path), *span)
+                    } else {
+                        let base = arena.alloc(Type::Path(arena.alloc_slice_copy(path), *span));
+                        Type::Generic(base, *args, *span)
+                    };
+                    self.resolve_type(&type_path)?
+                };
                 let (def_id, args) = self
                     .checker
                     .resolve_type_to_struct_or_enum(resolved_ty, *span)?;
@@ -4303,6 +4490,19 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 );
                 Ok((HirExpr::Error(*span), self.checker.ctx.error()))
             }
+            Expr::GenericPath(path, _, span) => {
+                self.checker.diagnostics.push(
+                    Diagnostic::error(format!(
+                        "unresolved generic path: {}",
+                        path.iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join("::")
+                    ))
+                    .with_span(*span),
+                );
+                Ok((HirExpr::Error(*span), self.checker.ctx.error()))
+            }
             Expr::Error(span) => Ok((HirExpr::Error(*span), self.checker.ctx.error())),
             Expr::TypeInfo(ty, span) => {
                 // @typeInfo!(Type) — evaluate at compile time in generate expansion.
@@ -4583,7 +4783,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
     /// that already proved a bound (a guard, a range loop, a literal) satisfies the contract. A clause the
     /// facts *refute* is a definite violation and is reported; a clause they cannot decide is left to the
     /// ordinary contract machinery rather than guessed either way.
-    fn check_call_preconditions(
+    pub(crate) fn check_call_preconditions(
         &mut self,
         callee: Symbol,
         instantiated_param_tys: &[TypeId],
@@ -4631,11 +4831,20 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                     continue;
                 };
                 for bound in predicate.bounds.iter() {
-                    let Some(trait_id) = self.checker.resolve_trait_path(bound) else {
+                    let Some((trait_id, trait_args)) =
+                        self.checker.resolve_trait_ref(bound)
+                    else {
                         continue;
                     };
-                    // Which argument supplies this parameter? Only a concretely supplied one can be checked
-                    // here; a still-generic argument leaves the obligation to the caller's own bounds.
+                    let trait_args = self.checker.check_trait_ref_arity(
+                        trait_id,
+                        trait_args,
+                        predicate.span,
+                    );
+                    // The instantiated argument's type owes the bound. Even a
+                    // rigid generic parameter is checked: with var := param
+                    // unification the instantiated type remains the caller's
+                    // GenericParam, discharged by its where bounds/supertraits.
                     let self_ty = param_types
                         .iter()
                         .enumerate()
@@ -4647,15 +4856,9 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                             {
                                 return None;
                             }
-                            // The declared type still names the parameter; the *instantiated* one has the
-                            // argument's type, which is what owes the bound.
-                            let supplied = self.checker.ctx.resolve_binding(
+                            Some(self.checker.ctx.resolve_binding(
                                 *instantiated_param_tys.get(index).unwrap_or(declared),
-                            );
-                            match self.checker.ctx.get(supplied) {
-                                crate::hir::types::TypeData::GenericParam { .. } => None,
-                                _ => Some(supplied),
-                            }
+                            ))
                         });
                     let Some(self_ty) = self_ty else {
                         continue;
@@ -4665,7 +4868,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         crate::hir::traits::solver::Predicate::Trait {
                             trait_id,
                             self_ty,
-                            args: Vec::new(),
+                            args: trait_args.clone(),
                         },
                     ));
                 }
@@ -4676,7 +4879,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
 
     /// A *method* call carries the same obligations as a free-function call, resolved by (receiver type,
     /// method name) instead of by name in the value namespace.
-    fn check_method_contracts(
+    pub(crate) fn check_method_contracts(
         &mut self,
         receiver: TypeId,
         name: Symbol,
@@ -4996,29 +5199,37 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             span,
         } = expr
         {
-            let expected_ty = as_variant!(expected, Expectation::HasType(ty) => ty);
-            let (callee_hir, callee_ty) = self.infer_expr(callee, None)?;
-            // Try type argument synthesis with the expected return type hint.
-            // Propagate the Err variant (a synthesis failure such as an
-            // arity mismatch is a real diagnostic — discarding it would
-            // rely on the fall-through re-inference to re-raise it, losing
-            // error locality and emitting the diagnosis late).
-            match self.checker.try_synthesize_type_args(
-                &callee_hir,
-                callee_ty,
-                call_args,
-                *comptime,
-                expected_ty,
-                *span,
-            ) {
-                Ok(Some((hir, _))) => return Ok(hir),
-                Ok(None) => {
-                    // Non-polymorphic callee — fall through to the
-                    // normal call handling via infer_expr.
+            let static_path_callee = match callee {
+                Expr::Path(path, _) | Expr::GenericPath(path, _, _) => {
+                    path.len() >= 2 && !path[0].eq_str("self")
                 }
-                Err(diag) => {
-                    self.checker.diagnostics.push(diag);
-                    return Ok(HirExpr::Error(*span));
+                _ => false,
+            };
+            if !static_path_callee {
+                let expected_ty = as_variant!(expected, Expectation::HasType(ty) => ty);
+                let (callee_hir, callee_ty) = self.infer_expr(callee, None)?;
+                // Try type argument synthesis with the expected return type hint.
+                // Propagate the Err variant (a synthesis failure such as an
+                // arity mismatch is a real diagnostic — discarding it would
+                // rely on the fall-through re-inference to re-raise it, losing
+                // error locality and emitting the diagnosis late).
+                match self.checker.try_synthesize_type_args(
+                    &callee_hir,
+                    callee_ty,
+                    call_args,
+                    *comptime,
+                    expected_ty,
+                    *span,
+                ) {
+                    Ok(Some((hir, _))) => return Ok(hir),
+                    Ok(None) => {
+                        // Non-polymorphic callee — fall through to the
+                        // normal call handling via infer_expr.
+                    }
+                    Err(diag) => {
+                        self.checker.diagnostics.push(diag);
+                        return Ok(HirExpr::Error(*span));
+                    }
                 }
             }
             // Fall through to normal call handling via infer_expr.
@@ -5635,24 +5846,39 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         } else if path[0].eq_str("Ptr") {
                             let mut size = self.checker.ctx.usize();
                             let mut pointee = self.checker.ctx.error();
+                            let mut mutable = false;
+                            let mut positional = 0usize;
                             for arg in args.iter() {
-                                let ty = self.resolve_type(&arg.ty())?;
                                 match arg {
-                                    GenericArg::Named(name, _) if name.eq_str("size") => size = ty,
-                                    GenericArg::Named(name, _) if name.eq_str("pointee") => {
-                                        pointee = ty
+                                    GenericArg::Named(name, ty) if name.eq_str("size") => {
+                                        size = self.resolve_type(ty)?;
                                     }
-                                    GenericArg::Positional(_) => {
-                                        if self.checker.ctx.is_error(pointee) {
-                                            pointee = ty;
-                                        } else {
-                                            size = ty;
+                                    GenericArg::Named(name, ty) if name.eq_str("pointee") => {
+                                        pointee = self.resolve_type(ty)?;
+                                    }
+                                    GenericArg::Named(name, ty) if name.eq_str("mutability") => {
+                                        if let Type::Path(parts, _) = ty {
+                                            mutable = parts
+                                                .first()
+                                                .is_some_and(|p| p.eq_str("mut"));
                                         }
+                                    }
+                                    GenericArg::Positional(ty) => {
+                                        match positional {
+                                            0 => size = self.resolve_type(ty)?,
+                                            1 => pointee = self.resolve_type(ty)?,
+                                            _ => {}
+                                        }
+                                        positional += 1;
                                     }
                                     _ => {}
                                 }
                             }
-                            return Ok(self.checker.ctx.ptr(size, pointee));
+                            return Ok(if mutable {
+                                self.checker.ctx.ptr_mut(size, pointee)
+                            } else {
+                                self.checker.ctx.ptr(size, pointee)
+                            });
                         } else if path[0].eq_str("USize") {
                             return Ok(self.checker.ctx.usize());
                         }
@@ -5712,9 +5938,13 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                     .ctx
                     .reference_with_lifetime(inner, *mutable, *lifetime))
             }
-            Type::Pointer(ty, _) => {
+            Type::Pointer(ty, mutable, _) => {
                 let inner = self.resolve_type(ty)?;
-                Ok(self.checker.ctx.pointer(inner))
+                Ok(if *mutable {
+                    self.checker.ctx.pointer_mut(inner)
+                } else {
+                    self.checker.ctx.pointer(inner)
+                })
             }
             Type::Slice(ty, _) => {
                 let inner = self.resolve_type(ty)?;
@@ -5814,35 +6044,48 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 assoc_name: name,
                 span,
             } => {
-                let _impl_ty = self.resolve_type(impl_type)?;
-                let _trait_ty = self.resolve_type(trait_path)?;
-                let candidates = self.checker.symbols.lookup_traits_by_assoc_type_name(*name);
-                match candidates.len() {
-                    0 => {
-                        self.checker.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "no trait defines associated type `{}`",
-                                name
-                            ))
-                            .with_span(*span),
-                        );
-                        Ok(self.checker.ctx.error())
-                    }
-                    1 => Ok(self
-                        .checker
-                        .ctx
-                        .associated_type(candidates[0], *name, _impl_ty)),
-                    _ => {
-                        self.checker.diagnostics.push(
-                            Diagnostic::error(format!(
-                                "ambiguous associated type `{}` found in multiple traits",
-                                name
-                            ))
-                            .with_span(*span),
-                        );
-                        Ok(self.checker.ctx.error())
-                    }
+                let impl_ty = self.resolve_type(impl_type)?;
+                let Some((trait_id, raw_args)) =
+                    self.checker.resolve_trait_ref(trait_path)
+                else {
+                    self.checker.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "trait not found in associated type projection `::{}`",
+                            name
+                        ))
+                        .with_code_str(ErrCode::E100)
+                        .with_span(*span),
+                    );
+                    return Ok(self.checker.ctx.error());
+                };
+                let trait_args =
+                    self.checker
+                        .check_trait_ref_arity(trait_id, raw_args, *span);
+                let has_assoc = self
+                    .checker
+                    .symbols
+                    .lookup_trait_by_def_id(trait_id)
+                    .is_some_and(|binding| {
+                        binding
+                            .associated_types
+                            .iter()
+                            .any(|(assoc, _)| *assoc == *name)
+                    });
+                if !has_assoc {
+                    self.checker.diagnostics.push(
+                        Diagnostic::error(format!(
+                            "trait has no associated type `{}`",
+                            name
+                        ))
+                        .with_span(*span),
+                    );
+                    return Ok(self.checker.ctx.error());
                 }
+                let assoc_ty = self
+                    .checker
+                    .ctx
+                    .associated_type(trait_id, *name, impl_ty, trait_args);
+                Ok(self.checker.normalize_projection_type(assoc_ty))
             }
             Type::DynTrait(traits, span) => {
                 // SYNTAX.md §Dynamic Dispatch in Strict Mode: OUTSIDE of
@@ -6084,15 +6327,9 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 || (self.ctx().is_pointer(from) && self.ctx().is_reference(to))
                 || (self.ctx().is_integer(from) && self.ctx().is_pointer(to))
                 || (self.ctx().is_pointer(from) && self.ctx().is_integer(to))
+                || (self.ctx().is_reference(from) && self.ctx().is_integer(to))
             {
                 Ok(to)
-            } else if self.ctx().is_reference(from) && self.ctx().is_integer(to) {
-                Err(
-                    Diagnostic::error("unsafe cast from reference to integer not yet supported")
-                        .with_code_str(ErrCode::E601)
-                        .with_span(span)
-                        .with_suggestion("consider using `*expr as usize` via a pointer cast"),
-                )
             } else {
                 let c = self.ctx();
                 match (c.get(from), c.get(to)) {
@@ -6170,6 +6407,13 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             &self.checker.runtime_var_scopes,
             &hir,
         );
+        // Pattern bindings become MIR locals and must participate in Drop
+        // elaboration when their type (or a field type) requires drop.
+        let mut bindings = Vec::new();
+        collect_pattern_bindings(&hir, &mut bindings);
+        for (_, ty, _) in bindings {
+            self.checker.record_drop_type(ty);
+        }
         Ok(hir)
     }
 
@@ -6968,7 +7212,7 @@ fn type_mentions_param<'input>(ty: &crate::ast::Type<'input>, name: Symbol) -> b
                 })
         }
         Type::Reference { inner, .. } => type_mentions_param(inner, name),
-        Type::Slice(inner, _) | Type::Pointer(inner, _) => type_mentions_param(inner, name),
+        Type::Slice(inner, _) | Type::Pointer(inner, _, _) => type_mentions_param(inner, name),
         Type::Array(elem, _, _) => type_mentions_param(elem, name),
         Type::Tuple(elems, _) => elems.iter().any(|t| type_mentions_param(t, name)),
         Type::Function { params, ret, .. } => {
@@ -6980,7 +7224,7 @@ fn type_mentions_param<'input>(ty: &crate::ast::Type<'input>, name: Symbol) -> b
 
 /// Collect every variable binding (`HirPattern::Ident`) in a pattern,
 /// recursively, into `out` as `(name, type, span)` triples.
-fn collect_pattern_bindings<'input>(
+pub(super) fn collect_pattern_bindings<'input>(
     pattern: &HirPattern<'input>,
     out: &mut Vec<(Symbol, TypeId, Span)>,
 ) {

@@ -105,7 +105,12 @@ struct Prefetch<'a> {
     /// allocation per render for 1–2 entries.  Two inline slots cover that shape with the same
     /// `iter().find(..)` API, matching the file's existing inline-capacity discipline.
     foreign_names: smallvec::SmallVec<[(crate::ast::FileId, &'a str, usize); 2]>,
-    /// Resolved **top-level** labels: `(file, resolved text, escaped length)`.
+    /// Resolved **top-level** labels: `(file, resolved text, escaped extra)`.
+    ///
+    /// The third element is the escape **extra** — the delta the writer reserves against (it hands
+    /// it straight to `push_json_str_with_extra`) — **not** the escaped length; the estimator adds
+    /// the text length to it.  Reading it as a length is exactly the booking drift `estimate_cap`
+    /// shipped: `esc(s)` is `len + extra`, and the extra alone omits every message byte.
     ///
     /// `LabelText::resolve` is a materializing accessor (a Fluent render for a
     /// `Slug`), and both the estimator and the writer called it, so a slug label
@@ -120,7 +125,8 @@ impl<'a> Prefetch<'a> {
     fn of(diag: &'a Diagnostic<'_>) -> Self {
         let message = diag.display_message();
         let message_esc = escaped_extra(message.as_bytes());
-        let anchor_file = diag.spans.first().map(|s| s.file);
+        let primary = diag.spans.primary_ref();
+        let anchor_file = primary.first().map(|s| s.file);
         let anchor_name = anchor_file.and_then(|f| diag.file_name_for(f));
         let anchor_esc = anchor_name.map_or(20, esc);
         let foreign_names: smallvec::SmallVec<[(crate::ast::FileId, &'a str, usize); 2]> = diag
@@ -148,7 +154,7 @@ impl<'a> Prefetch<'a> {
         Self {
             message,
             message_esc,
-            primary: diag.spans.primary_ref(),
+            primary,
             anchor_file,
             anchor_name,
             anchor_esc,
@@ -452,6 +458,18 @@ impl JsonRenderer {
     /// `capacity_is_exact_for_dirty_inputs` is the oracle — a random dirty corpus asserting
     /// `len <= estimate && capacity == estimate` — so drift between this function and the writer
     /// fails CI instead of silently reallocating.
+    ///
+    /// **Reopening condition for the structural alternative.**  Every drift class fixed here was
+    /// repaired by re-deriving one hand-written constant, and the history shows how many turns that
+    /// takes (~9 under-reservations, each found by the oracle rather than by a reader).  The
+    /// structural answer is to run the writer once into a counting sink and reserve that count: the
+    /// writer cannot disagree with itself, so there is no constant to drift.  This repository
+    /// already has that shape — `short.rs`'s `FlattenSink` trait with its `FlatLen` sizing twin
+    /// renders the same machine once into a counter and once into the buffer, byte-exactly.  It was
+    /// not taken here because it doubles the write path: every `push_str`, escape scan and container
+    /// write happens twice per diagnostic, which is a real cost against the current single pass.
+    /// Reopen if a drift class ever escapes the corpus — i.e. a render reallocates without the dirty
+    /// corpus going red — because at that point the hand-edited constants are no longer proven.
     /// The extra bytes `pretty` adds to the compact estimate.
     ///
     /// Per-element chrome: an indented key with its colon and space, an indented array element, and an
@@ -507,10 +525,21 @@ impl JsonRenderer {
         let span_object_core = 104usize;
         let span_object =
             |file: crate::ast::FileId| span_object_core.saturating_add(pf.esc_for(file));
-        let label_element = |file: crate::ast::FileId, message: &str| {
+        // One formula for both label paths: `130 + esc_for(file) + esc(message)`, where
+        // `esc(message)` is `message.len() + escaped_extra(message)`.  The text length is the term
+        // the top-level path used to drop — it booked `Prefetch`'s escape *delta* as if it were the
+        // escaped length, so a label-heavy diagnostic under-reserved by the sum of its message
+        // lengths and reallocated once or twice instead of landing in one allocation, while the
+        // child path (which recomputed `esc`) was already right.  One closure, so there is no
+        // second expression to forget.  The paths differ only in where the delta comes from: a
+        // top-level label's was already scanned by `Prefetch::of` for the writer's
+        // `push_json_str_with_extra`, a child label's is scanned here.  Hence `extra` is a
+        // parameter and `len + extra` lives in exactly one place.
+        let label_element = |file: crate::ast::FileId, message: &str, extra: usize| {
             130usize
                 .saturating_add(pf.esc_for(file))
-                .saturating_add(esc(message))
+                .saturating_add(message.len())
+                .saturating_add(extra)
         };
         // The message's escaped extra was already computed by `Prefetch::of` for the writer;
         // rescanning it here was the duplicate O(n) pass that field exists to prevent.
@@ -535,15 +564,14 @@ impl JsonRenderer {
         // promised.  `wide` is deliberately the *upper* bound, not a digit computation: the estimator
         // runs before the line index exists, so it cannot resolve line/column.
         // Resolved once by `Prefetch::of`; `resolve()` is a Fluent render for a
-        // slug label, and the writer used to call it a second time.
+        // slug label, and the writer used to call it a second time.  The text and its escape delta
+        // are the two halves of `esc(message)`, so the gesture is now a sum through the shared
+        // `label_element` rather than a hand-written `130 + esc_for + extra` that read `extra` as
+        // the whole escaped length.
         let label_bytes: usize = pf
             .labels
             .iter()
-            .map(|(file, _, extra)| {
-                130usize
-                    .saturating_add(pf.esc_for(*file))
-                    .saturating_add(*extra)
-            })
+            .map(|(file, message, extra)| label_element(*file, message.as_ref(), *extra))
             .fold(0usize, |a, b| a.saturating_add(b));
         cap = cap.saturating_add(label_bytes);
         // The writer emits **nothing** for an empty code (`if let Some(code) && !code.code().is_empty()`,
@@ -651,7 +679,16 @@ impl JsonRenderer {
                         base = base.saturating_add(span_object(sp.file));
                     }
                     let labels = c.labels.iter().fold(labels, |acc, l| {
-                        acc.saturating_add(label_element(l.span.file, &l.message.resolve()))
+                        // Child labels are not hoisted in `Prefetch` (see `Prefetch::labels`), so
+                        // this is the one label path that pays for its own escape scan.  Handing
+                        // the delta to `label_element` — rather than the pre-escaped length — keeps
+                        // the `len + extra` rule out of the call sites.
+                        let message = l.message.resolve();
+                        acc.saturating_add(label_element(
+                            l.span.file,
+                            &message,
+                            escaped_extra(message.as_bytes()),
+                        ))
                     });
                     (base, styled, labels)
                 });
@@ -776,7 +813,9 @@ impl JsonRenderer {
         // estimator booked every span-shaped object's name from exactly this table, so a foreign
         // name can never be sized from one resolution and written from another — the drift class
         // the exactness oracle exists to catch is removed by construction, not by discipline.
-        let name_for = |file: crate::ast::FileId| -> Option<&str> { pf.name_for(file) };
+        // Every span-shaped object below resolves through `pf.name_for` directly; a local
+        // `let name_for = |file| pf.name_for(file)` forwarding closure only shadowed the method
+        // name and cost a second thing to keep in sync with it.
         // Every coordinate consumer — the primary span, additional spans, related
         // errors, the call chain, *and* labels/suggestions/children — resolves its
         // `line`/`column` through `anchor_linecol`, which returns `None` unless
@@ -906,7 +945,7 @@ impl JsonRenderer {
                 // unordered semantically, but the header contract promises these sections share
                 // one shape, and a consumer with a single `parse_span_object` should not meet two
                 // orderings.
-                match name_for(sp.file) {
+                match pf.name_for(sp.file) {
                     Some(name) => {
                         flat_key(o, "file");
                         Self::push_json_str(o, name);
@@ -951,7 +990,7 @@ impl JsonRenderer {
                 // process-local and must not leak into stable output.  Only an
                 // unresolvable foreign file falls back to the id, under a
                 // distinctly-named key.
-                match name_for(lbl.span.file) {
+                match pf.name_for(lbl.span.file) {
                     Some(name) => {
                         flat_key(o, "file");
                         Self::push_json_str(o, name);
@@ -1054,7 +1093,7 @@ impl JsonRenderer {
                         // generic `parse_span_object` had to special-case this one
                         // section — the redundancy costs ~20 bytes per related
                         // error and buys one parse path for every `*.span`.
-                        match name_for(sp.file) {
+                        match pf.name_for(sp.file) {
                             Some(name) => {
                                 flat_key(o, "file");
                                 Self::push_json_str(o, name);
@@ -1125,7 +1164,7 @@ impl JsonRenderer {
                         flat_key(o, "column");
                         super::fmt::push_uint(o, col);
                     }
-                    match name_for(sp.file) {
+                    match pf.name_for(sp.file) {
                         Some(name) => {
                             flat_key(o, "file");
                             Self::push_json_str(o, name);
@@ -1157,7 +1196,7 @@ impl JsonRenderer {
                             flat_key(o, "column");
                             super::fmt::push_uint(o, col);
                         }
-                        match name_for(lbl.span.file) {
+                        match pf.name_for(lbl.span.file) {
                             Some(name) => {
                                 flat_key(o, "file");
                                 Self::push_json_str(o, name);
@@ -1236,7 +1275,7 @@ impl JsonRenderer {
                             flat_key(o, "column");
                             super::fmt::push_uint(o, col);
                         }
-                        match name_for(part.span.file) {
+                        match pf.name_for(part.span.file) {
                             Some(name) => {
                                 flat_key(o, "file");
                                 Self::push_json_str(o, name);
@@ -1267,7 +1306,7 @@ impl JsonRenderer {
                             flat_key(o, "column");
                             super::fmt::push_uint(o, col);
                         }
-                        match name_for(sp.file) {
+                        match pf.name_for(sp.file) {
                             Some(name) => {
                                 flat_key(o, "file");
                                 Self::push_json_str(o, name);
@@ -1327,7 +1366,7 @@ impl JsonRenderer {
                     // and `call_chain_location_falls_back_when_anchor_is_unresolvable`
                     // pins that branch rather than letting the claim stand as an
                     // absolute.
-                    let entry_file = name_for(span.file);
+                    let entry_file = pf.name_for(span.file);
                     match entry_file {
                         Some(name) => {
                             flat_key(o, "file");
@@ -1648,7 +1687,20 @@ impl<'a> JsonContainer<'a> {
             } else {
                 0
             };
-        self.out.reserve(prefix + key.len() + 4);
+        // `element()` also repairs a *dangling* previous key by writing `null` (4 bytes) before its
+        // own separator, and it decides that from the position marker — so the same test here is
+        // the exact byte count, not an over-booking.  Without it that repair was the one push on
+        // this path outside the reserve, i.e. the one way `key()` could still reallocate after its
+        // own "everything this call pushes" rule.
+        let repair = if self
+            .pending_value_at
+            .is_some_and(|mark| self.out.len() == mark)
+        {
+            4
+        } else {
+            0
+        };
+        self.out.reserve(prefix + key.len() + 4 + repair);
         self.element();
         self.out.push('"');
         self.out.push_str(key);
@@ -1835,7 +1887,20 @@ fn next_json_escape_byte(b: &[u8]) -> Option<usize> {
 /// real `< 0x20` lane) plus Mycroft `has_zero` for `"` and `\\`.
 #[inline]
 fn escape_mask(x: u64) -> u64 {
-    lt_20(x) | eq_zero(x ^ QUOTE) | eq_zero(x ^ BACKSLASH)
+    lt_20(x) | structural_mask(x)
+}
+
+/// The **structural** escape lanes alone — `"` and `\\`, the only class that costs +1 rather
+/// than +5.
+///
+/// A named helper because `escaped_extra` needs this sub-mask on its own to split the combined mask
+/// into weight classes, while `escape_mask` ORs it in for the scanner.  Spelled out twice, the two
+/// would be two definitions of "structural", and the counter could charge a byte differently from
+/// the way the writer emits it.  Per-lane exactness is inherited from `eq_zero`: bit 7 of a lane is
+/// set iff that lane is `0x22`/`0x5C`.
+#[inline]
+fn structural_mask(x: u64) -> u64 {
+    eq_zero(x ^ QUOTE) | eq_zero(x ^ BACKSLASH)
 }
 
 /// Exact per-lane "byte `< 0x20`" mask — **no inter-lane borrow**.
@@ -1968,8 +2033,10 @@ fn needs_json_escape(s: &str) -> bool {
 
 /// Bytes [`push_json_escaped_str`] adds on top of `bytes.len()`.
 ///
-/// Walks 8 bytes at a time with the same [`escape_mask`] the scanner uses, so the count
-/// cannot drift from the bytes actually written *and* mirrors the writer's three weight
+/// Walks 8 bytes at a time with the same mask [`escape_mask`] builds — it composes the two pieces
+/// (`lt_20 | structural_mask`) locally rather than calling `escape_mask`, because the structural
+/// lanes are also the weight split below — so the count cannot drift from the bytes actually
+/// written *and* mirrors the writer's three weight
 /// classes: structural (`"`, `\` → 2 bytes, +1), the named C0 escapes (`\n`, `\r`, `\t`
 /// → 2 bytes, +1, the one class the first sketch of this helper got wrong by charging
 /// the full `\u00XX` width), and every other C0 byte (`\u00XX` → 6 bytes, +5).
@@ -1998,10 +2065,17 @@ fn escaped_extra(bytes: &[u8]) -> usize {
                 .try_into()
                 .expect("eight-byte window for the escape mask"),
         );
-        let mask = escape_mask(x);
+        // The structural lanes are built **once** and OR'd into the combined mask.  Calling
+        // `escape_mask(x)` and then recomputing `eq_zero(x ^ QUOTE) | eq_zero(x ^ BACKSLASH)` for the
+        // weight split ran the same two XOR/has-zero pairs twice per 8 bytes, on the estimator's
+        // path — the one that scans every string before the writer does.  The composition below is
+        // the definition `escape_mask` itself is written as (`lt_20 | structural_mask`), so the mask
+        // stays identical to the scanner's, and the three classes remain a partition of it: each
+        // flagged lane is structural, named, or the `wide` remainder charged +5.
+        let structural_lanes = structural_mask(x);
+        let mask = lt_20(x) | structural_lanes;
         if mask != 0 {
-            let structural =
-                ((eq_zero(x ^ QUOTE) | eq_zero(x ^ BACKSLASH)) & mask).count_ones() as usize;
+            let structural = (structural_lanes & mask).count_ones() as usize;
             let named = ((eq_zero(x ^ NEWLINE) | eq_zero(x ^ CR) | eq_zero(x ^ TAB)) & mask)
                 .count_ones() as usize;
             let wide = mask.count_ones() as usize - structural - named;
@@ -2536,7 +2610,7 @@ mod tests {
         wide.code = Some(ErrCode::unknown(
             "Xjunk_code_long_enough_that_the_booking_matters_0123456789",
         ));
-        // A **foreign** file: every span-shaped object emits `name_for(span.file)`, and that name is
+        // A **foreign** file: every span-shaped object emits `Prefetch::name_for(span.file)`, and that name is
         // longer than the anchor's — the shape `human.rs` tests and this oracle had no fixture for.
         let foreign_id = FileId::from_raw(9);
         let foreign_name = "vendor/generated/deeply/nested/some_very_long_generated_module_name.ps";
@@ -2638,6 +2712,22 @@ mod tests {
             }
             out
         }
+        // `dirty` returns *up to* `max` chars, so a fixture that needs a floor cannot use it.
+        // Repeating draws from the same alphabet until `min` is reached gives that floor; the C0
+        // byte pushed per draw keeps the padded message escape-dense, so the long-label fixture
+        // exercises the text term and the escape delta together rather than long-but-clean text.
+        fn dirty_at_least(state: &mut u64, min: usize) -> String {
+            let mut out = String::new();
+            while out.len() < min {
+                out.push_str(&dirty(state, 16));
+                out.push('\u{1}');
+            }
+            out
+        }
+        // Every byte escapes: C0 controls (the named `\n`/`\r`/`\t` class, the remaining
+        // `\u00XX` class, and the `\b`/`\f` pair the writer spells long), plus the two structural
+        // characters.  Ten chars × 10 = 100, which is the length scale the label term needs.
+        const CONTROL_DENSE: &str = "\u{1}\u{1f}\u{7}\n\r\t\u{8}\u{c}\"\\";
         fn assert_exact<const LVL: usize>(
             diag: &Diagnostic<'_>,
             cx: &crate::diagnostics::render::RenderCtx<'_>,
@@ -2755,6 +2845,26 @@ mod tests {
                 });
             }
             diag = diag.with_highlighted_note(crate::diagnostics::StyledString::new(parts));
+            // Several **long** label messages (100+ chars each).  Every other message in this
+            // corpus is ≤ 24 chars, i.e. smaller than the constant slack the estimate carries
+            // (base 192 + 64, plus the over-booked per-object constants), so the label term's text
+            // length was invisible here: a booking that dropped `message.len()` outright still
+            // rendered inside the estimate and still satisfied `capacity == estimate`, which is
+            // exactly how that term could be wrong while this oracle stayed green.  Two to five
+            // 100+-char labels outrun the slack by an order of magnitude, so the term has to be
+            // right — and the spans alternate anchor/foreign so both `esc_for` arms are booked
+            // alongside the length.
+            for i in 0..(2 + round % 4) {
+                let label_span = if i % 2 == 0 { span } else { foreign_span };
+                diag = diag.with_label(label_span, dirty_at_least(&mut state, 100));
+            }
+            // And one label whose message is **nothing but** escapes: the random alphabet is 15
+            // chars wide, so even a dense draw scatters its escape bytes singly between clean runs,
+            // and a run of `\u00XX` hits whose expansion dominates the message is a rare corner of
+            // that distribution.  This is 100 chars of nothing else — the named C0 class, the wide
+            // class, the `\b`/`\f` pair the writer spells long, and the two structural characters —
+            // so the escape *delta*, the other half of `esc(message)`, is the whole cost here.
+            diag = diag.with_label(span, CONTROL_DENSE.repeat(10));
             assert_exact::<0>(&diag, &cx, round, false);
             assert_exact::<2>(&diag, &cx, round, false);
             // Pretty mode had exactly one fixture shape; run the full dirty corpus through it so

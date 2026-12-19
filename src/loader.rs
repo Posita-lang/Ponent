@@ -336,6 +336,8 @@ pub fn resolve_and_check(
         programs.iter().map(|p| (p.span.file, *p)).collect();
     let mut export_names: rustc_hash::FxHashMap<FileId, rustc_hash::FxHashSet<Symbol>> =
         Default::default();
+    let mut public_export_names: rustc_hash::FxHashMap<FileId, rustc_hash::FxHashSet<Symbol>> =
+        Default::default();
 
     // 1) Module resolution — record which module each site resolves to
     //    (unresolved sites are dropped from the graph so the cycle pass
@@ -352,8 +354,30 @@ pub fn resolve_and_check(
                     let names = export_names
                         .entry(to)
                         .or_insert_with(|| prog.items.iter().filter_map(item_name).collect());
+                    let public_names = public_export_names.entry(to).or_insert_with(|| {
+                        prog.items
+                            .iter()
+                            .filter(|item| item.is_pub())
+                            .filter_map(item_name)
+                            .collect()
+                    });
                     for item in items {
+                        if public_names.contains(item) {
+                            continue;
+                        }
                         if names.contains(item) {
+                            diags.push(
+                                Diagnostic::error(format!(
+                                    "item `{}` in module `{target}` is private",
+                                    item.as_str()
+                                ))
+                                .with_code_str("E-import-private")
+                                .with_span(site.span)
+                                .with_help(format!(
+                                    "mark `{}` with `pub` in module `{target}` to export it",
+                                    item.as_str()
+                                )),
+                            );
                             continue;
                         }
                         let mut diag = Diagnostic::error(format!(
@@ -999,6 +1023,65 @@ mod tests {
                 .iter()
                 .any(|s| format!("{s:?}").contains("add"))),
             "did-you-mean for the item missing: {:?}",
+            diags
+        );
+    }
+
+    #[test]
+    fn private_item_import_is_diagnosed_distinct_from_missing_item() {
+        let mut b = MemoryBackend::new();
+        b.insert_file(
+            "/src/a.pos",
+            "import utils::math::{public_add, hidden};\ndef f() -> Int<32> { return 0; }",
+        );
+        b.insert_file(
+            "/src/utils/math.pos",
+            "pub def public_add(a: Int<32>, b: Int<32>) -> Int<32> { return a + b; }
+             def hidden(a: Int<32>) -> Int<32> { return a; }",
+        );
+        let sm = SourceMap::new();
+        let a = parse_registered(&b, &sm, "/src/a.pos", "a");
+        let m = parse_registered(&b, &sm, "/src/utils/math.pos", "utils::math");
+        let diags = resolve_and_check(&[&a.program, &m.program], &sm);
+        assert_eq!(diags.len(), 1, "only the private import must fail: {:?}", diags);
+        assert!(
+            diags[0]
+                .message()
+                .contains("item `hidden` in module `utils::math` is private"),
+            "private item must be diagnosed as private: {:?}",
+            diags
+        );
+        assert_eq!(
+            diags[0].code(),
+            Some(&crate::diagnostics::ErrCode::new("E-import-private"))
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.message().contains("has no item `hidden`")),
+            "a private item must not be misreported as missing: {:?}",
+            diags
+        );
+    }
+
+    #[test]
+    fn public_item_import_is_accepted() {
+        let mut b = MemoryBackend::new();
+        b.insert_file(
+            "/src/a.pos",
+            "import utils::math::{public_add};\ndef f() -> Int<32> { return 0; }",
+        );
+        b.insert_file(
+            "/src/utils/math.pos",
+            "pub def public_add(a: Int<32>, b: Int<32>) -> Int<32> { return a + b; }",
+        );
+        let sm = SourceMap::new();
+        let a = parse_registered(&b, &sm, "/src/a.pos", "a");
+        let m = parse_registered(&b, &sm, "/src/utils/math.pos", "utils::math");
+        let diags = resolve_and_check(&[&a.program, &m.program], &sm);
+        assert!(
+            diags.is_empty(),
+            "public item import must be accepted: {:?}",
             diags
         );
     }

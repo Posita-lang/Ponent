@@ -30,7 +30,7 @@ mod shuttle_backend {
 
     impl<T: ?Sized> Mutex<T> {
         pub fn lock(&self) -> MutexGuard<'_, T> {
-            MutexGuard(self.0.lock().unwrap_or_else(|e| e.into_inner()))
+            MutexGuard(Some(self.0.lock().unwrap_or_else(|e| e.into_inner())))
         }
 
         pub fn get_mut(&mut self) -> &mut T {
@@ -44,19 +44,23 @@ mod shuttle_backend {
         }
     }
 
-    pub struct MutexGuard<'a, T: ?Sized>(sh::MutexGuard<'a, T>);
+    pub struct MutexGuard<'a, T: ?Sized>(Option<sh::MutexGuard<'a, T>>);
 
     impl<T: ?Sized> Deref for MutexGuard<'_, T> {
         type Target = T;
 
         fn deref(&self) -> &T {
-            &self.0
+            self.0
+                .as_ref()
+                .expect("MutexGuard dereferenced while its lock is moved out")
         }
     }
 
     impl<T: ?Sized> DerefMut for MutexGuard<'_, T> {
         fn deref_mut(&mut self) -> &mut T {
-            &mut self.0
+            self.0
+                .as_mut()
+                .expect("MutexGuard dereferenced while its lock is moved out")
         }
     }
 
@@ -123,16 +127,18 @@ mod shuttle_backend {
 
         /// In-place wait matching parking_lot's shape: the guard never moves
         /// ownership, so call sites compile unchanged across backends.
+        ///
+        /// The inner guard is moved out into an `Option` so a panic inside
+        /// shuttle's `Condvar::wait` (scheduler assertion / deadlock detector)
+        /// unwinds with `None`: dropping the wrapper then does not release the
+        /// mutex a second time over moved-from bits.
         pub fn wait<T>(&self, guard: &mut MutexGuard<'_, T>) {
-            // SAFETY: `guard` is exclusively borrowed for the whole call, so
-            // no alias can observe the moved-out slot; the value is written
-            // back before the borrow ends (no panic path between read/write —
-            // `into_inner` on the poison error returns normally).
-            let owned = unsafe { core::ptr::read(&guard.0) };
+            let owned = guard
+                .0
+                .take()
+                .expect("Condvar::wait called with an already-moved-out guard");
             let owned = self.0.wait(owned).unwrap_or_else(|e| e.into_inner());
-            unsafe {
-                core::ptr::write(&mut guard.0, owned);
-            }
+            guard.0 = Some(owned);
         }
 
         pub fn notify_all(&self) {

@@ -139,10 +139,40 @@ impl QueryJob {
 
 /// Latch state machine — the single canonical state word, merged from
 /// the old per-waiter `completed: Mutex<bool>` + `poisoned: Mutex<bool>`
-/// pair (two locks → one byte).
-const LATCH_WAITING: u8 = 0;
-const LATCH_COMPLETED: u8 = 1;
-const LATCH_POISONED: u8 = 2;
+/// pair (two locks → one byte).  Kept as a `#[repr(u8)]` enum so the
+/// atomic word has exactly the three legal values; `decode` rejects any
+/// corrupted value instead of silently treating it as `Waiting` (which
+/// would park a waiter forever).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LatchState {
+    Waiting = 0,
+    Completed = 1,
+    Poisoned = 2,
+}
+
+impl LatchState {
+    #[inline]
+    fn decode(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Waiting),
+            1 => Some(Self::Completed),
+            2 => Some(Self::Poisoned),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn decode_or_reject(raw: u8) -> Result<Self, ()> {
+        match Self::decode(raw) {
+            Some(state) => Ok(state),
+            None => {
+                debug_assert!(false, "corrupted QueryLatch state byte: {raw}");
+                Err(())
+            }
+        }
+    }
+}
 
 /// Bounded spin before parking (Perf Book §13.2).
 ///
@@ -184,8 +214,8 @@ struct LatchPark;
 /// `notify_all`.
 #[derive(Debug)]
 struct LatchInner {
-    /// The canonical state: `LATCH_WAITING` while the query runs, then
-    /// `LATCH_COMPLETED` or `LATCH_POISONED`, written exactly once.
+    /// The canonical state: `Waiting` while the query runs, then
+    /// `Completed` or `Poisoned`, written exactly once.
     state: AtomicU8,
     /// Threads currently parked on `cv`.  Kept OUTSIDE the park mutex so
     /// the RAII decrement guard needs no raw pointer and does not borrow
@@ -225,7 +255,7 @@ impl QueryLatch {
     pub fn new() -> Self {
         QueryLatch {
             inner: Arc::new(LatchInner {
-                state: AtomicU8::new(LATCH_WAITING),
+                state: AtomicU8::new(LatchState::Waiting as u8),
                 waiters: AtomicU32::new(0),
                 park: std::sync::OnceLock::new(),
             }),
@@ -241,10 +271,10 @@ impl QueryLatch {
         // lock, no allocation, no syscall.  `spin_loop` hints the core
         // to save power instead of burning full tilt.
         for i in 0..LATCH_SPIN_LIMIT {
-            match self.inner.state.load(Ordering::Acquire) {
-                LATCH_COMPLETED => return Ok(()),
-                LATCH_POISONED => return Err(()),
-                _ => {
+            match LatchState::decode_or_reject(self.inner.state.load(Ordering::Acquire)) {
+                Ok(LatchState::Completed) => return Ok(()),
+                Ok(LatchState::Poisoned) => return Err(()),
+                Ok(LatchState::Waiting) => {
                     if i < LATCH_HOT_SPINS {
                         std::hint::spin_loop();
                     } else {
@@ -257,6 +287,7 @@ impl QueryLatch {
                         std::hint::spin_loop();
                     }
                 }
+                Err(()) => return Err(()),
             }
         }
 
@@ -307,37 +338,47 @@ impl QueryLatch {
             .get_or_init(|| (Mutex::new(LatchPark::default()), Condvar::new()));
         let mut park = park_mu.lock();
         loop {
-            match self.inner.state.load(Ordering::Acquire) {
-                LATCH_COMPLETED => return Ok(()),
-                LATCH_POISONED => return Err(()),
-                _ => cv.wait(&mut park),
+            match LatchState::decode_or_reject(self.inner.state.load(Ordering::Acquire)) {
+                Ok(LatchState::Completed) => return Ok(()),
+                Ok(LatchState::Poisoned) => return Err(()),
+                Ok(LatchState::Waiting) => cv.wait(&mut park),
+                Err(()) => return Err(()),
             }
         }
     }
 
     /// Signal that the query is complete and resume all waiting threads.
     pub fn set(&self) {
-        self.resolve(LATCH_COMPLETED);
+        self.resolve(LatchState::Completed);
     }
 
     /// Poison the latch: wake every blocked waiter and make `wait_on`
     /// return `Err`.  Called when the computing thread panicked,
     /// so blocked threads are woken with an error instead of hanging.
     pub fn poison(&self) {
-        self.resolve(LATCH_POISONED);
+        self.resolve(LatchState::Poisoned);
     }
 
     /// Transition the latch to `to` (Completed or Poisoned) and wake all
     /// parked waiters with one `notify_all` — never one syscall per
     /// waiter.  The latch is one-shot: the first transition wins.
-    fn resolve(&self, to: u8) {
+    fn resolve(&self, to: LatchState) {
+        debug_assert!(
+            matches!(to, LatchState::Completed | LatchState::Poisoned),
+            "latch resolve target must be Completed or Poisoned"
+        );
         // AcqRel: a waiter that loads the new state (Acquire) also sees
         // everything published before this point (e.g. the value
         // inserted into the query cache before `signal_complete`).
         if self
             .inner
             .state
-            .compare_exchange(LATCH_WAITING, to, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(
+                LatchState::Waiting as u8,
+                to as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
             .is_err()
         {
             // The latch was already resolved (set racing poison, or a
@@ -383,7 +424,7 @@ impl QueryLatch {
     /// closes the "spurious cross-thread cycle after completion" window.  Narrowing this to
     /// `== LATCH_COMPLETED` would make poisoned edges walker-visible again.
     pub fn is_complete(&self) -> bool {
-        self.inner.state.load(Ordering::Acquire) != LATCH_WAITING
+        self.inner.state.load(Ordering::Acquire) != LatchState::Waiting as u8
     }
 }
 

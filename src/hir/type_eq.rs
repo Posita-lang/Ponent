@@ -72,8 +72,9 @@ fn type_eq_ignoring_spans_renamed<'input>(
                 ..
             },
         ) => m1 == m2 && type_eq_ignoring_spans_renamed(i1, i2, exists_params, symbols, rename),
-        (crate::ast::Type::Pointer(t1, _), crate::ast::Type::Pointer(t2, _)) => {
-            type_eq_ignoring_spans_renamed(t1, t2, exists_params, symbols, rename)
+        (crate::ast::Type::Pointer(t1, m1, _), crate::ast::Type::Pointer(t2, m2, _)) => {
+            m1 == m2
+                && type_eq_ignoring_spans_renamed(t1, t2, exists_params, symbols, rename)
         }
         (crate::ast::Type::Slice(t1, _), crate::ast::Type::Slice(t2, _)) => {
             type_eq_ignoring_spans_renamed(t1, t2, exists_params, symbols, rename)
@@ -276,7 +277,7 @@ fn binder_free_in(name: Symbol, ty: &crate::ast::Type) -> bool {
                 })
         }
         crate::ast::Type::Reference { inner, .. } => binder_free_in(name, inner),
-        crate::ast::Type::Pointer(t, _) => binder_free_in(name, t),
+        crate::ast::Type::Pointer(t, _, _) => binder_free_in(name, t),
         crate::ast::Type::Slice(t, _) => binder_free_in(name, t),
         crate::ast::Type::Array(t, _, _) => binder_free_in(name, t),
         crate::ast::Type::Tuple(es, _) => es.iter().any(|t| binder_free_in(name, t)),
@@ -1605,7 +1606,7 @@ pub(crate) fn expr_free_in(name: Symbol, e: &crate::ast::Expr) -> bool {
         // Multi-segment path (`Module::Type::item`): the components are
         // module/type/method names, never value bindings — the rename
         // never touches them.
-        crate::ast::Expr::Path(..) => false,
+        crate::ast::Expr::Path(..) | crate::ast::Expr::GenericPath(..) => false,
         crate::ast::Expr::Tuple(es, _) => es.iter().any(|x| expr_free_in(name, x)),
         crate::ast::Expr::Array(es, _) => es.iter().any(|x| expr_free_in(name, x)),
         crate::ast::Expr::Closure {

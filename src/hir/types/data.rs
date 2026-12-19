@@ -343,6 +343,7 @@ pub enum TypeData {
         trait_id: DefId,
         name: Symbol,
         self_ty: TypeId,
+        args: Vec<TypeId>,
     },
     InferVar {
         id: usize,

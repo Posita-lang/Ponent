@@ -469,6 +469,11 @@ title = "precondition not satisfied by these arguments"
 category = "type"
 explain = "E120.md"
 
+[codes.E121]
+title = "top-level binding initializer is not a compile-time constant"
+category = "generic"
+explain = "E121.md"
+
 [codes.E601]
 title = "invalid safe cast"
 category = "type"

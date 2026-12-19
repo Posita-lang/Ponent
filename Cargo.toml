@@ -194,6 +194,10 @@ reqwest = { version = "0.12", default-features = false, features = [
 # build-script dependency graph.
 ponent-codegen = { path = "tools/codegen", version = "0.0.0", default-features = false }
 
+[profile.dev]
+# "line-tables-only" keeps panic locations at ~10x less
+debug = 0
+
 [profile.test]
 debug = 0
 

@@ -1,4 +1,5 @@
 use crate::ast::FileId;
+use crate::hir::infer::{Constraint, InferenceContext, MatchBranchSet};
 use crate::hir::symbol::SymbolTable;
 use crate::hir::traits::TraitEnv;
 use crate::hir::traits::solver::builtins::{BuiltinTrait, BuiltinTraitRegistry};
@@ -37,6 +38,9 @@ pub struct SelectionContext<'a, 'input> {
     pub caller_bounds: &'a [Predicate],
     /// Projection cache for associated type normalization.
     pub proj_cache: &'a ProjectionCache,
+    /// Suspended match branch table supplied by the inference context.
+    /// Empty when the caller has no match constraints to discharge.
+    pub match_branches: &'a [MatchBranchSet],
 }
 
 /// Maximum recursion depth for trait resolution before overflow.
@@ -134,6 +138,7 @@ impl<'a, 'input> SelectionContext<'a, 'input> {
             builtin_registry,
             proj_cache,
             caller_bounds,
+            match_branches: &[],
         }
     }
 
@@ -215,6 +220,53 @@ impl<'a, 'input> SelectionContext<'a, 'input> {
         }
     }
 
+    /// Find a matching `ProjectionEq` caller-bound assumption:
+    /// `where SelfTy: Trait<Args, Assoc = Value>`.
+    fn matching_projection_assumption(
+        &self,
+        trait_id: DefId,
+        self_ty: TypeId,
+        args: &[TypeId],
+        assoc_name: &Symbol,
+    ) -> Option<TypeId> {
+        let resolved_self = self.ctx.resolve_binding(self_ty);
+        let resolved_args: Vec<TypeId> = args
+            .iter()
+            .map(|&arg| self.ctx.resolve_binding(arg))
+            .collect();
+        for bound in self.caller_bounds.iter().rev() {
+            let Predicate::ProjectionEq {
+                trait_id: bound_trait,
+                self_ty: bound_self,
+                args: bound_args,
+                assoc_name: bound_assoc,
+                value: bound_value,
+            } = bound
+            else {
+                continue;
+            };
+            if *bound_trait != trait_id
+                || bound_assoc != assoc_name
+                || bound_args.len() != resolved_args.len()
+            {
+                continue;
+            }
+            if self.ctx.resolve_binding(*bound_self) != resolved_self {
+                continue;
+            }
+            if bound_args
+                .iter()
+                .zip(resolved_args.iter())
+                .all(|(&bound_arg, &proj_arg)| {
+                    self.ctx.resolve_binding(bound_arg) == proj_arg
+                })
+            {
+                return Some(*bound_value);
+            }
+        }
+        None
+    }
+
     // ── Projection handling ──
 
     /// Handle `<SelfTy as Trait>::AssocName == Value` — resolve the projection
@@ -223,15 +275,29 @@ impl<'a, 'input> SelectionContext<'a, 'input> {
         &mut self,
         trait_id: DefId,
         self_ty: TypeId,
+        args: &[TypeId],
         assoc_name: &Symbol,
         value: TypeId,
         cause: &ObligationCause,
     ) -> Result<ImplSource, SolveError> {
         let resolved_self = self.ctx.resolve_binding(self_ty);
+        if let Some(assumed_value) =
+            self.matching_projection_assumption(trait_id, resolved_self, args, assoc_name)
+        {
+            self.ctx
+                .unify(value, assumed_value)
+                .map_err(|e| SolveError::Mismatch {
+                    expected: value,
+                    found: assumed_value,
+                    span: cause.span,
+                    note: format!("unify failed: {e:?}"),
+                })?;
+            return Ok(ImplSource::Param(vec![]));
+        }
         let proj = ProjectionTy {
             trait_id,
             self_ty: resolved_self,
-            args: vec![],
+            args: args.to_vec(),
             assoc_name: *assoc_name,
         };
         let normalized = project::normalize_projection(
@@ -276,6 +342,22 @@ impl<'a, 'input> SelectionContext<'a, 'input> {
         cause: &ObligationCause,
     ) -> Result<ImplSource, SolveError> {
         let resolved_self = self.ctx.resolve_binding(projection.self_ty);
+        if let Some(assumed_value) = self.matching_projection_assumption(
+            projection.trait_id,
+            resolved_self,
+            &projection.args,
+            &projection.assoc_name,
+        ) {
+            self.ctx
+                .unify(target, assumed_value)
+                .map_err(|e| SolveError::Mismatch {
+                    expected: target,
+                    found: assumed_value,
+                    span: cause.span,
+                    note: format!("unify failed: {e:?}"),
+                })?;
+            return Ok(ImplSource::Param(vec![]));
+        }
         let proj = ProjectionTy {
             trait_id: projection.trait_id,
             self_ty: resolved_self,
@@ -367,11 +449,20 @@ impl<'a, 'input> SolverDelegate<'input> for SelectionContext<'a, 'input> {
         &mut self,
         trait_id: DefId,
         self_ty: TypeId,
+        args: &[TypeId],
         assoc_name: crate::symbol::Symbol,
         target: TypeId,
         cause: &ObligationCause,
     ) -> Result<ImplSource, SolveError> {
-        SelectionContext::handle_projection_eq(self, trait_id, self_ty, &assoc_name, target, cause)
+        SelectionContext::handle_projection_eq(
+            self,
+            trait_id,
+            self_ty,
+            args,
+            &assoc_name,
+            target,
+            cause,
+        )
     }
 
     fn handle_projection_normalize(
@@ -386,6 +477,102 @@ impl<'a, 'input> SolverDelegate<'input> for SelectionContext<'a, 'input> {
     fn default_variables(&mut self) -> Result<(), crate::hir::types::TypeError> {
         Ok(())
     }
+
+    fn discharge_match(
+        &mut self,
+        scrutinee: TypeId,
+        branches_id: (usize, usize),
+    ) -> Result<Vec<Obligation>, ()> {
+        let shape = InferenceContext::shape_of_type(&*self.ctx, scrutinee);
+        let (start, count) = branches_id;
+        if start >= self.match_branches.len() {
+            return Err(());
+        }
+        let end = start.saturating_add(count).min(self.match_branches.len());
+        let slice = &self.match_branches[start..end];
+        let mut chosen: Option<&[Constraint]> = None;
+        for branch in slice {
+            if branch.shape_pattern == shape {
+                chosen = Some(&branch.continuation);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            if count == 0 {
+                return Err(());
+            }
+            let first = &self.match_branches[start];
+            if !first.else_continuation.is_empty() {
+                chosen = Some(&first.else_continuation);
+            }
+        }
+        let chain = chosen.ok_or(())?;
+        let mut out = Vec::with_capacity(chain.len());
+        for constraint in chain {
+            let predicate = constraint_to_solver_predicate(constraint).ok_or(())?;
+            out.push(Obligation {
+                cause: ObligationCause {
+                    span: constraint_span(constraint),
+                    code: ObligationCauseCode::Misc,
+                },
+                predicate,
+                recursion_depth: 0,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn constraint_span(c: &Constraint) -> crate::ast::Span {
+    match c {
+        Constraint::Eq(_, _, span, _)
+        | Constraint::Sub(_, _, span)
+        | Constraint::Match { span, .. }
+        | Constraint::Exists { span, .. }
+        | Constraint::Forall { span, .. }
+        | Constraint::Instance { span, .. }
+        | Constraint::Let { span, .. }
+        | Constraint::ExitRegion { span, .. }
+        | Constraint::LetBarrier { span, .. } => *span,
+    }
+}
+
+/// Convert an old-solver match-branch continuation constraint into the new
+/// solver predicate form. Quantifier/administrative constraints have no
+/// exact predicate representation yet, so conversion fails closed.
+fn constraint_to_solver_predicate(c: &Constraint) -> Option<Predicate> {
+    match c {
+        Constraint::Eq(a, b, _, _) => Some(Predicate::Eq { a: *a, b: *b }),
+        Constraint::Sub(sub, sup, _) => Some(Predicate::Sub { sub: *sub, sup: *sup }),
+        Constraint::Match {
+            scrutinee,
+            branches_id,
+            ..
+        } => Some(Predicate::Match {
+            scrutinee: *scrutinee,
+            branches_id: *branches_id,
+        }),
+        Constraint::Instance {
+            scheme_ty,
+            instantiation_ty,
+            ..
+        } => Some(Predicate::Instance {
+            scheme_ty: *scheme_ty,
+            instantiation_ty: *instantiation_ty,
+        }),
+        Constraint::Let {
+            def_constraint,
+            body_constraint,
+            ..
+        } => Some(Predicate::Let {
+            def: Box::new(constraint_to_solver_predicate(def_constraint)?),
+            body: Box::new(constraint_to_solver_predicate(body_constraint)?),
+        }),
+        Constraint::Exists { .. }
+        | Constraint::Forall { .. }
+        | Constraint::ExitRegion { .. }
+        | Constraint::LetBarrier { .. } => None,
+    }
 }
 
 #[cfg(all(test, not(feature = "shuttle")))]
@@ -396,6 +583,57 @@ mod tests {
     use crate::hir::traits::solver::obligation::{ObligationCause, ObligationCauseCode, Predicate};
     use crate::hir::traits::solver::project::ProjectionCache;
     use crate::hir::types::{CrateId, DefId};
+
+    #[test]
+    fn test_discharge_match_uses_registered_branches() {
+        use crate::hir::infer::{EqOrigin, MatchBranchSet, PrincipalShape};
+        use std::sync::Arc;
+
+        let mut ctx = TypeContext::new();
+        let trait_env = TraitEnv::new();
+        let symbols = crate::hir::symbol::SymbolTable::new(CrateId(DefId(0)));
+        let builtin_registry = BuiltinTraitRegistry::new();
+        let proj_cache = ProjectionCache::new();
+        let caller_bounds: [Predicate; 0] = [];
+        let int_ty = ctx.int(32, true);
+        let span = crate::ast::Span::new(FileId::DUMMY, 0, 0);
+        let branches = vec![MatchBranchSet {
+            shape_pattern: PrincipalShape::Integer,
+            continuation: Arc::from(vec![Constraint::Eq(
+                int_ty,
+                int_ty,
+                span,
+                EqOrigin::Normal,
+            )]),
+            else_continuation: Arc::from(Vec::new() as Vec<Constraint>),
+        }];
+
+        let mut selcx = SelectionContext::new(
+            &mut ctx,
+            &trait_env,
+            &symbols,
+            &builtin_registry,
+            &proj_cache,
+            &caller_bounds,
+        );
+        selcx.match_branches = &branches;
+        let out = <SelectionContext as SolverDelegate>::discharge_match(
+            &mut selcx,
+            int_ty,
+            (0, 1),
+        )
+        .expect("matching branch must discharge");
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            out[0].predicate,
+            Predicate::Eq { a, b } if a == int_ty && b == int_ty
+        ));
+        assert!(
+            <SelectionContext as SolverDelegate>::discharge_match(&mut selcx, int_ty, (0, 0))
+                .is_err(),
+            "zero-count branch set must fail closed"
+        );
+    }
 
     #[test]
     fn test_overflow_at_max_depth() {

@@ -6,8 +6,8 @@
 //! see an `io::Write`; sinks never see a `Diagnostic`.
 
 use crate::diagnostics::render::{
-    PRELOAD_SLOTS, PreloadedSource, RenderCtx, Renderer, SharedRenderState, SharedSources,
-    source_fingerprint,
+    Fingerprint, PRELOAD_SLOTS, PreloadedSource, RenderCtx, Renderer, SharedRenderState,
+    SharedSources, source_fingerprint,
 };
 use crate::diagnostics::sink::{DiagnosticSink, MakeSink};
 use crate::diagnostics::{DiagFilter, DiagOpts, Diagnostic, LineIndex, SharedSourceTables};
@@ -656,7 +656,7 @@ static_assertions::const_assert!(SHARED_INDEX_SHARDS & (SHARED_INDEX_SHARDS - 1)
 /// triggered the flush is inserted right after).
 const SHARED_INDEX_SHARD_MAX: usize = 64;
 
-type SharedIndexKey = (u32, usize, u128);
+type SharedIndexKey = (u32, usize, Fingerprint);
 type SharedIndexShard = std::sync::RwLock<rustc_hash::FxHashMap<SharedIndexKey, (u64, Prebuilt)>>;
 
 fn shared_index_shards() -> &'static [SharedIndexShard] {
@@ -676,7 +676,11 @@ fn shared_index_shard(id: crate::ast::FileId) -> &'static SharedIndexShard {
 }
 
 /// Look a table up process-wide; the caller still has to confirm the content hash.
-fn shared_lookup(id: crate::ast::FileId, len: usize, fingerprint: u128) -> Option<(u64, Prebuilt)> {
+fn shared_lookup(
+    id: crate::ast::FileId,
+    len: usize,
+    fingerprint: Fingerprint,
+) -> Option<(u64, Prebuilt)> {
     shared_index_shard(id)
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -688,7 +692,7 @@ fn shared_lookup(id: crate::ast::FileId, len: usize, fingerprint: u128) -> Optio
 fn shared_insert(
     id: crate::ast::FileId,
     len: usize,
-    fingerprint: u128,
+    fingerprint: Fingerprint,
     hash: u64,
     prebuilt: &Prebuilt,
 ) {
@@ -1040,7 +1044,11 @@ fn build_string_pools(workers: usize) -> Vec<crate::diagnostics::sink::BufferPoo
     use crate::diagnostics::sink::{BufferPool, PoolPolicy};
     let workers = workers.max(1);
     let per_pool = (POOL_BYTE_BUDGET / workers).max(POOL_BYTE_BUDGET_MIN);
-    let slots = (per_pool / POOL_BYTE_BUDGET_MIN).max(2);
+    // Slot count is a count bound only; the byte budget still bounds retained bytes.  Using
+    // `POOL_BYTE_BUDGET_MIN` (8 KiB) as the divisor capped the pool at 8 small buffers at 8
+    // workers even when those buffers are ~1 KiB each, discarding reusable buffers across LSP
+    // publishes.  Size from a typical small buffer instead.
+    let slots = (per_pool / 1024).max(2);
     let oversize_cap = oversize_ceiling(workers);
     (0..workers)
         .map(|_| {
@@ -1367,15 +1375,15 @@ struct Classified {
     is_warning: bool,
     promoted: bool,
     weight: usize,
-    first_file: Option<crate::ast::FileId>,
 }
 
 /// Classify one diagnostic; `None` means the filter rejected it (the caller skips it).
+/// Returns the per-entry facts plus the identity key used for `FilesSeen` insertion.
 fn classify(
     diag: &Diagnostic<'_>,
     verdict: crate::diagnostics::FilterVerdict,
     warn_is_error: bool,
-) -> Option<Classified> {
+) -> Option<(Classified, Option<crate::ast::FileId>)> {
     if !verdict.keeps() {
         return None;
     }
@@ -1396,13 +1404,16 @@ fn classify(
         + diag.children.len() * 2
         + diag.related_errors.len() * 2
         + diag.message_unchecked().len() / 32;
-    Some(Classified {
-        is_error,
-        is_warning,
-        promoted: is_warning && warn_is_error,
-        weight,
-        first_file: primary_spans.first().map(|s| s.file),
-    })
+    let first_file = primary_spans.first().map(|s| s.file);
+    Some((
+        Classified {
+            is_error,
+            is_warning,
+            promoted: is_warning && warn_is_error,
+            weight,
+        },
+        first_file,
+    ))
 }
 
 /// Result of Phase 1: the admitted diagnostics in emission order, plus every tallied value.
@@ -1469,24 +1480,31 @@ fn phase1_chunk<'r, 'src>(
                 is_warning,
                 promoted: is_warning && warn_is_error,
                 weight: 0,
-                first_file,
             }));
             continue;
         }
-        let class = classify(diag, *verdict, warn_is_error);
-        if let Some(class) = &class {
-            // The silent-wrong-output class this closes: an un-humanized diagnostic keys the file set
-            // and the line tables on *constructor-default* spans and renders an empty message, with
-            // no signal at all.  Survivors only — a filtered diagnostic is never rendered.
-            debug_assert!(
-                diag.is_humanized(),
-                "batch entry points require humanized diagnostics — run `DiagCtxt::humanize_pending` first (the `&mut` variants do it for you)"
-            );
-            if track_files && (class.is_error || class.is_warning) {
-                files.insert(diag.file_name(), class.first_file);
+        match classify(diag, *verdict, warn_is_error) {
+            Some((class, first_file)) => {
+                // The silent-wrong-output class this closes: an un-humanized diagnostic keys the file set
+                // and the line tables on *constructor-default* spans and renders an empty message, with
+                // no signal at all.  Survivors only — a filtered diagnostic is never rendered.
+                //
+                // The assert is unconditional, not debug-only: in release the alternative is a batch
+                // that renders with no message, no labels and no help — degraded output the consumer
+                // cannot distinguish from a genuinely empty diagnostic.  A loud panic on a contract
+                // breach is the better trade, and it is the same severity the render path's twin guard
+                // uses (see the containment note below).
+                assert!(
+                    diag.is_humanized(),
+                    "batch entry points require humanized diagnostics — run `DiagCtxt::humanize_pending` first (the `&mut` variants do it for you)"
+                );
+                if track_files && (class.is_error || class.is_warning) {
+                    files.insert(diag.file_name(), first_file);
+                }
+                classified.push(Some(class));
             }
+            None => classified.push(None),
         }
-        classified.push(class);
     }
     ChunkPass { classified, files }
 }
@@ -1528,26 +1546,47 @@ fn phase1<'r, 'src>(
         let mut slots: Vec<Option<ChunkPass>> = (0..chunk_count).map(|_| None).collect();
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunk_count);
+            let mut spawn_failed = false;
             // The mask is chunked with the *same* split so each worker sees its own slice; it is
             // aligned with `items` by construction (`humanize_and_emit_to` builds it over the same
             // emission order).
             let mut mask_chunks = admitted.map(|m| m.chunks(chunk));
-            for (slot, items_chunk) in slots.iter_mut().zip(items.chunks(chunk)) {
+            for (idx, items_chunk) in items.chunks(chunk).enumerate() {
                 let chunk_mask = mask_chunks.as_mut().and_then(std::iter::Iterator::next);
-                handles.push(scope.spawn(move || {
-                    *slot = Some(phase1_chunk(
+                if !spawn_failed {
+                    // `Builder::spawn_scoped` instead of `scope.spawn`: OS spawn failure must
+                    // degrade to inline work for the remaining chunks, not panic the whole batch.
+                    // The closure captures only Copy inputs, so a failed spawn can still compute
+                    // this chunk inline.
+                    match std::thread::Builder::new().spawn_scoped(scope, move || {
+                        phase1_chunk(items_chunk, warn_is_error, track_files, chunk_mask)
+                    }) {
+                        Ok(handle) => handles.push((idx, handle)),
+                        Err(_) => {
+                            spawn_failed = true;
+                            slots[idx] = Some(phase1_chunk(
+                                items_chunk,
+                                warn_is_error,
+                                track_files,
+                                chunk_mask,
+                            ));
+                        }
+                    }
+                } else {
+                    slots[idx] = Some(phase1_chunk(
                         items_chunk,
                         warn_is_error,
                         track_files,
                         chunk_mask,
                     ));
-                }));
+                }
             }
-            for handle in handles {
+            for (idx, handle) in handles {
                 // A panic here is a real bug (`phase1_chunk` only reads), so it is re-raised rather
                 // than becoming a silently missing chunk.
-                if let Err(payload) = handle.join() {
-                    std::panic::resume_unwind(payload);
+                match handle.join() {
+                    Ok(pass) => slots[idx] = Some(pass),
+                    Err(payload) => std::panic::resume_unwind(payload),
                 }
             }
         });
@@ -1776,7 +1815,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // every real edit changes the length, so the hash is computed only when a
         // same-length candidate exists.  (`PreloadedSource` is `Arc`-backed, so the
         // clones are refcount bumps.)
-        let mut candidates: SmallVec<[(usize, u64, u128); 2]> = SmallVec::new();
+        let mut candidates: SmallVec<[(usize, u64, Fingerprint); 2]> = SmallVec::new();
         if let Some(id) = file_id {
             for (idx, (f, ch, n, p)) in self.file_index_cache.borrow().iter().enumerate() {
                 if *f == id && *n == len {
@@ -1965,21 +2004,12 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         let _in_flight = crate::diagnostics::i18n::EmitInFlight::new();
         // `humanize` must run *before* the prebuilt lookup: it derives the primary
         // spans from the kind's labels, and `prebuilt_for_single` keys the line
-        // table on the first span's file.  It is guarded (rather than simply
-        // moved inside the render closure) because the documented policy is that
-        // a `humanize` panic becomes the placeholder instead of escaping to the
-        // caller on the LSP path.
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| diag.humanize())).is_err() {
-            // `humanize` mutates before it can fail — it `mem::take`s the message and drains
-            // the labels — so the diagnostic is left half-derived.  Poison it: the repair is
-            // total and pinned (`poison_for_render_overwrites_every_half_derived_field`), the
-            // latch stops a retry, and the placeholder text then renders through the *real*
-            // renderer, so a JSON consumer sees a structured record instead of
-            // `fill_internal_error`'s flat fallback.  Every batch path has always done this;
-            // this doc claimed the same policy while `emit` only set a local flag, leaving the
-            // caller's diagnostic in the undefined state the batch paths had already fixed.
-            diag.poison_for_render();
-        }
+        // table on the first span's file.  Use the same contained helper as every
+        // batch path: it holds the `LangSnapshot` across both the failed derive and
+        // `poison_for_render`, so the placeholder's `Poisoned { lang }` names the
+        // language the derive actually ran under, not whatever a concurrent
+        // `Lang::set` left behind.
+        diag.humanize_contained();
         let mut sink = self.make_sink.make();
         // `sink.rs`'s contract is unconditional: the emitter flushes before propagating a
         // mid-batch error.  `finish_batch_on_error` covers the render path; `begin`/`end` are the
@@ -2994,36 +3024,88 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
     }
 
     fn prebuild_entries(&self, filtered: &[&Diagnostic<'_>], weights: &[usize]) -> Vec<Prebuilt> {
-        // One map, not a `seen` set plus a weight map: `seen` existed only to answer "first time I
-        // see this key?", which this entry's own flag already knows — two independent hash+probe of
-        // the same 16-byte key per diagnostic on the discovery pass of every serial batch.
-        let mut source_weight: rustc_hash::FxHashMap<(usize, usize), (usize, bool)> =
-            rustc_hash::FxHashMap::default();
+        // A serial LSP batch usually covers one or two sources; a linear inline table avoids the
+        // `FxHashMap` heap allocation and hashing for that dominant shape, spilling to the map
+        // once a batch has more than `INLINE_SOURCES` distinct sources.  One `record` operation
+        // answers "first sight with spans?", replacing the old map+flag lookup pair.
+        const INLINE_SOURCES: usize = 4;
+        enum SourceWeights {
+            Inline(SmallVec<[((usize, usize), (usize, bool)); INLINE_SOURCES]>),
+            Mapped(rustc_hash::FxHashMap<(usize, usize), (usize, bool)>),
+        }
+        impl SourceWeights {
+            fn new() -> Self {
+                Self::Inline(SmallVec::new())
+            }
+
+            /// Add `weight` for `key`; return `true` exactly on the first sighting that also has
+            /// spans (the condition that creates a `pending` entry).
+            #[inline]
+            fn record(&mut self, key: (usize, usize), weight: usize, has_span: bool) -> bool {
+                match self {
+                    Self::Inline(entries) => {
+                        if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| *k == key) {
+                            slot.0 += weight;
+                            if has_span && !slot.1 {
+                                slot.1 = true;
+                                return true;
+                            }
+                            return false;
+                        }
+                        if entries.len() < INLINE_SOURCES {
+                            entries.push((key, (weight, has_span)));
+                            return has_span;
+                        }
+                        let mut map: rustc_hash::FxHashMap<_, _> =
+                            entries.iter().cloned().collect();
+                        map.insert(key, (weight, has_span));
+                        *self = Self::Mapped(map);
+                        has_span
+                    }
+                    Self::Mapped(map) => {
+                        let slot = map.entry(key).or_insert((0, false));
+                        slot.0 += weight;
+                        if has_span && !slot.1 {
+                            slot.1 = true;
+                            return true;
+                        }
+                        false
+                    }
+                }
+            }
+
+            #[inline]
+            fn weight(&self, key: (usize, usize)) -> usize {
+                match self {
+                    Self::Inline(entries) => entries
+                        .iter()
+                        .find(|(k, _)| *k == key)
+                        .map_or(0, |(_, (w, _))| *w),
+                    Self::Mapped(map) => map.get(&key).map_or(0, |(w, _)| *w),
+                }
+            }
+        }
+
+        let mut source_weight = SourceWeights::new();
         // `(key, FileId, source)`, in first-appearance order — the order the cache merge
         // below must keep.
-        let mut pending: Vec<((usize, usize), Option<crate::ast::FileId>, &str)> = Vec::new();
+        let mut pending: SmallVec<
+            [((usize, usize), Option<crate::ast::FileId>, &str); INLINE_SOURCES],
+        > = SmallVec::new();
         for (i, diag) in filtered.iter().enumerate() {
             let Some(src) = diag.source() else {
                 continue;
             };
             let key = (src.as_ptr() as usize, src.len());
-            let slot = source_weight.entry(key).or_insert((0, false));
-            slot.0 += weights[i];
             // A source with no span is never line-queried and could not enter the cache
             // (no `FileId`), so the fused build was pure O(source) waste.
-            if diag.spans().first().is_none() {
-                continue;
-            }
-            if slot.1 {
-                continue;
-            }
-            slot.1 = true;
-            // Scoped: the push is the whole body of the "first sight of this key" arm.  (A
-            // `debug_assert!(!slot.1)` used to sit here; the `continue` above already guarantees it,
-            // so the assert could never fire — the guard's own condition is the pin.)
-            {
+            let has_span = diag.spans().first().is_some();
+            if source_weight.record(key, weights[i], has_span) {
                 pending.push((key, diag.spans.primary_ref().first().map(|s| s.file), src));
             }
+        }
+        if pending.is_empty() {
+            return Vec::new();
         }
 
         let total_bytes: usize = pending.iter().map(|(_, _, src)| src.len()).sum();
@@ -3036,33 +3118,63 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                     // the majority (sub-threshold) batches pay no clone at all.
                     let snapshot: Vec<(crate::ast::FileId, u64, usize, Prebuilt)> =
                         self.file_index_cache.borrow().iter().cloned().collect();
+                    let chunk_count = pending.len().div_ceil(chunk_len);
+                    let mut results: Vec<Option<Vec<_>>> =
+                        (0..chunk_count).map(|_| None).collect();
                     std::thread::scope(|scope| {
-                        // One task per *chunk*, in order; `flat_map` over the joined
-                        // handles keeps the merge below in first-appearance order, which
-                        // is the order the cache and the prebuilt slice must have.
-                        let handles: Vec<_> = pending
-                            .chunks(chunk_len)
-                            .map(|chunk| {
-                                let snapshot = snapshot.as_slice();
-                                scope.spawn(move || {
-                                    let mut part: Vec<_> = Vec::with_capacity(chunk.len());
-                                    for (key, id, src) in chunk {
-                                        part.extend(Self::build_prebuilt_contained(
-                                            snapshot, *id, *key, src,
-                                        ));
+                        let mut handles = Vec::with_capacity(chunk_count);
+                        let mut spawn_failed = false;
+                        for (idx, chunk) in pending.chunks(chunk_len).enumerate() {
+                            let snapshot_slice = snapshot.as_slice();
+                            let mut build_inline = || {
+                                let mut part: Vec<_> = Vec::with_capacity(chunk.len());
+                                for (key, id, src) in chunk {
+                                    part.extend(Self::build_prebuilt_contained(
+                                        snapshot_slice,
+                                        *id,
+                                        *key,
+                                        src,
+                                    ));
+                                }
+                                part
+                            };
+                            if !spawn_failed {
+                                // `Builder::spawn_scoped`: OS spawn failure falls back to building
+                                // this and remaining chunks inline instead of panicking the batch.
+                                let spawned = {
+                                    let chunk = chunk;
+                                    let snapshot_slice = snapshot_slice;
+                                    std::thread::Builder::new().spawn_scoped(scope, move || {
+                                        let mut part: Vec<_> = Vec::with_capacity(chunk.len());
+                                        for (key, id, src) in chunk {
+                                            part.extend(Self::build_prebuilt_contained(
+                                                snapshot_slice,
+                                                *id,
+                                                *key,
+                                                src,
+                                            ));
+                                        }
+                                        part
+                                    })
+                                };
+                                match spawned {
+                                    Ok(handle) => handles.push((idx, handle)),
+                                    Err(_) => {
+                                        spawn_failed = true;
+                                        results[idx] = Some(build_inline());
                                     }
-                                    part
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            // A worker panic can only come from outside the contained job
-                            // body, so treat it as "this chunk produced nothing" rather
-                            // than aborting the batch.
-                            .flat_map(|h| h.join().unwrap_or_default())
-                            .collect()
-                    })
+                                }
+                            } else {
+                                results[idx] = Some(build_inline());
+                            }
+                        }
+                        for (idx, handle) in handles {
+                            // A worker panic can only come from outside the contained job body,
+                            // so treat it as "this chunk produced nothing" rather than aborting.
+                            results[idx] = Some(handle.join().unwrap_or_default());
+                        }
+                    });
+                    results.into_iter().flatten().flatten().collect()
                 }
                 None => {
                     let cache = self.file_index_cache.borrow();
@@ -3102,12 +3214,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         // `select_nth_unstable_by_key` partitions the k heaviest into the prefix in O(n); only
         // that prefix needs the weight order.
         let weight_key = |entry: &Prebuilt| {
-            // Value is `(weight, pushed)`; the flag exists only to keep discovery to one probe.
-            std::cmp::Reverse(
-                source_weight
-                    .get(&(entry.ptr, entry.tables.len()))
-                    .map_or(0, |(w, _)| *w),
-            )
+            std::cmp::Reverse(source_weight.weight((entry.ptr, entry.tables.len())))
         };
         if out.len() > PRELOAD_SLOTS {
             out.select_nth_unstable_by_key(PRELOAD_SLOTS, weight_key);
@@ -4111,7 +4218,7 @@ mod tests {
             "length is part of the key"
         );
         assert!(
-            shared_lookup(id, src.len(), fingerprint ^ 1).is_none(),
+            shared_lookup(id, src.len(), Fingerprint::from_hash(fingerprint.get() ^ 1)).is_none(),
             "fingerprint is part of the key, so a same-length edit cannot alias"
         );
     }
@@ -4272,13 +4379,13 @@ mod tests {
         for k in 0..=last {
             shard_publish(
                 &mut shard,
-                (id.as_u32(), k, k as u128 + 1),
+                (id.as_u32(), k, Fingerprint::from_hash(k as u128 + 1)),
                 k as u64,
                 &prebuilt,
             );
         }
         assert!(
-            shard.contains_key(&(id.as_u32(), last, last as u128 + 1)),
+            shard.contains_key(&(id.as_u32(), last, Fingerprint::from_hash(last as u128 + 1))),
             "the entry that triggered the flush must be present afterwards"
         );
         assert_eq!(

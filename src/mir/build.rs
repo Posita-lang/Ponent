@@ -1,36 +1,132 @@
-//! HIR → MIR lowering.
+//! HIR -> MIR lowering.
 //!
-//! Walks a type-checked `HirStmt::FunctionDef` body and produces a flat
-//! `MirBody`.  Every intermediate value gets a temp local; every control
-//! structure becomes blocks + terminators.  Constructs that MIR does not
-//! yet model (closures, try/catch, comptime, quantifiers, …) are emitted
-//! as `Statement::Unsupported` / `MirConst::Opaque` rather than panicking,
-//! so a partial lowering is always structurally valid.
+//! The builder maintains explicit block-open state (`cur: Option<BlockId>`):
+//! emitting into a terminated block is a no-op (dead code), and every branch
+//! join is patched only on paths that actually fall through.  Statement and
+//! expression lowering share scoped locals, loop targets, storage-live/dead
+//! markers, and real return operands so the resulting CFG is structurally
+//! valid and directly consumable by analyses and codegen.
 
 use super::{
-    AggregateKind, BasicBlock, BlockId, BorrowKind, Callee, CastKind, LocalDecl, LocalId, MirBody,
-    MirConst, Operand, Place, Rvalue, Statement, SwitchTarget, Terminator,
+    AggregateKind, BasicBlock, BlockId, BorrowKind, Callee, CaptureDecl, CastKind, DeferredId,
+    DeferredKind, LocalDecl, LocalId, MirBody, MirConst, MirDeferred, Operand, Place, Rvalue,
+    Statement, SwitchTarget, Terminator,
 };
 use crate::ast::{BinOp, Literal, Span, UnaryOp};
-use crate::hir::hir::{HirExpr, HirMatchArm, HirPattern, HirStmt};
+use crate::hir::hir::{HirCatchBranch, HirExpr, HirMatchArm, HirPattern, HirStmt};
 use crate::hir::types::TypeId;
 use crate::symbol::Symbol;
-use as_variant::as_variant;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Type information needed by MIR lowering beyond the function body itself.
+#[derive(Default, Clone)]
+pub struct MirLoweringContext {
+    drop_types: HashSet<TypeId>,
+    drop_fields: HashMap<TypeId, Vec<(Symbol, TypeId)>>,
+    globals: HashSet<Symbol>,
+}
+
+impl MirLoweringContext {
+    pub fn from_program(program: &crate::hir::hir::HirProgram<'_>) -> Self {
+        let mut context = Self::default();
+        for item in &program.items {
+            match item {
+                HirStmt::ImplBlock {
+                    is_drop: true,
+                    for_type,
+                    ..
+                } => {
+                    context.drop_types.insert(*for_type);
+                }
+                HirStmt::Const { name, .. } | HirStmt::Static { name, .. } => {
+                    context.globals.insert(*name);
+                }
+                _ => {}
+            }
+        }
+        context.drop_types.extend(program.drop_type_ids.iter().copied());
+        context
+            .drop_fields
+            .extend(program.drop_fields.iter().cloned());
+        context
+    }
+
+    pub fn insert_drop_type(&mut self, ty: TypeId) {
+        self.drop_types.insert(ty);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Builder
 // ---------------------------------------------------------------------------
 
+struct LoopFrame {
+    label: Option<Symbol>,
+    break_block: BlockId,
+    continue_block: BlockId,
+    cleanup_depth: usize,
+}
+
+/// Lowered template for one `scope_cleanup` / `finally` body.  Blocks use
+/// template-local block ids and `local_map` maps template locals to the main
+/// body's locals; the template is cloned into each invocation site so cleanup
+/// control flow participates directly in the function CFG.
+#[derive(Clone)]
+struct CleanupTemplate {
+    blocks: Vec<BasicBlock>,
+    entry: BlockId,
+    fallthrough: Option<BlockId>,
+    local_map: Vec<LocalId>,
+    span: Span,
+}
+
+#[derive(Clone)]
+struct CleanupBinding {
+    template: usize,
+    active: LocalId,
+    name: Symbol,
+    propagates: bool,
+    overrides: bool,
+    span: Span,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockState {
+    Open,
+    Closed,
+}
+
+#[derive(Clone)]
+enum CleanupFinalMode {
+    Error,
+    Return(Option<Operand>),
+    Goto(BlockId),
+    Open,
+}
+
 pub struct MirBuilder {
     locals: Vec<LocalDecl>,
     blocks: Vec<BasicBlock>,
-    /// Block currently receiving emitted statements.
-    cur: BlockId,
-    /// Source-name → local for identifier resolution.
-    var_map: HashMap<Symbol, LocalId>,
+    closed: Vec<BlockState>,
+    /// Currently open block.  `None` while lowering dead code after a
+    /// terminator; `emit` then drops statements instead of corrupting an
+    /// already-terminated block.
+    cur: Option<BlockId>,
+    scopes: Vec<HashMap<Symbol, LocalId>>,
+    scope_locals: Vec<Vec<(LocalId, Span)>>,
+    cleanup_scopes: Vec<Vec<CleanupBinding>>,
+    cleanup_templates: Vec<CleanupTemplate>,
+    predeclared: Vec<(Symbol, u32, LocalId)>,
+    loops: Vec<LoopFrame>,
     arg_count: usize,
     func_name: Symbol,
+    return_ty: Option<TypeId>,
+    deferred: Vec<MirDeferred>,
+    drop_types: HashSet<TypeId>,
+    drop_fields: HashMap<TypeId, Vec<(Symbol, TypeId)>>,
+    globals: HashSet<Symbol>,
+    moved_locals: HashSet<LocalId>,
+    moved_fields: HashSet<(LocalId, Symbol)>,
 }
 
 impl MirBuilder {
@@ -38,10 +134,23 @@ impl MirBuilder {
         MirBuilder {
             locals: Vec::new(),
             blocks: Vec::new(),
-            cur: BlockId(0),
-            var_map: HashMap::new(),
+            closed: Vec::new(),
+            cur: None,
+            scopes: Vec::new(),
+            scope_locals: Vec::new(),
+            cleanup_scopes: Vec::new(),
+            cleanup_templates: Vec::new(),
+            predeclared: Vec::new(),
+            loops: Vec::new(),
             arg_count: 0,
             func_name,
+            return_ty: None,
+            deferred: Vec::new(),
+            drop_types: HashSet::new(),
+            drop_fields: HashMap::new(),
+            globals: HashSet::new(),
+            moved_locals: HashSet::new(),
+            moved_fields: HashSet::new(),
         }
     }
 
@@ -51,86 +160,930 @@ impl MirBuilder {
         id
     }
 
-    fn new_named_local(&mut self, decl: LocalDecl) -> LocalId {
-        let id = self.new_local(decl);
-        if let Some(name) = self.locals[id.0 as usize].name {
-            self.var_map.insert(name, id);
-        }
-        id
-    }
-
-    fn new_temp(&mut self, ty: TypeId, span: Span) -> LocalId {
-        let id = self.new_local(LocalDecl {
-            name: None,
-            ty,
-            mutable: false,
-            is_temp: true,
-            span,
-        });
-        id
-    }
-
-    fn emit(&mut self, stmt: Statement) {
-        self.blocks[self.cur.0].stmts.push(stmt);
-    }
-
-    /// Close the current block with `terminator` and open a fresh one.
-    fn close_block(&mut self, terminator: Terminator) -> BlockId {
-        let id = self.cur;
-        self.blocks[id.0].terminator = terminator;
-        self.cur = BlockId(self.blocks.len());
-        self.blocks.push(BasicBlock {
-            stmts: Vec::new(),
-            terminator: Terminator::Unreachable,
-        });
-        id
-    }
-
-    /// Begin a detached block (for branch targets); becomes current.
-    fn start_block(&mut self) -> BlockId {
-        self.cur = BlockId(self.blocks.len());
-        self.blocks.push(BasicBlock {
-            stmts: Vec::new(),
-            terminator: Terminator::Unreachable,
-        });
-        self.cur
-    }
-
-    fn patch_terminator(&mut self, block: BlockId, terminator: Terminator) {
-        self.blocks[block.0].terminator = terminator;
-    }
-
-    /// Allocate an empty block without switching to it (for forward
-    /// references in switch/branch terminators).
-    fn new_empty_block(&mut self) -> BlockId {
+    fn new_block(&mut self) -> BlockId {
         let id = BlockId(self.blocks.len());
         self.blocks.push(BasicBlock {
             stmts: Vec::new(),
             terminator: Terminator::Unreachable,
         });
+        self.closed.push(BlockState::Open);
         id
     }
 
-    /// Make `block` the current emission target.
-    fn set_cur(&mut self, block: BlockId) {
-        self.cur = block;
+    fn open_block(&mut self, id: BlockId) {
+        debug_assert!(
+            self.closed[id.0] == BlockState::Open,
+            "block bb{} reopened after termination",
+            id.0
+        );
+        debug_assert!(
+            self.cur.is_none(),
+            "opening bb{} while bb{} is still open",
+            id.0,
+            self.cur.map_or(usize::MAX, |b| b.0)
+        );
+        self.cur = Some(id);
     }
 
-    fn finish(mut self) -> MirBody {
-        // The current block is the fallthrough continuation; if nothing was
-        // emitted into it, it is the function's implicit exit.
-        let cur = &mut self.blocks[self.cur.0];
-        if cur.stmts.is_empty() && cur.terminator == Terminator::Unreachable {
-            cur.terminator = Terminator::Return;
+    fn current(&self) -> Option<BlockId> {
+        self.cur
+    }
+
+    /// Detach the current open block without terminating it, so a branch tail
+    /// can be terminated after the other branch has been lowered.
+    fn detach_current(&mut self) -> Option<BlockId> {
+        self.cur.take()
+    }
+
+    fn is_open(&self) -> bool {
+        self.cur.is_some()
+    }
+
+    fn emit(&mut self, stmt: Statement) {
+        if let Some(id) = self.cur {
+            self.blocks[id.0].stmts.push(stmt);
         }
-        MirBody {
+    }
+
+    /// Close the current block if one is open.  No-op in dead code.
+    fn terminate(&mut self, terminator: Terminator) {
+        if let Some(id) = self.cur.take() {
+            debug_assert!(
+                self.closed[id.0] == BlockState::Open,
+                "block bb{} terminated twice",
+                id.0
+            );
+            self.blocks[id.0].terminator = terminator;
+            self.closed[id.0] = BlockState::Closed;
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+        self.scope_locals.push(Vec::new());
+        self.cleanup_scopes.push(Vec::new());
+    }
+
+    fn collect_drops(&self, min_depth: usize, max_depth: usize) -> Vec<(LocalId, Span)> {
+        let mut drops = Vec::new();
+        for scope in self
+            .scope_locals
+            .iter()
+            .take(max_depth)
+            .skip(min_depth)
+        {
+            for &(id, span) in scope {
+                drops.push((id, span));
+            }
+        }
+        drops.reverse();
+        drops
+    }
+
+    fn emit_drops(&mut self, drops: &[(LocalId, Span)]) {
+        for &(id, span) in drops {
+            if self.moved_locals.contains(&id) {
+                continue;
+            }
+            let ty = self
+                .locals
+                .get(id.index())
+                .map(|decl| decl.ty)
+                .unwrap_or(TypeId::NONE);
+            if !self.drop_types.contains(&ty) {
+                continue;
+            }
+            let fields = self.drop_fields.get(&ty).cloned().unwrap_or_default();
+            if !fields.is_empty() {
+                for (field, field_ty) in fields {
+                    if self.moved_fields.contains(&(id, field)) {
+                        continue;
+                    }
+                    self.emit(Statement::Drop(
+                        Place::Field(Box::new(Place::Local(id)), field, field_ty),
+                        span,
+                    ));
+                }
+            } else {
+                self.emit(Statement::Drop(Place::Local(id), span));
+            }
+        }
+    }
+
+    fn mark_moved_place(&mut self, place: &Place) {
+        if let Some((field_local, field)) = top_level_field(place) {
+            self.moved_fields.insert((field_local, field));
+            return;
+        }
+        if let Some(local) = place.root_local() {
+            self.moved_locals.insert(local);
+        }
+    }
+
+    fn mark_moved_if_drop_place(&mut self, place: &Place) {
+        if let Some(local) = place.root_local() {
+            if let Some((field_local, field)) = direct_field(place) {
+                if let Place::Field(_, _, field_ty) = place
+                    && self.drop_types.contains(field_ty)
+                {
+                    self.moved_fields.insert((field_local, field));
+                    return;
+                }
+            }
+            let ty = self
+                .locals
+                .get(local.index())
+                .map(|decl| decl.ty)
+                .unwrap_or(TypeId::NONE);
+            if self.drop_types.contains(&ty) {
+                self.moved_locals.insert(local);
+            }
+        }
+    }
+
+    fn mark_moved_if_drop_operand(&mut self, operand: &Operand) {
+        if let Operand::Copy(place) | Operand::Move(place) = operand {
+            self.mark_moved_if_drop_place(place);
+        }
+    }
+
+    fn pop_scope(&mut self) {
+        let cleanups = self.cleanup_scopes.pop().unwrap_or_default();
+        let span = cleanups
+            .first()
+            .map(|binding| binding.span)
+            .unwrap_or_else(|| Span::new(crate::ast::FileId::DUMMY, 0, 0));
+        let outer: Vec<CleanupBinding> = self
+            .cleanup_scopes
+            .iter()
+            .flat_map(|scope| scope.iter().cloned())
+            .collect();
+        let scope_index = self.scope_locals.len().saturating_sub(1);
+        let drops = self.collect_drops(scope_index, self.scope_locals.len());
+        let outer_drops = self.collect_drops(0, scope_index);
+        self.run_cleanup_sequence(
+            &cleanups,
+            None,
+            CleanupFinalMode::Open,
+            &outer,
+            &drops,
+            &outer_drops,
+            span,
+        );
+        if let Some(locals) = self.scope_locals.pop() {
+            for (id, span) in locals.into_iter().rev() {
+                self.emit(Statement::StorageDead(id, span));
+            }
+        }
+        self.scopes.pop();
+    }
+
+    /// Run the given cleanup bindings in LIFO order on the current open block.
+    /// Each step becomes a small CFG chain: skip when inactive, otherwise
+    /// execute the cloned cleanup template and continue at the next step.
+    fn run_cleanup_sequence(
+        &mut self,
+        cleanups: &[CleanupBinding],
+        initial_error: Option<Operand>,
+        final_mode: CleanupFinalMode,
+        outer_cleanups: &[CleanupBinding],
+        drops: &[(LocalId, Span)],
+        outer_drops: &[(LocalId, Span)],
+        span: Span,
+    ) {
+        if cleanups.is_empty() {
+            match final_mode {
+                CleanupFinalMode::Error => {
+                    self.emit_drops(drops);
+                    if let Some(value) = initial_error {
+                        self.terminate(Terminator::LeaveWith(Some(value)));
+                    } else {
+                        self.terminate(Terminator::Unreachable);
+                    }
+                }
+                CleanupFinalMode::Return(value) => {
+                    self.emit_drops(drops);
+                    self.terminate(Terminator::Return(value));
+                }
+                CleanupFinalMode::Goto(target) => {
+                    self.emit_drops(drops);
+                    self.terminate(Terminator::Goto(target));
+                }
+                CleanupFinalMode::Open => {
+                    self.emit_drops(drops);
+                }
+            }
+            return;
+        }
+        let failed = self.new_temp(TypeId::NONE, span);
+        let error_slot = self.new_temp(TypeId::NONE, span);
+        if let Some(value) = initial_error {
+            self.emit(Statement::Assign(
+                Place::Local(failed),
+                Rvalue::Use(Operand::Const(MirConst::Bool(true))),
+                span,
+            ));
+            self.emit(Statement::Assign(
+                Place::Local(error_slot),
+                Rvalue::Use(value),
+                span,
+            ));
+        } else {
+            self.emit(Statement::Assign(
+                Place::Local(failed),
+                Rvalue::Use(Operand::Const(MirConst::Bool(false))),
+                span,
+            ));
+        }
+        for binding in cleanups.iter().rev() {
+            if !self.is_open() {
+                return;
+            }
+            let continuation = self.new_block();
+            let fail_block = self.new_block();
+            let run_block = self.new_block();
+            let cleanup_error = self.new_temp(TypeId::NONE, span);
+            self.terminate(Terminator::Branch {
+                cond: Operand::Copy(Place::Local(binding.active)),
+                then_block: run_block,
+                else_block: continuation,
+            });
+            self.open_block(run_block);
+            let failure = if binding.propagates {
+                Some((cleanup_error, fail_block))
+            } else {
+                None
+            };
+            self.inline_cleanup_template(binding.template, continuation, failure);
+            self.open_block(fail_block);
+            let already_failed = self.new_block();
+            let first_failure = self.new_block();
+            self.terminate(Terminator::Branch {
+                cond: Operand::Copy(Place::Local(failed)),
+                then_block: already_failed,
+                else_block: first_failure,
+            });
+            self.open_block(first_failure);
+            self.emit(Statement::Assign(
+                Place::Local(failed),
+                Rvalue::Use(Operand::Const(MirConst::Bool(true))),
+                binding.span,
+            ));
+            self.emit(Statement::Assign(
+                Place::Local(error_slot),
+                Rvalue::Use(Operand::Copy(Place::Local(cleanup_error))),
+                binding.span,
+            ));
+            self.terminate(Terminator::Goto(continuation));
+            self.open_block(already_failed);
+            if binding.overrides {
+                self.emit(Statement::Assign(
+                    Place::Local(error_slot),
+                    Rvalue::Use(Operand::Copy(Place::Local(cleanup_error))),
+                    binding.span,
+                ));
+            } else {
+                self.emit(Statement::Ghost(
+                    format!("cleanup error discarded (original error preserved): {}", binding.name),
+                    binding.span,
+                ));
+            }
+            self.terminate(Terminator::Goto(continuation));
+            self.open_block(continuation);
+        }
+        if !self.is_open() {
+            return;
+        }
+        match final_mode {
+            CleanupFinalMode::Error => {
+                self.emit_drops(drops);
+                self.terminate(Terminator::LeaveWith(Some(Operand::Copy(
+                    Place::Local(error_slot),
+                ))));
+            }
+            CleanupFinalMode::Open | CleanupFinalMode::Return(_) | CleanupFinalMode::Goto(_) => {
+                let error_exit = self.new_block();
+                let normal_exit = self.new_block();
+                self.terminate(Terminator::Branch {
+                    cond: Operand::Copy(Place::Local(failed)),
+                    then_block: error_exit,
+                    else_block: normal_exit,
+                });
+                self.open_block(error_exit);
+                self.emit_drops(drops);
+                if outer_cleanups.is_empty() {
+                    self.terminate(Terminator::LeaveWith(Some(Operand::Copy(
+                        Place::Local(error_slot),
+                    ))));
+                } else {
+                    self.run_cleanup_sequence(
+                        outer_cleanups,
+                        Some(Operand::Copy(Place::Local(error_slot))),
+                        CleanupFinalMode::Error,
+                        &[],
+                        outer_drops,
+                        &[],
+                        span,
+                    );
+                }
+                self.open_block(normal_exit);
+                self.emit_drops(drops);
+                match final_mode {
+                    CleanupFinalMode::Return(value) => {
+                        self.terminate(Terminator::Return(value));
+                    }
+                    CleanupFinalMode::Goto(target) => {
+                        self.terminate(Terminator::Goto(target));
+                    }
+                    CleanupFinalMode::Open => {}
+                    CleanupFinalMode::Error => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn run_cleanups_for_exit(
+        &mut self,
+        min_depth: usize,
+        initial_error: Option<Operand>,
+        final_mode: CleanupFinalMode,
+        span: Span,
+    ) {
+        let inner: Vec<CleanupBinding> = self
+            .cleanup_scopes
+            .iter()
+            .skip(min_depth)
+            .flat_map(|scope| scope.iter().cloned())
+            .collect();
+        let outer: Vec<CleanupBinding> = self
+            .cleanup_scopes
+            .iter()
+            .take(min_depth)
+            .flat_map(|scope| scope.iter().cloned())
+            .collect();
+        let drops = self.collect_drops(min_depth, self.scope_locals.len());
+        let outer_drops = self.collect_drops(0, min_depth);
+        self.run_cleanup_sequence(
+            &inner,
+            initial_error,
+            final_mode,
+            &outer,
+            &drops,
+            &outer_drops,
+            span,
+        );
+    }
+
+    fn inline_cleanup_template(
+        &mut self,
+        template_id: usize,
+        continuation: BlockId,
+        failure: Option<(LocalId, BlockId)>,
+    ) {
+        let template = match self.cleanup_templates.get(template_id) {
+            Some(template) => template.clone(),
+            None => {
+                self.terminate(Terminator::Goto(continuation));
+                return;
+            }
+        };
+        let block_map: Vec<BlockId> = template
+            .blocks
+            .iter()
+            .map(|_| self.new_block())
+            .collect();
+        for (old_index, block) in template.blocks.iter().enumerate() {
+            let mut cloned = block.clone();
+            for stmt in &mut cloned.stmts {
+                remap_stmt_locals(stmt, &template.local_map);
+            }
+            let is_fallthrough = template.fallthrough == Some(BlockId(old_index));
+            if is_fallthrough {
+                cloned.terminator = Terminator::Goto(continuation);
+            } else {
+                remap_terminator_blocks(&mut cloned.terminator, &block_map);
+                remap_terminator_locals(&mut cloned.terminator, &template.local_map);
+                if let Some((error_slot, fail_block)) = failure {
+                    if let Terminator::LeaveWith(Some(error)) = &cloned.terminator {
+                        let error = error.clone();
+                        cloned.stmts.push(Statement::Assign(
+                            Place::Local(error_slot),
+                            Rvalue::Use(error),
+                            template.span,
+                        ));
+                        cloned.terminator = Terminator::Goto(fail_block);
+                    }
+                }
+            }
+            let new_id = block_map[old_index];
+            self.blocks[new_id.0] = cloned;
+            self.closed[new_id.0] = BlockState::Closed;
+        }
+        let entry = block_map
+            .get(template.entry.0)
+            .copied()
+            .unwrap_or(continuation);
+        self.terminate(Terminator::Goto(entry));
+    }
+
+    fn register_cleanup(
+        &mut self,
+        name: Symbol,
+        when_condition: Option<&HirExpr<'_>>,
+        body: &[HirStmt<'_>],
+        propagates: bool,
+        overrides: bool,
+        span: Span,
+    ) -> CleanupBinding {
+        self.register_cleanup_with_extra(
+            name,
+            when_condition,
+            body,
+            propagates,
+            overrides,
+            span,
+            HashMap::new(),
+        )
+    }
+
+    fn register_cleanup_with_extra(
+        &mut self,
+        name: Symbol,
+        when_condition: Option<&HirExpr<'_>>,
+        body: &[HirStmt<'_>],
+        propagates: bool,
+        overrides: bool,
+        span: Span,
+        extra_visible: HashMap<Symbol, LocalId>,
+    ) -> CleanupBinding {
+        let template_id =
+            self.build_cleanup_template(when_condition, body, span, &extra_visible);
+        let bool_ty = TypeId::NONE;
+        let active = self.new_temp(bool_ty, span);
+        self.emit(Statement::Assign(
+            Place::Local(active),
+            Rvalue::Use(Operand::Const(MirConst::Bool(true))),
+            span,
+        ));
+        CleanupBinding {
+            template: template_id,
+            active,
+            name,
+            propagates,
+            overrides,
+            span,
+        }
+    }
+
+    fn build_cleanup_template(
+        &mut self,
+        when_condition: Option<&HirExpr<'_>>,
+        body: &[HirStmt<'_>],
+        span: Span,
+        extra_visible: &HashMap<Symbol, LocalId>,
+    ) -> usize {
+        // Snapshot the visible outer bindings; each becomes a placeholder local
+        // in the template that is remapped back to the outer main-body local.
+        let mut visible: HashMap<Symbol, LocalId> = HashMap::new();
+        for scope in &self.scopes {
+            for (name, local) in scope {
+                visible.insert(*name, *local);
+            }
+        }
+        for (name, local) in extra_visible {
+            visible.insert(*name, *local);
+        }
+        let mut temp = MirBuilder::new(Symbol::from("<cleanup>"));
+        temp.return_ty = self.return_ty;
+        temp.drop_types = self.drop_types.clone();
+        temp.drop_fields = self.drop_fields.clone();
+        temp.globals = self.globals.clone();
+        temp.push_scope();
+        let mut local_map = Vec::new();
+        for (name, main_local) in &visible {
+            let temp_local = temp.new_local(LocalDecl {
+                name: Some(*name),
+                ty: TypeId::NONE,
+                mutable: false,
+                is_temp: false,
+                span,
+            });
+            temp.bind_name(*name, temp_local);
+            // Placeholder locals occupy indices in the order created; keep the
+            // map indexed by temp_local index below.
+            local_map.push((temp_local.index(), *main_local));
+        }
+        let entry = temp.new_block();
+        temp.open_block(entry);
+        let mut fallthrough = None;
+        if let Some(cond) = when_condition {
+            let cond_operand = lower_expr(&mut temp, cond);
+            let body_block = temp.new_block();
+            let skip_block = temp.new_block();
+            let exit_block = temp.new_block();
+            temp.terminate(Terminator::Branch {
+                cond: cond_operand,
+                then_block: body_block,
+                else_block: skip_block,
+            });
+            temp.open_block(body_block);
+            lower_block(&mut temp, body);
+            if temp.is_open() {
+                temp.terminate(Terminator::Goto(exit_block));
+            }
+            temp.open_block(skip_block);
+            temp.terminate(Terminator::Goto(exit_block));
+            temp.open_block(exit_block);
+            temp.terminate(Terminator::Unreachable);
+            fallthrough = Some(exit_block);
+        } else {
+            lower_block(&mut temp, body);
+            if let Some(cur) = temp.current() {
+                temp.terminate(Terminator::Unreachable);
+                fallthrough = Some(cur);
+            }
+        }
+        // Emit storage-live/dead for internal locals? Template lowering already
+        // emitted them relative to template blocks. Remap all template locals:
+        // placeholders reuse the outer main locals; fresh locals are appended
+        // to the main body.
+        let placeholder_count = visible.len();
+        let mut map = vec![LocalId(0); temp.locals.len()];
+        for &(temp_index, main_local) in &local_map {
+            if let Some(slot) = map.get_mut(temp_index) {
+                *slot = main_local;
+            }
+        }
+        for index in placeholder_count..temp.locals.len() {
+            let decl = temp.locals[index].clone();
+            let main_local = self.new_local(decl);
+            map[index] = main_local;
+        }
+        let template = CleanupTemplate {
+            blocks: temp.blocks,
+            entry: BlockId(0),
+            fallthrough,
+            local_map: map,
+            span,
+        };
+        let id = self.cleanup_templates.len();
+        self.cleanup_templates.push(template);
+        id
+    }
+
+    fn bind_name(&mut self, name: Symbol, id: LocalId) {
+        if self.scopes.is_empty() {
+            self.push_scope();
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, id);
+        }
+    }
+
+    fn lookup(&self, name: Symbol) -> Option<LocalId> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(&name).copied())
+    }
+
+    fn declare_local(&mut self, decl: LocalDecl) -> LocalId {
+        let span = decl.span;
+        let name = decl.name;
+        let id = self.new_local(decl);
+        self.emit(Statement::StorageLive(id, span));
+        if self.scope_locals.is_empty() {
+            self.push_scope();
+        }
+        if let Some(locals) = self.scope_locals.last_mut() {
+            locals.push((id, span));
+        }
+        if let Some(name) = name {
+            self.bind_name(name, id);
+        }
+        id
+    }
+
+    fn new_named_local(&mut self, decl: LocalDecl) -> LocalId {
+        self.declare_local(decl)
+    }
+
+    fn new_temp(&mut self, ty: TypeId, span: Span) -> LocalId {
+        self.declare_local(LocalDecl {
+            name: None,
+            ty,
+            mutable: false,
+            is_temp: true,
+            span,
+        })
+    }
+
+    fn loop_target(&self, label: Option<Symbol>) -> Option<(BlockId, BlockId, usize)> {
+        match label {
+            Some(label) => self
+                .loops
+                .iter()
+                .rev()
+                .find(|frame| frame.label == Some(label))
+                .map(|frame| (frame.break_block, frame.continue_block, frame.cleanup_depth)),
+            None => self
+                .loops
+                .last()
+                .map(|frame| (frame.break_block, frame.continue_block, frame.cleanup_depth)),
+        }
+    }
+
+    fn finish(self) -> MirBody {
+        debug_assert!(
+            self.blocks
+                .iter()
+                .enumerate()
+                .all(|(i, _)| self.closed[i] == BlockState::Closed),
+            "lowering left an unterminated MIR block"
+        );
+        let body = MirBody {
             blocks: self.blocks,
             locals: self.locals,
             arg_count: self.arg_count,
             entry: BlockId(0),
+            return_ty: self.return_ty,
             func_name: self.func_name,
+            deferred: self.deferred,
+        };
+        let body = compact_reachable(body);
+        debug_assert!(
+            body.validate().is_ok(),
+            "lowering produced invalid MIR for {}: {:?}",
+            body.func_name,
+            body.validate().err()
+        );
+        body
+    }
+}
+
+fn top_level_field(place: &Place) -> Option<(LocalId, Symbol)> {
+    match place {
+        Place::Field(base, field, _) => match base.as_ref() {
+            Place::Local(local) => Some((*local, *field)),
+            _ => top_level_field(base),
+        },
+        _ => None,
+    }
+}
+
+fn direct_field(place: &Place) -> Option<(LocalId, Symbol)> {
+    match place {
+        Place::Field(base, field, _) => match base.as_ref() {
+            Place::Local(local) => Some((*local, *field)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn remap_target(target: &mut BlockId, map: &[Option<BlockId>]) {
+    let new = map[target.0].expect("reachable successor must be kept");
+    *target = new;
+}
+
+fn remap_terminator(term: &mut Terminator, map: &[Option<BlockId>]) {
+    match term {
+        Terminator::Goto(target) => remap_target(target, map),
+        Terminator::Branch {
+            then_block,
+            else_block,
+            ..
+        } => {
+            remap_target(then_block, map);
+            remap_target(else_block, map);
+        }
+        Terminator::Switch { targets, .. } => match targets {
+            SwitchTarget::Int(arms, fallback) => {
+                for (_, target) in arms {
+                    remap_target(target, map);
+                }
+                remap_target(fallback, map);
+            }
+            SwitchTarget::Enum(arms, fallback) => {
+                for (_, target) in arms {
+                    remap_target(target, map);
+                }
+                remap_target(fallback, map);
+            }
+        },
+        Terminator::Call { target, .. } | Terminator::Await { target, .. } => {
+            remap_target(target, map)
+        }
+        Terminator::Return(_) | Terminator::LeaveWith(_) | Terminator::Unreachable => {}
+    }
+}
+
+fn remap_local_id(local: &mut LocalId, map: &[LocalId]) {
+    if let Some(new) = map.get(local.index()) {
+        *local = *new;
+    }
+}
+
+fn remap_place_locals(place: &mut Place, map: &[LocalId]) {
+    match place {
+        Place::Local(local) => remap_local_id(local, map),
+        Place::Global(_) => {}
+        Place::Field(base, _, _)
+        | Place::ConstIndex(base, _, _)
+        | Place::Deref(base, _)
+        | Place::Downcast(base, _) => remap_place_locals(base, map),
+        Place::Index(base, index, _) => {
+            remap_place_locals(base, map);
+            remap_local_id(index, map);
         }
     }
+}
+
+fn remap_operand_locals(operand: &mut Operand, map: &[LocalId]) {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => remap_place_locals(place, map),
+        Operand::Const(_) => {}
+    }
+}
+
+fn remap_rvalue_locals(rvalue: &mut Rvalue, map: &[LocalId]) {
+    match rvalue {
+        Rvalue::Use(operand)
+        | Rvalue::UnaryOp(_, operand)
+        | Rvalue::PolyBox(operand)
+        | Rvalue::PolyUnbox(operand) => remap_operand_locals(operand, map),
+        Rvalue::AttrAccess { base, .. } => remap_place_locals(base, map),
+        Rvalue::ErrorConvert { operand, .. } => remap_operand_locals(operand, map),
+        Rvalue::Ref(place, _) | Rvalue::Len(place) => remap_place_locals(place, map),
+        Rvalue::BinaryOp(_, left, right) => {
+            remap_operand_locals(left, map);
+            remap_operand_locals(right, map);
+        }
+        Rvalue::Cast { operand, .. } => remap_operand_locals(operand, map),
+        Rvalue::Slice {
+            place,
+            start,
+            end,
+            ..
+        } => {
+            remap_place_locals(place, map);
+            remap_operand_locals(start, map);
+            if let Some(end) = end {
+                remap_operand_locals(end, map);
+            }
+        }
+        Rvalue::Closure { captures, .. } | Rvalue::Task { captures, .. } => {
+            for capture in captures {
+                remap_operand_locals(capture, map);
+            }
+        }
+        Rvalue::Aggregate(_, operands) => {
+            for operand in operands {
+                remap_operand_locals(operand, map);
+            }
+        }
+    }
+}
+
+fn remap_stmt_locals(stmt: &mut Statement, map: &[LocalId]) {
+    match stmt {
+        Statement::Assign(place, rvalue, _) => {
+            remap_place_locals(place, map);
+            remap_rvalue_locals(rvalue, map);
+        }
+        Statement::StorageLive(local, _) | Statement::StorageDead(local, _) => {
+            remap_local_id(local, map)
+        }
+        Statement::Drop(place, _) => remap_place_locals(place, map),
+        Statement::GhostDef(local, value, _) => {
+            remap_local_id(local, map);
+            remap_operand_locals(value, map);
+        }
+        Statement::ComptimeBlock(_, _)
+        | Statement::Ghost(_, _)
+        | Statement::Unsupported(_, _) => {}
+    }
+}
+
+fn remap_terminator_blocks(term: &mut Terminator, map: &[BlockId]) {
+    let remap = |target: &mut BlockId| {
+        if let Some(new) = map.get(target.0) {
+            *target = *new;
+        }
+    };
+    match term {
+        Terminator::Goto(target) => remap(target),
+        Terminator::Branch {
+            then_block,
+            else_block,
+            ..
+        } => {
+            remap(then_block);
+            remap(else_block);
+        }
+        Terminator::Switch { targets, .. } => match targets {
+            SwitchTarget::Int(arms, fallback) => {
+                for (_, target) in arms {
+                    remap(target);
+                }
+                remap(fallback);
+            }
+            SwitchTarget::Enum(arms, fallback) => {
+                for (_, target) in arms {
+                    remap(target);
+                }
+                remap(fallback);
+            }
+        },
+        Terminator::Call { target, .. } | Terminator::Await { target, .. } => remap(target),
+        Terminator::Return(_) | Terminator::LeaveWith(_) | Terminator::Unreachable => {}
+    }
+}
+
+fn remap_terminator_locals(term: &mut Terminator, map: &[LocalId]) {
+    match term {
+        Terminator::Goto(_) | Terminator::Unreachable => {}
+        Terminator::Branch { cond, .. } => remap_operand_locals(cond, map),
+        Terminator::Switch { discr, .. } => remap_operand_locals(discr, map),
+        Terminator::Call {
+            callee,
+            args,
+            destination,
+            ..
+        } => {
+            if let Callee::Method { receiver, .. } = callee {
+                remap_operand_locals(receiver, map);
+            }
+            if let Callee::Value(value) = callee {
+                remap_operand_locals(value, map);
+            }
+            for arg in args {
+                remap_operand_locals(arg, map);
+            }
+            if let Some(destination) = destination {
+                remap_place_locals(destination, map);
+            }
+        }
+        Terminator::Await {
+            future,
+            destination,
+            ..
+        } => {
+            remap_operand_locals(future, map);
+            if let Some(destination) = destination {
+                remap_place_locals(destination, map);
+            }
+        }
+        Terminator::Return(value) | Terminator::LeaveWith(value) => {
+            if let Some(value) = value {
+                remap_operand_locals(value, map);
+            }
+        }
+    }
+}
+
+/// Drop blocks unreachable from entry and renumber the survivors.
+fn compact_reachable(mut body: MirBody) -> MirBody {
+    let mut seen = vec![false; body.blocks.len()];
+    let mut stack = vec![body.entry];
+    while let Some(block) = stack.pop() {
+        let Some(slot) = seen.get_mut(block.0) else {
+            continue;
+        };
+        if *slot {
+            continue;
+        }
+        *slot = true;
+        for target in body.successors(block) {
+            if target.0 < body.blocks.len() && !seen[target.0] {
+                stack.push(target);
+            }
+        }
+    }
+    let mut map = vec![None; body.blocks.len()];
+    let mut next = 0usize;
+    for (old, keep) in seen.iter().copied().enumerate() {
+        if keep {
+            map[old] = Some(BlockId(next));
+            next += 1;
+        }
+    }
+    if next == body.blocks.len() {
+        return body;
+    }
+    let old_blocks = std::mem::take(&mut body.blocks);
+    let mut blocks = Vec::with_capacity(next);
+    for (old, block) in old_blocks.into_iter().enumerate() {
+        if seen[old] {
+            blocks.push(block);
+        }
+    }
+    for block in &mut blocks {
+        remap_terminator(&mut block.terminator, &map);
+    }
+    body.entry = map[body.entry.0].expect("entry is reachable from itself");
+    body.blocks = blocks;
+    body
 }
 
 // ---------------------------------------------------------------------------
@@ -139,46 +1092,208 @@ impl MirBuilder {
 
 /// Lower a type-checked function definition into a `MirBody`.
 pub fn lower_function(func: &HirStmt<'_>) -> MirBody {
+    lower_function_with_context(func, &MirLoweringContext::default())
+}
+
+/// Lower a top-level `const` / `static` initializer into a standalone
+/// `MirBody`.  A `static` declared without an explicit initializer carries
+/// its resolved type-default expression when one exists; builtin zero-default
+/// types have no explicit operand.
+pub fn lower_global_binding(
+    stmt: &HirStmt<'_>,
+    context: &MirLoweringContext,
+) -> Option<MirBody> {
+    let (name, ty, value) = match stmt {
+        HirStmt::Const {
+            name, ty, value, ..
+        } => (*name, *ty, Some(value.as_ref())),
+        HirStmt::Static {
+            name, ty, value, ..
+        } => (*name, *ty, value.as_deref()),
+        _ => return None,
+    };
+    let mut b = MirBuilder::new(name);
+    b.return_ty = Some(ty);
+    b.drop_types = context.drop_types.clone();
+    b.drop_fields = context.drop_fields.clone();
+    b.globals = context.globals.clone();
+    b.push_scope();
+    let entry = b.new_block();
+    b.open_block(entry);
+    let operand = value.map(|value| lower_expr(&mut b, value));
+    b.terminate(Terminator::Return(operand));
+    Some(b.finish())
+}
+
+/// Lower a function with program-derived type metadata such as Drop impls.
+pub fn lower_function_with_context(
+    func: &HirStmt<'_>,
+    context: &MirLoweringContext,
+) -> MirBody {
     let HirStmt::FunctionDef {
-        name, params, body, ..
+        name,
+        params,
+        body,
+        return_type,
+        finally,
+        span,
+        ..
     } = func
     else {
-        // Not a function: caller should not call this.  Produce an empty body.
         let mut b = MirBuilder::new(Symbol::from("??"));
-        b.close_block(Terminator::Return);
+        let entry = b.new_block();
+        b.open_block(entry);
+        b.terminate(Terminator::Return(None));
         return b.finish();
     };
 
     let mut b = MirBuilder::new(*name);
+    b.return_ty = *return_type;
+    b.drop_types = context.drop_types.clone();
+    b.drop_fields = context.drop_fields.clone();
+    b.globals = context.globals.clone();
     b.arg_count = params.len();
+    b.push_scope();
 
+    let entry = b.new_block();
+    b.open_block(entry);
     for p in params {
-        b.new_named_local(LocalDecl {
+        let id = b.new_local(LocalDecl {
             name: Some(p.name),
             ty: p.ty,
             mutable: false,
             is_temp: false,
             span: p.span,
         });
+        b.bind_name(p.name, id);
+        if let Some(locals) = b.scope_locals.last_mut() {
+            locals.push((id, p.span));
+        }
+        b.emit(Statement::StorageLive(id, p.span));
     }
 
-    // bb0: entry block (may stay empty for bodiless decls).
-    b.start_block();
-
-    match body {
-        Some(stmts) => {
-            lower_stmts(&mut b, stmts);
+    // The body is its own lexical scope so that function-level `finally`
+    // executes before body locals die, after all inner scope cleanups.
+    b.push_scope();
+    if let Some(stmts) = body {
+        for stmt in stmts {
+            match stmt {
+                HirStmt::VariableDef {
+                    name: Some(binding_name),
+                    ty,
+                    mutable,
+                    span: binding_span,
+                    ..
+                } => {
+                    let id = b.new_local(LocalDecl {
+                        name: Some(*binding_name),
+                        ty: *ty,
+                        mutable: *mutable,
+                        is_temp: false,
+                        span: *binding_span,
+                    });
+                    b.predeclared.push((*binding_name, binding_span.start, id));
+                }
+                HirStmt::VariableDef {
+                    pattern: Some(pattern),
+                    ..
+                } => {
+                    let mut seen = std::collections::HashSet::new();
+                    predeclare_top_level_pattern(&mut b, pattern, &mut seen);
+                }
+                _ => {}
+            }
         }
-        None => {
-            // Declaration without body (trait method, extern) — nothing to lower.
+        if let Some(finally_body) = finally {
+            let extra_visible: HashMap<Symbol, LocalId> = b
+                .predeclared
+                .iter()
+                .map(|(name, _, local)| (*name, *local))
+                .collect();
+            let binding = b.register_cleanup_with_extra(
+                Symbol::from("<finally>"),
+                None,
+                finally_body,
+                false,
+                false,
+                *span,
+                extra_visible,
+            );
+            if let Some(scope) = b.cleanup_scopes.last_mut() {
+                scope.push(binding);
+            }
         }
+        lower_stmts(&mut b, stmts);
     }
-
+    if b.is_open() {
+        b.pop_scope(); // body scope: cleanups (including finally), then body locals
+        b.pop_scope(); // parameter/root scope
+        b.terminate(Terminator::Return(None));
+    } else {
+        b.pop_scope();
+        b.pop_scope();
+    }
     b.finish()
+}
+
+fn predeclare_top_level_pattern(
+    b: &mut MirBuilder,
+    pattern: &HirPattern<'_>,
+    seen: &mut std::collections::HashSet<Symbol>,
+) {
+    match pattern {
+        HirPattern::Ident(name, ty, span) => {
+            if seen.insert(*name) {
+                let local = b.new_local(LocalDecl {
+                    name: Some(*name),
+                    ty: *ty,
+                    mutable: false,
+                    is_temp: false,
+                    span: *span,
+                });
+                b.predeclared.push((*name, span.start, local));
+            }
+        }
+        HirPattern::Tuple(subs, _) | HirPattern::Or(subs, _) => {
+            for sub in subs {
+                predeclare_top_level_pattern(b, sub, seen);
+            }
+        }
+        HirPattern::Struct { fields, .. } => {
+            for (_, sub) in fields {
+                predeclare_top_level_pattern(b, sub, seen);
+            }
+        }
+        HirPattern::Enum {
+            inner: Some(inner), ..
+        } => predeclare_top_level_pattern(b, inner, seen),
+        HirPattern::Slice(prefix, middle, suffix, _) => {
+            for sub in prefix {
+                predeclare_top_level_pattern(b, sub, seen);
+            }
+            if let Some(middle) = middle {
+                predeclare_top_level_pattern(b, middle, seen);
+            }
+            for sub in suffix {
+                predeclare_top_level_pattern(b, sub, seen);
+            }
+        }
+        HirPattern::Wildcard(_) | HirPattern::Literal(_, _) | HirPattern::Error(_) => {}
+        HirPattern::Enum { inner: None, .. } => {}
+    }
+}
+
+fn lower_block(b: &mut MirBuilder, stmts: &[HirStmt<'_>]) {
+    b.push_scope();
+    lower_stmts(b, stmts);
+    b.pop_scope();
 }
 
 fn lower_stmts(b: &mut MirBuilder, stmts: &[HirStmt<'_>]) {
     for stmt in stmts {
+        if !b.is_open() {
+            break;
+        }
         lower_stmt(b, stmt);
     }
 }
@@ -195,35 +1310,97 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
             pattern,
             ty,
             value,
+            else_branch,
             span,
             ..
         } => {
-            let local = b.new_named_local(LocalDecl {
-                name: *name,
-                ty: *ty,
-                mutable: *mutable,
-                is_temp: false,
-                span: *span,
+            let predeclared = name.and_then(|binding_name| {
+                b.predeclared
+                    .iter()
+                    .find(|(n, start, _)| *n == binding_name && *start == span.start)
+                    .map(|(_, _, local)| *local)
             });
+            let local = match predeclared {
+                Some(local) => {
+                    b.emit(Statement::StorageLive(local, *span));
+                    if b.scope_locals.is_empty() {
+                        b.push_scope();
+                    }
+                    if let Some(locals) = b.scope_locals.last_mut() {
+                        locals.push((local, *span));
+                    }
+                    if let Some(binding_name) = name {
+                        b.bind_name(*binding_name, local);
+                    }
+                    local
+                }
+                None => b.new_named_local(LocalDecl {
+                    name: *name,
+                    ty: *ty,
+                    mutable: *mutable,
+                    is_temp: false,
+                    span: *span,
+                }),
+            };
             if let Some(value) = value {
                 let operand = lower_expr(b, value);
+                b.mark_moved_if_drop_operand(&operand);
                 b.emit(Statement::Assign(
                     Place::Local(local),
                     Rvalue::Use(operand),
                     *span,
                 ));
             }
-            // Destructuring patterns beyond a plain identifier are not yet
-            // modeled — bindings are registered for `Ident` patterns only.
-            if let Some(HirPattern::Ident(bind_name, _, _)) = pattern {
-                if *name != Some(*bind_name) {
-                    b.emit(Statement::Unsupported(
-                        format!("pattern binding {}", bind_name),
+            if let Some(pattern) = pattern {
+                let place = Place::Local(local);
+                let mut bindings = PatternBindings::empty();
+                collect_pattern_bindings(b, pattern, &mut bindings);
+                if let Some(else_branch) = else_branch {
+                    let ok_block = b.new_block();
+                    let else_block = b.new_block();
+                    let join = b.new_block();
+                    lower_pattern_with_bindings(
+                        b,
+                        &place,
+                        pattern,
+                        &bindings,
+                        ok_block,
+                        else_block,
+                        *span,
+                    );
+                    b.open_block(ok_block);
+                    b.terminate(Terminator::Goto(join));
+                    b.open_block(else_block);
+                    lower_block(b, else_branch);
+                    if b.is_open() {
+                        b.terminate(Terminator::Goto(join));
+                    }
+                    b.open_block(join);
+                    bindings.bind_scope(b);
+                } else {
+                    let ok_block = b.new_block();
+                    let fail_block = b.new_block();
+                    let join = b.new_block();
+                    lower_pattern_with_bindings(
+                        b,
+                        &place,
+                        pattern,
+                        &bindings,
+                        ok_block,
+                        fail_block,
+                        *span,
+                    );
+                    b.open_block(ok_block);
+                    b.terminate(Terminator::Goto(join));
+                    b.open_block(fail_block);
+                    b.emit(Statement::Ghost(
+                        "irrefutable let pattern failed".into(),
                         *span,
                     ));
+                    b.terminate(Terminator::Unreachable);
+                    b.open_block(join);
+                    bindings.bind_scope(b);
                 }
-            } else if pattern.is_some() {
-                b.emit(Statement::Unsupported("destructure pattern".into(), *span));
             }
         }
 
@@ -234,7 +1411,6 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
             span,
         } => {
             if let Some(op) = op {
-                // Compound assignment `x op= v` desugars to x = x op v.
                 let lhs = lower_place(b, target);
                 let lhs_ty = target.ty();
                 let lhs_val = operand_of_place(lhs.clone(), lhs_ty);
@@ -253,17 +1429,18 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
             } else {
                 let place = lower_place(b, target);
                 let operand = lower_expr(b, value);
+                b.mark_moved_if_drop_operand(&operand);
                 b.emit(Statement::Assign(place, Rvalue::Use(operand), *span));
             }
         }
 
         HirStmt::Return { value, span, .. } => {
-            // Return values are not funneled into a `_ret` local yet.
-            if let Some(value) = value {
-                let _ = lower_expr(b, value);
-            }
-            b.close_block(Terminator::Return);
-            let _ = span;
+            let value = value.as_ref().map(|value| {
+                let operand = lower_expr(b, value);
+                b.mark_moved_if_drop_operand(&operand);
+                operand
+            });
+            b.run_cleanups_for_exit(0, None, CleanupFinalMode::Return(value), *span);
         }
 
         HirStmt::Expression(expr) => {
@@ -274,9 +1451,9 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
             cond,
             then_branch,
             else_branch,
-            ..
+            span,
         } => {
-            lower_if(b, cond, then_branch, else_branch.as_ref(), stmt.span());
+            lower_if_stmt(b, cond, then_branch, else_branch.as_ref(), *span);
         }
 
         HirStmt::IfLet {
@@ -286,7 +1463,7 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
             else_branch,
             span,
         } => {
-            lower_if_let(
+            lower_if_let_stmt(
                 b,
                 pattern,
                 scrutinee,
@@ -296,60 +1473,181 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
             );
         }
 
-        HirStmt::While { cond, body, .. } => {
-            lower_while(b, cond, body);
+        HirStmt::While {
+            label,
+            cond,
+            body,
+            span,
+            ..
+        } => {
+            lower_while(b, *label, cond, body, *span);
         }
 
         HirStmt::WhileLet {
+            label,
             pattern,
             scrutinee,
             body,
             span,
             ..
         } => {
-            lower_while_let(b, pattern, scrutinee, body, *span);
+            lower_while_let(b, *label, pattern, scrutinee, body, *span);
         }
 
-        HirStmt::Loop { body, .. } => {
-            lower_loop(b, body);
+        HirStmt::Loop { label, body, span } => {
+            lower_loop(b, *label, body, *span);
         }
 
-        HirStmt::Leave { .. } => {
-            // Label resolution is not modeled yet — conservative exit.
-            b.close_block(Terminator::Leave);
+        HirStmt::Leave { label, span } => {
+            match b.loop_target(*label) {
+                Some((break_block, _, cleanup_depth)) => {
+                    b.run_cleanups_for_exit(
+                        cleanup_depth,
+                        None,
+                        CleanupFinalMode::Goto(break_block),
+                        *span,
+                    );
+                }
+                None => {
+                    b.emit(Statement::Ghost("unresolved leave target".into(), *span));
+                    b.terminate(Terminator::Unreachable);
+                }
+            }
         }
 
-        HirStmt::Continue { span, .. } => {
-            b.emit(Statement::Unsupported("continue".into(), *span));
-        }
+        HirStmt::Continue { label, span } => match b.loop_target(*label) {
+            Some((_, continue_block, cleanup_depth)) => {
+                b.run_cleanups_for_exit(
+                    cleanup_depth,
+                    None,
+                    CleanupFinalMode::Goto(continue_block),
+                    *span,
+                );
+            }
+            None => {
+                b.emit(Statement::Ghost("unresolved continue target".into(), *span));
+                b.terminate(Terminator::Unreachable);
+            }
+        },
 
-        HirStmt::Unsafe { body, .. } => lower_stmts(b, body),
+        HirStmt::Unsafe { body, .. } => lower_block(b, body),
 
         HirStmt::ScopeCleanup {
-            name, body, span, ..
+            name,
+            when_condition,
+            body,
+            propagates,
+            overrides,
+            span,
         } => {
-            // Cleanup bodies are lowered inline after a Ghost marker so the
-            // eventual Drop pass can find them.
-            b.emit(Statement::Ghost(format!("scope_cleanup {}", name), *span));
-            lower_stmts(b, body);
+            let binding = b.register_cleanup(
+                *name,
+                when_condition.as_deref(),
+                body,
+                *propagates,
+                *overrides,
+                *span,
+            );
+            if b.cleanup_scopes.is_empty() {
+                b.push_scope();
+            }
+            if let Some(scope) = b.cleanup_scopes.last_mut() {
+                scope.push(binding);
+            }
         }
 
-        HirStmt::GhostVariableDef { inner, span } => {
-            b.emit(Statement::Ghost("ghost var".into(), *span));
-            lower_stmt(b, inner);
-        }
+        HirStmt::GhostVariableDef { inner, span } => match inner.as_ref() {
+            HirStmt::VariableDef {
+                name: Some(name),
+                ty,
+                value,
+                ..
+            } => {
+                let operand = value
+                    .as_ref()
+                    .map(|value| lower_expr(b, value))
+                    .unwrap_or(Operand::Const(MirConst::Unit));
+                let local = b.new_local(LocalDecl {
+                    name: Some(*name),
+                    ty: *ty,
+                    mutable: false,
+                    is_temp: false,
+                    span: *span,
+                });
+                b.bind_name(*name, local);
+                b.emit(Statement::GhostDef(local, operand, *span));
+            }
+            _ => {
+                b.emit(Statement::Ghost("ghost var".into(), *span));
+                lower_stmt(b, inner);
+            }
+        },
 
-        HirStmt::ComptimeBlock { span, .. } => {
-            b.emit(Statement::Ghost("comptime block".into(), *span));
+        HirStmt::ComptimeBlock { ty, span, .. } => {
+            b.emit(Statement::ComptimeBlock(*ty, *span));
         }
 
         HirStmt::Trigger { name, span } => {
-            b.emit(Statement::Ghost(format!("trigger {}", name), *span));
+            let binding = b
+                .cleanup_scopes
+                .iter()
+                .rev()
+                .flat_map(|scope| scope.iter().rev())
+                .find(|binding| binding.name == *name)
+                .cloned();
+            match binding {
+                Some(binding) => {
+                    let continuation = b.new_block();
+                    let run_block = b.new_block();
+                    b.terminate(Terminator::Branch {
+                        cond: Operand::Copy(Place::Local(binding.active)),
+                        then_block: run_block,
+                        else_block: continuation,
+                    });
+                    b.open_block(run_block);
+                    b.emit(Statement::Assign(
+                        Place::Local(binding.active),
+                        Rvalue::Use(Operand::Const(MirConst::Bool(false))),
+                        *span,
+                    ));
+                    let cleanup_error = b.new_temp(TypeId::NONE, *span);
+                    let fail_block = b.new_block();
+                    let failure = if binding.propagates {
+                        Some((cleanup_error, fail_block))
+                    } else {
+                        None
+                    };
+                    b.inline_cleanup_template(binding.template, continuation, failure);
+                    b.open_block(fail_block);
+                    let outer: Vec<CleanupBinding> = b
+                        .cleanup_scopes
+                        .iter()
+                        .flat_map(|scope| scope.iter().cloned())
+                        .collect();
+                    let drops = b.collect_drops(0, b.scope_locals.len());
+                    b.run_cleanup_sequence(
+                        &outer,
+                        Some(Operand::Copy(Place::Local(cleanup_error))),
+                        CleanupFinalMode::Error,
+                        &[],
+                        &drops,
+                        &[],
+                        *span,
+                    );
+                    b.open_block(continuation);
+                }
+                None => {
+                    b.emit(Statement::Ghost(
+                        format!("trigger unknown cleanup {name}"),
+                        *span,
+                    ));
+                }
+            }
         }
 
-        HirStmt::Isolate { body, .. } => lower_stmts(b, body),
+        HirStmt::Const { .. } | HirStmt::Static { .. } => {}
+        HirStmt::Isolate { body, .. } => lower_block(b, body),
 
-        // Non-body / declaration statements carry no runtime code.
         HirStmt::FunctionDef { .. }
         | HirStmt::TypeDef { .. }
         | HirStmt::TraitDef { .. }
@@ -360,14 +1658,19 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
         | HirStmt::LayoutDef { .. }
         | HirStmt::ImplBlock { .. }
         | HirStmt::Generate { .. }
+        | HirStmt::Const { .. }
+        | HirStmt::Static { .. }
         | HirStmt::Stripped { .. }
         | HirStmt::Error => {}
 
-        HirStmt::For { span, .. } => {
-            // For loops desugar in HIR generation upstream; if one reaches
-            // here unlowered, mark it rather than mis-lowering.
-            b.emit(Statement::Unsupported("for loop".into(), *span));
-        }
+        HirStmt::For {
+            label,
+            pattern,
+            iterable,
+            body,
+            span,
+            ..
+        } => lower_for(b, *label, pattern, iterable, body, *span),
     }
 }
 
@@ -375,7 +1678,7 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
 // Control flow
 // ---------------------------------------------------------------------------
 
-fn lower_if(
+fn lower_if_stmt(
     b: &mut MirBuilder,
     cond: &HirExpr<'_>,
     then_branch: &[HirStmt<'_>],
@@ -383,37 +1686,51 @@ fn lower_if(
     span: Span,
 ) {
     let cond_operand = lower_expr(b, cond);
-    // Forward-allocate the arm targets, then close the cond block with the
-    // branch (cur is still the cond block).
-    let then_block = b.new_empty_block();
-    let else_block = b.new_empty_block();
-    b.close_block(Terminator::Branch {
+    let then_block = b.new_block();
+    let else_block = b.new_block();
+    b.terminate(Terminator::Branch {
         cond: cond_operand,
         then_block,
         else_block,
     });
 
-    // Then arm.
-    b.set_cur(then_block);
-    lower_stmts(b, then_branch);
-    let then_end = b.close_block(Terminator::Unreachable);
-
-    // Else arm.
-    let join = b.new_empty_block();
-    b.set_cur(else_block);
-    if let Some(else_branch) = else_branch {
-        lower_stmts(b, else_branch);
-        let else_end = b.close_block(Terminator::Unreachable);
-        b.patch_terminator(else_end, Terminator::Goto(join));
+    b.open_block(then_block);
+    lower_block(b, then_branch);
+    let then_tail = if b.is_open() {
+        b.detach_current()
     } else {
-        b.close_block(Terminator::Goto(join));
+        None
+    };
+
+    b.open_block(else_block);
+    if let Some(else_branch) = else_branch {
+        lower_block(b, else_branch);
     }
-    b.patch_terminator(then_end, Terminator::Goto(join));
-    b.set_cur(join);
+    let else_tail = if b.is_open() {
+        b.detach_current()
+    } else {
+        None
+    };
+
+    match (then_tail, else_tail) {
+        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) => {
+            let join = b.new_block();
+            if let Some(block) = then_tail {
+                b.open_block(block);
+                b.terminate(Terminator::Goto(join));
+            }
+            if let Some(block) = else_tail {
+                b.open_block(block);
+                b.terminate(Terminator::Goto(join));
+            }
+            b.open_block(join);
+        }
+        (None, None) => {}
+    }
     let _ = span;
 }
 
-fn lower_if_let(
+fn lower_if_let_stmt(
     b: &mut MirBuilder,
     pattern: &HirPattern<'_>,
     scrutinee: &HirExpr<'_>,
@@ -421,254 +1738,1606 @@ fn lower_if_let(
     else_branch: Option<&Vec<HirStmt<'_>>>,
     span: Span,
 ) {
-    // Conservative first pass: evaluate the scrutinee, register the pattern's
-    // identifier bindings (no runtime discrimination yet — pattern
-    // refutability is a later pass), then branch as a plain if.
-    let _ = lower_expr(b, scrutinee);
-    bind_pattern_idents(b, pattern);
-    b.emit(Statement::Unsupported("if_let discrimination".into(), span));
-    lower_if(
+    let scrutinee_place = lower_expr_place(b, scrutinee);
+    let mut bindings = PatternBindings::empty();
+    collect_pattern_bindings(b, pattern, &mut bindings);
+    let then_block = b.new_block();
+    let else_block = b.new_block();
+    lower_pattern_with_bindings(
         b,
-        &HirExpr::Literal(Literal::Bool(true), TypeId::NONE, span),
-        then_branch,
-        else_branch,
+        &scrutinee_place,
+        pattern,
+        &bindings,
+        then_block,
+        else_block,
         span,
     );
+
+    b.open_block(then_block);
+    b.push_scope();
+    bindings.bind_scope(b);
+    lower_stmts(b, then_branch);
+    b.pop_scope();
+    let then_tail = if b.is_open() {
+        b.detach_current()
+    } else {
+        None
+    };
+
+    b.open_block(else_block);
+    if let Some(else_branch) = else_branch {
+        lower_block(b, else_branch);
+    }
+    let else_tail = if b.is_open() {
+        b.detach_current()
+    } else {
+        None
+    };
+
+    if then_tail.is_some() || else_tail.is_some() {
+        let join = b.new_block();
+        if let Some(tail) = then_tail {
+            b.open_block(tail);
+            b.terminate(Terminator::Goto(join));
+        }
+        if let Some(tail) = else_tail {
+            b.open_block(tail);
+            b.terminate(Terminator::Goto(join));
+        }
+        b.open_block(join);
+    }
 }
 
-fn lower_while(b: &mut MirBuilder, cond: &HirExpr<'_>, body: &[HirStmt<'_>]) {
-    let head = b.new_empty_block();
-    let cond_operand = lower_expr(b, cond);
-    let body_block = b.new_empty_block();
-    let exit_block = b.new_empty_block();
-    b.close_block(Terminator::Branch {
-        cond: cond_operand,
-        then_block: body_block,
-        else_block: exit_block,
-    });
-    // The cond block jumps back to `head` at loop entry.
-    b.patch_terminator(BlockId(head.0 - 1), Terminator::Goto(head));
+fn lower_while(
+    b: &mut MirBuilder,
+    label: Option<Symbol>,
+    cond: &HirExpr<'_>,
+    body: &[HirStmt<'_>],
+    span: Span,
+) {
+    let head = b.new_block();
+    let body_block = b.new_block();
+    let exit = b.new_block();
+    b.terminate(Terminator::Goto(head));
 
-    b.set_cur(body_block);
-    lower_stmts(b, body);
-    b.close_block(Terminator::Goto(head));
-    b.set_cur(exit_block);
+    b.open_block(head);
+    let cond_operand = lower_expr(b, cond);
+    if b.is_open() {
+        b.terminate(Terminator::Branch {
+            cond: cond_operand,
+            then_block: body_block,
+            else_block: exit,
+        });
+    }
+
+    b.open_block(body_block);
+    b.loops.push(LoopFrame {
+        label,
+        break_block: exit,
+        continue_block: head,
+        cleanup_depth: b.cleanup_scopes.len(),
+    });
+    lower_block(b, body);
+    b.loops.pop();
+    if b.is_open() {
+        b.terminate(Terminator::Goto(head));
+    }
+
+    b.open_block(exit);
+    let _ = span;
 }
 
 fn lower_while_let(
     b: &mut MirBuilder,
+    label: Option<Symbol>,
     pattern: &HirPattern<'_>,
     scrutinee: &HirExpr<'_>,
     body: &[HirStmt<'_>],
     span: Span,
 ) {
-    let head = b.new_empty_block();
-    let _ = lower_expr(b, scrutinee);
-    bind_pattern_idents(b, pattern);
-    b.emit(Statement::Unsupported(
-        "while_let discrimination".into(),
+    let head = b.new_block();
+    let body_block = b.new_block();
+    let exit = b.new_block();
+    b.terminate(Terminator::Goto(head));
+
+    b.open_block(head);
+    let scrutinee_place = lower_expr_place(b, scrutinee);
+    let mut bindings = PatternBindings::empty();
+    collect_pattern_bindings(b, pattern, &mut bindings);
+    lower_pattern_with_bindings(
+        b,
+        &scrutinee_place,
+        pattern,
+        &bindings,
+        body_block,
+        exit,
         span,
-    ));
-    let body_block = b.new_empty_block();
-    let exit_block = b.new_empty_block();
-    b.close_block(Terminator::Branch {
-        cond: Operand::Const(MirConst::Bool(true)),
-        then_block: body_block,
-        else_block: exit_block,
+    );
+
+    b.open_block(body_block);
+    b.push_scope();
+    bindings.bind_scope(b);
+    b.loops.push(LoopFrame {
+        label,
+        break_block: exit,
+        continue_block: head,
+        cleanup_depth: b.cleanup_scopes.len(),
     });
-    b.patch_terminator(BlockId(head.0 - 1), Terminator::Goto(head));
-
-    b.set_cur(body_block);
     lower_stmts(b, body);
-    b.close_block(Terminator::Goto(head));
-    b.set_cur(exit_block);
+    b.loops.pop();
+    b.pop_scope();
+    if b.is_open() {
+        b.terminate(Terminator::Goto(head));
+    }
+
+    b.open_block(exit);
 }
 
-fn lower_loop(b: &mut MirBuilder, body: &[HirStmt<'_>]) {
-    let head = b.start_block();
-    lower_stmts(b, body);
-    b.close_block(Terminator::Goto(head));
+fn lower_loop(b: &mut MirBuilder, label: Option<Symbol>, body: &[HirStmt<'_>], span: Span) {
+    let head = b.new_block();
+    let exit = b.new_block();
+    b.terminate(Terminator::Goto(head));
+
+    b.open_block(head);
+    b.loops.push(LoopFrame {
+        label,
+        break_block: exit,
+        continue_block: head,
+        cleanup_depth: b.cleanup_scopes.len(),
+    });
+    lower_block(b, body);
+    b.loops.pop();
+    if b.is_open() {
+        b.terminate(Terminator::Goto(head));
+    }
+    b.open_block(exit);
+    let _ = span;
 }
 
-fn lower_match(b: &mut MirBuilder, scrutinee: &HirExpr<'_>, arms: &[HirMatchArm<'_>], span: Span) {
-    let discr = lower_expr(b, scrutinee);
+fn lower_for(
+    b: &mut MirBuilder,
+    label: Option<Symbol>,
+    pattern: &HirPattern<'_>,
+    iterable: &HirExpr<'_>,
+    body: &[HirStmt<'_>],
+    span: Span,
+) {
+    let head = b.new_block();
+    let item_block = b.new_block();
+    let body_block = b.new_block();
+    let increment = b.new_block();
+    let exit = b.new_block();
 
-    // Enum-scrutinee matches without guards lower to a variant switch.
-    let all_enum: Vec<(&HirMatchArm<'_>, Symbol)> = arms
-        .iter()
-        .filter_map(|arm| as_variant!((&arm.pattern, &arm.guard), (HirPattern::Enum { variant, .. }, None) => (arm, *variant)))
-        .collect();
-
-    if !all_enum.is_empty() && all_enum.len() == arms.len() {
-        // Forward-allocate arm blocks and the fallback, close the head with
-        // the switch, then fill each arm and converge on the join block.
-        let arm_blocks: Vec<BlockId> = (0..all_enum.len()).map(|_| b.new_empty_block()).collect();
-        let fallback = b.new_empty_block();
-
-        let head = b.close_block(Terminator::Switch {
-            discr,
-            targets: SwitchTarget::Enum(
-                all_enum.iter().map(|(_, v)| (*v, BlockId(0))).collect(),
-                fallback,
-            ),
-        });
-        // Patch the placeholder target ids now that arm blocks are allocated.
-        if let Terminator::Switch {
-            targets: SwitchTarget::Enum(entries, _),
+    match iterable {
+        HirExpr::Range {
+            start,
+            end,
+            inclusive,
             ..
-        } = &mut b.blocks[head.0].terminator
-        {
-            for (entry, block) in entries.iter_mut().zip(arm_blocks.iter()) {
-                *entry = (entry.0, *block);
+        } => {
+            let elem_ty = start
+                .as_deref()
+                .map(|e| e.ty())
+                .filter(|ty| *ty != TypeId::NONE)
+                .or_else(|| end.as_deref().map(|e| e.ty()))
+                .unwrap_or(TypeId::NONE);
+            let start_operand = match start.as_deref() {
+                Some(start) => lower_expr(b, start),
+                None => Operand::Const(MirConst::Int(0)),
+            };
+            let end_operand = end.as_deref().map(|end| lower_expr(b, end));
+            let current = b.new_temp(elem_ty, span);
+            b.emit(Statement::Assign(
+                Place::Local(current),
+                Rvalue::Use(start_operand),
+                span,
+            ));
+            let end_local = end_operand.map(|operand| {
+                let local = b.new_temp(elem_ty, span);
+                b.emit(Statement::Assign(
+                    Place::Local(local),
+                    Rvalue::Use(operand),
+                    span,
+                ));
+                local
+            });
+
+            b.terminate(Terminator::Goto(head));
+            b.open_block(head);
+            if let Some(end_local) = end_local {
+                let cond = b.new_temp(TypeId::NONE, span);
+                b.emit(Statement::Assign(
+                    Place::Local(cond),
+                    Rvalue::BinaryOp(
+                        if *inclusive { BinOp::Le } else { BinOp::Lt },
+                        Operand::Copy(Place::Local(current)),
+                        Operand::Copy(Place::Local(end_local)),
+                    ),
+                    span,
+                ));
+                b.terminate(Terminator::Branch {
+                    cond: Operand::Copy(Place::Local(cond)),
+                    then_block: item_block,
+                    else_block: exit,
+                });
+            } else {
+                b.terminate(Terminator::Goto(item_block));
+            }
+
+            let mut bindings = PatternBindings::empty();
+            collect_pattern_bindings(b, pattern, &mut bindings);
+            b.open_block(item_block);
+            lower_pattern_with_bindings(
+                b,
+                &Place::Local(current),
+                pattern,
+                &bindings,
+                body_block,
+                increment,
+                span,
+            );
+
+            b.open_block(body_block);
+            b.push_scope();
+            bindings.bind_scope(b);
+            b.loops.push(LoopFrame {
+                label,
+                break_block: exit,
+                continue_block: increment,
+                cleanup_depth: b.cleanup_scopes.len(),
+            });
+            lower_stmts(b, body);
+            b.loops.pop();
+            b.pop_scope();
+            if b.is_open() {
+                b.terminate(Terminator::Goto(increment));
+            }
+
+            b.open_block(increment);
+            b.emit(Statement::Assign(
+                Place::Local(current),
+                Rvalue::BinaryOp(
+                    BinOp::Add,
+                    Operand::Copy(Place::Local(current)),
+                    Operand::Const(MirConst::Int(1)),
+                ),
+                span,
+            ));
+            b.terminate(Terminator::Goto(head));
+        }
+        _ => {
+            let iterable_place = lower_expr_place(b, iterable);
+            let len_local = b.new_temp(TypeId::NONE, span);
+            b.emit(Statement::Assign(
+                Place::Local(len_local),
+                Rvalue::Len(iterable_place.clone()),
+                span,
+            ));
+            let idx_local = b.new_temp(TypeId::NONE, span);
+            b.emit(Statement::Assign(
+                Place::Local(idx_local),
+                Rvalue::Use(Operand::Const(MirConst::Int(0))),
+                span,
+            ));
+            b.terminate(Terminator::Goto(head));
+            b.open_block(head);
+            let cond = b.new_temp(TypeId::NONE, span);
+            b.emit(Statement::Assign(
+                Place::Local(cond),
+                Rvalue::BinaryOp(
+                    BinOp::Lt,
+                    Operand::Copy(Place::Local(idx_local)),
+                    Operand::Copy(Place::Local(len_local)),
+                ),
+                span,
+            ));
+            b.terminate(Terminator::Branch {
+                cond: Operand::Copy(Place::Local(cond)),
+                then_block: item_block,
+                else_block: exit,
+            });
+
+            let item_ty = pattern_ty(pattern);
+            let item_place = Place::Index(
+                Box::new(iterable_place),
+                idx_local,
+                item_ty,
+            );
+            let mut bindings = PatternBindings::empty();
+            collect_pattern_bindings(b, pattern, &mut bindings);
+            b.open_block(item_block);
+            lower_pattern_with_bindings(
+                b,
+                &item_place,
+                pattern,
+                &bindings,
+                body_block,
+                increment,
+                span,
+            );
+
+            b.open_block(body_block);
+            b.push_scope();
+            bindings.bind_scope(b);
+            b.loops.push(LoopFrame {
+                label,
+                break_block: exit,
+                continue_block: increment,
+                cleanup_depth: b.cleanup_scopes.len(),
+            });
+            lower_stmts(b, body);
+            b.loops.pop();
+            b.pop_scope();
+            if b.is_open() {
+                b.terminate(Terminator::Goto(increment));
+            }
+
+            b.open_block(increment);
+            b.emit(Statement::Assign(
+                Place::Local(idx_local),
+                Rvalue::BinaryOp(
+                    BinOp::Add,
+                    Operand::Copy(Place::Local(idx_local)),
+                    Operand::Const(MirConst::Int(1)),
+                ),
+                span,
+            ));
+            b.terminate(Terminator::Goto(head));
+        }
+    }
+    b.open_block(exit);
+}
+
+fn lower_match_stmt(
+    b: &mut MirBuilder,
+    scrutinee: &HirExpr<'_>,
+    arms: &[HirMatchArm<'_>],
+    span: Span,
+) {
+    let _ = lower_match_value(b, scrutinee, arms, None, span);
+}
+
+/// Lower a match expression/statement.  `result` is `Some((ty, temp))` for an
+/// expression result, `None` for a statement match.
+fn lower_match_value(
+    b: &mut MirBuilder,
+    scrutinee: &HirExpr<'_>,
+    arms: &[HirMatchArm<'_>],
+    result: Option<(TypeId, LocalId)>,
+    span: Span,
+) -> Option<Operand> {
+    let result_temp = result.map(|(_, temp)| temp);
+    let scrutinee_place = lower_expr_place(b, scrutinee);
+
+    // General pattern chain: each arm tests its pattern and guard, binds on the
+    // success path, and falls through to the next arm on mismatch.
+    let mut arm_tails = Vec::new();
+    for arm in arms {
+        if !b.is_open() {
+            break;
+        }
+        let mut bindings = PatternBindings::empty();
+        collect_pattern_bindings(b, &arm.pattern, &mut bindings);
+        b.push_scope();
+        bindings.bind_scope(b);
+        let body_block = b.new_block();
+        let next_arm = b.new_block();
+        let guard_block = arm.guard.as_ref().map(|_| b.new_block());
+        let test_success = guard_block.unwrap_or(body_block);
+        lower_pattern_with_bindings(
+            b,
+            &scrutinee_place,
+            &arm.pattern,
+            &bindings,
+            test_success,
+            next_arm,
+            arm.span,
+        );
+
+        if let Some(guard_block) = guard_block {
+            b.open_block(guard_block);
+            let guard = lower_expr(b, arm.guard.as_ref().unwrap());
+            if b.is_open() {
+                let guard_fail = b.new_block();
+                b.terminate(Terminator::Branch {
+                    cond: guard,
+                    then_block: body_block,
+                    else_block: guard_fail,
+                });
+                b.open_block(guard_fail);
+                bindings.emit_dead(b);
+                b.terminate(Terminator::Goto(next_arm));
             }
         }
 
-        for ((arm, _), arm_block) in all_enum.iter().zip(arm_blocks.iter()) {
-            b.set_cur(*arm_block);
-            let result = lower_expr(b, &arm.body);
-            let arm_tmp = b.new_temp(arm.body.ty(), arm.body.span());
-            b.emit(Statement::Assign(
-                Place::Local(arm_tmp),
-                Rvalue::Use(result),
-                arm.body.span(),
-            ));
-            b.close_block(Terminator::Unreachable);
+        b.open_block(body_block);
+        if let Some(temp) = result_temp {
+            let value = lower_expr(b, &arm.body);
+            if b.is_open() {
+                b.emit(Statement::Assign(
+                    Place::Local(temp),
+                    Rvalue::Use(value),
+                    arm.body.span(),
+                ));
+            }
+        } else {
+            let _ = lower_expr(b, &arm.body);
         }
-        // Convergence: patch every arm's tail (and mark fallback) to join.
-        let join = b.cur;
-        for (i, _) in all_enum.iter().enumerate() {
-            let arm_end = BlockId(arm_blocks[i].0 + 1);
-            b.patch_terminator(arm_end, Terminator::Goto(join));
+        if b.is_open() {
+            b.pop_scope();
+            arm_tails.push(b.detach_current().unwrap());
+        } else {
+            b.pop_scope();
         }
-        let _ = span;
-        return;
+        b.open_block(next_arm);
     }
 
-    // Generic fallback: sequential evaluation with Unsupported markers.
-    for arm in arms {
-        if let Some(guard) = &arm.guard {
-            let _ = lower_expr(b, guard);
+    b.emit(Statement::Ghost(
+        "unreachable match fallback".into(),
+        span,
+    ));
+    b.terminate(Terminator::Unreachable);
+
+    if let Some(temp) = result_temp {
+        if !arm_tails.is_empty() {
+            let join = b.new_block();
+            for tail in arm_tails {
+                b.open_block(tail);
+                b.terminate(Terminator::Goto(join));
+            }
+            b.open_block(join);
         }
-        bind_pattern_idents(b, &arm.pattern);
-        b.emit(Statement::Unsupported("match discrimination".into(), span));
-        let _ = lower_expr(b, &arm.body);
+        Some(Operand::Copy(Place::Local(temp)))
+    } else {
+        if !arm_tails.is_empty() {
+            let join = b.new_block();
+            for tail in arm_tails {
+                b.open_block(tail);
+                b.terminate(Terminator::Goto(join));
+            }
+            b.open_block(join);
+        }
+        None
     }
 }
 
-fn bind_pattern_idents(b: &mut MirBuilder, pattern: &HirPattern<'_>) {
-    match pattern {
-        HirPattern::Ident(name, ty, span) => {
-            b.new_named_local(LocalDecl {
-                name: Some(*name),
-                ty: *ty,
+fn lower_if_expr(
+    b: &mut MirBuilder,
+    cond: &HirExpr<'_>,
+    then_branch: &[HirStmt<'_>],
+    else_branch: Option<&Vec<HirStmt<'_>>>,
+    is_expression: bool,
+    ty: TypeId,
+    span: Span,
+) -> Operand {
+    let result = b.new_temp(ty, span);
+    let cond_operand = lower_expr(b, cond);
+    let then_block = b.new_block();
+    let else_block = b.new_block();
+    b.terminate(Terminator::Branch {
+        cond: cond_operand,
+        then_block,
+        else_block,
+    });
+
+    b.open_block(then_block);
+    if is_expression {
+        let _ = lower_arm_value_into(b, result, then_branch, ty, span);
+    } else {
+        lower_block(b, then_branch);
+    }
+    let then_tail = if b.is_open() {
+        b.detach_current()
+    } else {
+        None
+    };
+
+    b.open_block(else_block);
+    if let Some(else_branch) = else_branch {
+        if is_expression {
+            let _ = lower_arm_value_into(b, result, else_branch, ty, span);
+        } else {
+            lower_block(b, else_branch);
+        }
+    } else if is_expression {
+        b.emit(Statement::Assign(
+            Place::Local(result),
+            Rvalue::Use(Operand::Const(MirConst::Unit)),
+            span,
+        ));
+    }
+    let else_tail = if b.is_open() {
+        b.detach_current()
+    } else {
+        None
+    };
+
+    match (then_tail, else_tail) {
+        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) => {
+            let join = b.new_block();
+            if let Some(then_tail) = then_tail {
+                b.open_block(then_tail);
+                b.terminate(Terminator::Goto(join));
+            }
+            if let Some(else_tail) = else_tail {
+                b.open_block(else_tail);
+                b.terminate(Terminator::Goto(join));
+            }
+            b.open_block(join);
+        }
+        (None, None) => {}
+    }
+    Operand::Copy(Place::Local(result))
+}
+
+fn lower_arm_value_into(
+    b: &mut MirBuilder,
+    result: LocalId,
+    stmts: &[HirStmt<'_>],
+    ty: TypeId,
+    span: Span,
+) -> Option<BlockId> {
+    b.push_scope();
+    let mut value = None;
+    for (index, stmt) in stmts.iter().enumerate() {
+        if !b.is_open() {
+            break;
+        }
+        let is_last = index + 1 == stmts.len();
+        if is_last {
+            if let HirStmt::Expression(expr) = stmt {
+                value = Some(lower_expr(b, expr));
+                break;
+            }
+        }
+        lower_stmt(b, stmt);
+    }
+    if b.is_open() {
+        let value = value.unwrap_or(Operand::Const(MirConst::Unit));
+        b.emit(Statement::Assign(
+            Place::Local(result),
+            Rvalue::Use(value),
+            span,
+        ));
+        b.pop_scope();
+        let _ = ty;
+        b.current()
+    } else {
+        b.pop_scope();
+        None
+    }
+}
+
+fn lower_if_let_expr(
+    b: &mut MirBuilder,
+    pattern: &HirPattern<'_>,
+    scrutinee: &HirExpr<'_>,
+    then_branch: &[HirStmt<'_>],
+    else_branch: Option<&Vec<HirStmt<'_>>>,
+    ty: TypeId,
+    span: Span,
+) -> Operand {
+    let result = b.new_temp(ty, span);
+    let scrutinee_place = lower_expr_place(b, scrutinee);
+    let mut bindings = PatternBindings::empty();
+    collect_pattern_bindings(b, pattern, &mut bindings);
+    let then_block = b.new_block();
+    let else_block = b.new_block();
+    lower_pattern_with_bindings(
+        b,
+        &scrutinee_place,
+        pattern,
+        &bindings,
+        then_block,
+        else_block,
+        span,
+    );
+
+    b.open_block(then_block);
+    b.push_scope();
+    bindings.bind_scope(b);
+    let _ = lower_arm_body_with_scope(b, then_branch, result, ty, span);
+    b.pop_scope();
+    let then_tail = if b.is_open() {
+        b.detach_current()
+    } else {
+        None
+    };
+
+    b.open_block(else_block);
+    if let Some(else_branch) = else_branch {
+        let _ = lower_arm_value_into(b, result, else_branch, ty, span);
+    } else {
+        b.emit(Statement::Assign(
+            Place::Local(result),
+            Rvalue::Use(Operand::Const(MirConst::Unit)),
+            span,
+        ));
+    }
+    let else_tail = if b.is_open() {
+        b.detach_current()
+    } else {
+        None
+    };
+    match (then_tail, else_tail) {
+        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) => {
+            let join = b.new_block();
+            if let Some(then_tail) = then_tail {
+                b.open_block(then_tail);
+                b.terminate(Terminator::Goto(join));
+            }
+            if let Some(else_tail) = else_tail {
+                b.open_block(else_tail);
+                b.terminate(Terminator::Goto(join));
+            }
+            b.open_block(join);
+        }
+        (None, None) => {}
+    }
+    Operand::Copy(Place::Local(result))
+}
+
+/// `lower_arm_value_into` for a path whose inner scope was already pushed by the caller.
+fn lower_arm_body_with_scope(
+    b: &mut MirBuilder,
+    stmts: &[HirStmt<'_>],
+    result: LocalId,
+    ty: TypeId,
+    span: Span,
+) -> Option<BlockId> {
+    b.push_scope();
+    let mut value = None;
+    for (index, stmt) in stmts.iter().enumerate() {
+        if !b.is_open() {
+            break;
+        }
+        let is_last = index + 1 == stmts.len();
+        if is_last {
+            if let HirStmt::Expression(expr) = stmt {
+                value = Some(lower_expr(b, expr));
+                break;
+            }
+        }
+        lower_stmt(b, stmt);
+    }
+    if b.is_open() {
+        let value = value.unwrap_or(Operand::Const(MirConst::Unit));
+        b.emit(Statement::Assign(
+            Place::Local(result),
+            Rvalue::Use(value),
+            span,
+        ));
+        b.pop_scope();
+        let _ = ty;
+        Some(b.current().unwrap())
+    } else {
+        b.pop_scope();
+        None
+    }
+}
+
+fn lower_block_value(
+    b: &mut MirBuilder,
+    stmts: &[HirStmt<'_>],
+    ty: TypeId,
+    span: Span,
+) -> Operand {
+    let result = b.new_temp(ty, span);
+    lower_arm_value_into(b, result, stmts, ty, span);
+    Operand::Copy(Place::Local(result))
+}
+
+fn lower_deferred_body(
+    kind: DeferredKind,
+    name: Option<Symbol>,
+    params: &[crate::hir::hir::HirParam<'_>],
+    captures: &[crate::ast::Capture],
+    body: &[HirStmt<'_>],
+    return_ty: TypeId,
+    span: Span,
+    drop_types: &HashSet<TypeId>,
+    drop_fields: &HashMap<TypeId, Vec<(Symbol, TypeId)>>,
+    globals: &HashSet<Symbol>,
+) -> MirDeferred {
+    let mut b = MirBuilder::new(name.unwrap_or_else(|| Symbol::from("<deferred>")));
+    b.return_ty = if return_ty == TypeId::NONE {
+        None
+    } else {
+        Some(return_ty)
+    };
+    b.drop_types = drop_types.clone();
+    b.drop_fields = drop_fields.clone();
+    b.globals = globals.clone();
+    b.arg_count = params.len();
+    b.push_scope();
+    let entry = b.new_block();
+    b.open_block(entry);
+    for p in params {
+        let id = b.new_local(LocalDecl {
+            name: Some(p.name),
+            ty: p.ty,
+            mutable: true,
+            is_temp: false,
+            span: p.span,
+        });
+        b.bind_name(p.name, id);
+        if let Some(locals) = b.scope_locals.last_mut() {
+            locals.push((id, p.span));
+        }
+        b.emit(Statement::StorageLive(id, p.span));
+    }
+    let mut capture_decls = Vec::with_capacity(captures.len());
+    for capture in captures {
+        let id = b.new_local(LocalDecl {
+            name: Some(capture.name),
+            ty: TypeId::NONE,
+            mutable: matches!(capture.mode, crate::ast::CaptureMode::ByMutRef),
+            is_temp: false,
+            span: capture.span,
+        });
+        b.bind_name(capture.name, id);
+        if let Some(locals) = b.scope_locals.last_mut() {
+            locals.push((id, capture.span));
+        }
+        b.emit(Statement::StorageLive(id, capture.span));
+        capture_decls.push(CaptureDecl {
+            name: capture.name,
+            mode: capture.mode,
+            local: id,
+            ty: TypeId::NONE,
+        });
+    }
+
+    let result_ty = if return_ty == TypeId::NONE {
+        TypeId::NONE
+    } else {
+        return_ty
+    };
+    let result = b.new_temp(result_ty, span);
+    let _ = lower_arm_value_into(&mut b, result, body, result_ty, span);
+    if b.is_open() {
+        b.pop_scope();
+        let ret = if kind == DeferredKind::Task {
+            Operand::Const(MirConst::Unit)
+        } else {
+            Operand::Copy(Place::Local(result))
+        };
+        b.terminate(Terminator::Return(Some(ret)));
+    } else {
+        b.pop_scope();
+    }
+    let body = b.finish();
+    MirDeferred {
+        kind,
+        name,
+        params: params
+            .iter()
+            .map(|p| LocalDecl {
+                name: Some(p.name),
+                ty: p.ty,
+                mutable: true,
+                is_temp: false,
+                span: p.span,
+            })
+            .collect(),
+        captures: capture_decls,
+        body: Box::new(body),
+    }
+}
+
+fn lower_catch_expr(
+    b: &mut MirBuilder,
+    inner: &HirExpr<'_>,
+    branches: &[HirCatchBranch<'_>],
+    error_conversion: Option<crate::hir::hir::HirErrorConversion>,
+    ty: TypeId,
+    span: Span,
+) -> Operand {
+    let inner_place = lower_expr_place(b, inner);
+    let result = b.new_temp(ty, span);
+    let ok_block = b.new_block();
+    let err_block = b.new_block();
+    let join = b.new_block();
+    b.terminate(Terminator::Switch {
+        discr: operand_of_place(inner_place.clone(), inner.ty()),
+        targets: SwitchTarget::Enum(vec![(Symbol::intern("Ok"), ok_block)], err_block),
+    });
+
+    b.open_block(ok_block);
+    let ok_payload = Place::Field(
+        Box::new(Place::Downcast(
+            Box::new(inner_place.clone()),
+            Symbol::intern("Ok"),
+        )),
+        Symbol::intern("0"),
+        ty,
+    );
+    b.emit(Statement::Assign(
+        Place::Local(result),
+        Rvalue::Use(operand_of_place(ok_payload, ty)),
+        span,
+    ));
+    b.terminate(Terminator::Goto(join));
+
+    b.open_block(err_block);
+    let err_value = b.new_temp(TypeId::NONE, span);
+    let err_payload = Place::Field(
+        Box::new(Place::Downcast(
+            Box::new(inner_place),
+            Symbol::intern("Err"),
+        )),
+        Symbol::intern("0"),
+        TypeId::NONE,
+    );
+    b.emit(Statement::Assign(
+        Place::Local(err_value),
+        Rvalue::Use(operand_of_place(err_payload, TypeId::NONE)),
+        span,
+    ));
+
+    let mut tails = Vec::new();
+    for branch in branches {
+        let mut bindings = PatternBindings::empty();
+        collect_pattern_bindings(b, &branch.pattern, &mut bindings);
+        b.push_scope();
+        if let Some(alias) = branch.bind {
+            let local = b.new_named_local(LocalDecl {
+                name: Some(alias),
+                ty: TypeId::NONE,
                 mutable: false,
                 is_temp: false,
-                span: *span,
+                span: branch.span,
             });
+            b.emit(Statement::Assign(
+                Place::Local(local),
+                Rvalue::Use(Operand::Copy(Place::Local(err_value))),
+                branch.span,
+            ));
         }
-        HirPattern::Tuple(subs, _) | HirPattern::Or(subs, _) => {
+        bindings.bind_scope(b);
+        let body_block = b.new_block();
+        let next_branch = b.new_block();
+        lower_pattern_with_bindings(
+            b,
+            &Place::Local(err_value),
+            &branch.pattern,
+            &bindings,
+            body_block,
+            next_branch,
+            branch.span,
+        );
+        b.open_block(body_block);
+        let _ = lower_arm_value_into(b, result, &branch.body, ty, branch.span);
+        if b.is_open() {
+            b.pop_scope();
+            tails.push(b.detach_current().unwrap());
+        } else {
+            b.pop_scope();
+        }
+        b.open_block(next_branch);
+    }
+
+    b.emit(Statement::Ghost(
+        "unmatched catch error propagates".into(),
+        span,
+    ));
+    let propagated = match error_conversion {
+        Some(conversion) => {
+            let converted = b.new_temp(conversion.to, span);
+            b.emit(Statement::Assign(
+                Place::Local(converted),
+                Rvalue::ErrorConvert {
+                    operand: Operand::Copy(Place::Local(err_value)),
+                    from: conversion.from,
+                    to: conversion.to,
+                },
+                span,
+            ));
+            Operand::Copy(Place::Local(converted))
+        }
+        None => Operand::Copy(Place::Local(err_value)),
+    };
+    b.run_cleanups_for_exit(
+        0,
+        Some(propagated),
+        CleanupFinalMode::Error,
+        span,
+    );
+
+    for tail in tails {
+        b.open_block(tail);
+        b.terminate(Terminator::Goto(join));
+    }
+    b.open_block(join);
+    Operand::Copy(Place::Local(result))
+}
+
+// ---------------------------------------------------------------------------
+// Pattern matching
+// ---------------------------------------------------------------------------
+
+/// Canonical locals for every binding name in one pattern.  Or-pattern
+/// alternatives share these locals, so each successful alternative writes the
+/// same canonical slot before control reaches the shared body/guard.
+struct PatternBindings {
+    names: HashMap<Symbol, LocalId>,
+    locals: Vec<(LocalId, Span)>,
+}
+
+impl PatternBindings {
+    fn empty() -> Self {
+        Self {
+            names: HashMap::new(),
+            locals: Vec::new(),
+        }
+    }
+
+    fn bind_scope(&self, b: &mut MirBuilder) {
+        for (name, local) in &self.names {
+            b.bind_name(*name, *local);
+        }
+        for (local, span) in &self.locals {
+            if b.scope_locals.is_empty() {
+                b.push_scope();
+            }
+            if let Some(locals) = b.scope_locals.last_mut() {
+                locals.push((*local, *span));
+            }
+        }
+    }
+
+    fn emit_live(&self, b: &mut MirBuilder) {
+        for (local, span) in &self.locals {
+            b.emit(Statement::StorageLive(*local, *span));
+        }
+    }
+
+    fn emit_dead(&self, b: &mut MirBuilder) {
+        for (local, span) in self.locals.iter().rev() {
+            b.emit(Statement::StorageDead(*local, *span));
+        }
+    }
+}
+
+fn collect_pattern_bindings(
+    b: &mut MirBuilder,
+    pattern: &HirPattern<'_>,
+    out: &mut PatternBindings,
+) {
+    match pattern {
+        HirPattern::Wildcard(_) | HirPattern::Error(_) | HirPattern::Literal(_, _) => {}
+        HirPattern::Ident(name, ty, span) => {
+            if !out.names.contains_key(name) {
+                let local = b
+                    .predeclared
+                    .iter()
+                    .find(|(pre_name, start, _)| *pre_name == *name && *start == span.start)
+                    .map(|(_, _, local)| *local)
+                    .unwrap_or_else(|| {
+                        b.new_local(LocalDecl {
+                            name: Some(*name),
+                            ty: *ty,
+                            mutable: false,
+                            is_temp: false,
+                            span: *span,
+                        })
+                    });
+                out.names.insert(*name, local);
+                out.locals.push((local, *span));
+            }
+        }
+        HirPattern::Tuple(subs, _) => {
             for sub in subs {
-                bind_pattern_idents(b, sub);
+                collect_pattern_bindings(b, sub, out);
             }
         }
         HirPattern::Struct { fields, .. } => {
             for (_, sub) in fields {
-                bind_pattern_idents(b, sub);
+                collect_pattern_bindings(b, sub, out);
             }
         }
-        HirPattern::Enum {
-            inner: Some(sub), ..
-        } => bind_pattern_idents(b, sub),
-        _ => {}
+        HirPattern::Enum { inner: Some(inner), .. } => collect_pattern_bindings(b, inner, out),
+        HirPattern::Enum { inner: None, .. } => {}
+        HirPattern::Or(subs, _) => {
+            for sub in subs {
+                collect_pattern_bindings(b, sub, out);
+            }
+        }
+        HirPattern::Slice(prefix, middle, suffix, _) => {
+            for sub in prefix {
+                collect_pattern_bindings(b, sub, out);
+            }
+            if let Some(middle) = middle {
+                collect_pattern_bindings(b, middle, out);
+            }
+            for sub in suffix {
+                collect_pattern_bindings(b, sub, out);
+            }
+        }
     }
+}
+
+fn lower_pattern_bindings_into(
+    b: &mut MirBuilder,
+    place: &Place,
+    pattern: &HirPattern<'_>,
+    bindings: &PatternBindings,
+) {
+    match pattern {
+        HirPattern::Wildcard(_) | HirPattern::Error(_) | HirPattern::Literal(_, _) => {}
+        HirPattern::Ident(name, ty, span) => {
+            let local = bindings.names.get(name).copied().unwrap_or_else(|| {
+                b.emit(Statement::Ghost(
+                    format!("missing binding local for {name}"),
+                    *span,
+                ));
+                b.new_temp(*ty, *span)
+            });
+            let is_drop = b.drop_types.contains(ty);
+            if is_drop {
+                b.mark_moved_place(&place);
+            }
+            let operand = if is_drop {
+                Operand::Move(place.clone())
+            } else {
+                operand_of_place(place.clone(), *ty)
+            };
+            b.emit(Statement::Assign(
+                Place::Local(local),
+                Rvalue::Use(operand),
+                *span,
+            ));
+        }
+        HirPattern::Tuple(subs, _) => {
+            for (index, sub) in subs.iter().enumerate() {
+                let field = Place::Field(
+                    Box::new(place.clone()),
+                    Symbol::intern(&index.to_string()),
+                    TypeId::NONE,
+                );
+                lower_pattern_bindings_into(b, &field, sub, bindings);
+            }
+        }
+        HirPattern::Struct { fields, .. } => {
+            for (name, sub) in fields {
+                let field = Place::Field(Box::new(place.clone()), *name, TypeId::NONE);
+                lower_pattern_bindings_into(b, &field, sub, bindings);
+            }
+        }
+        HirPattern::Enum { variant, inner, .. } => {
+            if let Some(inner) = inner {
+                let payload = Place::Field(
+                    Box::new(Place::Downcast(Box::new(place.clone()), *variant)),
+                    Symbol::intern("0"),
+                    TypeId::NONE,
+                );
+                lower_pattern_bindings_into(b, &payload, inner, bindings);
+            }
+        }
+        HirPattern::Or(subs, _) => {
+            if let Some(first) = subs.first() {
+                lower_pattern_bindings_into(b, place, first, bindings);
+            }
+        }
+        HirPattern::Slice(prefix, middle, suffix, _) => {
+            let len_local = b.new_temp(TypeId::NONE, pattern_span(pattern));
+            b.emit(Statement::Assign(
+                Place::Local(len_local),
+                Rvalue::Len(place.clone()),
+                pattern_span(pattern),
+            ));
+            for (index, sub) in prefix.iter().enumerate() {
+                let idx = b.new_temp(TypeId::NONE, pattern_span(pattern));
+                b.emit(Statement::Assign(
+                    Place::Local(idx),
+                    Rvalue::Use(Operand::Const(MirConst::Int(index as i128))),
+                    pattern_span(pattern),
+                ));
+                let field = Place::Index(Box::new(place.clone()), idx, TypeId::NONE);
+                let element_ref = element_ref_for_slice(b, &field, pattern_span(pattern));
+                lower_pattern_bindings_into(b, &element_ref, sub, bindings);
+            }
+            if let Some(middle) = middle {
+                let start = b.new_temp(TypeId::NONE, pattern_span(pattern));
+                b.emit(Statement::Assign(
+                    Place::Local(start),
+                    Rvalue::Use(Operand::Const(MirConst::Int(prefix.len() as i128))),
+                    pattern_span(pattern),
+                ));
+                let end = b.new_temp(TypeId::NONE, pattern_span(pattern));
+                b.emit(Statement::Assign(
+                    Place::Local(end),
+                    Rvalue::Use(Operand::Const(MirConst::Int(
+                        suffix.len() as i128,
+                    ))),
+                    pattern_span(pattern),
+                ));
+                let subslice_ty = pattern_ty(middle);
+                let view = b.new_temp(subslice_ty, pattern_span(pattern));
+                // The end operand is `len - suffix.len()`.
+                let end_len = b.new_temp(TypeId::NONE, pattern_span(pattern));
+                b.emit(Statement::Assign(
+                    Place::Local(end_len),
+                    Rvalue::BinaryOp(
+                        BinOp::Sub,
+                        Operand::Copy(Place::Local(len_local)),
+                        Operand::Copy(Place::Local(end)),
+                    ),
+                    pattern_span(pattern),
+                ));
+                b.emit(Statement::Assign(
+                    Place::Local(view),
+                    Rvalue::Slice {
+                        place: place.clone(),
+                        start: Operand::Copy(Place::Local(start)),
+                        end: Some(Operand::Copy(Place::Local(end_len))),
+                        ty: subslice_ty,
+                    },
+                    pattern_span(pattern),
+                ));
+                lower_pattern_bindings_into(b, &Place::Local(view), middle, bindings);
+            }
+            for (index, sub) in suffix.iter().enumerate() {
+                let offset = b.new_temp(TypeId::NONE, pattern_span(pattern));
+                b.emit(Statement::Assign(
+                    Place::Local(offset),
+                    Rvalue::Use(Operand::Const(MirConst::Int(
+                        (suffix.len() - index) as i128,
+                    ))),
+                    pattern_span(pattern),
+                ));
+                let idx = b.new_temp(TypeId::NONE, pattern_span(pattern));
+                b.emit(Statement::Assign(
+                    Place::Local(idx),
+                    Rvalue::BinaryOp(
+                        BinOp::Sub,
+                        Operand::Copy(Place::Local(len_local)),
+                        Operand::Copy(Place::Local(offset)),
+                    ),
+                    pattern_span(pattern),
+                ));
+                let field = Place::Index(Box::new(place.clone()), idx, TypeId::NONE);
+                let element_ref = element_ref_for_slice(b, &field, pattern_span(pattern));
+                lower_pattern_bindings_into(b, &element_ref, sub, bindings);
+            }
+        }
+    }
+}
+
+fn pattern_span(pattern: &HirPattern<'_>) -> Span {
+    match pattern {
+        HirPattern::Wildcard(s)
+        | HirPattern::Ident(_, _, s)
+        | HirPattern::Literal(_, s)
+        | HirPattern::Tuple(_, s)
+        | HirPattern::Struct { span: s, .. }
+        | HirPattern::Enum { span: s, .. }
+        | HirPattern::Or(_, s)
+        | HirPattern::Slice(_, _, _, s)
+        | HirPattern::Error(s) => *s,
+    }
+}
+
+fn pattern_ty(pattern: &HirPattern<'_>) -> TypeId {
+    match pattern {
+        HirPattern::Ident(_, ty, _) => *ty,
+        _ => TypeId::NONE,
+    }
+}
+
+fn element_ref_for_slice(b: &mut MirBuilder, place: &Place, span: Span) -> Place {
+    let ty = place.ty(&b.locals).unwrap_or(TypeId::NONE);
+    let tmp = b.new_temp(ty, span);
+    b.emit(Statement::Assign(
+        Place::Local(tmp),
+        Rvalue::Ref(place.clone(), BorrowKind::Shared),
+        span,
+    ));
+    Place::Local(tmp)
+}
+
+fn pattern_has_bindings(pattern: &HirPattern<'_>) -> bool {
+    match pattern {
+        HirPattern::Ident(..) => true,
+        HirPattern::Tuple(subs, _) | HirPattern::Or(subs, _) => {
+            subs.iter().any(pattern_has_bindings)
+        }
+        HirPattern::Struct { fields, .. } => fields.iter().any(|(_, p)| pattern_has_bindings(p)),
+        HirPattern::Enum { inner: Some(inner), .. } => pattern_has_bindings(inner),
+        HirPattern::Slice(prefix, middle, suffix, _) => {
+            prefix.iter().any(pattern_has_bindings)
+                || middle.as_deref().is_some_and(pattern_has_bindings)
+                || suffix.iter().any(pattern_has_bindings)
+        }
+        _ => false,
+    }
+}
+
+/// Emit pattern-test control flow from the current block.  Bindings are
+/// written on each successful path into the canonical locals in `bindings`,
+/// which is what makes or-pattern alternatives share one binding environment.
+fn lower_pattern_test(
+    b: &mut MirBuilder,
+    place: &Place,
+    pattern: &HirPattern<'_>,
+    bindings: &PatternBindings,
+    success: BlockId,
+    failure: BlockId,
+    span: Span,
+) {
+    match pattern {
+        HirPattern::Wildcard(_) | HirPattern::Error(_) => {
+            b.terminate(Terminator::Goto(success));
+        }
+        HirPattern::Ident(..) => {
+            lower_pattern_bindings_into(b, place, pattern, bindings);
+            b.terminate(Terminator::Goto(success));
+        }
+        HirPattern::Literal(literal, lit_span) => {
+            let expected = lower_expr(b, literal);
+            let actual = operand_of_place(place.clone(), literal.ty());
+            let cond = b.new_temp(TypeId::NONE, *lit_span);
+            b.emit(Statement::Assign(
+                Place::Local(cond),
+                Rvalue::BinaryOp(BinOp::Eq, actual, expected),
+                *lit_span,
+            ));
+            b.terminate(Terminator::Branch {
+                cond: Operand::Copy(Place::Local(cond)),
+                then_block: success,
+                else_block: failure,
+            });
+        }
+        HirPattern::Or(subs, _) => {
+            if subs.is_empty() {
+                b.terminate(Terminator::Goto(failure));
+                return;
+            }
+            for (index, sub) in subs.iter().enumerate() {
+                let next = if index + 1 == subs.len() {
+                    failure
+                } else {
+                    b.new_block()
+                };
+                lower_pattern_test(b, place, sub, bindings, success, next, span);
+                if index + 1 != subs.len() {
+                    b.open_block(next);
+                }
+            }
+        }
+        HirPattern::Tuple(subs, _) => {
+            if subs.is_empty() {
+                b.terminate(Terminator::Goto(success));
+                return;
+            }
+            for (index, sub) in subs.iter().enumerate() {
+                let next = if index + 1 == subs.len() {
+                    success
+                } else {
+                    b.new_block()
+                };
+                let field = Place::Field(
+                    Box::new(place.clone()),
+                    Symbol::intern(&index.to_string()),
+                    TypeId::NONE,
+                );
+                lower_pattern_test(b, &field, sub, bindings, next, failure, span);
+                if index + 1 != subs.len() {
+                    b.open_block(next);
+                }
+            }
+        }
+        HirPattern::Struct { fields, .. } => {
+            if fields.is_empty() {
+                b.terminate(Terminator::Goto(success));
+                return;
+            }
+            for (index, (name, sub)) in fields.iter().enumerate() {
+                let next = if index + 1 == fields.len() {
+                    success
+                } else {
+                    b.new_block()
+                };
+                let field = Place::Field(Box::new(place.clone()), *name, TypeId::NONE);
+                lower_pattern_test(b, &field, sub, bindings, next, failure, span);
+                if index + 1 != fields.len() {
+                    b.open_block(next);
+                }
+            }
+        }
+        HirPattern::Enum { variant, inner, .. } => {
+            let match_block = b.new_block();
+            b.terminate(Terminator::Switch {
+                discr: operand_of_place(place.clone(), TypeId::NONE),
+                targets: SwitchTarget::Enum(vec![(*variant, match_block)], failure),
+            });
+            b.open_block(match_block);
+            if let Some(inner) = inner {
+                let payload = Place::Field(
+                    Box::new(Place::Downcast(Box::new(place.clone()), *variant)),
+                    Symbol::intern("0"),
+                    TypeId::NONE,
+                );
+                lower_pattern_test(b, &payload, inner, bindings, success, failure, span);
+            } else {
+                b.terminate(Terminator::Goto(success));
+            }
+        }
+        HirPattern::Slice(prefix, middle, suffix, slice_span) => {
+            // Length check:
+            //   without middle: len == prefix.len() + suffix.len()
+            //   with middle:    len >= prefix.len() + suffix.len()
+            let len_temp = b.new_temp(TypeId::NONE, span);
+            b.emit(Statement::Assign(
+                Place::Local(len_temp),
+                Rvalue::Len(place.clone()),
+                span,
+            ));
+            let expected = b.new_temp(TypeId::NONE, span);
+            b.emit(Statement::Assign(
+                Place::Local(expected),
+                Rvalue::Use(Operand::Const(MirConst::Int(
+                    (prefix.len() + suffix.len()) as i128,
+                ))),
+                span,
+            ));
+            let cond = b.new_temp(TypeId::NONE, span);
+            let op = if middle.is_some() {
+                BinOp::Ge
+            } else {
+                BinOp::Eq
+            };
+            b.emit(Statement::Assign(
+                Place::Local(cond),
+                Rvalue::BinaryOp(
+                    op,
+                    Operand::Copy(Place::Local(len_temp)),
+                    Operand::Copy(Place::Local(expected)),
+                ),
+                span,
+            ));
+            let length_ok = b.new_block();
+            b.terminate(Terminator::Branch {
+                cond: Operand::Copy(Place::Local(cond)),
+                then_block: length_ok,
+                else_block: failure,
+            });
+            b.open_block(length_ok);
+
+            // Build the checks for prefix and suffix elements in order; the
+            // final element check goes directly to `success`.
+            let mut element_checks: Vec<(Place, &HirPattern<'_>)> = Vec::new();
+            for (index, sub) in prefix.iter().enumerate() {
+                let idx = b.new_temp(TypeId::NONE, span);
+                b.emit(Statement::Assign(
+                    Place::Local(idx),
+                    Rvalue::Use(Operand::Const(MirConst::Int(index as i128))),
+                    span,
+                ));
+                let field = Place::Index(Box::new(place.clone()), idx, TypeId::NONE);
+                let element_ref = element_ref_for_slice(b, &field, span);
+                element_checks.push((element_ref, sub));
+            }
+            for (index, sub) in suffix.iter().enumerate() {
+                let offset = b.new_temp(TypeId::NONE, span);
+                b.emit(Statement::Assign(
+                    Place::Local(offset),
+                    Rvalue::Use(Operand::Const(MirConst::Int(
+                        (suffix.len() - index) as i128,
+                    ))),
+                    span,
+                ));
+                let idx = b.new_temp(TypeId::NONE, span);
+                b.emit(Statement::Assign(
+                    Place::Local(idx),
+                    Rvalue::BinaryOp(
+                        BinOp::Sub,
+                        Operand::Copy(Place::Local(len_temp)),
+                        Operand::Copy(Place::Local(offset)),
+                    ),
+                    span,
+                ));
+                let field = Place::Index(Box::new(place.clone()), idx, TypeId::NONE);
+                let element_ref = element_ref_for_slice(b, &field, span);
+                element_checks.push((element_ref, sub));
+            }
+            // The middle (if any) is a view of `place[prefix.len() .. len - suffix.len()]`.
+            if let Some(middle) = middle {
+                let start = b.new_temp(TypeId::NONE, span);
+                b.emit(Statement::Assign(
+                    Place::Local(start),
+                    Rvalue::Use(Operand::Const(MirConst::Int(prefix.len() as i128))),
+                    span,
+                ));
+                let end = b.new_temp(TypeId::NONE, span);
+                b.emit(Statement::Assign(
+                    Place::Local(end),
+                    Rvalue::Use(Operand::Const(MirConst::Int(suffix.len() as i128))),
+                    span,
+                ));
+                let end_len = b.new_temp(TypeId::NONE, span);
+                b.emit(Statement::Assign(
+                    Place::Local(end_len),
+                    Rvalue::BinaryOp(
+                        BinOp::Sub,
+                        Operand::Copy(Place::Local(len_temp)),
+                        Operand::Copy(Place::Local(end)),
+                    ),
+                    span,
+                ));
+                let sub_ty = pattern_ty(middle);
+                let view = b.new_temp(sub_ty, span);
+                b.emit(Statement::Assign(
+                    Place::Local(view),
+                    Rvalue::Slice {
+                        place: place.clone(),
+                        start: Operand::Copy(Place::Local(start)),
+                        end: Some(Operand::Copy(Place::Local(end_len))),
+                        ty: sub_ty,
+                    },
+                    span,
+                ));
+                let view_place = Place::Local(view);
+                if let HirPattern::Ident(name, ty, ident_span) = &**middle {
+                    let local = bindings.names.get(name).copied().unwrap_or(view);
+                    b.emit(Statement::Assign(
+                        Place::Local(local),
+                        Rvalue::Use(operand_of_place(view_place, *ty)),
+                        *ident_span,
+                    ));
+                } else if element_checks.is_empty() {
+                    lower_pattern_test(
+                        b, &view_place, middle, bindings, success, failure, span,
+                    );
+                    return;
+                } else {
+                    // Match middle before elements; chain through a block.
+                    let middle_ok = b.new_block();
+                    lower_pattern_test(
+                        b, &view_place, middle, bindings, middle_ok, failure, span,
+                    );
+                    b.open_block(middle_ok);
+                }
+            }
+            if element_checks.is_empty() {
+                b.terminate(Terminator::Goto(success));
+                return;
+            }
+            for (index, (element_ref, sub)) in element_checks.iter().enumerate() {
+                let next = if index + 1 == element_checks.len() {
+                    success
+                } else {
+                    b.new_block()
+                };
+                lower_pattern_test(b, element_ref, sub, bindings, next, failure, span);
+                if index + 1 != element_checks.len() {
+                    b.open_block(next);
+                }
+            }
+            let _ = slice_span;
+        }
+    }
+}
+
+/// Pattern lowering with canonical binding setup + failure cleanup.
+fn lower_pattern_with_bindings(
+    b: &mut MirBuilder,
+    place: &Place,
+    pattern: &HirPattern<'_>,
+    bindings: &PatternBindings,
+    success: BlockId,
+    failure: BlockId,
+    span: Span,
+) {
+    bindings.emit_live(b);
+    if bindings.locals.is_empty() {
+        lower_pattern_test(b, place, pattern, bindings, success, failure, span);
+        return;
+    }
+    let fail_cleanup = b.new_block();
+    lower_pattern_test(b, place, pattern, bindings, success, fail_cleanup, span);
+    b.open_block(fail_cleanup);
+    bindings.emit_dead(b);
+    b.terminate(Terminator::Goto(failure));
 }
 
 // ---------------------------------------------------------------------------
 // Expressions
 // ---------------------------------------------------------------------------
 
-/// Lower an expression to an operand: a copy/move of a place, or a constant.
-/// Intermediate computations are assigned to temps.
+fn lower_expr_place(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Place {
+    let operand = lower_expr(b, expr);
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => place,
+        Operand::Const(c) => {
+            let tmp = b.new_temp(expr.ty(), expr.span());
+            b.emit(Statement::Assign(
+                Place::Local(tmp),
+                Rvalue::Use(Operand::Const(c)),
+                expr.span(),
+            ));
+            Place::Local(tmp)
+        }
+    }
+}
+
 fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
     match expr {
         HirExpr::Literal(lit, _, _) => Operand::Const(lower_literal(lit)),
-
-        HirExpr::Ident(name, _, _) => {
-            match b.var_map.get(name).copied() {
-                Some(local) => Operand::Copy(Place::Local(local)),
-                None => {
-                    // Unresolved here (e.g. fn item reference) — opaque const.
-                    Operand::Const(MirConst::Opaque)
-                }
+        HirExpr::Ident(name, _, span) => match b.lookup(*name) {
+            Some(local) => Operand::Copy(Place::Local(local)),
+            None if b.globals.contains(name) => Operand::Const(MirConst::Global(*name)),
+            None => {
+                b.emit(Statement::Ghost(format!("global reference {name}"), *span));
+                Operand::Const(MirConst::Global(*name))
             }
-        }
-
+        },
         HirExpr::TypeAnnotated { expr, .. } => lower_expr(b, expr),
-
         HirExpr::BinaryOp {
             left,
             op,
             right,
             ty,
             span,
-        } => {
-            let l = lower_expr(b, left);
-            let r = lower_expr(b, right);
-            let tmp = b.new_temp(*ty, *span);
-            b.emit(Statement::Assign(
-                Place::Local(tmp),
-                Rvalue::BinaryOp(*op, l, r),
-                *span,
-            ));
-            Operand::Copy(Place::Local(tmp))
-        }
-
+        } => match op {
+            BinOp::And | BinOp::Or => {
+                lower_short_circuit(b, *op, left, right, *ty, *span)
+            }
+            _ => {
+                let l = lower_expr(b, left);
+                let r = lower_expr(b, right);
+                let tmp = b.new_temp(*ty, *span);
+                b.emit(Statement::Assign(
+                    Place::Local(tmp),
+                    Rvalue::BinaryOp(*op, l, r),
+                    *span,
+                ));
+                Operand::Copy(Place::Local(tmp))
+            }
+        },
         HirExpr::UnaryOp {
             op,
             expr: inner,
             ty,
             span,
-        } => {
-            match op {
-                UnaryOp::Deref => {
-                    // `*e` used as a value reads through the pointer.
-                    let place = lower_place(b, inner);
-                    let tmp = b.new_temp(*ty, *span);
-                    b.emit(Statement::Assign(
-                        Place::Local(tmp),
-                        Rvalue::Use(operand_of_place(place, *ty)),
-                        *span,
-                    ));
-                    Operand::Copy(Place::Local(tmp))
-                }
-                UnaryOp::Ref | UnaryOp::RefMut | UnaryOp::Ro => {
-                    let place = lower_place(b, inner);
-                    let kind = match op {
-                        UnaryOp::Ref => BorrowKind::Shared,
-                        UnaryOp::RefMut => BorrowKind::Mut,
-                        _ => BorrowKind::Ro,
-                    };
-                    let tmp = b.new_temp(*ty, *span);
-                    b.emit(Statement::Assign(
-                        Place::Local(tmp),
-                        Rvalue::Ref(place, kind),
-                        *span,
-                    ));
-                    Operand::Copy(Place::Local(tmp))
-                }
-                _ => {
-                    let operand = lower_expr(b, inner);
-                    let tmp = b.new_temp(*ty, *span);
-                    b.emit(Statement::Assign(
-                        Place::Local(tmp),
-                        Rvalue::UnaryOp(*op, operand),
-                        *span,
-                    ));
-                    Operand::Copy(Place::Local(tmp))
-                }
+        } => match op {
+            UnaryOp::Deref => {
+                let place = lower_place(b, inner);
+                let tmp = b.new_temp(*ty, *span);
+                let deref = Place::Deref(Box::new(place), *ty);
+                b.emit(Statement::Assign(
+                    Place::Local(tmp),
+                    Rvalue::Use(operand_of_place(deref, *ty)),
+                    *span,
+                ));
+                Operand::Copy(Place::Local(tmp))
             }
-        }
-
+            UnaryOp::Ref | UnaryOp::RefMut | UnaryOp::Ro => {
+                let place = lower_place(b, inner);
+                let kind = match op {
+                    UnaryOp::Ref => BorrowKind::Shared,
+                    UnaryOp::RefMut => BorrowKind::Mut,
+                    _ => BorrowKind::Ro,
+                };
+                let tmp = b.new_temp(*ty, *span);
+                b.emit(Statement::Assign(
+                    Place::Local(tmp),
+                    Rvalue::Ref(place, kind),
+                    *span,
+                ));
+                Operand::Copy(Place::Local(tmp))
+            }
+            _ => {
+                let operand = lower_expr(b, inner);
+                let tmp = b.new_temp(*ty, *span);
+                b.emit(Statement::Assign(
+                    Place::Local(tmp),
+                    Rvalue::UnaryOp(*op, operand),
+                    *span,
+                ));
+                Operand::Copy(Place::Local(tmp))
+            }
+        },
         HirExpr::Call {
             callee,
             args,
@@ -676,26 +3345,40 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             span,
             ..
         } => {
-            let lowered_args: Vec<Operand> = args.iter().map(|a| lower_expr(b, a)).collect();
-            let callee_kind = match &**callee {
-                HirExpr::Ident(name, _, _) => Callee::Fn(*name),
-                HirExpr::FieldAccess { field, .. } | HirExpr::AttrAccess { attr: field, .. } => {
-                    Callee::Method {
-                        receiver: Operand::Const(MirConst::Opaque),
-                        name: *field,
-                    }
+            let (callee_kind, mut args_operands): (Callee, Vec<Operand>) = match &**callee {
+                HirExpr::Ident(name, _, _) => match b.lookup(*name) {
+                    Some(local) => (
+                        Callee::Value(Operand::Copy(Place::Local(local))),
+                        Vec::new(),
+                    ),
+                    None => (Callee::Fn(*name), Vec::new()),
+                },
+                HirExpr::FieldAccess { base, field, .. } => {
+                    let receiver = lower_expr(b, base);
+                    (Callee::Method { receiver, name: *field }, Vec::new())
                 }
-                _ => Callee::Opaque(Symbol::from("<expr>")),
+                HirExpr::AttrAccess { base, attr, .. } => {
+                    let receiver = lower_expr(b, base);
+                    (Callee::Method { receiver, name: *attr }, Vec::new())
+                }
+                other => (Callee::Value(lower_expr(b, other)), Vec::new()),
             };
-            let dest = b.new_temp(*ty, *span);
-            b.close_block(Terminator::Call {
+            for arg in args {
+                let operand = lower_expr(b, arg);
+                b.mark_moved_if_drop_operand(&operand);
+                args_operands.push(operand);
+            }
+            let destination = b.new_temp(*ty, *span);
+            let target = b.new_block();
+            b.terminate(Terminator::Call {
                 callee: callee_kind,
-                args: lowered_args,
-                destination: Some((Place::Local(dest), b.cur)),
+                args: args_operands,
+                destination: Some(Place::Local(destination)),
+                target,
             });
-            Operand::Copy(Place::Local(dest))
+            b.open_block(target);
+            Operand::Copy(Place::Local(destination))
         }
-
         HirExpr::Index {
             base,
             index,
@@ -703,17 +3386,27 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             span,
         } => {
             let base_place = lower_place(b, base);
-            let idx_local = lower_index_operand(b, index);
-            let place = Place::Index(Box::new(base_place), idx_local);
+            let place = match constant_index(index) {
+                Some(index) => Place::ConstIndex(Box::new(base_place), index, *ty),
+                None => {
+                    let idx_local = lower_index_operand(b, index);
+                    Place::Index(Box::new(base_place), idx_local, *ty)
+                }
+            };
             let tmp = b.new_temp(*ty, *span);
+            let source = if b.drop_types.contains(ty) {
+                b.mark_moved_place(&place);
+                Operand::Move(place.clone())
+            } else {
+                operand_of_place(place.clone(), *ty)
+            };
             b.emit(Statement::Assign(
                 Place::Local(tmp),
-                Rvalue::Use(operand_of_place(place, *ty)),
+                Rvalue::Use(source),
                 *span,
             ));
             Operand::Copy(Place::Local(tmp))
         }
-
         HirExpr::FieldAccess {
             base,
             field,
@@ -723,35 +3416,43 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             let base_place = lower_place(b, base);
             let place = Place::Field(Box::new(base_place), *field, *ty);
             let tmp = b.new_temp(*ty, *span);
+            let source = if b.drop_types.contains(ty) {
+                b.mark_moved_place(&place);
+                Operand::Move(place.clone())
+            } else {
+                operand_of_place(place.clone(), *ty)
+            };
             b.emit(Statement::Assign(
                 Place::Local(tmp),
-                Rvalue::Use(operand_of_place(place, *ty)),
+                Rvalue::Use(source),
                 *span,
             ));
             Operand::Copy(Place::Local(tmp))
         }
-
         HirExpr::AttrAccess {
             base,
             attr,
             ty,
             span,
         } => {
-            // Attribute access (method/associated item in expression
-            // position) is opaque to the first-pass lowering.
-            let _ = lower_expr(b, base);
-            let _ = attr;
+            let base_place = lower_place(b, base);
             let tmp = b.new_temp(*ty, *span);
-            b.emit(Statement::Unsupported("attr access value".into(), *span));
+            b.emit(Statement::Assign(
+                Place::Local(tmp),
+                Rvalue::AttrAccess {
+                    base: base_place,
+                    attr: *attr,
+                },
+                *span,
+            ));
             Operand::Copy(Place::Local(tmp))
         }
-
         HirExpr::Cast {
             expr: inner,
             ty,
             safe,
+            rounding,
             span,
-            rounding: _,
         } => {
             let operand = lower_expr(b, inner);
             let kind = if *safe {
@@ -762,12 +3463,16 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             let tmp = b.new_temp(*ty, *span);
             b.emit(Statement::Assign(
                 Place::Local(tmp),
-                Rvalue::Cast(kind, operand, *ty),
+                Rvalue::Cast {
+                    kind,
+                    rounding: *rounding,
+                    operand,
+                    ty: *ty,
+                },
                 *span,
             ));
             Operand::Copy(Place::Local(tmp))
         }
-
         HirExpr::StructLit {
             fields, ty, span, ..
         } => {
@@ -775,7 +3480,9 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             let mut ops = Vec::with_capacity(fields.len());
             for (name, value) in fields {
                 names.push(*name);
-                ops.push(lower_expr(b, value));
+                let operand = lower_expr(b, value);
+                b.mark_moved_if_drop_operand(&operand);
+                ops.push(operand);
             }
             let tmp = b.new_temp(*ty, *span);
             b.emit(Statement::Assign(
@@ -785,7 +3492,6 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             ));
             Operand::Copy(Place::Local(tmp))
         }
-
         HirExpr::EnumLit {
             variant,
             payload,
@@ -794,7 +3500,11 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             ..
         } => {
             let ops: Vec<Operand> = match payload {
-                Some(p) => vec![lower_expr(b, p)],
+                Some(p) => {
+                    let operand = lower_expr(b, p);
+                    b.mark_moved_if_drop_operand(&operand);
+                    vec![operand]
+                }
                 None => vec![],
             };
             let tmp = b.new_temp(*ty, *span);
@@ -811,14 +3521,20 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             ));
             Operand::Copy(Place::Local(tmp))
         }
-
         HirExpr::Move(inner, _, _) => {
             let place = lower_place(b, inner);
+            b.mark_moved_place(&place);
             Operand::Move(place)
         }
-
         HirExpr::Tuple(elems, ty, span) => {
-            let ops: Vec<Operand> = elems.iter().map(|e| lower_expr(b, e)).collect();
+            let ops: Vec<Operand> = elems
+                .iter()
+                .map(|e| {
+                    let operand = lower_expr(b, e);
+                    b.mark_moved_if_drop_operand(&operand);
+                    operand
+                })
+                .collect();
             let tmp = b.new_temp(*ty, *span);
             b.emit(Statement::Assign(
                 Place::Local(tmp),
@@ -827,9 +3543,15 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             ));
             Operand::Copy(Place::Local(tmp))
         }
-
         HirExpr::Array(elems, ty, span) => {
-            let ops: Vec<Operand> = elems.iter().map(|e| lower_expr(b, e)).collect();
+            let ops: Vec<Operand> = elems
+                .iter()
+                .map(|e| {
+                    let operand = lower_expr(b, e);
+                    b.mark_moved_if_drop_operand(&operand);
+                    operand
+                })
+                .collect();
             let tmp = b.new_temp(*ty, *span);
             b.emit(Statement::Assign(
                 Place::Local(tmp),
@@ -838,28 +3560,23 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             ));
             Operand::Copy(Place::Local(tmp))
         }
-
-        HirExpr::Block(stmts, ty, span) => {
-            lower_stmts(b, stmts);
-            // Block expressions without a trailing value evaluate to unit.
-            let tmp = b.new_temp(*ty, *span);
-            b.emit(Statement::Assign(
-                Place::Local(tmp),
-                Rvalue::Use(Operand::Const(MirConst::Unit)),
-                *span,
-            ));
-            Operand::Copy(Place::Local(tmp))
-        }
-
+        HirExpr::Block(stmts, ty, span) => lower_block_value(b, stmts, *ty, *span),
         HirExpr::If {
             cond,
             then_branch,
             else_branch,
+            is_expression,
             ty,
             span,
-            ..
-        } => lower_expr_if(b, cond, then_branch, else_branch.as_ref(), *ty, *span),
-
+        } => lower_if_expr(
+            b,
+            cond,
+            then_branch,
+            else_branch.as_ref(),
+            *is_expression,
+            *ty,
+            *span,
+        ),
         HirExpr::IfLet {
             pattern,
             scrutinee,
@@ -867,32 +3584,25 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             else_branch,
             ty,
             span,
-        } => {
-            let _ = lower_expr(b, scrutinee);
-            bind_pattern_idents(b, pattern);
-            b.emit(Statement::Unsupported(
-                "if_let discrimination".into(),
-                *span,
-            ));
-            lower_expr_if(
-                b,
-                &HirExpr::Literal(Literal::Bool(true), TypeId::NONE, *span),
-                then_branch,
-                else_branch.as_ref(),
-                *ty,
-                *span,
-            )
-        }
-
+        } => lower_if_let_expr(
+            b,
+            pattern,
+            scrutinee,
+            then_branch,
+            else_branch.as_ref(),
+            *ty,
+            *span,
+        ),
         HirExpr::Match {
             scrutinee,
             arms,
             ty,
             span,
-        } => lower_expr_match(b, scrutinee, arms, *ty, *span),
-
-        // A range is a value with two observable bounds (`start`, `end`), so it lowers to a two-field
-        // aggregate — that is the state an iterator's `next` reads.
+        } => {
+            let result = b.new_temp(*ty, *span);
+            lower_match_value(b, scrutinee, arms, Some((*ty, result)), *span);
+            Operand::Copy(Place::Local(result))
+        }
         HirExpr::Range {
             start,
             end,
@@ -900,35 +3610,389 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             ty,
             span,
         } => lower_range(b, start, end, *inclusive, *ty, *span, expr),
-
-        // Constructs the first-pass lowering does not model: evaluate
-        // sub-expressions (so effects/reads still appear in the MIR), mark
-        // the value unsupported, and hand back an opaque temp.
-        HirExpr::Closure { .. }
-        | HirExpr::Try { .. }
-        | HirExpr::UnsafeBlock { .. }
-        | HirExpr::Catch { .. }
-        | HirExpr::LeaveWith { .. }
-        | HirExpr::Return { .. }
-        | HirExpr::Await { .. }
-        | HirExpr::PolyBox { .. }
-        | HirExpr::PolyUnbox { .. }
-        | HirExpr::Quantified { .. }
-        | HirExpr::Old { .. }
-        | HirExpr::Task { .. }
-        | HirExpr::TypeInfo(..)
-        | HirExpr::LayoutOf(..)
-        | HirExpr::CompileError(..)
-        | HirExpr::Error(_) => lower_expr_opaque(b, expr),
+        HirExpr::Return {
+            value,
+            ty: _,
+            span: _,
+        } => {
+            let operand = lower_expr(b, value);
+            b.terminate(Terminator::Return(Some(operand)));
+            Operand::Const(MirConst::Opaque)
+        }
+        HirExpr::LeaveWith { expr: inner, ty, span } => {
+            let operand = lower_expr(b, inner);
+            b.run_cleanups_for_exit(
+                0,
+                Some(operand),
+                CleanupFinalMode::Error,
+                *span,
+            );
+            let tmp = b.new_temp(*ty, *span);
+            Operand::Copy(Place::Local(tmp))
+        }
+        HirExpr::Try {
+            expr: inner,
+            ty,
+            error_conversion,
+            span,
+            ..
+        } => {
+            let inner_place = lower_expr_place(b, inner);
+            let result = b.new_temp(*ty, *span);
+            let ok_block = b.new_block();
+            let err_block = b.new_block();
+            let join = b.new_block();
+            b.terminate(Terminator::Switch {
+                discr: operand_of_place(inner_place.clone(), inner.ty()),
+                targets: SwitchTarget::Enum(
+                    vec![(Symbol::intern("Ok"), ok_block)],
+                    err_block,
+                ),
+            });
+            b.open_block(ok_block);
+            let ok_payload = Place::Field(
+                Box::new(Place::Downcast(
+                    Box::new(inner_place.clone()),
+                    Symbol::intern("Ok"),
+                )),
+                Symbol::intern("0"),
+                *ty,
+            );
+            b.emit(Statement::Assign(
+                Place::Local(result),
+                Rvalue::Use(operand_of_place(ok_payload, *ty)),
+                *span,
+            ));
+            b.terminate(Terminator::Goto(join));
+            b.open_block(err_block);
+            let err_payload = Place::Field(
+                Box::new(Place::Downcast(
+                    Box::new(inner_place.clone()),
+                    Symbol::intern("Err"),
+                )),
+                Symbol::intern("0"),
+                TypeId::NONE,
+            );
+            let err_operand = match error_conversion {
+                Some(conversion) => {
+                    let converted = b.new_temp(conversion.to, *span);
+                    b.emit(Statement::Assign(
+                        Place::Local(converted),
+                        Rvalue::ErrorConvert {
+                            operand: Operand::Copy(err_payload),
+                            from: conversion.from,
+                            to: conversion.to,
+                        },
+                        *span,
+                    ));
+                    Operand::Copy(Place::Local(converted))
+                }
+                None => operand_of_place(err_payload, TypeId::NONE),
+            };
+            b.run_cleanups_for_exit(
+                0,
+                Some(err_operand),
+                CleanupFinalMode::Error,
+                *span,
+            );
+            b.open_block(join);
+            Operand::Copy(Place::Local(result))
+        }
+        HirExpr::UnsafeBlock { body, ty, span } => {
+            let value = lower_block_value(b, body, *ty, *span);
+            value
+        }
+        HirExpr::Closure {
+            params,
+            return_type,
+            captures,
+            body,
+            ty,
+            span,
+        } => {
+            let deferred = lower_deferred_body(
+                DeferredKind::Closure,
+                Some(Symbol::from("<closure>")),
+                params,
+                captures,
+                body,
+                *return_type,
+                *span,
+                &b.drop_types,
+                &b.drop_fields,
+                &b.globals,
+            );
+            let mut capture_operands = Vec::with_capacity(captures.len());
+            for capture in captures {
+                let place = match b.lookup(capture.name) {
+                    Some(local) => Place::Local(local),
+                    None => Place::Global(capture.name),
+                };
+                let operand = match capture.mode {
+                    crate::ast::CaptureMode::ByMove => Operand::Move(place),
+                    crate::ast::CaptureMode::ByCopy => Operand::Copy(place),
+                    crate::ast::CaptureMode::ByRef => {
+                        let tmp = b.new_temp(TypeId::NONE, capture.span);
+                        b.emit(Statement::Assign(
+                            Place::Local(tmp),
+                            Rvalue::Ref(place, BorrowKind::Shared),
+                            capture.span,
+                        ));
+                        Operand::Copy(Place::Local(tmp))
+                    }
+                    crate::ast::CaptureMode::ByMutRef => {
+                        let tmp = b.new_temp(TypeId::NONE, capture.span);
+                        b.emit(Statement::Assign(
+                            Place::Local(tmp),
+                            Rvalue::Ref(place, BorrowKind::Mut),
+                            capture.span,
+                        ));
+                        Operand::Copy(Place::Local(tmp))
+                    }
+                };
+                capture_operands.push(operand);
+            }
+            let id = DeferredId(b.deferred.len() as u32);
+            b.deferred.push(deferred);
+            let tmp = b.new_temp(*ty, *span);
+            b.emit(Statement::Assign(
+                Place::Local(tmp),
+                Rvalue::Closure {
+                    deferred: id,
+                    captures: capture_operands,
+                },
+                *span,
+            ));
+            Operand::Copy(Place::Local(tmp))
+        }
+        HirExpr::Catch {
+            expr: inner,
+            branches,
+            ty,
+            error_conversion,
+            span,
+            ..
+        } => lower_catch_expr(
+            b,
+            inner,
+            branches,
+            *error_conversion,
+            *ty,
+            *span,
+        ),
+        HirExpr::Await { expr: inner, ty, span } => {
+            let future = lower_expr(b, inner);
+            let result = b.new_temp(*ty, *span);
+            let target = b.new_block();
+            b.terminate(Terminator::Await {
+                future,
+                destination: Some(Place::Local(result)),
+                target,
+            });
+            b.open_block(target);
+            Operand::Copy(Place::Local(result))
+        }
+        HirExpr::PolyBox { expr: inner, ty, span } => {
+            let operand = lower_expr(b, inner);
+            let tmp = b.new_temp(*ty, *span);
+            b.emit(Statement::Assign(
+                Place::Local(tmp),
+                Rvalue::PolyBox(operand),
+                *span,
+            ));
+            Operand::Copy(Place::Local(tmp))
+        }
+        HirExpr::PolyUnbox { expr: inner, ty, span } => {
+            let operand = lower_expr(b, inner);
+            let tmp = b.new_temp(*ty, *span);
+            b.emit(Statement::Assign(
+                Place::Local(tmp),
+                Rvalue::PolyUnbox(operand),
+                *span,
+            ));
+            Operand::Copy(Place::Local(tmp))
+        }
+        HirExpr::Quantified {
+            range,
+            body,
+            ty,
+            span,
+            ..
+        } => {
+            let _ = lower_expr(b, range);
+            let _ = lower_expr(b, body);
+            let tmp = b.new_temp(*ty, *span);
+            b.emit(Statement::Assign(
+                Place::Local(tmp),
+                Rvalue::Use(Operand::Const(MirConst::Contract(*ty))),
+                *span,
+            ));
+            Operand::Copy(Place::Local(tmp))
+        }
+        HirExpr::Old { expr: inner, ty, span } => {
+            let _ = lower_expr(b, inner);
+            let tmp = b.new_temp(*ty, *span);
+            b.emit(Statement::Assign(
+                Place::Local(tmp),
+                Rvalue::Use(Operand::Const(MirConst::Contract(*ty))),
+                *span,
+            ));
+            Operand::Copy(Place::Local(tmp))
+        }
+        HirExpr::Task { block, ty, span } => {
+            let mut visible: HashMap<Symbol, LocalId> = HashMap::new();
+            for scope in &b.scopes {
+                for (name, local) in scope {
+                    visible.insert(*name, *local);
+                }
+            }
+            let mut captures: Vec<crate::ast::Capture> = Vec::new();
+            for (name, _) in &visible {
+                captures.push(crate::ast::Capture {
+                    name: *name,
+                    mode: crate::ast::CaptureMode::ByCopy,
+                    span: *span,
+                });
+            }
+            let deferred = lower_deferred_body(
+                DeferredKind::Task,
+                Some(Symbol::from("<task>")),
+                &[],
+                &captures,
+                block,
+                TypeId::NONE,
+                *span,
+                &b.drop_types,
+                &b.drop_fields,
+                &b.globals,
+            );
+            let capture_operands: Vec<Operand> = captures
+                .iter()
+                .filter_map(|capture| {
+                    b.lookup(capture.name).map(|local| {
+                        Operand::Copy(Place::Local(local))
+                    })
+                })
+                .collect();
+            let id = DeferredId(b.deferred.len() as u32);
+            b.deferred.push(deferred);
+            let tmp = b.new_temp(*ty, *span);
+            b.emit(Statement::Assign(
+                Place::Local(tmp),
+                Rvalue::Task {
+                    deferred: id,
+                    captures: capture_operands,
+                },
+                *span,
+            ));
+            Operand::Copy(Place::Local(tmp))
+        }
+        HirExpr::TypeInfo(ty, span) => {
+            let tmp = b.new_temp(expr.ty(), *span);
+            b.emit(Statement::Assign(
+                Place::Local(tmp),
+                Rvalue::Use(Operand::Const(MirConst::TypeInfo(*ty))),
+                *span,
+            ));
+            Operand::Copy(Place::Local(tmp))
+        }
+        HirExpr::LayoutOf(ty, span) => {
+            let tmp = b.new_temp(expr.ty(), *span);
+            b.emit(Statement::Assign(
+                Place::Local(tmp),
+                Rvalue::Use(Operand::Const(MirConst::LayoutOf(Symbol::intern(&format!(
+                    "{ty:?}"
+                ))))),
+                *span,
+            ));
+            Operand::Copy(Place::Local(tmp))
+        }
+        HirExpr::CompileError(msg, span) => {
+            let tmp = b.new_temp(expr.ty(), *span);
+            b.emit(Statement::Assign(
+                Place::Local(tmp),
+                Rvalue::Use(Operand::Const(MirConst::CompileError(Symbol::from(
+                    msg.as_str(),
+                )))),
+                *span,
+            ));
+            Operand::Copy(Place::Local(tmp))
+        }
+        HirExpr::Error(span) => {
+            let tmp = b.new_temp(expr.ty(), *span);
+            b.emit(Statement::Assign(
+                Place::Local(tmp),
+                Rvalue::Use(Operand::Const(MirConst::Unit)),
+                *span,
+            ));
+            Operand::Copy(Place::Local(tmp))
+        }
     }
 }
 
-/// `a..b` lowers to a two-field aggregate (`start`, `end`).
-///
-/// Only the doubly-bounded, exclusive form is modelled. `..b` and `a..` have no upper/lower bound to store,
-/// and `a..=b` changes what `end` *means*; silently reusing the same two fields for those forms would let
-/// `next` read the wrong state, so they stay on the opaque path (their sub-expressions are still lowered, so
-/// effects and reads keep appearing in the MIR).
+fn lower_short_circuit(
+    b: &mut MirBuilder,
+    op: BinOp,
+    left: &HirExpr<'_>,
+    right: &HirExpr<'_>,
+    ty: TypeId,
+    span: Span,
+) -> Operand {
+    let result = b.new_temp(ty, span);
+    let left = lower_expr(b, left);
+    let rhs_block = b.new_block();
+    let short_block = b.new_block();
+    let (then_block, else_block) = match op {
+        BinOp::And => (rhs_block, short_block),
+        BinOp::Or => (short_block, rhs_block),
+        _ => unreachable!("lower_short_circuit only called for And/Or"),
+    };
+    b.terminate(Terminator::Branch {
+        cond: left,
+        then_block,
+        else_block,
+    });
+
+    b.open_block(short_block);
+    b.emit(Statement::Assign(
+        Place::Local(result),
+        Rvalue::Use(Operand::Const(MirConst::Bool(matches!(op, BinOp::Or)))),
+        span,
+    ));
+    let short_tail = b.detach_current().unwrap();
+
+    b.open_block(rhs_block);
+    let rhs = lower_expr(b, right);
+    let rhs_tail = if b.is_open() {
+        b.emit(Statement::Assign(
+            Place::Local(result),
+            Rvalue::Use(rhs),
+            span,
+        ));
+        b.detach_current()
+    } else {
+        None
+    };
+
+    match rhs_tail {
+        Some(rhs_tail) => {
+            let join = b.new_block();
+            b.open_block(short_tail);
+            b.terminate(Terminator::Goto(join));
+            b.open_block(rhs_tail);
+            b.terminate(Terminator::Goto(join));
+            b.open_block(join);
+        }
+        None => {
+            let join = b.new_block();
+            b.open_block(short_tail);
+            b.terminate(Terminator::Goto(join));
+            b.open_block(join);
+        }
+    }
+    Operand::Copy(Place::Local(result))
+}
+
 fn lower_range(
     b: &mut MirBuilder,
     start: &Option<Box<HirExpr<'_>>>,
@@ -936,196 +4000,58 @@ fn lower_range(
     inclusive: bool,
     ty: TypeId,
     span: Span,
-    whole: &HirExpr<'_>,
+    _whole: &HirExpr<'_>,
 ) -> Operand {
-    let (Some(start), Some(end)) = (start.as_deref(), end.as_deref()) else {
-        return lower_expr_opaque(b, whole);
-    };
-    if inclusive {
-        return lower_expr_opaque(b, whole);
+    let mut names = Vec::new();
+    let mut operands = Vec::new();
+    if let Some(start) = start.as_deref() {
+        names.push(Symbol::intern("start"));
+        operands.push(lower_expr(b, start));
     }
-    let start_operand = lower_expr(b, start);
-    let end_operand = lower_expr(b, end);
+    if let Some(end) = end.as_deref() {
+        names.push(Symbol::intern("end"));
+        operands.push(lower_expr(b, end));
+    }
+    names.push(Symbol::intern("inclusive"));
+    operands.push(Operand::Const(MirConst::Bool(inclusive)));
     let tmp = b.new_temp(ty, span);
     b.emit(Statement::Assign(
         Place::Local(tmp),
-        Rvalue::Aggregate(
-            AggregateKind::Struct(vec![Symbol::intern("start"), Symbol::intern("end")]),
-            vec![start_operand, end_operand],
-        ),
+        Rvalue::Aggregate(AggregateKind::Struct(names), operands),
         span,
     ));
     Operand::Copy(Place::Local(tmp))
 }
 
-/// Lower an if-expression whose value is consumed: each arm assigns its
-/// result to a shared temp, then control converges.
-fn lower_expr_if(
-    b: &mut MirBuilder,
-    cond: &HirExpr<'_>,
-    then_branch: &[HirStmt<'_>],
-    else_branch: Option<&Vec<HirStmt<'_>>>,
-    ty: TypeId,
-    span: Span,
-) -> Operand {
-    let result = b.new_temp(ty, span);
-    let cond_operand = lower_expr(b, cond);
-    let then_block = b.new_empty_block();
-    let else_block = b.new_empty_block();
-    b.close_block(Terminator::Branch {
-        cond: cond_operand,
-        then_block,
-        else_block,
-    });
-
-    // Then arm.
-    b.set_cur(then_block);
-    lower_stmts(b, then_branch);
-    b.emit(Statement::Assign(
-        Place::Local(result),
-        Rvalue::Use(Operand::Const(MirConst::Unit)),
-        span,
-    ));
-    let then_end = b.close_block(Terminator::Unreachable);
-
-    // Else arm.
-    b.set_cur(else_block);
-    if let Some(else_branch) = else_branch {
-        lower_stmts(b, else_branch);
-    }
-    b.emit(Statement::Assign(
-        Place::Local(result),
-        Rvalue::Use(Operand::Const(MirConst::Unit)),
-        span,
-    ));
-    let else_end = b.close_block(Terminator::Unreachable);
-
-    let join = b.new_empty_block();
-    b.patch_terminator(then_end, Terminator::Goto(join));
-    b.patch_terminator(else_end, Terminator::Goto(join));
-    b.set_cur(join);
-
-    Operand::Copy(Place::Local(result))
-}
-
-/// Lower a match-expression: enum switches assign per-arm results into a
-/// shared temp; other matches degrade to the sequential fallback.
-fn lower_expr_match(
-    b: &mut MirBuilder,
-    scrutinee: &HirExpr<'_>,
-    arms: &[HirMatchArm<'_>],
-    ty: TypeId,
-    span: Span,
-) -> Operand {
-    let result = b.new_temp(ty, span);
-    let discr = lower_expr(b, scrutinee);
-
-    let all_enum: Vec<(&HirMatchArm<'_>, Symbol)> = arms
-        .iter()
-        .filter_map(|arm| as_variant!((&arm.pattern, &arm.guard), (HirPattern::Enum { variant, .. }, None) => (arm, *variant)))
-        .collect();
-
-    if !all_enum.is_empty() && all_enum.len() == arms.len() {
-        let arm_blocks: Vec<BlockId> = (0..all_enum.len()).map(|_| b.new_empty_block()).collect();
-        let fallback = b.new_empty_block();
-        let mut arm_ends: Vec<BlockId> = Vec::new();
-
-        // Close the scrutinee block with the variant switch (arm blocks were
-        // already forward-allocated, so targets are known).
-        b.close_block(Terminator::Switch {
-            discr,
-            targets: SwitchTarget::Enum(
-                all_enum
-                    .iter()
-                    .map(|(_, v)| *v)
-                    .zip(arm_blocks.iter().copied())
-                    .collect(),
-                fallback,
-            ),
-        });
-
-        for ((arm, _), arm_block) in all_enum.iter().zip(arm_blocks.iter()) {
-            b.set_cur(*arm_block);
-            let value = lower_expr(b, &arm.body);
-            b.emit(Statement::Assign(
-                Place::Local(result),
-                Rvalue::Use(value),
-                arm.body.span(),
-            ));
-            let arm_end = b.close_block(Terminator::Unreachable);
-            arm_ends.push(arm_end);
-        }
-
-        let join = b.new_empty_block();
-        for arm_end in arm_ends {
-            b.patch_terminator(arm_end, Terminator::Goto(join));
-        }
-        b.set_cur(join);
-        return Operand::Copy(Place::Local(result));
-    }
-
-    // Fallback: sequential evaluation, result is whatever the last arm
-    // produced; discrimination is marked unsupported.
-    for arm in arms {
-        if let Some(guard) = &arm.guard {
-            let _ = lower_expr(b, guard);
-        }
-        bind_pattern_idents(b, &arm.pattern);
-        b.emit(Statement::Unsupported("match discrimination".into(), span));
-        let value = lower_expr(b, &arm.body);
-        b.emit(Statement::Assign(
-            Place::Local(result),
-            Rvalue::Use(value),
-            arm.body.span(),
-        ));
-    }
-    Operand::Copy(Place::Local(result))
-}
-
-/// For unsupported constructs: surface any nested reads, then produce an
-/// opaque temp so the surrounding lowering stays well-formed.
-fn lower_expr_opaque(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
-    let ty = expr.ty();
-    let span = expr.span();
-    b.emit(Statement::Unsupported("expression".into(), span));
-    let tmp = b.new_temp(ty, span);
-    b.emit(Statement::Assign(
-        Place::Local(tmp),
-        Rvalue::Use(Operand::Const(MirConst::Opaque)),
-        span,
-    ));
-    Operand::Copy(Place::Local(tmp))
-}
-
-/// Lower an expression for use as an lvalue root/projection base.
 fn lower_place(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Place {
     match expr {
-        HirExpr::Ident(name, _, _) => match b.var_map.get(name).copied() {
+        HirExpr::Ident(name, _, _) => match b.lookup(*name) {
             Some(local) => Place::Local(local),
-            None => {
-                let tmp = b.new_temp(expr.ty(), expr.span());
-                b.emit(Statement::Unsupported(
-                    format!("unresolved place {}", name),
-                    expr.span(),
-                ));
-                Place::Local(tmp)
-            }
+            None => Place::Global(*name),
         },
         HirExpr::TypeAnnotated { expr, .. } => lower_place(b, expr),
         HirExpr::FieldAccess {
             base, field, ty, ..
         } => Place::Field(Box::new(lower_place(b, base)), *field, *ty),
-        HirExpr::Index { base, index, .. } => {
-            let idx_local = lower_index_operand(b, index);
-            Place::Index(Box::new(lower_place(b, base)), idx_local)
+        HirExpr::Index {
+            base, index, ty, ..
+        } => {
+            let base_place = lower_place(b, base);
+            match constant_index(index) {
+                Some(index) => Place::ConstIndex(Box::new(base_place), index, *ty),
+                None => {
+                    let idx_local = lower_index_operand(b, index);
+                    Place::Index(Box::new(base_place), idx_local, *ty)
+                }
+            }
         }
         HirExpr::UnaryOp {
             op: UnaryOp::Deref,
             expr: inner,
+            ty,
             ..
-        } => Place::Deref(Box::new(lower_place(b, inner))),
+        } => Place::Deref(Box::new(lower_place(b, inner)), *ty),
         _ => {
-            // Rvalue expression as place root: evaluate to a temp first.
             let operand = lower_expr(b, expr);
             match operand {
                 Operand::Copy(place) | Operand::Move(place) => place,
@@ -1143,28 +4069,25 @@ fn lower_place(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Place {
     }
 }
 
-/// Lower `a[i]`'s index into a temp local (dynamic index).
-fn lower_index_operand(b: &mut MirBuilder, index: &HirExpr<'_>) -> LocalId {
-    if let HirExpr::Literal(Literal::Int(small), ty, span) = index {
-        if let crate::ast::IntLit::Small(v) = small {
-            // Constant index: no temp needed, but callers use
-            // Place::Index uniformly — stash it in a temp local.
-            let idx = b.new_temp(*ty, *span);
-            b.emit(Statement::Assign(
-                Place::Local(idx),
-                Rvalue::Use(Operand::Const(MirConst::Int(*v))),
-                *span,
-            ));
-            return idx;
-        }
+fn constant_index(index: &HirExpr<'_>) -> Option<u64> {
+    if let HirExpr::Literal(Literal::Int(crate::ast::IntLit::Small(v)), _, _) = index
+        && *v >= 0
+    {
+        u64::try_from(*v).ok()
+    } else {
+        None
     }
-    match lower_expr(b, index) {
-        Operand::Copy(Place::Local(l)) | Operand::Move(Place::Local(l)) => l,
-        _ => {
+}
+
+fn lower_index_operand(b: &mut MirBuilder, index: &HirExpr<'_>) -> LocalId {
+    let operand = lower_expr(b, index);
+    match operand {
+        Operand::Copy(Place::Local(local)) | Operand::Move(Place::Local(local)) => local,
+        operand => {
             let idx = b.new_temp(index.ty(), index.span());
             b.emit(Statement::Assign(
                 Place::Local(idx),
-                Rvalue::Use(Operand::Const(MirConst::Opaque)),
+                Rvalue::Use(operand),
                 index.span(),
             ));
             idx
@@ -1179,14 +4102,18 @@ fn operand_of_place(place: Place, _ty: TypeId) -> Operand {
 fn lower_literal(lit: &Literal) -> MirConst {
     match lit {
         Literal::Int(crate::ast::IntLit::Small(v)) => MirConst::Int(*v),
-        Literal::Int(crate::ast::IntLit::Large(_)) => MirConst::Opaque,
+        Literal::Int(crate::ast::IntLit::Large(v)) => {
+            MirConst::BigInt(Symbol::intern(&v.to_string()))
+        }
         Literal::Float(v) => MirConst::Float(*v),
         Literal::Bool(v) => MirConst::Bool(*v),
         Literal::Char(v) => MirConst::Char(*v),
-        // A byte char `b'x'` is just the integer 0..=255 at runtime.
         Literal::Byte(v) => MirConst::Int(*v as i128),
         Literal::String(s) => MirConst::Str(Symbol::from(*s)),
-        Literal::ByteString(_) => MirConst::Opaque,
+        Literal::ByteString(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => MirConst::ByteStr(Symbol::from(text)),
+            Err(_) => MirConst::Bytes(bytes.to_vec()),
+        },
     }
 }
 
@@ -1205,12 +4132,13 @@ mod range_representation {
             "def main() -> UInt<32> { let r = 0..10; return 0; }",
         );
         assert!(errors.is_empty(), "the program must check: {errors:?}");
+        let context = MirLoweringContext::from_program(&program);
         let body = program
             .items
             .iter()
             .find_map(|item| match item {
                 HirStmt::FunctionDef { name, .. } if name.eq_str("main") => {
-                    Some(lower_function(item))
+                    Some(lower_function_with_context(item, &context))
                 }
                 _ => None,
             })
@@ -1223,6 +4151,737 @@ mod range_representation {
         assert!(
             lowered.contains("Aggregate"),
             "the range value must be a constructed aggregate: {lowered}"
+        );
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod lowering_tests {
+    use super::*;
+
+    fn lower_main(source: &'static str) -> MirBody {
+        let program = crate::hir::checker::tests::check_source(source)
+            .unwrap_or_else(|errors| panic!("program must check: {errors:?}"));
+        let item = program
+            .items
+            .iter()
+            .find_map(|item| match item {
+                HirStmt::FunctionDef { name, .. } if name.eq_str("main") => Some(item),
+                _ => None,
+            })
+            .expect("`main` must exist");
+        let context = MirLoweringContext::from_program(&program);
+        let body = lower_function_with_context(item, &context);
+        body.validate().expect("lowered MIR must validate");
+        body
+    }
+
+    fn has_unsupported(body: &MirBody) -> bool {
+        body.blocks.iter().any(|block| {
+            block
+                .stmts
+                .iter()
+                .any(|stmt| matches!(stmt, Statement::Unsupported(..)))
+        })
+    }
+
+    #[test]
+    fn return_value_is_carried_by_the_terminator() {
+        let body = lower_main("def main() -> Int<32> { return 42; }");
+        assert!(!has_unsupported(&body));
+        assert!(body.blocks.iter().any(|block| matches!(
+            &block.terminator,
+            Terminator::Return(Some(Operand::Const(MirConst::Int(42))))
+        )));
+    }
+
+    #[test]
+    fn call_edge_targets_a_continuation_not_the_calling_block() {
+        let body = lower_main(
+            "def callee(x: Int<32>) -> Int<32> { return x; }
+             def main() -> Int<32> {
+                 set y = callee(1);
+                 return y;
+             }",
+        );
+        assert!(!has_unsupported(&body));
+        let (index, block) = body
+            .blocks
+            .iter()
+            .enumerate()
+            .find(|(_, block)| matches!(block.terminator, Terminator::Call { .. }))
+            .expect("a call terminator must exist");
+        let Terminator::Call {
+            destination,
+            target,
+            ..
+        } = &block.terminator
+        else {
+            unreachable!()
+        };
+        assert!(destination.is_some());
+        assert_ne!(target.0, index, "a call must continue in another block");
+        assert!(target.0 < body.blocks.len());
+    }
+
+    #[test]
+    fn if_and_while_branches_merge_and_validate() {
+        let body = lower_main(
+            "def main() -> Int<32> {
+                 set mut x = 0;
+                 if x == 0 {
+                     x = 1;
+                 } else {
+                     x = 2;
+                 }
+                 while x < 5 {
+                     x = x + 1;
+                 }
+                 return x;
+             }",
+        );
+        assert!(!has_unsupported(&body));
+        let branches = body
+            .blocks
+            .iter()
+            .filter(|block| matches!(block.terminator, Terminator::Branch { .. }))
+            .count();
+        assert!(branches >= 2, "if and while each need a branch terminator");
+        let storage_live = body
+            .blocks
+            .iter()
+            .flat_map(|block| block.stmts.iter())
+            .filter(|stmt| matches!(stmt, Statement::StorageLive(..)))
+            .count();
+        let storage_dead = body
+            .blocks
+            .iter()
+            .flat_map(|block| block.stmts.iter())
+            .filter(|stmt| matches!(stmt, Statement::StorageDead(..)))
+            .count();
+        assert!(storage_live >= 2, "locals and temps must be storage-live");
+        assert!(storage_dead >= 1, "branch/block scopes must emit storage-dead");
+        let preds = body.predecessors();
+        assert!(
+            preds.iter().skip(1).all(|list| !list.is_empty()),
+            "after compaction every non-entry block must have a predecessor"
+        );
+    }
+
+    #[test]
+    fn labeled_loop_resolves_continue_and_leave() {
+        let body = lower_main(
+            "def main() -> Int<32> {
+                 set mut outer_count = 0;
+                 set mut inner_count = 0;
+                 'outer: loop {
+                     outer_count = outer_count + 1;
+                     loop {
+                         inner_count = inner_count + 1;
+                         if inner_count < 3 {
+                             continue;
+                         }
+                         if outer_count < 2 {
+                             continue 'outer;
+                         }
+                         leave 'outer;
+                     }
+                 }
+                 return outer_count + inner_count;
+             }",
+        );
+        assert!(
+            !has_unsupported(&body),
+            "labeled loop control flow must resolve without Unsupported: {}",
+            body.pretty()
+        );
+    }
+
+    #[test]
+    fn short_circuit_operators_lower_to_branches() {
+        let body = lower_main(
+            "def main() -> Bool {
+                 let a = true and false;
+                 let b = true or false;
+                 return a and b;
+             }",
+        );
+        assert!(!has_unsupported(&body));
+        let branches = body
+            .blocks
+            .iter()
+            .filter(|block| matches!(block.terminator, Terminator::Branch { .. }))
+            .count();
+        assert!(branches >= 3, "each short-circuit operator adds a branch");
+    }
+
+    #[test]
+    fn enum_match_and_if_let_bind_payloads() {
+        let body = lower_main(
+            "type Opt = enum { None, Some(Int<32>) }
+             def main() -> Int<32> {
+                 set opt = Opt::Some(42);
+                 if let Some(x) = opt {
+                     return x;
+                 }
+                 return 0;
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        assert!(body
+            .blocks
+            .iter()
+            .any(|block| matches!(block.terminator, Terminator::Switch { .. })));
+
+        let matched = lower_main(
+            "type MyBool = enum { True, False }
+             def main() -> Int<32> {
+                 set b = MyBool::True;
+                 return match b { MyBool::True => 1, MyBool::False => 0 };
+             }",
+        );
+        assert!(!has_unsupported(&matched));
+        assert!(matched
+            .blocks
+            .iter()
+            .any(|block| matches!(block.terminator, Terminator::Switch { .. })));
+    }
+
+    fn all_stmts(body: &MirBody) -> impl Iterator<Item = &Statement> {
+        body.blocks.iter().flat_map(|block| block.stmts.iter())
+    }
+
+    #[test]
+    fn or_pattern_bindings_share_canonical_locals() {
+        let body = lower_main(
+            "type Opt = enum { A(Int<32>), B(Int<32>), C }
+             def main() -> Int<32> {
+                 set opt = Opt::A(7);
+                 return match opt { Opt::A(x) | Opt::B(x) => x, Opt::C => 0 };
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        assert!(body
+            .blocks
+            .iter()
+            .any(|block| matches!(block.terminator, Terminator::Switch { .. })));
+    }
+
+    #[test]
+    fn slice_patterns_emit_length_checks_and_slice_views() {
+        let body = lower_main(
+            "def main() -> Int<32> {
+                 let xs = [1, 2, 3];
+                 return match xs { [_, ..middle] => 1, _ => 0 };
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        assert!(all_stmts(&body).any(|stmt| matches!(
+            stmt,
+            Statement::Assign(_, Rvalue::Len(..), _)
+        )));
+        assert!(all_stmts(&body).any(|stmt| matches!(
+            stmt,
+            Statement::Assign(_, Rvalue::Slice { .. }, _)
+        )));
+    }
+
+    #[test]
+    fn for_loops_lower_range_and_array_iteration() {
+        let range = lower_main(
+            "def main() -> Int<32> {
+                 set mut sum = 0;
+                 for i in 0..5 { sum = sum + 1; }
+                 return sum;
+             }",
+        );
+        assert!(!has_unsupported(&range), "{}", range.pretty());
+        assert!(range
+            .blocks
+            .iter()
+            .any(|block| matches!(block.terminator, Terminator::Branch { .. })));
+        assert!(all_stmts(&range).any(|stmt| matches!(
+            stmt,
+            Statement::Assign(_, Rvalue::BinaryOp(BinOp::Add, ..), _)
+        )));
+
+        let array = lower_main(
+            "def main() -> Int<32> {
+                 set mut sum = 0;
+                 for x in [1, 2, 3] { sum = sum + x; }
+                 return sum;
+             }",
+        );
+        assert!(!has_unsupported(&array), "{}", array.pretty());
+        assert!(all_stmts(&array).any(|stmt| matches!(
+            stmt,
+            Statement::Assign(_, Rvalue::Len(..), _)
+        )));
+    }
+
+    #[test]
+    fn try_catch_and_leave_with_are_structural_terminators() {
+        let try_body = lower_main(
+            "def danger() -> Result<Int<32>, Int<32>> { return Result::Ok(1); }
+             def main() -> Result<Int<32>, Int<32>> {
+                 let x = danger()?;
+                 return Result::Ok(x);
+             }",
+        );
+        assert!(!has_unsupported(&try_body), "{}", try_body.pretty());
+        assert!(try_body.blocks.iter().any(|block| matches!(
+            block.terminator,
+            Terminator::LeaveWith(Some(_))
+        )));
+        assert!(try_body
+            .blocks
+            .iter()
+            .any(|block| matches!(block.terminator, Terminator::Switch { .. })));
+
+        let leave_body = lower_main(
+            "def main() -> Result<Int<32>, Int<32>> {
+                 if true { leave with 7; }
+                 return Result::Ok(0);
+             }",
+        );
+        assert!(!has_unsupported(&leave_body), "{}", leave_body.pretty());
+        assert!(leave_body.blocks.iter().any(|block| matches!(
+            block.terminator,
+            Terminator::LeaveWith(Some(_))
+        )));
+
+        let catch_body = lower_main(
+            "type MyResult = Result<Int<32>, Int<32>>
+             def danger() -> MyResult {
+                 if true { leave with 1; }
+                 return MyResult::Ok(0);
+             }
+             def main() -> MyResult {
+                 let x = danger() catch {
+                     |e| { leave with e; }
+                 };
+                 return MyResult::Ok(x);
+             }",
+        );
+        assert!(!has_unsupported(&catch_body), "{}", catch_body.pretty());
+        assert!(catch_body
+            .blocks
+            .iter()
+            .any(|block| matches!(block.terminator, Terminator::Switch { .. })));
+    }
+
+    #[test]
+    fn closures_lower_to_deferred_bodies_with_capture_operands() {
+        let body = lower_main(
+            "def main() -> Int<32> {
+                 set factor = 2;
+                 set f = |x: Int<32>| x * factor;
+                 return f(21);
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        assert!(!body.deferred.is_empty(), "closure body must be retained in MIR");
+        assert!(all_stmts(&body).any(|stmt| matches!(
+            stmt,
+            Statement::Assign(_, Rvalue::Closure { .. }, _)
+        )));
+    }
+
+    #[test]
+    fn try_error_conversion_emits_from_convert() {
+        let body = lower_main(
+            "type Src = enum { Bad }
+             type Dst = enum { Wrapped }
+             impl From<Src> for Dst {
+                 def from(e: Src) -> Dst { return Dst::Wrapped; }
+             }
+             def dangerous() -> Result<Int<32>, Src> {
+                 if true { leave with Src::Bad; }
+                 return Result::Ok(1);
+             }
+             def main() -> Result<Int<32>, Dst> {
+                 let x = dangerous()?;
+                 return Result::Ok(x);
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        assert!(all_stmts(&body).any(|stmt| matches!(
+            stmt,
+            Statement::Assign(_, Rvalue::ErrorConvert { .. }, _)
+        )));
+        assert!(body.blocks.iter().any(|block| matches!(
+            block.terminator,
+            Terminator::LeaveWith(Some(_))
+        )));
+    }
+
+    #[test]
+    fn ghost_and_comptime_are_structured_and_erased() {
+        let body = lower_main(
+            "def main() -> Int<32> {
+                 ghost set flag = true;
+                 comptime { set tmp = 1; }
+                 return 0;
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        assert!(all_stmts(&body).any(|stmt| matches!(
+            stmt,
+            Statement::GhostDef(..)
+        )));
+        assert!(all_stmts(&body).any(|stmt| matches!(
+            stmt,
+            Statement::ComptimeBlock(..)
+        )));
+        assert!(body.pretty().contains("ghost _"), "{}", body.pretty());
+    }
+
+    #[test]
+    fn drop_impl_elaborates_scope_exit_drops_in_reverse_order() {
+        let body = lower_main(
+            "type Token = struct { id: Int<32> }
+             impl Drop for Token { def drop(&mut self) { } }
+             def main() -> Int<32> {
+                 set a = Token { id = 1 };
+                 set b = Token { id = 2 };
+                 return 3;
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        let drops: Vec<LocalId> = all_stmts(&body)
+            .filter_map(|stmt| match stmt {
+                Statement::Drop(Place::Local(local), _) => Some(*local),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            drops.len() >= 2,
+            "both local Token values must be dropped: {}",
+            body.pretty()
+        );
+        assert!(
+            drops.windows(2).all(|w| w[0].0 > w[1].0),
+            "drops must follow reverse declaration order: {:?}",
+            drops
+        );
+    }
+
+    #[test]
+    fn top_level_const_static_initializers_lower_to_mir_bodies() {
+        let (program, errors) = crate::hir::checker::tests::check_source_keep_hir(
+            "const LIMIT: Int<32> = 7;
+             static OFFSET: Int<32> = 2;
+             static DEFAULT: Int<32>;",
+        );
+        assert!(errors.is_empty(), "bindings must check: {errors:?}");
+        let context = MirLoweringContext::from_program(&program);
+        let mut saw_const = false;
+        let mut saw_static = false;
+        let mut saw_default = false;
+        for item in &program.items {
+            let Some(body) = lower_global_binding(item, &context) else {
+                continue;
+            };
+            assert!(body.validate().is_ok(), "{:?}", body.validate());
+            match item {
+                HirStmt::Const { name, .. } => {
+                    saw_const = true;
+                    assert_eq!(name.as_str(), "LIMIT");
+                    assert!(matches!(
+                        body.block(body.entry).terminator,
+                        Terminator::Return(Some(Operand::Const(MirConst::Int(7))))
+                    ));
+                }
+                HirStmt::Static {
+                    name, value: Some(_), ..
+                } => {
+                    saw_static = true;
+                    assert_eq!(name.as_str(), "OFFSET");
+                    assert!(matches!(
+                        body.block(body.entry).terminator,
+                        Terminator::Return(Some(Operand::Const(MirConst::Int(2))))
+                    ));
+                }
+                HirStmt::Static {
+                    name, value: None, ..
+                } => {
+                    saw_default = true;
+                    assert_eq!(name.as_str(), "DEFAULT");
+                    assert!(matches!(
+                        body.block(body.entry).terminator,
+                        Terminator::Return(None)
+                    ));
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_const && saw_static && saw_default);
+    }
+
+    #[test]
+    fn top_level_static_type_default_lowers_to_mir_value() {
+        let (program, errors) = crate::hir::checker::tests::check_source_keep_hir(
+            "type Answer = Int<32> with default = 11;
+             static DEFAULT: Answer;",
+        );
+        assert!(errors.is_empty(), "bindings must check: {errors:?}");
+        let context = MirLoweringContext::from_program(&program);
+        let body = program
+            .items
+            .iter()
+            .find_map(|item| {
+                matches!(item, HirStmt::Static { name, .. } if name.as_str() == "DEFAULT")
+                    .then(|| lower_global_binding(item, &context))
+                    .flatten()
+            })
+            .expect("static default body must be lowered");
+        assert!(body.validate().is_ok(), "{:?}", body.validate());
+        assert!(
+            matches!(
+                body.block(body.entry).terminator,
+                Terminator::Return(Some(Operand::Const(MirConst::Int(11))))
+            ),
+            "type default must lower to the explicit initializer operand: {}",
+            body.pretty()
+        );
+    }
+
+    #[test]
+    fn top_level_const_static_references_lower_as_globals() {
+        let body = lower_main(
+            "const LIMIT: Int<32> = 7;
+             static OFFSET: Int<32> = 2;
+             def main() -> Int<32> { return LIMIT + OFFSET; }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        assert!(
+            !body.pretty().contains("ghost global reference"),
+            "known top-level bindings must not lower to Ghost: {}",
+            body.pretty()
+        );
+        assert!(
+            body.pretty().contains("LIMIT") && body.pretty().contains("OFFSET"),
+            "both top-level bindings must appear in the MIR body: {}",
+            body.pretty()
+        );
+    }
+
+    #[test]
+    fn drop_impl_elaborates_parameter_drops() {
+        let body = lower_main(
+            "type Token = struct { id: Int<32> }
+             impl Drop for Token { def drop(&mut self) { } }
+             def main(t: Token) -> Int<32> {
+                 return 0;
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        let param = body
+            .locals
+            .iter()
+            .position(|decl| decl.name.is_some_and(|name| name.eq_str("t")))
+            .expect("parameter local must exist");
+        let param = LocalId(param as u32);
+        assert!(
+            all_stmts(&body).any(|stmt| matches!(
+                stmt,
+                Statement::Drop(Place::Local(local), _) if *local == param
+            )),
+            "function parameter must drop on exit: {}",
+            body.pretty()
+        );
+    }
+
+    #[test]
+    fn drop_impl_expands_field_drops_for_field_only_aggregates() {
+        let body = lower_main(
+            "type Token = struct { id: Int<32> }
+             impl Drop for Token { def drop(&mut self) { } }
+             type Pair = struct { first: Token, second: Token }
+             def main() -> Int<32> {
+                 let p = Pair { first = Token { id = 1 }, second = Token { id = 2 } };
+                 return 0;
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        let p = body
+            .locals
+            .iter()
+            .position(|decl| decl.name.is_some_and(|name| name.eq_str("p")))
+            .expect("aggregate local must exist");
+        let p = LocalId(p as u32);
+        let fields: Vec<Symbol> = all_stmts(&body)
+            .filter_map(|stmt| match stmt {
+                Statement::Drop(Place::Field(base, field, _), _)
+                    if matches!(base.as_ref(), Place::Local(local) if *local == p) =>
+                {
+                    Some(*field)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fields,
+            vec![Symbol::intern("first"), Symbol::intern("second")],
+            "field-only aggregate drops its fields in declaration order: {}",
+            body.pretty()
+        );
+    }
+
+    #[test]
+    fn drop_impl_moves_bound_pattern_fields_and_drops_remaining_fields() {
+        let body = lower_main(
+            "type Token = struct { id: Int<32> }
+             impl Drop for Token { def drop(&mut self) { } }
+             def main() -> Int<32> {
+                 let (a, _) = (Token { id = 1 }, Token { id = 2 });
+                 return 0;
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        let a = body
+            .locals
+            .iter()
+            .position(|decl| decl.name.is_some_and(|name| name.eq_str("a")))
+            .expect("pattern binding local must exist");
+        let a = LocalId(a as u32);
+        let whole_drops: Vec<LocalId> = all_stmts(&body)
+            .filter_map(|stmt| match stmt {
+                Statement::Drop(Place::Local(local), _) => Some(*local),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            whole_drops.contains(&a),
+            "bound pattern local must drop: {}",
+            body.pretty()
+        );
+        let field_drops: Vec<(LocalId, Symbol)> = all_stmts(&body)
+            .filter_map(|stmt| match stmt {
+                Statement::Drop(Place::Field(base, field, _), _) => match base.as_ref() {
+                    Place::Local(local) => Some((*local, *field)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            field_drops.len(),
+            1,
+            "only the wildcarded tuple field remains to drop: {}",
+            body.pretty()
+        );
+        assert_eq!(field_drops[0].1, Symbol::intern("1"));
+        assert!(
+            !field_drops.iter().any(|(_, field)| *field == Symbol::intern("0")),
+            "the moved bound field must not drop twice: {}",
+            body.pretty()
+        );
+    }
+
+    #[test]
+    fn cleanup_error_precedence_honors_overrides() {
+        let preserve = lower_main(
+            "type E = enum { CleanupFail }
+             def fail_cleanup() -> Result<(), E> { leave with E::CleanupFail; return Result::Ok(()); }
+             def main() -> Result<Int<32>, E> {
+                 scope_cleanup @c propagates {
+                     let _ = fail_cleanup()?;
+                 }
+                 return Result::Ok(1);
+             }",
+        );
+        assert!(!has_unsupported(&preserve), "{}", preserve.pretty());
+        assert!(
+            preserve.pretty().contains("cleanup error discarded"),
+            "non-overrides cleanup failure must preserve the original error: {}",
+            preserve.pretty()
+        );
+        assert!(preserve.blocks.iter().any(|block| matches!(
+            block.terminator,
+            Terminator::LeaveWith(Some(_))
+        )));
+
+        let override_body = lower_main(
+            "type E = enum { CleanupFail }
+             def fail_cleanup() -> Result<(), E> { leave with E::CleanupFail; return Result::Ok(()); }
+             def main() -> Result<Int<32>, E> {
+                 scope_cleanup @c propagates overrides {
+                     let _ = fail_cleanup()?;
+                 }
+                 return Result::Ok(1);
+             }",
+        );
+        assert!(!has_unsupported(&override_body), "{}", override_body.pretty());
+        assert!(
+            !override_body.pretty().contains("cleanup error discarded"),
+            "overrides cleanup failure must replace the original error: {}",
+            override_body.pretty()
+        );
+    }
+
+    #[test]
+    fn missing_from_error_conversion_is_rejected() {
+        let result = crate::hir::checker::tests::check_source(
+            "type Src = enum { Bad }
+             type Dst = enum { Wrapped }
+             def dangerous() -> Result<Int<32>, Src> {
+                 if true { leave with Src::Bad; }
+                 return Result::Ok(1);
+             }
+             def main() -> Result<Int<32>, Dst> {
+                 let x = dangerous()?;
+                 return Result::Ok(x);
+             }",
+        );
+        assert!(
+            result.is_err(),
+            "propagation across unrelated error types must require a From impl"
+        );
+    }
+
+    #[test]
+    fn scope_cleanup_and_finally_execute_on_exit_paths() {
+        let cleanup = lower_main(
+            "def main() -> Int<32> {
+                 set mut x = 0;
+                 scope_cleanup @c { x = 1; }
+                 trigger @c;
+                 return x;
+             }",
+        );
+        assert!(!has_unsupported(&cleanup), "{}", cleanup.pretty());
+        assert!(all_stmts(&cleanup).any(|stmt| matches!(
+            stmt,
+            Statement::Assign(_, Rvalue::Use(Operand::Const(MirConst::Int(1))), _)
+        )));
+
+        let finally_body = lower_main(
+            "def main() -> Int<32> {
+                 set mut x = 5;
+                 return x;
+             } finally { x = 6; }",
+        );
+        assert!(!has_unsupported(&finally_body), "{}", finally_body.pretty());
+        assert!(all_stmts(&finally_body).any(|stmt| matches!(
+            stmt,
+            Statement::Assign(
+                _,
+                Rvalue::Use(Operand::Const(MirConst::Int(6))),
+                _
+            )
+        )));
+
+        let finally_pattern = lower_main(
+            "def main() -> Int<32> {
+                 let (a, b) = (5, 6);
+                 return a;
+             } finally { let c = b; }",
+        );
+        assert!(
+            !has_unsupported(&finally_pattern),
+            "finally must resolve top-level pattern bindings: {}",
+            finally_pattern.pretty()
         );
     }
 }

@@ -3,7 +3,9 @@
 //! Shape mirrors rustc's `--emit=mir` dump: one function header, one block
 //! per `bbN`, statements indented, terminator suffixed.
 
-use super::{MirBody, Operand, Place, Rvalue, Statement, SwitchTarget, Terminator};
+use super::{
+    BorrowKind, Callee, MirBody, Operand, Place, Rvalue, Statement, SwitchTarget, Terminator,
+};
 use crate::symbol::Symbol;
 use swrite::{SWrite, swriteln};
 
@@ -13,10 +15,17 @@ impl MirBody {
         swriteln!(out, "fn {}(", self.func_name);
         for (i, local) in self.locals.iter().enumerate() {
             if i < self.arg_count {
-                swriteln!(out, "    arg _{}: {:?}", i, local.ty);
+                let name = match local.name {
+                    Some(n) => format!(" {}", n),
+                    None => String::new(),
+                };
+                swriteln!(out, "    arg _{}: {:?}{}", i, local.ty, name);
             }
         }
-        swriteln!(out, ") -> {{");
+        match self.return_ty {
+            Some(ty) => swriteln!(out, ") -> {:?} {{", ty),
+            None => swriteln!(out, ") -> {{"),
+        }
         for (i, local) in self.locals.iter().enumerate() {
             if i >= self.arg_count {
                 let kind = if local.is_temp {
@@ -44,6 +53,21 @@ impl MirBody {
             swriteln!(out, "    {}", block.terminator.pretty());
             swriteln!(out, "}}");
         }
+        for (di, deferred) in self.deferred.iter().enumerate() {
+            swriteln!(out, "deferred#{} {:?} {{", di, deferred.kind);
+            for capture in &deferred.captures {
+                swriteln!(
+                    out,
+                    "    capture {} ({:?}) -> _{}",
+                    capture.name, capture.mode, capture.local.0
+                );
+            }
+            for param in &deferred.params {
+                swriteln!(out, "    param {:?}: {:?}", param.name, param.ty);
+            }
+            swriteln!(out, "    entry bb{}", deferred.body.entry.0);
+            swriteln!(out, "}}");
+        }
         out
     }
 }
@@ -55,9 +79,19 @@ impl Statement {
             Statement::StorageLive(l, _) => format!("storage live _{}", l.0),
             Statement::StorageDead(l, _) => format!("storage dead _{}", l.0),
             Statement::Drop(place, _) => format!("drop {}", place),
+            Statement::GhostDef(local, value, _) => {
+                format!("ghost _{} = {}", local.0, value)
+            }
+            Statement::ComptimeBlock(ty, _) => format!("comptime {:?}", ty),
             Statement::Ghost(msg, _) => format!("ghost {}", msg),
             Statement::Unsupported(msg, _) => format!("unsupported {}", msg),
         }
+    }
+}
+
+impl Place {
+    pub fn pretty(&self) -> String {
+        self.to_string()
     }
 }
 
@@ -67,9 +101,9 @@ impl Rvalue {
             Rvalue::Use(op) => op.pretty(),
             Rvalue::Ref(place, kind) => {
                 let k = match kind {
-                    super::BorrowKind::Shared => "&",
-                    super::BorrowKind::Mut => "&mut",
-                    super::BorrowKind::Ro => "&ro",
+                    BorrowKind::Shared => "&",
+                    BorrowKind::Mut => "&mut ",
+                    BorrowKind::Ro => "&ro ",
                 };
                 format!("{}{}", k, place)
             }
@@ -80,13 +114,72 @@ impl Rvalue {
                     crate::ast::UnaryOp::BitNot => "~",
                     crate::ast::UnaryOp::Deref => "*",
                     crate::ast::UnaryOp::Ref => "&",
-                    crate::ast::UnaryOp::RefMut => "&mut",
-                    crate::ast::UnaryOp::Ro => "&ro",
+                    crate::ast::UnaryOp::RefMut => "&mut ",
+                    crate::ast::UnaryOp::Ro => "&ro ",
                 };
                 format!("{}{}", s, operand.pretty())
             }
             Rvalue::BinaryOp(op, l, r) => format!("{} {} {}", l.pretty(), op_str(op), r.pretty()),
-            Rvalue::Cast(_, operand, ty) => format!("{} as {:?}", operand.pretty(), ty),
+            Rvalue::Cast {
+                kind,
+                rounding,
+                operand,
+                ty,
+            } => {
+                let kind = match kind {
+                    super::CastKind::Prim => "",
+                    super::CastKind::Unsafe => "unsafe ",
+                };
+                match rounding {
+                    Some(rounding) => format!(
+                        "{}cast({:?}) {} as {:?}",
+                        kind,
+                        rounding,
+                        operand.pretty(),
+                        ty
+                    ),
+                    None => format!("{}cast {} as {:?}", kind, operand.pretty(), ty),
+                }
+            }
+            Rvalue::Len(place) => format!("len({})", place),
+            Rvalue::Slice {
+                place, start, end, ..
+            } => match end {
+                Some(end) => format!(
+                    "slice {}[{}..{}]",
+                    place,
+                    start.pretty(),
+                    end.pretty()
+                ),
+                None => format!("slice {}[{}..]", place, start.pretty()),
+            },
+            Rvalue::Closure { deferred, captures } => format!(
+                "closure deferred#{} captures=[{}]",
+                deferred.0,
+                captures
+                    .iter()
+                    .map(|c| c.pretty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Rvalue::PolyBox(operand) => format!("poly_box({})", operand.pretty()),
+            Rvalue::PolyUnbox(operand) => format!("poly_unbox({})", operand.pretty()),
+            Rvalue::AttrAccess { base, attr } => format!("{}'{}", base, attr),
+            Rvalue::ErrorConvert { operand, from, to } => format!(
+                "error_convert({}): {:?} -> {:?}",
+                operand.pretty(),
+                from,
+                to
+            ),
+            Rvalue::Task { deferred, captures } => format!(
+                "task deferred#{} captures=[{}]",
+                deferred.0,
+                captures
+                    .iter()
+                    .map(|c| c.pretty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             Rvalue::Aggregate(kind, ops) => {
                 let inner = ops
                     .iter()
@@ -115,11 +208,7 @@ impl Rvalue {
 
 impl Operand {
     pub fn pretty(&self) -> String {
-        match self {
-            Operand::Copy(p) => format!("copy {}", p),
-            Operand::Move(p) => format!("move {}", p),
-            Operand::Const(c) => format!("{}", c),
-        }
+        self.to_string()
     }
 }
 
@@ -149,8 +238,7 @@ impl Terminator {
                         .collect::<Vec<_>>(),
                 };
                 let fallback = match targets {
-                    SwitchTarget::Int(_, f) => f.0,
-                    SwitchTarget::Enum(_, f) => f.0,
+                    SwitchTarget::Int(_, f) | SwitchTarget::Enum(_, f) => f.0,
                 };
                 format!(
                     "switch {} -> [{}] otherwise bb{}",
@@ -163,6 +251,7 @@ impl Terminator {
                 callee,
                 args,
                 destination,
+                target,
             } => {
                 let args_str = args
                     .iter()
@@ -170,19 +259,37 @@ impl Terminator {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let callee_str = match callee {
-                    super::Callee::Fn(s) => format!("{}", s),
-                    super::Callee::Method { name, .. } => format!("method {}", name),
-                    super::Callee::Opaque(s) => format!("opaque {}", s),
+                    Callee::Fn(s) => format!("{}", s),
+                    Callee::Method { receiver, name } => {
+                        format!("{}.{}", receiver.pretty(), name)
+                    }
+                    Callee::Value(value) => format!("callable({})", value.pretty()),
+                    Callee::Opaque(s) => format!("opaque {}", s),
                 };
                 match destination {
-                    Some((place, target)) => {
+                    Some(place) => {
                         format!("{} = {}({}) -> bb{}", place, callee_str, args_str, target.0)
                     }
-                    None => format!("{}({})", callee_str, args_str),
+                    None => format!("{}({}) -> bb{}", callee_str, args_str, target.0),
                 }
             }
-            Terminator::Return => "return".to_string(),
-            Terminator::Leave => "leave".to_string(),
+            Terminator::Await {
+                future,
+                destination,
+                target,
+            } => match destination {
+                Some(place) => format!(
+                    "{} = await {} -> bb{}",
+                    place,
+                    future.pretty(),
+                    target.0
+                ),
+                None => format!("await {} -> bb{}", future.pretty(), target.0),
+            },
+            Terminator::Return(None) => "return".to_string(),
+            Terminator::Return(Some(value)) => format!("return {}", value.pretty()),
+            Terminator::LeaveWith(None) => "leave with".to_string(),
+            Terminator::LeaveWith(Some(value)) => format!("leave with {}", value.pretty()),
             Terminator::Unreachable => "unreachable".to_string(),
         }
     }

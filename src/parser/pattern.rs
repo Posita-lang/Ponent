@@ -156,6 +156,58 @@ impl<'src, 'input> Parser<'src, 'input> {
                     Ok(Pattern::Ident(name, Span::new(self.file_id, start, self.span().end)))
                 }
             }
+            Token::LBracket => {
+                self.advance();
+                let mut before = bumpalo::collections::Vec::with_capacity_in(4, bump);
+                let mut after = bumpalo::collections::Vec::with_capacity_in(4, bump);
+                let mut middle: Option<&'input Pattern<'input>> = None;
+                let mut saw_rest = false;
+                loop {
+                    if matches!(self.peek(), Some(Token::RBracket)) {
+                        self.advance();
+                        break;
+                    }
+                    if matches!(self.peek(), Some(Token::DotDot)) {
+                        if saw_rest {
+                            return Err(Diagnostic::error("duplicate `..` in slice pattern")
+                                .with_code_str(ErrCode::E004)
+                                .with_span(self.span()));
+                        }
+                        self.advance();
+                        saw_rest = true;
+                        if !matches!(
+                            self.peek(),
+                            Some(Token::Comma) | Some(Token::RBracket)
+                        ) {
+                            let pat = self.parse_or_pattern(bump)?;
+                            middle = Some(Self::alloc_shared(bump, pat));
+                        }
+                        if matches!(self.peek(), Some(Token::Comma)) {
+                            self.advance();
+                        }
+                        continue;
+                    }
+                    let pat = self.parse_or_pattern(bump)?;
+                    if saw_rest {
+                        after.push(pat);
+                    } else {
+                        before.push(pat);
+                    }
+                    if matches!(self.peek(), Some(Token::Comma)) {
+                        self.advance();
+                    } else {
+                        self.expect(Token::RBracket)?;
+                        break;
+                    }
+                }
+                let end = self.span().end;
+                Ok(Pattern::Slice(
+                    before.into_bump_slice(),
+                    middle,
+                    after.into_bump_slice(),
+                    Span::new(self.file_id, start, end),
+                ))
+            }
             Token::LParen => {
                 self.advance();
                 let first = self.parse_pattern(bump)?;

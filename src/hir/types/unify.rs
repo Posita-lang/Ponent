@@ -444,8 +444,29 @@ impl<'input> TypeContext<'input> {
                     self.unify_internal(*ve, *te, Variance::Invariant, None, 0)?;
                 }
             }
-            // Both pointers: bias inner type.
-            (TypeData::Pointer { ty: ve, .. }, TypeData::Pointer { ty: te, .. }) => {
+            // Both pointers: bias inner type, rejecting the forbidden
+            // const -> mut upgrade (safe downgrade is mut -> const).
+            (
+                TypeData::Pointer {
+                    ty: ve,
+                    mutable: vm,
+                },
+                TypeData::Pointer {
+                    ty: te,
+                    mutable: tm,
+                },
+            ) => {
+                if *vm && !*tm {
+                    return Err(TypeError::Mismatch {
+                        expected: var,
+                        found: target,
+                        span: (*&self.current_unify_span).unwrap_or(crate::ast::Span::new(
+                            FileId::DUMMY,
+                            0,
+                            0,
+                        )),
+                    });
+                }
                 if self.is_infer_var(*ve) {
                     self.bias_fresh_vars(*ve, *te)?;
                 } else {
@@ -557,7 +578,10 @@ impl<'input> TypeContext<'input> {
             }
             TypeData::Exists { base, .. } => self.contains_gadt_skolem(*base),
             TypeData::Forall { body, .. } => self.contains_gadt_skolem(*body),
-            TypeData::AssociatedType { self_ty, .. } => self.contains_gadt_skolem(*self_ty),
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                self.contains_gadt_skolem(*self_ty)
+                    || args.iter().any(|arg| self.contains_gadt_skolem(*arg))
+            }
             TypeData::Coproduct { alternatives } => {
                 alternatives.iter().any(|&a| self.contains_gadt_skolem(a))
             }
@@ -623,8 +647,11 @@ impl<'input> TypeContext<'input> {
             }
             TypeData::Exists { base, .. } => self.type_contains_unrefined_generic_param(*base),
             TypeData::Forall { body, .. } => self.type_contains_unrefined_generic_param(*body),
-            TypeData::AssociatedType { self_ty, .. } => {
+            TypeData::AssociatedType { self_ty, args, .. } => {
                 self.type_contains_unrefined_generic_param(*self_ty)
+                    || args
+                        .iter()
+                        .any(|arg| self.type_contains_unrefined_generic_param(*arg))
             }
             TypeData::Coproduct { alternatives } => alternatives
                 .iter()
@@ -690,6 +717,95 @@ impl<'input> TypeContext<'input> {
         result
     }
 
+    /// Bind an inference variable to a rigid generic parameter. The reverse
+    /// direction (binding the parameter to the variable) leaks a call-site
+    /// instantiation into the shared, interned parameter node and defeats
+    /// cycle detection/generality checks. The full InferVar guard set is
+    /// preserved here: binder scope, region level, occurs check, GADT-skolem
+    /// containment, and foreign-universe escape.
+    fn bind_infer_var_to_generic_param(
+        &mut self,
+        var: TypeId,
+        param: TypeId,
+        region_tree: Option<&crate::hir::infer::InferRegionTree>,
+    ) -> Result<TypeId, TypeError> {
+        if let TypeData::GenericParam { index, .. } = self.get(param)
+            && self.binder_stack.contains(index)
+        {
+            return Err(TypeError::ScopeEscape {
+                index: *index,
+                span: (*&self.current_unify_span).unwrap_or(crate::ast::Span::new(
+                    FileId::DUMMY,
+                    0,
+                    0,
+                )),
+            });
+        }
+        if let Some(rt) = region_tree
+            && let TypeData::InferVar { id, .. } = self.get(var)
+        {
+            let var_region = rt.region_of_var(*id);
+            let var_level = rt.get_level(var_region);
+            let cur_level = rt.get_level(rt.current);
+            if var_level < cur_level {
+                return Err(TypeError::SkolemEscape {
+                    var_id: *id,
+                    var_level,
+                    current_level: cur_level,
+                    span: (*&self.current_unify_span).unwrap_or(crate::ast::Span::new(
+                        FileId::DUMMY,
+                        0,
+                        0,
+                    )),
+                });
+            }
+        }
+        if self.occurs_check(var, param) {
+            return Err(TypeError::RecursiveType {
+                ty: var,
+                span: (*&self.current_unify_span).unwrap_or(crate::ast::Span::new(
+                    FileId::DUMMY,
+                    0,
+                    0,
+                )),
+            });
+        }
+        if self.contains_gadt_skolem(param) {
+            return Err(TypeError::SkolemEscape {
+                var_id: usize::MAX,
+                var_level: Self::GADT_SKOLEM_UNIVERSE,
+                current_level: 0,
+                span: (*&self.current_unify_span).unwrap_or(crate::ast::Span::new(
+                    FileId::DUMMY,
+                    0,
+                    0,
+                )),
+            });
+        }
+        if let TypeData::InferVar { universe, .. } = self.get(var)
+            && ty_contains_foreign_universe(self, param, *universe)
+        {
+            return Err(TypeError::SkolemEscape {
+                var_id: usize::MAX,
+                var_level: *universe,
+                current_level: 0,
+                span: (*&self.current_unify_span).unwrap_or(crate::ast::Span::new(
+                    FileId::DUMMY,
+                    0,
+                    0,
+                )),
+            });
+        }
+        if !self.set_binding(var, param) {
+            return Err(TypeError::Mismatch {
+                expected: var,
+                found: param,
+                span: crate::ast::Span::new(FileId::DUMMY, 0, 0),
+            });
+        }
+        Ok(param)
+    }
+
     /// The actual unification logic, called by `unify_internal` which wraps
     /// it with cache management.
     fn unify_internal_impl(
@@ -730,6 +846,16 @@ impl<'input> TypeContext<'input> {
                 TypeData::GenericParam { index: i1, .. },
                 TypeData::GenericParam { index: i2, .. },
             ) if i1 == i2 => Ok(a),
+            // Directional rule for rigid parameters: an inference variable
+            // unified with a GenericParam binds the *variable* to the param.
+            // Placed before the generic-param binding arms below so the
+            // generic parameter is never captured by a call-site variable.
+            (TypeData::InferVar { .. }, TypeData::GenericParam { .. }) => {
+                self.bind_infer_var_to_generic_param(a, b, region_tree)
+            }
+            (TypeData::GenericParam { .. }, TypeData::InferVar { .. }) => {
+                self.bind_infer_var_to_generic_param(b, a, region_tree)
+            }
             // GADT existential skolems are RIGID: a GADT skolem (sentinelled
             // by `GADT_SKOLEM_UNIVERSE`) can only unify with ITSELF.  It must
             // never be bound to, or bound by, a `GenericParam`, an outer
@@ -1227,11 +1353,38 @@ impl<'input> TypeContext<'input> {
                 Ok(b)
             }
 
-            // Pointer: INVARIANT (per compute_variance_edges signing it sign: 0).
-            // While some languages treat raw pointers as covariant, this design
-            // conservatively marks them invariant for type safety.
-            (TypeData::Pointer { ty: t1, .. }, TypeData::Pointer { ty: t2, .. }) => {
-                let ty_variance = variance.xform(Variance::Invariant);
+            // Pointer mutability: `*mut T -> *const T` is the safe implicit
+            // downgrade (expected const, actual mut), while the upgrade
+            // `*const T -> *mut T` requires `as!` and must not unify.  The
+            // pointee follows the same variance rules as `subtype`:
+            // `*mut T <: *mut U` invariant, `*const T <: *const U` and the
+            // downgrade `*mut T <: *const U` covariant.
+            (
+                TypeData::Pointer {
+                    ty: t1,
+                    mutable: m1,
+                },
+                TypeData::Pointer {
+                    ty: t2,
+                    mutable: m2,
+                },
+            ) => {
+                if *m1 && !*m2 {
+                    return Err(TypeError::Mismatch {
+                        expected: b,
+                        found: a,
+                        span: (*&self.current_unify_span).unwrap_or(crate::ast::Span::new(
+                            FileId::DUMMY,
+                            0,
+                            0,
+                        )),
+                    });
+                }
+                let ty_variance = if *m1 && *m2 {
+                    Variance::Invariant
+                } else {
+                    Variance::Contravariant
+                };
                 self.unify_internal(*t1, *t2, ty_variance, region_tree, coercion_depth + 1)?;
                 if !self.set_binding(a, b) {
                     return Err(TypeError::Mismatch {
@@ -1243,19 +1396,31 @@ impl<'input> TypeContext<'input> {
                 Ok(b)
             }
 
-            // Ptr: invariant for safety
+            // Ptr: size is invariant both ways; mutability and pointee follow
+            // the same rules as raw `Pointer` above.
             (
                 TypeData::Ptr {
                     size: s1,
                     pointee: p1,
-                    ..
+                    mutable: m1,
                 },
                 TypeData::Ptr {
                     size: s2,
                     pointee: p2,
-                    ..
+                    mutable: m2,
                 },
             ) => {
+                if *m1 && !*m2 {
+                    return Err(TypeError::Mismatch {
+                        expected: b,
+                        found: a,
+                        span: (*&self.current_unify_span).unwrap_or(crate::ast::Span::new(
+                            FileId::DUMMY,
+                            0,
+                            0,
+                        )),
+                    });
+                }
                 self.unify_internal(
                     *s1,
                     *s2,
@@ -1263,10 +1428,15 @@ impl<'input> TypeContext<'input> {
                     region_tree,
                     coercion_depth + 1,
                 )?;
+                let pointee_variance = if *m1 && *m2 {
+                    Variance::Invariant
+                } else {
+                    Variance::Contravariant
+                };
                 self.unify_internal(
                     *p1,
                     *p2,
-                    Variance::Invariant,
+                    pointee_variance,
                     region_tree,
                     coercion_depth + 1,
                 )?;
@@ -1601,21 +1771,33 @@ impl<'input> TypeContext<'input> {
                 Ok(b)
             }
 
-            // AssociatedType: same trait_id + name, self_ty is COVARIANT
+            // AssociatedType: same trait_id + name; self_ty is covariant,
+            // trait generic arguments are invariant.
             (
                 TypeData::AssociatedType {
                     trait_id: ti1,
                     name: n1,
                     self_ty: s1,
+                    args: a1,
                 },
                 TypeData::AssociatedType {
                     trait_id: ti2,
                     name: n2,
                     self_ty: s2,
+                    args: a2,
                 },
-            ) if ti1 == ti2 && n1 == n2 => {
+            ) if ti1 == ti2 && n1 == n2 && a1.len() == a2.len() => {
                 let self_variance = variance.xform(Variance::Covariant);
                 self.unify_internal(*s1, *s2, self_variance, region_tree, coercion_depth + 1)?;
+                for (&arg1, &arg2) in a1.iter().zip(a2.iter()) {
+                    self.unify_internal(
+                        arg1,
+                        arg2,
+                        Variance::Invariant,
+                        region_tree,
+                        coercion_depth + 1,
+                    )?;
+                }
                 if !self.set_binding(a, b) {
                     return Err(TypeError::Mismatch {
                         expected: a,

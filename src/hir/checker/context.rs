@@ -30,6 +30,11 @@ pub(crate) struct ScopeGuard<'a, 'tcx, 'src, 'input> {
     /// inside this scope.  Taken from `infer_stack` during `commit` and
     /// stored here before any fallible work runs.
     saved_tree: Option<RegionTree>,
+    /// Length of the generic-parameter method-bound stack at entry; restored
+    /// on commit and on abort/drop so bound methods never leak across bodies.
+    old_generic_bounds_len: usize,
+    /// Length of the generic-projection assumption stack at entry.
+    old_generic_projection_bounds_len: usize,
 }
 
 impl<'a, 'tcx, 'src, 'input> ScopeGuard<'a, 'tcx, 'src, 'input> {
@@ -38,6 +43,8 @@ impl<'a, 'tcx, 'src, 'input> ScopeGuard<'a, 'tcx, 'src, 'input> {
         let old_return = checker.current_return_type;
         let old_trusted = checker.current_function_trusted;
         let old_pure = checker.current_function_pure;
+        let old_generic_bounds_len = checker.generic_method_bounds.len();
+        let old_generic_projection_bounds_len = checker.generic_projection_bounds.len();
         ScopeGuard {
             checker,
             old_function,
@@ -47,7 +54,16 @@ impl<'a, 'tcx, 'src, 'input> ScopeGuard<'a, 'tcx, 'src, 'input> {
             should_restore: true,
             inference_popped: false,
             saved_tree: None,
+            old_generic_bounds_len,
+            old_generic_projection_bounds_len,
         }
+    }
+
+    /// Override the restoration point for projection assumptions installed
+    /// before the guard was created (needed when parameter types depend on
+    /// where-clause associated-type equalities).
+    pub(crate) fn set_generic_projection_bounds_len(&mut self, len: usize) {
+        self.old_generic_projection_bounds_len = len;
     }
 
     /// Commit the inference scope.
@@ -101,6 +117,12 @@ impl<'a, 'tcx, 'src, 'input> ScopeGuard<'a, 'tcx, 'src, 'input> {
         self.checker.current_return_type = self.old_return;
         self.checker.current_function_trusted = self.old_trusted;
         self.checker.current_function_pure = self.old_pure;
+        self.checker
+            .generic_method_bounds
+            .truncate(self.old_generic_bounds_len);
+        self.checker
+            .generic_projection_bounds
+            .truncate(self.old_generic_projection_bounds_len);
         self.should_restore = false;
         result
     }
@@ -130,6 +152,12 @@ impl<'a, 'tcx, 'src, 'input> Drop for ScopeGuard<'a, 'tcx, 'src, 'input> {
             self.checker.current_return_type = self.old_return;
             self.checker.current_function_trusted = self.old_trusted;
             self.checker.current_function_pure = self.old_pure;
+            self.checker
+                .generic_method_bounds
+                .truncate(self.old_generic_bounds_len);
+            self.checker
+                .generic_projection_bounds
+                .truncate(self.old_generic_projection_bounds_len);
         }
     }
 }

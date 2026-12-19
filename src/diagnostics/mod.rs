@@ -129,6 +129,25 @@ use to_method::To as _;
 /// `--explain` text.  Matches rustc's default of 100.
 pub const DEFAULT_MAX_WIDTH: usize = 100;
 
+/// Constructor-default display file name.  Kept as one const so the constructor and the
+/// synthetic/real classification cannot drift apart.
+pub(crate) const DEFAULT_FILE_NAME: &str = "<input>";
+
+/// Origin of a diagnostic's display file name.
+///
+/// Replaces the old `file_name_is_default: bool` plus repeated `<`-prefix sniffing:
+/// the three legal states are explicit and consumers test one value instead of
+/// re-deriving "is this a real path?" at each call site.  `with_file_name`/`set_file_name`
+/// classify once at the builder boundary via [`is_real_file_name`]; the residual
+/// heuristic (a real POSIX path beginning with `<` is classified synthetic) is
+/// documented and pinned there rather than spread across consumers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileNameOrigin {
+    Default,
+    Synthetic,
+    Real,
+}
+
 /// When to emit ANSI colour codes, mirroring `--color=auto/always/never`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ColorChoice {
@@ -282,31 +301,23 @@ pub struct DiagOpts {
 }
 
 impl DiagOpts {
-    /// Build options with colour, width, and charset probed from the
-    /// environment and terminal, suitable for a CLI's default before flag
-    /// parsing.
-    ///
-    /// A `--color=always/never` flag should overwrite `use_color` afterwards;
-    /// `max_width` likewise for `--width`.  [`term::supports_hyperlinks`]
-    /// exists for the renderer-side follow-up that consumes it.
     /// Clamp the layout knobs at the model boundary.
     ///
     /// `DiagOpts`'s fields are public, so a caller can write `tab_width = 1 << 60` straight past
     /// [`detect`](Self::detect).  The renderers each clamp what they consume (`glyph` clamps the
-    /// width to `[MIN_WIDTH, 8 * DEFAULT_MAX_WIDTH]` and the tab stop to `>= 1`), but the *model*
+    /// width to `[MIN_WIDTH, MAX_WIDTH]` and the tab stop to `>= 1`), but the *model*
     /// is the one place that can state one bound for every consumer, including the ones that do
     /// arithmetic before clamping (`LineIndex::display_col`'s slot key, the wrap budget).
     ///
     /// Rustc-compatible callers never hit either clamp: 32 columns is twice the widest plausible
-    /// tab stop, and 4096 is far past any real terminal.
+    /// tab stop, and the renderer's ceiling is far past any real terminal.
     pub fn clamp_layout(&mut self) -> &mut Self {
         self.tab_width = self.tab_width.clamp(1, Self::MAX_TAB_WIDTH);
-        // Floor at the renderer's `MIN_WIDTH`, not at 1: a width of 1 is precisely the
+        // Floor and ceiling both come from the renderer: a width of 1 is precisely the
         // one-word-per-line degenerate shape this model clamp exists to prevent, and the
-        // renderer's own clamp (`[MIN_WIDTH, 8 * DEFAULT_MAX_WIDTH]`) is weaker than the model's
-        // ceiling.  Using one floor at every layer is what "the model states one bound for every
-        // consumer" means; the ceiling stays `MAX_LAYOUT_WIDTH` and `glyph` re-clamps to its own
-        // 8×default.
+        // ceiling is the renderer's own binding clamp (`GlyphRenderer::MAX_WIDTH`).  Using
+        // the same bounds at every layer is what "the model states one bound for every
+        // consumer" means; `--explain` and the terminal renderers now agree everywhere.
         self.max_width = self.max_width.clamp(
             crate::diagnostics::glyph::GlyphRenderer::MIN_WIDTH,
             Self::MAX_LAYOUT_WIDTH,
@@ -348,6 +359,13 @@ impl DiagOpts {
         );
     }
 
+    /// Build options with colour, width, and charset probed from the
+    /// environment and terminal, suitable for a CLI's default before flag
+    /// parsing.
+    ///
+    /// A `--color=always/never` flag should overwrite `use_color` afterwards;
+    /// `max_width` likewise for `--width`.  [`term::supports_hyperlinks`]
+    /// exists for the renderer-side follow-up that consumes it.
     pub fn detect() -> Self {
         let caps = term::TermCaps::detect();
         let mut opts = DiagOpts {
@@ -364,7 +382,7 @@ impl DiagOpts {
                 caps.width
             },
             color_depth: caps.depth,
-            tab_width: 4,
+            tab_width: crate::diagnostics::glyph::DEFAULT_TAB_WIDTH,
             ..Default::default()
         };
         opts.clamp_layout();
@@ -376,7 +394,11 @@ impl DiagOpts {
     /// Widest accepted tab stop.  `tab_width * 2` still fits any display arithmetic below.
     pub const MAX_TAB_WIDTH: usize = 32;
     /// Widest accepted layout width (display columns).
-    pub const MAX_LAYOUT_WIDTH: usize = 4096;
+    ///
+    /// One bound for every consumer: this is the renderer's own effective ceiling
+    /// (`GlyphRenderer::MAX_WIDTH`), so `--explain` and rendered diagnostics cannot
+    /// disagree on width for a value in the gap above the renderer's clamp.
+    pub const MAX_LAYOUT_WIDTH: usize = crate::diagnostics::glyph::GlyphRenderer::MAX_WIDTH;
     /// Largest accepted source-context window (lines above + below a span).
     ///
     /// 64 is already far past anything a reader acts on (the default is 2) and bounds the
@@ -396,7 +418,7 @@ impl Default for DiagOpts {
             max_width: DEFAULT_MAX_WIDTH,
             compact: false,
             color_depth: term::ColorDepth::TwoFiftySix,
-            tab_width: 4,
+            tab_width: crate::diagnostics::glyph::DEFAULT_TAB_WIDTH,
             only_codes: Vec::new(),
             only_categories: Vec::new(),
             only_files: Vec::new(),
@@ -672,8 +694,8 @@ impl DiagFilter {
             "DiagFilter::is_empty disagrees with the sets it summarises"
         );
     }
-    /// Build the fast-match view from a [`DiagOpts`].
-    /// Build a filter from the options once, for reuse across many diagnostics.
+    /// Build the fast-match view from a [`DiagOpts`], once for reuse across
+    /// many diagnostics.
     pub fn from_opts(opts: &DiagOpts) -> Self {
         // Codes are resolved case-insensitively everywhere else in the
         // codebase (`ErrCode::new`, `try_new`, `suggest_code`), and
@@ -818,9 +840,6 @@ impl DiagFilter {
         }
     }
 
-    /// Whether `diag` passes the filter — mirrors the original
-    /// [`Diagnostic::matches_filter`] exactly, with hash lookups for the
-    /// exact-match fields.
     /// Whether `diag` passes this filter.
     /// Evaluate this filter once and return the answer as a [`FilterVerdict`].
     ///
@@ -840,6 +859,9 @@ impl DiagFilter {
         self.is_empty
     }
 
+    /// Whether `diag` passes the filter — mirrors the original
+    /// [`Diagnostic::matches_filter`] exactly, with hash lookups for the
+    /// exact-match fields.
     pub fn matches(&self, diag: &Diagnostic<'_>) -> bool {
         // The `is_empty`/sets consistency invariant is checked at the two private-field
         // constructors (`Default` and `from_opts`, via `debug_validate`), not here: a per-call
@@ -1207,27 +1229,52 @@ impl<'a> std::fmt::Display for DiagMessage<'a> {
 /// locations.  Analogous to rustc's `MultiSpan`.  When there is a single
 /// primary span, `primary` contains one element; for multiple (e.g. a
 /// duplicate definition + the previous definition), both are primary.
+/// Explicit state of the primary-span vector.
+///
+/// The vector is either in its canonical `Sorted` form (sorted and deduped,
+/// no cached view) or `Unsorted` with an interior-mutable lazy sorted cache.
+/// Keeping the cache inside the `Unsorted` variant makes "a cache exists only
+/// while the vector is unsorted" unrepresentable in the `Sorted` state.
+#[derive(Debug, Default)]
+enum SpanState {
+    #[default]
+    Sorted,
+    Unsorted {
+        /// Cached sorted+deduped view, populated on the first
+        /// `primary()`/`primary_ref()` read after a dirtying `push` (a
+        /// boxed slice, not a clone of the inline `SmallVec`: the cache must
+        /// not grow `Diagnostic` past its size guard).
+        /// Interior mutability is safe here: `MultiSpan` only ever crosses
+        /// threads by *move* (`&mut Diagnostic` chunks in the emitter's
+        /// scoped threads need `Send`, not `Sync`, and
+        /// `OnceLock<Box<[..]>>` stays `Send` *and* `Sync` — the latter is
+        /// required because `Diagnostic` values are stored in the query
+        /// cache (`FnBodyCheck`), whose storage is `Sync`).
+        /// Invalidated by every `push`/`clear`.
+        sorted_cache: std::sync::OnceLock<Box<[Span]>>,
+    },
+}
+
+impl SpanState {
+    fn is_sorted(&self) -> bool {
+        matches!(self, SpanState::Sorted)
+    }
+
+    fn unsorted() -> Self {
+        SpanState::Unsorted {
+            sorted_cache: std::sync::OnceLock::new(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct MultiSpan {
-    // Invariant: when `!dirty`, sorted by `(file, start, end)` ascending
+    // Invariant: in `Sorted`, sorted by `(file, start, end)` ascending
     // (`Span`'s `Ord`), no duplicates. All mutation goes through `push`,
-    // which preserves this.  When `dirty`, the vector is unsorted and may
+    // which preserves this.  In `Unsorted`, the vector is unsorted and may
     // contain duplicates; `primary()` sorts + dedups before returning.
     primary: SmallVec<[Span; 2]>,
-    dirty: bool,
-    /// Cached sorted+deduped view for the `dirty` state, populated on the
-    /// first `primary()`/`primary_ref()` read after a dirtying `push` (a
-    /// boxed slice, not a clone of the inline `SmallVec`: the cache must not
-    /// grow `Diagnostic` past its size guard, and the dirty path is rare
-    /// enough that one heap allocation is noise).
-    /// Interior mutability is safe here: `MultiSpan` only ever crosses
-    /// threads by *move* (`&mut Diagnostic` chunks in the emitter's scoped
-    /// threads need `Send`, not `Sync`, and `OnceLock<Box<[..]>>` stays
-    /// `Send` *and* `Sync` — the latter is required because `Diagnostic`
-    /// values are stored in the query cache (`FnBodyCheck`), whose storage
-    /// is `Sync`).
-    /// Invalidated by every `push`/`clear`.
-    sorted_cache: std::sync::OnceLock<Box<[Span]>>,
+    state: SpanState,
 }
 
 impl Clone for MultiSpan {
@@ -1237,8 +1284,10 @@ impl Clone for MultiSpan {
         // Recompute lazily if the clone is ever read in the dirty state.
         MultiSpan {
             primary: self.primary.clone(),
-            dirty: self.dirty,
-            sorted_cache: std::sync::OnceLock::new(),
+            state: match self.state {
+                SpanState::Sorted => SpanState::Sorted,
+                SpanState::Unsorted { .. } => SpanState::unsorted(),
+            },
         }
     }
 }
@@ -1247,8 +1296,7 @@ impl MultiSpan {
     pub fn new(span: Span) -> Self {
         MultiSpan {
             primary: smallvec![span],
-            dirty: false,
-            sorted_cache: std::sync::OnceLock::new(),
+            state: SpanState::Sorted,
         }
     }
 
@@ -1284,22 +1332,25 @@ impl MultiSpan {
         if self.primary.last() == Some(&span) {
             return;
         }
-        // Drop the sorted view cache on every real push by replacing the lock.
-        // `OnceLock::take` (stable since 1.70, so it is available at the repo MSRV) would also
-        // work; replacing the lock is preferred because it is allocation-free inline storage and
-        // needs no `Option` intermediate state on the read path.  The repo MSRV is Rust 1.92
-        // (`Cargo.toml`), not 1.88 as this comment said — re-derive it from `rust-version`, never
-        // from a stale note here.
-        // Re-population only happens on the next dirty read.
-        self.sorted_cache = std::sync::OnceLock::new();
-        // No equality arm: the early return above already handled `last == span`
-        // (and resetting the cache for a duplicate tail would be wrong there).
-        match self.primary.last() {
-            Some(last) if *last > span => {
-                self.primary.push(span);
-                self.dirty = true;
+        // A real push invalidates any cached sorted view. In the `Unsorted`
+        // state the cache is replaced in place; in `Sorted`, an out-of-order
+        // append transitions to `Unsorted` with a fresh cache, while an
+        // ascending append stays in `Sorted`.
+        match &mut self.state {
+            SpanState::Sorted => {
+                if let Some(last) = self.primary.last()
+                    && *last > span
+                {
+                    self.primary.push(span);
+                    self.state = SpanState::unsorted();
+                } else {
+                    self.primary.push(span);
+                }
             }
-            _ => self.primary.push(span),
+            SpanState::Unsorted { sorted_cache } => {
+                self.primary.push(span);
+                *sorted_cache = std::sync::OnceLock::new();
+            }
         }
     }
 
@@ -1323,8 +1374,7 @@ impl MultiSpan {
     /// Clear all primary spans.
     pub fn clear(&mut self) {
         self.primary.clear();
-        self.dirty = false;
-        self.sorted_cache = std::sync::OnceLock::new();
+        self.state = SpanState::Sorted;
     }
 
     /// Sort and dedup in place, returning the dirty set to its canonical clean form.
@@ -1335,13 +1385,12 @@ impl MultiSpan {
     /// of `primary_ref` stays as the cold fallback for `&self` readers that skip prep.
     /// Idempotent.
     pub(crate) fn compact(&mut self) {
-        if !self.dirty {
+        if self.state.is_sorted() {
             return;
         }
         self.primary.sort_unstable();
         self.primary.dedup();
-        self.dirty = false;
-        self.sorted_cache = std::sync::OnceLock::new();
+        self.state = SpanState::Sorted;
     }
 
     /// Return the spans in sorted order.
@@ -1375,52 +1424,56 @@ impl MultiSpan {
     /// sorted+deduped owned view.  Both threads derive it from the same spans, so the two views are
     /// identical; `primary_ref_race_fallback_returns_the_same_sorted_view` pins that claim.
     pub fn primary_ref(&self) -> Cow<'_, [Span]> {
-        if !self.dirty {
-            // The clean path is the per-span fast path *every* renderer takes, and its
-            // whole contract is "already sorted + deduped" — asserted only on the
-            // dirty→sorted transition before this.  A mutation path that ever leaves
-            // `dirty == false` with unsorted data would render sections out of order and
-            // make `first()` return a non-earliest span, silently, in release.  Pin the
-            // invariant at its read boundary; the closed mutation surface means this can
-            // only fire on a real regression.
-            debug_assert!(
-                self.primary.windows(2).all(|w| w[0] < w[1]),
-                "MultiSpan clean state must be sorted+deduped"
-            );
-            Cow::Borrowed(self.primary.as_ref())
-        } else if let Some(cached) = self.sorted_cache.get() {
-            // The cache is behind `&self`, so the borrowed view is exact.
-            Cow::Borrowed(cached)
-        } else {
-            // `collect` on a `TrustedLen` iterator reserves exactly `len`, so the
-            // `into_boxed_slice` below is a no-op; cloning the `SmallVec` first could
-            // carry spare capacity and make it shrink (a second allocation).
-            let mut out: Vec<Span> = self.primary.iter().copied().collect();
-            out.sort_unstable();
-            out.dedup();
-            debug_assert!(
-                // Strict: the documented invariant is sorted **and deduped**, so
-                // a dropped `dedup()` must trip here rather than pass on `<=`.
-                out.windows(2).all(|w| w[0] < w[1]),
-                "MultiSpan::primary must be sorted by (file, start)"
-            );
-            // Cache the sorted view so repeated reads between pushes skip
-            // the sort; the boxed-slice allocation is one small heap copy
-            // against an `O(n log n)` sort per read.  Return a borrow of the
-            // cache rather than cloning it: the cache lives behind `&self`,
-            // so the borrow is exact and the dirty path costs no extra copy.
-            match self.sorted_cache.set(out.into_boxed_slice()) {
-                Ok(()) => {
-                    // Two threads may both compute and both attempt `set`; a
-                    // successful `set` or the winner's value is visible here
-                    // because `OnceLock` is acquire/release.
-                    Cow::Borrowed(self.sorted_cache.get().expect("just set"))
+        match &self.state {
+            SpanState::Sorted => {
+                // The clean path is the per-span fast path *every* renderer takes, and its
+                // whole contract is "already sorted + deduped" — asserted only on the
+                // dirty→sorted transition before this.  A mutation path that ever leaves
+                // `Sorted` with unsorted data would render sections out of order and
+                // make `first()` return a non-earliest span, silently, in release.  Pin the
+                // invariant at its read boundary; the closed mutation surface means this can
+                // only fire on a real regression.
+                debug_assert!(
+                    self.primary.windows(2).all(|w| w[0] < w[1]),
+                    "MultiSpan clean state must be sorted+deduped"
+                );
+                Cow::Borrowed(self.primary.as_ref())
+            }
+            SpanState::Unsorted { sorted_cache } => {
+                if let Some(cached) = sorted_cache.get() {
+                    // The cache is behind `&self`, so the borrowed view is exact.
+                    return Cow::Borrowed(cached);
                 }
-                // We lost the set race. Our sorted+deduped view is byte-identical to the winner's
-                // (`primary_ref_race_fallback_returns_the_same_sorted_view` pins that), and a failed
-                // `set` proves the lock is initialized — so borrow the winner's copy instead of keeping
-                // a second buffer alive for as long as the caller holds this view.
-                Err(_own) => Cow::Borrowed(self.sorted_cache.get().expect("winner just set")),
+                // `collect` on a `TrustedLen` iterator reserves exactly `len`, so the
+                // `into_boxed_slice` below is a no-op; cloning the `SmallVec` first could
+                // carry spare capacity and make it shrink (a second allocation).
+                let mut out: Vec<Span> = self.primary.iter().copied().collect();
+                out.sort_unstable();
+                out.dedup();
+                debug_assert!(
+                    // Strict: the documented invariant is sorted **and deduped**, so
+                    // a dropped `dedup()` must trip here rather than pass on `<=`.
+                    out.windows(2).all(|w| w[0] < w[1]),
+                    "MultiSpan::primary must be sorted by (file, start)"
+                );
+                // Cache the sorted view so repeated reads between pushes skip
+                // the sort; the boxed-slice allocation is one small heap copy
+                // against an `O(n log n)` sort per read.  Return a borrow of the
+                // cache rather than cloning it: the cache lives behind `&self`,
+                // so the borrow is exact and the dirty path costs no extra copy.
+                match sorted_cache.set(out.into_boxed_slice()) {
+                    Ok(()) => {
+                        // Two threads may both compute and both attempt `set`; a
+                        // successful `set` or the winner's value is visible here
+                        // because `OnceLock` is acquire/release.
+                        Cow::Borrowed(sorted_cache.get().expect("just set"))
+                    }
+                    // We lost the set race. Our sorted+deduped view is byte-identical to the winner's
+                    // (`primary_ref_race_fallback_returns_the_same_sorted_view` pins that), and a failed
+                    // `set` proves the lock is initialized — so borrow the winner's copy instead of keeping
+                    // a second buffer alive for as long as the caller holds this view.
+                    Err(_own) => Cow::Borrowed(sorted_cache.get().expect("winner just set")),
+                }
             }
         }
     }
@@ -1716,7 +1769,7 @@ impl std::fmt::Debug for Diagnostic<'_> {
             .field("message_len", &self.message.len())
             .field("labels", &self.labels.len())
             .field("suggestions", &self.suggestions.len())
-            .field("source_len", &self.source.map(|s| s.len()))
+            .field("source_len", &self.source.map(|s| s.text.len()))
             .field("kind", &self.kind.is_some())
             .field("call_chain", &self.call_chain.is_some())
             .finish_non_exhaustive()
@@ -1783,6 +1836,18 @@ impl Derivation {
     }
 }
 
+/// Attached source text plus an optional file anchor.
+///
+/// `Option<SourceAttachment>` has exactly the three legal states — none, text without a file
+/// anchor, and anchored text — and the illegal "file anchor without text" state is unrepresentable.
+/// `Some` uses the non-null pointer niche of `&str`, so the whole field is 24 bytes rather than
+/// the 32-byte three-variant enum, keeping `Diagnostic` inside its 416-byte guard.
+#[derive(Clone, Copy, Debug)]
+struct SourceAttachment<'src> {
+    text: &'src str,
+    file: Option<crate::ast::FileId>,
+}
+
 pub struct Diagnostic<'src> {
     level: DiagnosticLevel,
     message: Cow<'src, str>,
@@ -1801,24 +1866,22 @@ pub struct Diagnostic<'src> {
     labels: CovariantVec<'src, Label<'src>, 1>,
     /// Zig-style call chain tracing how the error was reached
     call_chain: Option<std::sync::Arc<CallChain<'src>>>,
-    /// Retained source text for `^`-underline rendering.  Borrowed from the
-    /// driver's source buffer, so attaching it to every diagnostic in a
-    /// compilation costs nothing.
-    source: Option<&'src str>,
-    /// The file the retained `source` belongs to, when the producer knows it.
+    /// Retained source text for `^`-underline rendering, plus its optional file anchor.
     ///
     /// `source` and a primary span are independent fields, so a diagnostic could pair a span from
     /// file A with the text of file B and render coordinates from the wrong buffer — silently, and
     /// under A's name.  `human.rs`/`json.rs` gate on a remembered anchor file; `short.rs` (which has
-    /// no anchor) had only a comment explaining why it could not check.  With this field the pairing
-    /// is machine-checkable: the renderers `debug_assert!` that a span's file equals it whenever both
-    /// are present.  `None` means "not recorded" (the legacy `with_source` producers), which keeps
-    /// every existing caller compiling and makes migration opportunistic rather than a flag day.
-    source_file: Option<crate::ast::FileId>,
+    /// no anchor) had only a comment explaining why it could not check.  Encoding text and anchor
+    /// in one `SourceAttachment` makes the pairing unrepresentable rather than convention-enforced:
+    /// `None`/unanchored are the legacy migration-safe states, an anchored attachment is
+    /// machine-checked by the renderers' `debug_assert!`.
+    source: Option<SourceAttachment<'src>>,
     /// Source file name displayed in the `┌─ <input>:1:1` location header.
     file_name: Cow<'src, str>,
+    /// Origin of `file_name`: constructor default, caller-supplied synthetic name, or real path.
+    /// Consumers test this one explicit value rather than re-deriving from the string.
+    file_name_origin: FileNameOrigin,
     /// Child diagnostics (notes, help messages attached to this diagnostic).
-    /// Sub-diagnostics.
     ///
     /// Measured, not assumed (`diagnostic_size_bounded` prints all three):
     /// `Diagnostic` is 392 bytes against a 416-byte guard, `Subdiag` is 88.  An
@@ -1857,13 +1920,20 @@ pub struct Diagnostic<'src> {
     kind_derived_labels: LabelBoundary,
     /// Lifecycle of the derived view.  See [`Derivation`].
     derivation: Derivation,
+    /// Identity epoch of the installed `kind`, bumped by [`Self::with_kind`].  Stamped into every
+    /// [`SupersededView`] so the restore path verifies the memo still describes the current kind;
+    /// `with_kind`'s eager clear is the fast path, not the only protection.  A `u8` (wrapping)
+    /// fits the size guard; `with_kind` clears every stored view, so a wrapped epoch can only be
+    /// observed if a future mutator skips that clear more than 256 times.
+    kind_epoch: u8,
     /// Views this diagnostic held before recent language switches — see [`SupersededView`].
     ///
     /// Keyed by language.  The restore path stores the view it replaces, so a two-language
     /// alternation is O(1) in both directions with one slot occupied at a time; the remaining
-    /// slots are what keep a longer rotation warm.  The count is derived from `N_LANGS` (asserted
-    /// above), so "hold every language except the live one" is the whole rule: a fourth language
-    /// evicts the oldest stored view, and nothing can add a language without the assert firing.
+    /// slots are what keep a longer rotation warm.  The count is derived from `N_LANGS`, so
+    /// "hold every language except the live one" is the whole rule: a fourth language widens the
+    /// memo automatically by one boxed slot, and the `Diagnostic` size guard below is the real
+    /// tripwire if that growth no longer fits.
     superseded: [Option<Box<SupersededView<'src>>>; SUPERSEDED_SLOTS],
     /// Cached result of [`stable_id`](Self::stable_id). `0` means "not yet computed".
     ///
@@ -1899,10 +1969,6 @@ static_assertions::assert_impl_all!(MultiSpan: Send, Sync);
 /// per switch; the price is one more boxed slot (8 bytes) in `Diagnostic`, which the size guard
 /// below is the real tripwire for.
 const SUPERSEDED_SLOTS: usize = crate::diagnostics::i18n::N_LANGS - 1;
-const _: () = assert!(
-    crate::diagnostics::i18n::N_LANGS == SUPERSEDED_SLOTS + 1,
-    "the superseded-view memo must hold every language except the live one"
-);
 // `Derivation::Live/Poisoned` store the language discriminant in a `u8`
 // (`Lang::current() as u8`).  A 257th language would silently truncate discriminants, so two
 // languages alias and the superseded-view memo serves the wrong language's view.  `i18n.rs`
@@ -1972,6 +2038,9 @@ enum LabelBoundary {
 struct SupersededView<'src> {
     /// The language this view was derived for.
     lang: u8,
+    /// Identity epoch of the kind this view was derived from; a mismatch on restore means the
+    /// view describes an older kind and must be dropped rather than served.
+    kind_epoch: u8,
     message: Cow<'src, str>,
     labels: CovariantVec<'src, Label<'src>, 1>,
     help: Option<Cow<'src, str>>,
@@ -1992,8 +2061,8 @@ impl<'src> Clone for Diagnostic<'src> {
             labels: self.labels.clone(),
             call_chain: self.call_chain.clone(),
             source: self.source,
-            source_file: self.source_file,
             file_name: self.file_name.clone(),
+            file_name_origin: self.file_name_origin,
             children: self.children.clone(),
             related_errors: self.related_errors.clone(),
             foreign_sources: self.foreign_sources.clone(),
@@ -2002,6 +2071,7 @@ impl<'src> Clone for Diagnostic<'src> {
             suggestions_user_set: self.suggestions_user_set,
             kind_derived_labels: self.kind_derived_labels,
             derivation: self.derivation,
+            kind_epoch: self.kind_epoch,
             // Reset, not clone: `SupersededView` is an optimization, never a second source of truth
             // (`three_language_rotation_is_lossless` pins that any view is reconstructible byte for
             // byte).  Deep-copying it made cloning a multi-language humanized diagnostic O(view) —
@@ -2098,6 +2168,9 @@ impl<'src> Diagnostic<'src> {
         &self.spans
     }
     pub fn help(&self) -> Option<&str> {
+        // Match `display_message`'s totality policy: a contract breach degrades, it
+        // does not abort a batch.  Debug builds catch the breach loudly at the accessor;
+        // in release an un-humanized kind-built diagnostic simply has no help yet.
         debug_assert!(
             self.kind.is_none() || self.derivation.is_humanized(),
             "read help() before humanize()"
@@ -2105,6 +2178,7 @@ impl<'src> Diagnostic<'src> {
         self.help.as_deref()
     }
     pub fn suggestions(&self) -> &[Suggestion<'src>] {
+        // Same totality policy as `help()`.
         debug_assert!(
             self.kind.is_none() || self.derivation.is_humanized(),
             "read suggestions() before humanize()"
@@ -2112,6 +2186,8 @@ impl<'src> Diagnostic<'src> {
         &self.suggestions
     }
     pub fn labels(&self) -> &[Label<'src>] {
+        // Same totality policy as `help()`: degraded (no underlines), not a panic
+        // outside the emitter's per-diagnostic catch_unwind.
         debug_assert!(
             self.kind.is_none() || self.derivation.is_humanized(),
             "read labels() before humanize()"
@@ -2122,7 +2198,7 @@ impl<'src> Diagnostic<'src> {
         self.call_chain.as_deref()
     }
     pub fn source(&self) -> Option<&str> {
-        self.source
+        self.source.map(|s| s.text)
     }
     pub fn file_name(&self) -> &str {
         &self.file_name
@@ -2176,24 +2252,28 @@ impl<'src> Diagnostic<'src> {
         // cannot see.  First-attach-wins is a property of the single producer-side attach point
         // (`DiagCtxt::attach_source`), not of this setter: builder chains legitimately set a fixture
         // default and then override it, and a guard here silently ignored the override.
-        self.source = Some(source);
-        self.source_file = None;
+        self.source = Some(SourceAttachment {
+            text: source,
+            file: None,
+        });
     }
 
     /// [`Self::set_source`] for a producer that also knows which file `source` is.
     ///
     /// The renderers `debug_assert!` the span/file pairing when this is recorded; the plain
-    /// [`Self::set_source`] leaves it `None` (unknown), which is the migration-safe default.
+    /// [`Self::set_source`] leaves it unknown, which is the migration-safe default.
     pub fn set_source_for(&mut self, file: crate::ast::FileId, source: &'src str) {
-        self.source = Some(source);
-        self.source_file = Some(file);
+        self.source = Some(SourceAttachment {
+            text: source,
+            file: Some(file),
+        });
     }
 
     /// The file `source` belongs to, when the producer recorded it (see
     /// [`Self::set_source_for`]).
     #[must_use]
     pub fn source_file(&self) -> Option<crate::ast::FileId> {
-        self.source_file
+        self.source.and_then(|s| s.file)
     }
     pub fn set_file_name(&mut self, file_name: impl AsRef<str>) {
         // Deliberately `AsRef<str>`, not `Into<Cow<'src, str>>`: the `Cow` form
@@ -2204,6 +2284,11 @@ impl<'src> Diagnostic<'src> {
         // permanent.  `with_file_name` remains the borrow-preserving
         // constructor for callers that do know the lifetime.
         self.file_name = Cow::Owned(file_name.as_ref().to_owned());
+        self.file_name_origin = if is_real_file_name(self.file_name.as_ref()) {
+            FileNameOrigin::Real
+        } else {
+            FileNameOrigin::Synthetic
+        };
         // `stable_id` hashes the file name, so a rename must invalidate a
         // previously computed id (otherwise a stale id keyed to the old name
         // is returned, reintroducing cross-file collisions).
@@ -2231,6 +2316,10 @@ impl<'src> Diagnostic<'src> {
         if !sources.iter().any(|(f, _, _)| *f == file) {
             sources.push((file, name.into(), source));
         }
+        // `stable_id` hashes `file_name_for(first span)`, which resolves through
+        // `foreign_sources` whenever the primary name is not real (the constructor's
+        // `<input>` default) — so a new foreign entry can change the id.
+        self.invalidate_stable_id();
         self
     }
 
@@ -2239,7 +2328,7 @@ impl<'src> Diagnostic<'src> {
         // without a source, and a foreign entry for the *same* file is a legal coexistence — returning
         // early here silently hid text that exists.
         if self.spans().first().is_some_and(|s| s.file == file)
-            && let Some(source) = self.source
+            && let Some(source) = self.source.map(|s| s.text)
         {
             return Some(source);
         }
@@ -2249,12 +2338,19 @@ impl<'src> Diagnostic<'src> {
             .map(|(_, _, s)| *s)
     }
 
+    /// Whether this diagnostic carries a caller-supplied, real file name (not the constructor
+    /// default and not a synthetic `<...>` placeholder).
+    ///
+    /// The explicit default/synthetic/real state is classified once at the builder boundary;
+    /// consumers only test `Real`.
+    fn has_real_file_name(&self) -> bool {
+        self.file_name_origin == FileNameOrigin::Real
+    }
+
     pub fn file_name_for(&self, file: FileId) -> Option<&str> {
         // As with `source_for_file`: an unset name defaults to `<input>`, which is not an answer for a
         // real file — fall through to the registered foreign entry instead.
-        if self.spans().first().is_some_and(|s| s.file == file)
-            && is_real_file_name(self.file_name())
-        {
+        if self.spans().first().is_some_and(|s| s.file == file) && self.has_real_file_name() {
             return Some(self.file_name());
         }
         self.foreign_sources
@@ -2284,7 +2380,8 @@ impl<'src> Diagnostic<'src> {
     /// ([`with_code`](Self::with_code), [`with_code_str`](Self::with_code_str),
     /// [`with_span`](Self::with_span), [`with_additional_span`](Self::with_additional_span),
     /// [`augment`](Self::augment), [`humanize`](Self::humanize),
-    /// [`set_file_name`](Self::set_file_name), and
+    /// [`set_file_name`](Self::set_file_name),
+    /// [`with_foreign_source`](Self::with_foreign_source), and
     /// [`adorn_with_span`](Self::adorn_with_span)) clears the cache via
     /// [`invalidate_stable_id`](Self::invalidate_stable_id), so callers
     /// always see a value consistent with the current inputs.
@@ -2307,6 +2404,18 @@ impl<'src> Diagnostic<'src> {
     pub fn stable_id(&self) -> u64 {
         let cached = self.stable_id_cache.load(Ordering::Relaxed);
         if cached != 0 {
+            // Debug-only oracle: cache coherence is maintained by convention across every mutator
+            // (`invalidate_stable_id`).  A missed invalidation would silently return a stale id,
+            // the exact cross-run dedup corruption this accessor exists to prevent.  Recomputation
+            // is allocation-free and idempotent, so this is a pure debug tax.
+            #[cfg(debug_assertions)]
+            {
+                let recomputed = self.compute_stable_id();
+                debug_assert_eq!(
+                    cached, recomputed,
+                    "stable_id cache is stale: a mutator of a hashed field did not call invalidate_stable_id"
+                );
+            }
             return cached;
         }
         let id = self.compute_stable_id();
@@ -2502,11 +2611,15 @@ impl<'src> Diagnostic<'src> {
 
     /// Clears the [`stable_id`](Self::stable_id) cache.
     ///
-    /// Every mutator that changes `code`, the first primary span, `message`, or
-    /// **`file_name`** must call this.  Entry points that only touch fields not
-    /// covered by the hash (`source`, `level`, `labels`, `related_errors`,
-    /// `children`, `suggestions`, `help`, `call_chain`) do not need to — the
-    /// cache is naturally immune to those changes.
+    /// Every mutator that changes `code`, the first primary span, `message`,
+    /// **`file_name`**, or **`foreign_sources`** must call this.  The hashed file
+    /// name comes from `file_name_for(first span)`, which falls back to
+    /// `foreign_sources` when the primary name is the `<input>` default (or the
+    /// span's file differs), so a foreign-source change is a hashed-input change
+    /// even when `file_name` itself is untouched.  Entry points that only touch
+    /// fields not covered by the hash (`source`, `level`, `labels`,
+    /// `related_errors`, `children`, `suggestions`, `help`, `call_chain`) do not
+    /// need to — the cache is naturally immune to those changes.
     ///
     /// `file_name` belongs in the *covered* list: the id hashes the file *name*
     /// (not the `FileId`) so identical diagnostics in different files stay
@@ -2534,11 +2647,9 @@ impl<'src> Diagnostic<'src> {
 
     /// Whether this diagnostic passes a pre-built [`DiagFilter`].
     ///
-    /// Loop-safe variant of [`matches_filter`]: the caller builds the filter
-    /// once and reuses it across many diagnostics, so the per-diagnostic cost
-    /// is O(1) hash lookups rather than O(filter_size) allocations.
-    /// Whether this diagnostic passes a pre-built [`DiagFilter`] (the
-    /// loop-safe counterpart of [`Diagnostic::matches_filter`]).
+    /// Loop-safe counterpart of [`Diagnostic::matches_filter`]: the caller builds the filter
+    /// once and reuses it across many diagnostics, so the per-diagnostic cost is O(1) hash
+    /// lookups rather than O(filter_size) allocations.
     pub fn matches_filter_with(&self, filter: &DiagFilter) -> bool {
         filter.matches(self)
     }
@@ -2749,6 +2860,24 @@ pub(crate) fn steal_units_pair<'a, T, U>(
         .collect()
 }
 
+/// Run the humanize loop over one work unit, returning whether any rejected diagnostic in it
+/// stayed un-humanized.  The worker closure, the zero-spawned drain, and the serial outer arm all
+/// call this one definition so their behaviour cannot drift.
+fn humanize_chunk<'a, F>(slice: &mut [Diagnostic<'a>], base: usize, keep: &F) -> bool
+where
+    F: Fn(&Diagnostic<'a>, usize) -> bool,
+{
+    let mut dropped_unhumanized = false;
+    for (i, diag) in slice.iter_mut().enumerate() {
+        if keep(diag, base + i) {
+            diag.humanize_contained();
+        } else if !diag.is_humanized() {
+            dropped_unhumanized = true;
+        }
+    }
+    dropped_unhumanized
+}
+
 pub(crate) fn humanize_slice_parallel_with<'a, F>(
     diags: &mut [Diagnostic<'a>],
     keep: F,
@@ -2831,13 +2960,7 @@ where
                         let Some((base, slice)) = claimed else {
                             break;
                         };
-                        for (i, diag) in slice.iter_mut().enumerate() {
-                            if keep(diag, base + i) {
-                                diag.humanize_contained();
-                            } else if !diag.is_humanized() {
-                                dropped_unhumanized = true;
-                            }
-                        }
+                        dropped_unhumanized |= humanize_chunk(slice, base, keep);
                     }
                     dropped_unhumanized
                 }) {
@@ -2866,27 +2989,13 @@ where
                     let Some((base, slice)) = claimed else {
                         break;
                     };
-                    for (i, diag) in slice.iter_mut().enumerate() {
-                        if keep(diag, base + i) {
-                            diag.humanize_contained();
-                        } else if !diag.is_humanized() {
-                            dropped_unhumanized = true;
-                        }
-                    }
+                    dropped_unhumanized |= humanize_chunk(slice, base, keep);
                 }
             }
             dropped_unhumanized
         })
     } else {
-        let mut dropped_unhumanized = false;
-        for (i, diag) in diags.iter_mut().enumerate() {
-            if keep(diag, i) {
-                diag.humanize_contained();
-            } else if !diag.is_humanized() {
-                dropped_unhumanized = true;
-            }
-        }
-        dropped_unhumanized
+        humanize_chunk(diags, 0, &keep)
     }
 }
 
@@ -2905,12 +3014,13 @@ impl<'src> Diagnostic<'src> {
             labels: CovariantVec::new(),
             call_chain: None,
             source: None,
-            source_file: None,
-            file_name: "<input>".into(),
+            file_name: DEFAULT_FILE_NAME.into(),
+            file_name_origin: FileNameOrigin::Default,
             children: Vec::new(),
             related_errors: Vec::new(),
             foreign_sources: None,
             derivation: Derivation::Raw,
+            kind_epoch: 0,
             superseded: std::array::from_fn(|_| None),
             spans_user_set: false,
             help_user_set: false,
@@ -3034,6 +3144,7 @@ impl<'src> Diagnostic<'src> {
     }
 
     /// Convenience: set error code by string (backward compat).
+    ///
     /// Prefer `with_code(ErrCode::new(...))` for the new API.
     ///
     /// Unlike `ErrCode::new`, this never panics on an unknown code: the code
@@ -3179,22 +3290,31 @@ impl<'src> Diagnostic<'src> {
         // which described the previous buffer.  A guard here broke the fixture idiom
         // `warn_diag().with_source(real_src)` — the helper's own source silently survived, so the
         // batch built a table for one buffer while the single path looked up another.
-        self.source = Some(source);
-        self.source_file = None;
+        self.source = Some(SourceAttachment {
+            text: source,
+            file: None,
+        });
         self
     }
 
     /// [`Self::with_source`] for a producer that also knows which file `source` is — see
     /// [`Self::set_source_for`] for why the pairing is recorded.
     pub fn with_source_for(mut self, file: crate::ast::FileId, source: &'src str) -> Self {
-        self.source = Some(source);
-        self.source_file = Some(file);
+        self.source = Some(SourceAttachment {
+            text: source,
+            file: Some(file),
+        });
         self
     }
 
     /// Set the source file name for the `┌─ <file>:1:1` location header.
     pub fn with_file_name(mut self, file_name: impl Into<Cow<'src, str>>) -> Self {
         self.file_name = file_name.into();
+        self.file_name_origin = if is_real_file_name(self.file_name.as_ref()) {
+            FileNameOrigin::Real
+        } else {
+            FileNameOrigin::Synthetic
+        };
         self.invalidate_stable_id();
         self
     }
@@ -3213,6 +3333,9 @@ impl<'src> Diagnostic<'src> {
     /// clear the user block.  Nothing here silently rewrites a user-owned location.
     pub fn with_kind(mut self, kind: DiagnosticKind<'src>) -> Self {
         self.kind = Some(std::sync::Arc::new(kind));
+        // A new kind gets a new identity epoch: a stored view stamped with the old epoch is
+        // rejected on restore even if an eager `clear_superseded` is ever missed.
+        self.kind_epoch = self.kind_epoch.wrapping_add(1);
         // A new kind must be materialized by the next `humanize()`, and the
         // cached `stable_id` (hashed over `(code, span, message)`) is stale
         // until then — invalidate it exactly like every other mutator.
@@ -3288,17 +3411,16 @@ impl<'src> Diagnostic<'src> {
     /// alone — they are the diagnostic's identity — and the placeholder message is what makes
     /// the failure visible instead of empty.
     ///
-    /// **Why `labels` is cleared even though `message`/`help`/`suggestions` are rendered into
-    /// locals first:** the label block is *not* rendered into a local.  `humanize` drains the
-    /// user tail into a local, truncates `self.labels` to zero, and then streams the fresh
-    /// derived block straight into `self.labels` through `kind.for_each_label` — which is the
-    /// label *renderer* (it runs Fluent and allocates each message).  A panic there leaves a
-    /// partial derived block in `self.labels` and the drained user tail dropped with the
-    /// unwinding local, so the old derived/user boundary is meaningless: keeping the survivors
-    /// would serve a truncated label set under the wrong provenance.  Clearing is the only
-    /// defined state.  The clear is load-bearing: the label surgery is not allocation-only —
-    /// `for_each_label` renders and allocates per label — and the pinned test below covers the
-    /// message path, not this one.
+    /// **Why `labels` keeps only the user tail:** `humanize` stages the fresh derived
+    /// block into a scratch vector and splices it into `self.labels` only after
+    /// `for_each_label` completes.  A panic inside `for_each_label` therefore leaves
+    /// `self.labels` untouched (old derived block + user tail, old boundary intact).
+    /// This function drops only the old derived prefix according to
+    /// [`LabelBoundary::Exact`], preserving caller-supplied user labels; `Unknown`
+    /// cannot distinguish the two by position, so it keeps all of them and lets the
+    /// next reconcile decide identity.  The label surgery is not allocation-only —
+    /// `for_each_label` renders and allocates per label — and the pinned test below
+    /// covers this contained-panic path.
     fn poison_for_render(&mut self) {
         const PLACEHOLDER: &str = "<internal: diagnostic humanization panicked>";
         // A view stored before the panic describes fields this function is about to overwrite;
@@ -3309,7 +3431,28 @@ impl<'src> Diagnostic<'src> {
             lang: crate::diagnostics::i18n::Lang::current() as u8,
         };
         self.message = Cow::Borrowed(PLACEHOLDER);
-        self.labels.clear();
+        // User labels are caller data of the same class as user help/suggestions.  With the
+        // scratch-staged derive, a panicking `for_each_label` leaves `self.labels` untouched
+        // (old derived block + user tail, old boundary intact), so drop only the old derived
+        // prefix and keep the user tail.  `Unknown` cannot distinguish the two by position;
+        // keeping all of them preserves user data and the next reconcile handles identity.
+        match self.kind_derived_labels {
+            LabelBoundary::Exact(n) => {
+                let keep_from = (n as usize).min(self.labels.len());
+                if keep_from > 0 {
+                    let mut user: CovariantVec<'src, Label<'src>, 4> = CovariantVec::new();
+                    for lbl in self.labels.drain(keep_from..) {
+                        user.push(lbl);
+                    }
+                    self.labels.clear();
+                    for lbl in user.drain(..) {
+                        self.labels.push(lbl);
+                    }
+                }
+                self.kind_derived_labels = LabelBoundary::Exact(0);
+            }
+            LabelBoundary::Unknown => {}
+        }
         // User-set help/suggestions carry their own provenance flags and are exactly the
         // "structural fields left alone" this function's contract promises: `humanize` never
         // overwrites them (its derive arms are flag-guarded and `can_swap_views` is false for
@@ -3322,7 +3465,6 @@ impl<'src> Diagnostic<'src> {
         if !self.suggestions_user_set {
             self.suggestions.clear();
         }
-        self.kind_derived_labels = LabelBoundary::Exact(0);
         // Spans: leaving them alone is right only for `spans_user_set` (the caller's identity).
         // For a **kind-derived** set it is the one non-total field in this function's contract —
         // `with_kind` can swap the kind after a successful `humanize`, so the poisoned render would
@@ -3344,6 +3486,99 @@ impl<'src> Diagnostic<'src> {
         // The id hashes the message, so it must be recomputed rather than left describing
         // text that no longer exists.
         self.invalidate_stable_id();
+    }
+
+    /// Clear the poison latch and re-derive from `kind`.
+    ///
+    /// [`poison_for_render`](Self::poison_for_render) latches both the placeholder *and* the
+    /// language it was poisoned under, so a same-language `humanize` short-circuits and recovery
+    /// otherwise needs a language switch or `with_kind`.  That is right for the deterministic-panic
+    /// case the latch exists for, but a transient locale-state failure (a bundle swapped out
+    /// mid-render) is not deterministic.  The locale-data owner can call this to clear the latch
+    /// and try again; a genuinely deterministic panic simply re-poisons.
+    pub(crate) fn retry_humanize(&mut self) {
+        // A kind-less "retry" would be permanently meaningless: `humanize`'s no-kind arm re-latches
+        // `humanized = true` without touching `message`, so the `"<internal: diagnostic
+        // humanization panicked>"` placeholder would survive the retry silently and forever.  Today
+        // that is unreachable — `poison_for_render` is only reached from `humanize_contained`
+        // wrapping a panic in `humanize`, and the no-kind path performs no fallible work — but the
+        // invariant lives two functions away, so pin it here.
+        debug_assert!(
+            self.kind.is_some(),
+            "retry_humanize is meaningless without a kind: the placeholder would persist"
+        );
+        self.derivation = Derivation::Raw;
+        // `clear_superseded`, not a `[None, None]` literal: the literal only type-checks while
+        // `N_LANGS == 3`, so a fourth language would have failed to compile *here*, far from the
+        // language registry — the wrong-place tripwire the field's `from_fn` derivation exists to
+        // avoid.
+        self.clear_superseded();
+        self.humanize_contained();
+    }
+
+    /// Take the stored view for `lang`, if one is held **for the current kind epoch**.
+    fn take_superseded(&mut self, lang: u8) -> Option<Box<SupersededView<'src>>> {
+        for slot in &mut self.superseded {
+            if slot.as_ref().is_some_and(|v| v.lang == lang) {
+                let view = slot.take()?;
+                if view.kind_epoch == self.kind_epoch {
+                    return Some(view);
+                }
+                // The memo describes an older kind: drop it and let the caller re-derive.
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Remember `view`; keeps the two most recently stored languages.
+    fn store_superseded(&mut self, view: SupersededView<'src>) {
+        if let Some(slot) = self
+            .superseded
+            .iter_mut()
+            .find(|s| s.as_ref().is_some_and(|v| v.lang == view.lang))
+        {
+            *slot = Some(Box::new(view));
+            return;
+        }
+        self.superseded.rotate_right(1);
+        self.superseded[0] = Some(Box::new(view));
+    }
+
+    fn clear_superseded(&mut self) {
+        self.superseded = std::array::from_fn(|_| None);
+    }
+
+    /// Whether any language view is currently remembered (test observable).
+    #[cfg(test)]
+    fn has_superseded(&self) -> bool {
+        self.superseded.iter().any(|s| s.is_some())
+    }
+
+    /// Move the language-sensitive view out, for [`Self::store_superseded`] or a memo slot.
+    ///
+    /// One operation instead of a hand-written multi-field `take` block at each switch site: the field
+    /// set lives in `SupersededView`, so a newly added language-sensitive field cannot be forgotten in one
+    /// place and leave one language's text next to another's labels.
+    fn displace_view(&mut self, lang: u8) -> SupersededView<'src> {
+        SupersededView {
+            lang,
+            kind_epoch: self.kind_epoch,
+            message: std::mem::take(&mut self.message),
+            labels: std::mem::take(&mut self.labels),
+            help: std::mem::take(&mut self.help),
+            suggestions: std::mem::take(&mut self.suggestions),
+            kind_derived_labels: self.kind_derived_labels,
+        }
+    }
+
+    /// Install a stored view: the exact inverse of [`Self::displace_view`].
+    fn install_view(&mut self, view: SupersededView<'src>) {
+        self.message = view.message;
+        self.labels = view.labels;
+        self.help = view.help;
+        self.suggestions = view.suggestions;
+        self.kind_derived_labels = view.kind_derived_labels;
     }
 
     /// Run the humanizer on `self.kind` (if present) to populate `message`,
@@ -3386,93 +3621,6 @@ impl<'src> Diagnostic<'src> {
     /// wording, and a flag would make every kind-built diagnostic keep its stale
     /// placeholder forever (with no way to say "derive it").  Pinned by
     /// `humanize_replaces_a_constructor_message`.
-    /// Clear the poison latch and re-derive from `kind`.
-    ///
-    /// [`poison_for_render`](Self::poison_for_render) latches both the placeholder *and* the
-    /// language it was poisoned under, so a same-language `humanize` short-circuits and recovery
-    /// otherwise needs a language switch or `with_kind`.  That is right for the deterministic-panic
-    /// case the latch exists for, but a transient locale-state failure (a bundle swapped out
-    /// mid-render) is not deterministic.  The locale-data owner can call this to clear the latch
-    /// and try again; a genuinely deterministic panic simply re-poisons.
-    pub(crate) fn retry_humanize(&mut self) {
-        // A kind-less "retry" would be permanently meaningless: `humanize`'s no-kind arm re-latches
-        // `humanized = true` without touching `message`, so the `"<internal: diagnostic
-        // humanization panicked>"` placeholder would survive the retry silently and forever.  Today
-        // that is unreachable — `poison_for_render` is only reached from `humanize_contained`
-        // wrapping a panic in `humanize`, and the no-kind path performs no fallible work — but the
-        // invariant lives two functions away, so pin it here.
-        debug_assert!(
-            self.kind.is_some(),
-            "retry_humanize is meaningless without a kind: the placeholder would persist"
-        );
-        self.derivation = Derivation::Raw;
-        // `clear_superseded`, not a `[None, None]` literal: the literal only type-checks while
-        // `N_LANGS == 3`, so a fourth language would have failed to compile *here*, far from the
-        // language registry — the wrong-place tripwire the field's `from_fn` derivation exists to
-        // avoid.
-        self.clear_superseded();
-        self.humanize();
-    }
-
-    /// Take the stored view for `lang`, if one is held.
-    fn take_superseded(&mut self, lang: u8) -> Option<Box<SupersededView<'src>>> {
-        for slot in &mut self.superseded {
-            if slot.as_ref().is_some_and(|v| v.lang == lang) {
-                return slot.take();
-            }
-        }
-        None
-    }
-
-    /// Remember `view`; keeps the two most recently stored languages.
-    fn store_superseded(&mut self, view: SupersededView<'src>) {
-        if let Some(slot) = self
-            .superseded
-            .iter_mut()
-            .find(|s| s.as_ref().is_some_and(|v| v.lang == view.lang))
-        {
-            *slot = Some(Box::new(view));
-            return;
-        }
-        self.superseded.rotate_right(1);
-        self.superseded[0] = Some(Box::new(view));
-    }
-
-    fn clear_superseded(&mut self) {
-        self.superseded = std::array::from_fn(|_| None);
-    }
-
-    /// Whether any language view is currently remembered (test observable).
-    #[cfg(test)]
-    fn has_superseded(&self) -> bool {
-        self.superseded.iter().any(|s| s.is_some())
-    }
-
-    /// Move the language-sensitive view out, for [`Self::store_superseded`] or a memo slot.
-    ///
-    /// One operation instead of a hand-written multi-field `take` block at each switch site: the field
-    /// set lives in `SupersededView`, so a newly added language-sensitive field cannot be forgotten in one
-    /// place and leave one language's text next to another's labels.
-    fn displace_view(&mut self, lang: u8) -> SupersededView<'src> {
-        SupersededView {
-            lang,
-            message: std::mem::take(&mut self.message),
-            labels: std::mem::take(&mut self.labels),
-            help: std::mem::take(&mut self.help),
-            suggestions: std::mem::take(&mut self.suggestions),
-            kind_derived_labels: self.kind_derived_labels,
-        }
-    }
-
-    /// Install a stored view: the exact inverse of [`Self::displace_view`].
-    fn install_view(&mut self, view: SupersededView<'src>) {
-        self.message = view.message;
-        self.labels = view.labels;
-        self.help = view.help;
-        self.suggestions = view.suggestions;
-        self.kind_derived_labels = view.kind_derived_labels;
-    }
-
     pub fn humanize(&mut self) {
         // Freeze the language for this whole derive.  `kind.message()`/`labels()`/`help()`
         // re-read `Lang::current()` inside the generated accessors, so without this a
@@ -3636,6 +3784,26 @@ impl<'src> Diagnostic<'src> {
         if derive_spans {
             self.spans.clear();
         }
+        // Build the fresh derived block in a scratch buffer FIRST: `for_each_label` renders and
+        // allocates per label, and streaming straight into `self.labels` meant a panic mid-derive
+        // left a partial derived block while the drained user tail was dropped with the unwinding
+        // local.  With the scratch buffer `self.labels` (old derived + user tail) survives the
+        // panic untouched, and `poison_for_render` only drops the old derived prefix.
+        let mut fresh: CovariantVec<'src, Label<'src>, 1> = CovariantVec::new();
+        {
+            let spans = &mut self.spans;
+            kind.for_each_label(&mut |lbl| {
+                if derive_spans && matches!(lbl.kind, AnnotationKind::Primary) {
+                    spans.push(lbl.span);
+                }
+                fresh.push(lbl);
+            });
+        }
+        debug_assert!(
+            fresh.len() <= (u32::MAX - 1) as usize,
+            "kind derives more labels than the counter can represent"
+        );
+        let fresh_len = fresh.len();
         // Labels: replace exactly the previous kind-derived block and
         // re-append user labels after the fresh block — kind-derived first,
         // then user-added (`with_label` / `with_secondary_label` /
@@ -3647,19 +3815,6 @@ impl<'src> Diagnostic<'src> {
         // unreachable in practice.  `min` below also tolerates external
         // mutation through `labels_mut()` that shrank the vector under our
         // bookkeeping.)
-        // Only `Exact` names a length; `Unknown` takes the identity-reconciliation branch below,
-        // where the positional value is unused.  (`labels_mut()` can still have shrunk the vector
-        // under our bookkeeping, hence the `min`.)
-        let prev_derived = match self.kind_derived_labels {
-            LabelBoundary::Exact(n) => (n as usize).min(self.labels.len()),
-            LabelBoundary::Unknown => 0,
-        };
-        // Reuse both allocations instead of building fresh containers: move the
-        // user-added tail aside (`drain` leaves the buffer's capacity intact),
-        // truncate to zero, push the fresh derived block, then re-append the user
-        // labels.  Not an in-place overwrite — an equal-count copy-over would be a
-        // different fast path, and nothing needs it: the capacity, which is what
-        // actually costs, is already reused.
         // Inline capacity 4, not 1: the staging vector holds only the user-added
         // tail, and an LSP language switch re-humanizes every diagnostic, so a
         // `^`+`~` pair (the common two-label shape) paid a heap allocation per
@@ -3669,62 +3824,44 @@ impl<'src> Diagnostic<'src> {
         let reconcile_unknown = matches!(self.kind_derived_labels, LabelBoundary::Unknown);
         if reconcile_unknown {
             // `labels_mut` surgery invalidated the positional boundary.  Move every old label
-            // aside; after the fresh block is materialized below, keep only those the fresh block
-            // did not produce.  Reconciliation is by **language-invariant** identity —
-            // `(span, kind)` — not by `dedup_key`: `dedup_key` embeds the (localized) message, so a
-            // language switch between `labels_mut()` and this call would make every old-language
-            // derived label match no fresh one, keep it as "user data", and then append the
-            // new-language derived block — duplicated labels in two languages, silently.  A
-            // kind-derived label's `(span, kind)` is identical across languages, so a current label
-            // matching a fresh one on that pair is the derived label: drop it and rebuild.  Every
-            // other label is user data that must survive.  Counts are tiny, so the pairwise scan
-            // needs no set allocation.  Documented consequence: a user label added or edited at a
-            // derived label's `(span, kind)` is folded into the derived block, so its custom message
-            // is replaced by the localized derived one — an accepted user-data loss, not a visual
-            // no-op.
+            // aside; keep only those the fresh block did not produce.  Reconciliation is by
+            // **language-invariant** identity — `(span, kind)` — not by `dedup_key`: `dedup_key`
+            // embeds the (localized) message, so a language switch between `labels_mut()` and this
+            // call would make every old-language derived label match no fresh one, keep it as "user
+            // data", and then append the new-language derived block — duplicated labels in two
+            // languages, silently.  A kind-derived label's `(span, kind)` is identical across
+            // languages, so a current label matching a fresh one on that pair is the derived label:
+            // drop it and rebuild.  Every other label is user data that must survive.  Counts are
+            // tiny, so the pairwise scan needs no set allocation.  Documented consequence: a user
+            // label added or edited at a derived label's `(span, kind)` is folded into the derived
+            // block, so its custom message is replaced by the localized derived one — an accepted
+            // user-data loss, not a visual no-op.
             for lbl in self.labels.drain(..) {
-                user.push(lbl);
+                if !fresh
+                    .iter()
+                    .any(|f| f.span == lbl.span && f.kind == lbl.kind)
+                {
+                    user.push(lbl);
+                }
             }
         } else {
-            // `min` tolerates external mutation through `labels_mut()` that shrank the vector
-            // under our bookkeeping; the sentinel branch above handles non-tail surgery.
+            // Only `Exact` names a length; `min` tolerates external mutation through `labels_mut()`
+            // that shrank the vector under our bookkeeping.
+            let prev_derived = match self.kind_derived_labels {
+                LabelBoundary::Exact(n) => (n as usize).min(self.labels.len()),
+                LabelBoundary::Unknown => 0,
+            };
             for lbl in self.labels.drain(prev_derived..) {
                 user.push(lbl);
             }
         }
-        self.labels.truncate(0);
-        // Stream the fresh derived block straight into the diagnostic's storage: no intermediate
-        // container per re-derive.  The sink writes `spans` for primary labels in
-        // the same pass, so labels are still walked exactly once.  The `kind` borrow is disjoint
-        // from the two `&mut` field borrows the closure captures.
-        {
-            let labels = &mut self.labels;
-            let spans = &mut self.spans;
-            kind.for_each_label(&mut |lbl| {
-                if derive_spans && matches!(lbl.kind, AnnotationKind::Primary) {
-                    spans.push(lbl.span);
-                }
-                labels.push(lbl);
-            });
+        // Splice the stale buffer back to the fresh derived block, then re-append the user tail;
+        // `clear` keeps the old allocation's capacity.
+        self.labels.clear();
+        for lbl in fresh.drain(..) {
+            self.labels.push(lbl);
         }
-        if reconcile_unknown {
-            let mut kept: CovariantVec<'src, Label<'src>, 4> = CovariantVec::new();
-            for lbl in user.drain(..) {
-                if !self
-                    .labels
-                    .iter()
-                    .any(|f| f.span == lbl.span && f.kind == lbl.kind)
-                {
-                    kept.push(lbl);
-                }
-            }
-            user = kept;
-        }
-        debug_assert!(
-            self.labels.len() <= (u32::MAX - 1) as usize,
-            "kind derives more labels than the counter can represent"
-        );
-        self.kind_derived_labels = LabelBoundary::Exact(self.labels.len() as u32);
+        self.kind_derived_labels = LabelBoundary::Exact(fresh_len as u32);
         for lbl in user.drain(..) {
             self.labels.push(lbl);
         }
@@ -3849,21 +3986,18 @@ impl<'src> Diagnostic<'src> {
         // renderers' pairing check compares source-with-file and `<input>` matched, and because
         // `stable_id` hashed `<input>` as well, so distinct files collapsed in a dedup set.
         // `--only-files` filtering was wrong for the same reason.
-        if !is_real_file_name(self.file_name()) && is_real_file_name(other.file_name()) {
+        if !self.has_real_file_name() && other.has_real_file_name() {
             self.file_name = other.file_name.clone();
+            self.file_name_origin = other.file_name_origin;
             // `stable_id` hashes the file name (see `invalidate_stable_id`'s coverage note).
             self.invalidate_stable_id();
         }
         if self.source.is_none() {
+            // The whole attachment (text + anchor) moves as one value: the illegal
+            // `(no text, some anchor)` pair is unrepresentable, and `augment` is precisely the
+            // cross-pass path where spans and sources come from different diagnostics — adopting
+            // the pair keeps the renderers' span/file assert armed.
             self.source = other.source;
-            // `(source, source_file)` is one pair: `source_file` exists so renderers can assert that
-            // a span's file matches the retained source's file, because a wrong snippet looks exactly
-            // like a right one.  `augment` is precisely the cross-pass path where spans and sources
-            // come from different diagnostics, so copying the text without its anchor withdrew the
-            // check on the highest-risk shape — self's span (file X) rendered from other's source
-            // (file Y).  With the pair adopted, a genuinely mixed augmentation makes the renderers'
-            // assert fire instead of rendering silently wrong coordinates.
-            self.source_file = other.source_file;
         }
         if self.call_chain.is_none() {
             self.call_chain.clone_from(&other.call_chain);
@@ -3888,12 +4022,10 @@ impl<'src> Diagnostic<'src> {
         // `to_add` collects first: the key set borrows `self.labels`, so it
         // must be dropped before the pushes.
         if !other.labels.is_empty() {
-            // Inline capacity covers the whole admitted range: `to_add` collects from
-            // `other` **alone**, and the scan threshold admits up to 16 labels there,
-            // so an 8-slot buffer spilled at the 9th addition — inside the band it
-            // exists to keep allocation-free ("8 per side" was arithmetic about a sum,
-            // not about this vector).  `&Label` is 8 bytes, so 16 slots are 128 bytes
-            // of stack versus one malloc.
+            // Inline capacity 16 covers the **scan** branch's admitted range: `to_add` collects
+            // from `other` alone, and that branch only runs when `other.labels.len() <= 16`, so
+            // `to_add <= 16` and stays inline.  The keyed branch handles larger label sets and
+            // may spill past 16; that is acceptable, the spill happens only outside the fast band.
             let mut to_add: SmallVec<[&Label<'src>; 16]> = SmallVec::new();
             // Threshold 16, not 8: the scan path allocates nothing, and an LSP
             // re-emit merges two `^`+`~`-scale label sets (≤ 6) far more often than
@@ -3962,6 +4094,10 @@ impl<'src> Diagnostic<'src> {
                 }
             }
         }
+        // `foreign_sources` is a hashed input (through `file_name_for`), so the id can
+        // change here even when neither the span-copy nor the file-name-copy branch ran.
+        // Invalidate unconditionally at the end rather than only in those branches.
+        self.invalidate_stable_id();
     }
 }
 
@@ -4090,7 +4226,11 @@ impl fmt::Display for Diagnostic<'_> {
         if let Some(ref chain) = self.call_chain
             && !chain.is_empty()
         {
-            write!(f, "{}", chain.render(false, self.source, &self.file_name))?;
+            write!(
+                f,
+                "{}",
+                chain.render(false, self.source.map(|s| s.text), &self.file_name)
+            )?;
         }
 
         // Help
@@ -5470,22 +5610,6 @@ fn sanitize_ascii_controls(s: &str) -> String {
     out
 }
 
-/// One SWAR pass classifying a byte slice for the terminal sanitizers.
-///
-/// Returns `(has_high, dirty, has_c1)`:
-///
-/// * `has_high` — any byte ≥ 0x80 (non-ASCII UTF-8 byte, lead or
-///   continuation);
-/// * `dirty` — any byte that a sanitizer must replace: byte < 0x20 (C0) or
-///   `0x7F` (DEL);
-/// * `has_c1` — a `0xC2 0x80..=0x9F` C1 control sequence.
-///
-/// Three masks per 8-byte chunk (`hasless(0x20)`, `has_zero(0x7F)`, the
-/// high-bit OR) instead of the two full scans the previous two-gate
-/// structure ran over clean input.  C1 (`0xC2 0x80..=0x9F`) is *not* folded
-/// in — it needs a positional two-byte check, and it is only possible when
-/// `has_high` is set, so callers probe it separately via
-/// [`has_c1_sequence`].
 /// Result of one fused SWAR pass over a byte slice (see the three
 /// `scan_terminal_control_flags*` scanners).
 ///
@@ -5516,8 +5640,10 @@ pub(crate) struct ControlScan {
 #[inline]
 fn eq_byte_lanes(x: u64, byte: u8, hi: u64, ones: u64) -> u64 {
     let q = x ^ (u64::from(byte) * 0x0101_0101_0101_0101);
-    // The canonical `haszero` idiom: bit 7 of a lane is set iff that lane's
-    // byte is 0 (i.e. equals `byte` after the XOR).  An earlier form negated
+    // The canonical `haszero` idiom is **existential, not lane-exact**: bit 7 can be set on a
+    // lane whose own byte is not 0 because a lower lane's subtraction borrows into it.  A
+    // consumer that needs positional answers must re-check the flagged lanes (see
+    // `c1_in_chunk`), never treat this mask as per-lane truth.  An earlier form negated
     // the *difference* (`!q.wrapping_sub(ones)`) instead of the operand; since
     // `~(q−1) == −q`, that flags lanes where `q ∈ [1, 0x7F]` — i.e. nearly
     // every continuation byte — which silently degenerated `has_bidi_lead`
@@ -5525,12 +5651,29 @@ fn eq_byte_lanes(x: u64, byte: u8, hi: u64, ones: u64) -> u64 {
     q.wrapping_sub(ones) & !q & hi
 }
 
+/// One SWAR pass classifying a byte slice for the terminal sanitizers.
+///
+/// Returns `(has_high, dirty, has_c1)`:
+///
+/// * `has_high` — any byte ≥ 0x80 (non-ASCII UTF-8 byte, lead or
+///   continuation);
+/// * `dirty` — any byte that a sanitizer must replace: byte < 0x20 (C0) or
+///   `0x7F` (DEL);
+/// * `has_c1` — a `0xC2 0x80..=0x9F` C1 control sequence.
+///
+/// Three masks per 8-byte chunk (`hasless(0x20)`, `has_zero(0x7F)`, the
+/// high-bit OR) instead of the two full scans the previous two-gate
+/// structure ran over clean input.  C1 (`0xC2 0x80..=0x9F`) is *not* folded
+/// in — it needs a positional two-byte check, and it is only possible when
+/// `has_high` is set, so the scanner probes it separately via [`c1_in_chunk`].
+///
 /// **The `dirty`/`has_*` masks this returns are existentially exact, not
 /// lane-exact**: a borrow-propagated lane may be flagged even though its own byte
 /// is not a control character, so the mask must be used for *"is there any"* only.
 /// Positional extraction needs the `| HI`-borrow-proofed lane masks (the ones the
 /// newline/tab scanners build), and reaching for this mask instead is exactly the
 /// bug class `line_scan_does_not_invent_newlines_after_vt` documents.
+///
 /// Re-derives the `| HI` borrow-stopping SWAR idiom that
 /// [`ascii::classify_swar_wide`](crate::diagnostics::ascii) proves canonically.
 ///
@@ -5539,11 +5682,25 @@ fn eq_byte_lanes(x: u64, byte: u8, hi: u64, ones: u64) -> u64 {
 /// file boundary too: if a mask here changes, re-check it against that canonical proof instead of
 /// re-deriving borrow semantics from scratch (two copies of one borrow-chain proof drift
 /// silently).
-fn scan_terminal_control_flags(s: &[u8]) -> ControlScan {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlScanMode {
+    Flat,
+    Multiline,
+    Flatten,
+}
+
+/// One fused SWAR pass classifying a byte slice for all three terminal sanitizers.
+///
+/// The modes differ only in which layout bytes (`\t`/`\n`/`\r`) are excluded from `dirty` and
+/// whether the flatten scanner records `first_break`; keeping one kernel means one copy of the
+/// borrow-proofed lane arguments and one place for the bidi/C1/DEL/scalar-tail logic.
+fn scan_terminal_control_flags_kernel(s: &[u8], mode: ControlScanMode) -> ControlScan {
     const HI: u64 = 0x8080_8080_8080_8080;
     const SP: u64 = 0x2020_2020_2020_2020;
-    const DEL: u64 = 0x7F7F_7F7F_7F7F_7F7F;
     const ONES: u64 = 0x0101_0101_0101_0101;
+    const TAB: u64 = 0x0909_0909_0909_0909;
+    const NL: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    const CR: u64 = 0x0D0D_0D0D_0D0D_0D0D;
 
     let mut out = ControlScan::default();
     let mut i = 0;
@@ -5551,28 +5708,86 @@ fn scan_terminal_control_flags(s: &[u8]) -> ControlScan {
         let x = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
         let high = x & HI != 0;
         out.has_high |= high;
-        // `0xE2` is only possible in a chunk with a high bit, so the probe is
-        // folded into the same gate the C1 probe uses.
+        // `0xE2` and a C1 sequence both need a high-bit lane, so both probes ride the same gate:
+        // an all-ASCII chunk keeps its exact answer (`false`) and pays nothing.
         if high {
             out.has_bidi_lead |=
                 eq_byte_lanes(x, 0xE2, HI, ONES) != 0 || eq_byte_lanes(x, 0xD8, HI, ONES) != 0;
             out.has_c1 |= c1_in_chunk(s, i, x);
         }
-        // C0: any byte < 0x20 (existentially exact).
-        out.dirty |= x.wrapping_sub(SP) & !x & HI != 0;
-        // DEL: any byte == 0x7F (exact — any flag implies a real lane).
-        let q = x ^ DEL;
-        out.dirty |= q.wrapping_sub(ONES) & !q & HI != 0;
+        // DEL: existsentially exact — any flag implies a real 0x7F lane.
+        out.dirty |= eq_byte_lanes(x, 0x7F, HI, ONES) != 0;
+        match mode {
+            ControlScanMode::Flat => {
+                // C0: any byte < 0x20 (existentially exact).
+                out.dirty |= x.wrapping_sub(SP) & !x & HI != 0;
+            }
+            ControlScanMode::Multiline => {
+                // Exact per-lane `< 0x20` mask (the `| HI` before the subtraction prevents an
+                // inter-lane borrow), with `\t`/`\n` masked back out.  High-byte lanes are
+                // excluded explicitly (`& !(x & HI)`), because the raw form also flags bytes in
+                // `0x80..=0x9F`.
+                //
+                // **Load-bearing conjunction:** the `tab`/`nl` masks are *not* lane-exact on their
+                // own — `0x89`, `0x8A`, `0x8D` (UTF-8 continuation bytes of `ĉ`, `Ċ`, `č`) differ
+                // from TAB/NL only in the high bit, so the raw masks flag them.  They are consumed
+                // only inside `lt20 & !tab & !nl`, and `lt20` is already `& !(x & HI)`.  Do not
+                // move a `breaks` read out of the `lt20` conjunction here; the pin is
+                // `multiline_tab_masks_are_safe_only_inside_the_lt20_conjunction`.
+                let lt20 = !((x | HI).wrapping_sub(SP)) & HI & !(x & HI);
+                if lt20 != 0 {
+                    let tab = !(((x ^ TAB) | HI).wrapping_sub(ONES)) & HI;
+                    let nl = !(((x ^ NL) | HI).wrapping_sub(ONES)) & HI;
+                    if lt20 & !tab & !nl != 0 {
+                        out.dirty = true;
+                    }
+                }
+            }
+            ControlScanMode::Flatten => {
+                let lt20 = !((x | HI).wrapping_sub(SP)) & HI & !(x & HI);
+                if lt20 != 0 {
+                    // Unlike the multiline scanner, `breaks` is read outside `lt20`, so it *must*
+                    // carry the explicit `& !xh` to keep high-bit aliases out.
+                    let xh = x & HI;
+                    let tab = !(((x ^ TAB) | HI).wrapping_sub(ONES)) & HI & !xh;
+                    let nl = !(((x ^ NL) | HI).wrapping_sub(ONES)) & HI & !xh;
+                    let cr = !(((x ^ CR) | HI).wrapping_sub(ONES)) & HI & !xh;
+                    let breaks = tab | nl | cr;
+                    if out.first_break.is_none() && breaks != 0 {
+                        out.first_break = Some(i + breaks.trailing_zeros() as usize / 8);
+                    }
+                    if lt20 & !tab & !nl & !cr != 0 {
+                        out.dirty = true;
+                    }
+                }
+            }
+        }
         i += 8;
     }
     for j in i..s.len() {
         let b = s[j];
         out.has_high |= b >= 0x80;
-        out.dirty |= b < 0x20 || b == 0x7F;
+        match mode {
+            ControlScanMode::Flat => out.dirty |= b < 0x20 || b == 0x7F,
+            ControlScanMode::Multiline => {
+                out.dirty |= (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7F
+            }
+            ControlScanMode::Flatten => {
+                if out.first_break.is_none() && matches!(b, b'\t' | b'\n' | b'\r') {
+                    out.first_break = Some(j);
+                }
+                out.dirty |=
+                    (b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r') || b == 0x7F;
+            }
+        }
         out.has_bidi_lead |= b == 0xE2 || b == 0xD8;
         out.has_c1 |= b == 0xC2 && s.get(j + 1).is_some_and(|b| (0x80..=0x9F).contains(b));
     }
     out
+}
+
+fn scan_terminal_control_flags(s: &[u8]) -> ControlScan {
+    scan_terminal_control_flags_kernel(s, ControlScanMode::Flat)
 }
 
 /// Whether one 8-byte chunk contains a C1 sequence start (`0xC2` followed by
@@ -5599,6 +5814,9 @@ fn c1_in_chunk(s: &[u8], base: usize, x: u64) -> bool {
 /// Whether `s` contains a C1 control sequence (`0xC2` followed by
 /// `0x80..=0x9F`) — the UTF-8 encoding of Unicode category `Cc` above DEL.
 /// Only worth calling when the slice is known to contain high bytes.
+///
+/// Kept as the test-side differential oracle for the SWAR `has_c1` path; the
+/// production scanners probe C1 via [`c1_in_chunk`] inside their fused pass.
 #[cfg_attr(not(test), allow(dead_code))]
 fn has_c1_sequence(s: &[u8]) -> bool {
     let mut j = 0;
@@ -5624,72 +5842,12 @@ fn has_c1_sequence(s: &[u8]) -> bool {
 /// from it directly, with no flagged-lane resolution and no byte re-checks.  A
 /// chunk full of `\t`/`\n` therefore costs the same as a clean one.
 /// (`trailing_zeros`/8 still appears, but for the *C1* probe, not for this.)
-/// C1 is probed separately via [`has_c1_sequence`], only when `has_high`,
+/// C1 is probed separately via [`c1_in_chunk`], only when `has_high`,
 /// because a C1 control needs a leading `0xC2`.
 /// Same `| HI` lane-proof doctrine as [`scan_terminal_control_flags`] (canonical proof:
 /// `ascii::classify_swar_wide`) — the byte set differs, the borrow argument does not.
 pub(crate) fn scan_terminal_control_flags_multiline(s: &[u8]) -> ControlScan {
-    const HI: u64 = 0x8080_8080_8080_8080;
-    const SP: u64 = 0x2020_2020_2020_2020;
-    const DEL: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const TAB: u64 = 0x0909_0909_0909_0909;
-    const NL: u64 = 0x0A0A_0A0A_0A0A_0A0A;
-
-    let mut out = ControlScan::default();
-    let mut i = 0;
-    while i + 8 <= s.len() {
-        let x = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
-        let high = x & HI != 0;
-        out.has_high |= high;
-        // `0xE2` and a C1 sequence both need a high-bit lane, so both probes
-        // ride the same gate: an all-ASCII chunk keeps its exact answer
-        // (`false`) and pays nothing.
-        if high {
-            out.has_bidi_lead |=
-                eq_byte_lanes(x, 0xE2, HI, ONES) != 0 || eq_byte_lanes(x, 0xD8, HI, ONES) != 0;
-            out.has_c1 |= c1_in_chunk(s, i, x);
-        }
-        // DEL: exact — any flag implies a genuine 0x7F lane.
-        let q = x ^ DEL;
-        if q.wrapping_sub(ONES) & !q & HI != 0 {
-            out.dirty = true;
-        }
-        // C0: exact per-lane `< 0x20` mask (the `| HI` before the subtraction
-        // prevents an inter-lane borrow), with `\t`/`\n` masked back out.
-        // Unlike the inexact `hasless` idiom this needs no flagged-lane
-        // resolution, so tab/newline-dense text stays O(chunks), not O(bytes).
-        // High-byte lanes are excluded explicitly: this scanner cannot
-        // early-return on `x & HI` (unlike `ascii.rs`), and the raw form also
-        // flags bytes in `0x80..=0x9F`.
-        //
-        // **Load-bearing conjunction:** the `tab`/`nl` masks are *not* lane-exact on their own —
-        // `0x89`, `0x8A`, `0x8D` (UTF-8 continuation bytes of `ĉ`, `Ċ`, `č`) differ from TAB/NL/CR
-        // only in the high bit, so the raw masks flag them.  They are consumed only inside
-        // `lt20 & !tab & !nl`, and `lt20` is already `& !(x & HI)`, which excludes every high
-        // lane — so a false tab/newline flag can never reach `out.dirty`.  That is *not* true of
-        // `scan_terminal_control_flags_flatten`, whose `breaks` mask is read outside `lt20` and
-        // therefore *must* carry the explicit `& !xh`.  Do not move a `breaks` read out of the
-        // `lt20` conjunction here; the pin is
-        // `multiline_tab_masks_are_safe_only_inside_the_lt20_conjunction`.
-        let lt20 = !((x | HI).wrapping_sub(SP)) & HI & !(x & HI);
-        if lt20 != 0 {
-            let tab = !(((x ^ TAB) | HI).wrapping_sub(ONES)) & HI;
-            let nl = !(((x ^ NL) | HI).wrapping_sub(ONES)) & HI;
-            if lt20 & !tab & !nl != 0 {
-                out.dirty = true;
-            }
-        }
-        i += 8;
-    }
-    for j in i..s.len() {
-        let b = s[j];
-        out.has_high |= b >= 0x80;
-        out.dirty |= (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7F;
-        out.has_bidi_lead |= b == 0xE2 || b == 0xD8;
-        out.has_c1 |= b == 0xC2 && s.get(j + 1).is_some_and(|b| (0x80..=0x9F).contains(b));
-    }
-    out
+    scan_terminal_control_flags_kernel(s, ControlScanMode::Multiline)
 }
 
 /// [`scan_terminal_control_flags_multiline`] variant for
@@ -5701,60 +5859,7 @@ pub(crate) fn scan_terminal_control_flags_multiline(s: &[u8]) -> ControlScan {
 /// Same `| HI` lane-proof doctrine as [`scan_terminal_control_flags`] (canonical proof:
 /// `ascii::classify_swar_wide`) — the byte set differs, the borrow argument does not.
 fn scan_terminal_control_flags_flatten(s: &[u8]) -> ControlScan {
-    const HI: u64 = 0x8080_8080_8080_8080;
-    const SP: u64 = 0x2020_2020_2020_2020;
-    const DEL: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    const TAB: u64 = 0x0909_0909_0909_0909;
-    const NL: u64 = 0x0A0A_0A0A_0A0A_0A0A;
-    const CR: u64 = 0x0D0D_0D0D_0D0D_0D0D;
-
-    let mut out = ControlScan::default();
-    let mut i = 0;
-    while i + 8 <= s.len() {
-        let x = u64::from_le_bytes(s[i..i + 8].try_into().unwrap());
-        let high = x & HI != 0;
-        out.has_high |= high;
-        // Both probes need a high-bit lane: `0xE2` is ≥ 0x80 and a C1 sequence
-        // starts with `0xC2`, so an all-ASCII chunk answers `false` for free.
-        if high {
-            out.has_bidi_lead |=
-                eq_byte_lanes(x, 0xE2, HI, ONES) != 0 || eq_byte_lanes(x, 0xD8, HI, ONES) != 0;
-            out.has_c1 |= c1_in_chunk(s, i, x);
-        }
-        let q = x ^ DEL;
-        if q.wrapping_sub(ONES) & !q & HI != 0 {
-            out.dirty = true;
-        }
-        // Exact C0 mask, minus high-byte lanes (see the multiline scanner),
-        // then minus the layout bytes `push_flattened` consumes.
-        let lt20 = !((x | HI).wrapping_sub(SP)) & HI & !(x & HI);
-        if lt20 != 0 {
-            let xh = x & HI;
-            let tab = !(((x ^ TAB) | HI).wrapping_sub(ONES)) & HI & !xh;
-            let nl = !(((x ^ NL) | HI).wrapping_sub(ONES)) & HI & !xh;
-            let cr = !(((x ^ CR) | HI).wrapping_sub(ONES)) & HI & !xh;
-            let breaks = tab | nl | cr;
-            if out.first_break.is_none() && breaks != 0 {
-                out.first_break = Some(i + breaks.trailing_zeros() as usize / 8);
-            }
-            if lt20 & !tab & !nl & !cr != 0 {
-                out.dirty = true;
-            }
-        }
-        i += 8;
-    }
-    for j in i..s.len() {
-        let b = s[j];
-        out.has_high |= b >= 0x80;
-        if out.first_break.is_none() && matches!(b, b'\t' | b'\n' | b'\r') {
-            out.first_break = Some(j);
-        }
-        out.dirty |= (b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r') || b == 0x7F;
-        out.has_bidi_lead |= b == 0xE2 || b == 0xD8;
-        out.has_c1 |= b == 0xC2 && s.get(j + 1).is_some_and(|b| (0x80..=0x9F).contains(b));
-    }
-    out
+    scan_terminal_control_flags_kernel(s, ControlScanMode::Flatten)
 }
 
 /// Unicode bidirectional formatting characters: the U+200E–U+200F direction
@@ -5890,7 +5995,7 @@ pub(crate) struct SharedSourceTables {
     /// of arguing that a mismatched producer is unlikely — see `from_shared`'s note on the window
     /// these two close.
     len: usize,
-    fingerprint: u128,
+    fingerprint: crate::diagnostics::render::Fingerprint,
 }
 
 impl SharedSourceTables {
@@ -5934,7 +6039,7 @@ impl SharedSourceTables {
 
     /// Content fingerprint; `0` is the "built without source text" sentinel the tiers refuse.
     #[inline]
-    pub(crate) fn fingerprint(&self) -> u128 {
+    pub(crate) fn fingerprint(&self) -> crate::diagnostics::render::Fingerprint {
         self.fingerprint
     }
 
@@ -5948,7 +6053,7 @@ impl SharedSourceTables {
         char_prefixes: LinePrefixTables,
         generation: u64,
         len: usize,
-        fingerprint: u128,
+        fingerprint: crate::diagnostics::render::Fingerprint,
     ) -> Self {
         Self {
             starts,
@@ -6220,29 +6325,48 @@ fn content_hash_finish(lanes: [u64; 4]) -> u64 {
 /// a gated source had to discard every table (a `None` slot must mean "proven ASCII", so
 /// it cannot also mean "unknown") and every later render of that file silently reverted to
 /// per-query builds for *all* lines, the pre-fusion cost.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 /// Cloning this is **O(1)**: both tables are `Arc`-shared, which is what makes the per-backfill
 /// `char_prefixes.clone()` in `render.rs` cheap rather than an O(source_len) deep copy.
-pub(crate) struct LinePrefixTables {
-    /// Concatenated per-line sparse tables (`(start_byte, cumulative_extra)`).
-    ///
-    /// One allocation for the whole source.  Each non-ASCII line used to own an
-    /// `Arc<[(u32, u32)]>`, so a CJK-dense source just under the high-byte gate paid
-    /// a tiny allocation *per non-ASCII line* on every index build — hundreds of
-    /// thousands for a large file.  Two levels instead: this buffer plus the per-line
-    /// index below, i.e. two allocations total.
-    entries: Arc<[(u32, u32)]>,
-    /// Per line: `(offset into `entries`, len)`, or a sentinel pair:
-    /// `(u32::MAX, 0)` for a line the scan proved ASCII (char col == byte col), and
-    /// `(u32::MAX, 1)` for a line the high-byte gate cut short ("unknown", rebuilt on demand).
-    ///
-    /// Packed rather than `Option<(u32, u32)>`: the `Option` niche did not apply to a
-    /// two-`u32` tuple, so each slot cost 12 bytes (padding) against 8 here.  A real
-    /// offset can never be `u32::MAX` — `entries` is bounded by `MAX_PREFIX_HIGH_BYTES`
-    /// (16 Mi) — so the sentinel is unreachable as data; `close_line` debug-asserts the
-    /// collision cannot happen.
-    spans: Arc<[(u32, u32)]>,
-    trusted: usize,
+pub(crate) enum LinePrefixTables {
+    /// The whole source is ASCII: byte columns equal character columns for every line, so
+    /// there is nothing to retain or look up.  This is the dominant case and the state the
+    /// old per-line `(u32::MAX, 0)` sentinel slots encoded redundantly at 8 B/line; the
+    /// dummy-less variant makes "all ASCII" a single discriminant.
+    AllAscii,
+    /// Per-line slots for a source with at least one non-ASCII byte.
+    PerLine {
+        /// Concatenated per-line sparse tables (`(start_byte, cumulative_extra)`).
+        ///
+        /// One allocation for the whole source.  Each non-ASCII line used to own an
+        /// `Arc<[(u32, u32)]>`, so a CJK-dense source just under the high-byte gate paid
+        /// a tiny allocation *per non-ASCII line* on every index build — hundreds of
+        /// thousands for a large file.  Two levels instead: this buffer plus the per-line
+        /// index below, i.e. two allocations total.
+        entries: Arc<[(u32, u32)]>,
+        /// Per line: `(offset into `entries`, len)`, or a sentinel pair:
+        /// `(u32::MAX, 0)` for a line the scan proved ASCII (char col == byte col), and
+        /// `(u32::MAX, 1)` for a line the high-byte gate cut short ("unknown", rebuilt on demand).
+        ///
+        /// Packed rather than `Option<(u32, u32)>`: the `Option` niche did not apply to a
+        /// two-`u32` tuple, so each slot cost 12 bytes (padding) against 8 here.  A real
+        /// offset can never be `u32::MAX` — `entries` is bounded by `MAX_PREFIX_HIGH_BYTES`
+        /// (16 Mi) — so the sentinel is unreachable as data; `close_line` debug-asserts the
+        /// collision cannot happen.
+        spans: Arc<[(u32, u32)]>,
+        trusted: usize,
+    },
+}
+
+impl Default for LinePrefixTables {
+    fn default() -> Self {
+        // The missing-table sentinel used by test fixtures: no per-line table exists.
+        LinePrefixTables::PerLine {
+            entries: Arc::from([]),
+            spans: Arc::from([]),
+            trusted: 0,
+        }
+    }
 }
 
 /// The three states a packed `(off, len)` slot encodes.
@@ -6285,9 +6409,15 @@ impl LinePrefixTables {
     /// (proven) ASCII or has no slot at all.
     #[inline]
     pub(crate) fn get(&self, line: usize) -> Option<&[(u32, u32)]> {
-        match Self::decode_slot(*self.spans.get(line)?) {
+        let LinePrefixTables::PerLine {
+            entries, spans, ..
+        } = self
+        else {
+            return None;
+        };
+        match Self::decode_slot(*spans.get(line)?) {
             LineSlot::Table { off, len } => {
-                Some(&self.entries[off as usize..off as usize + len as usize])
+                Some(&entries[off as usize..off as usize + len as usize])
             }
             // Both sentinels mean "no table"; only `Ascii` is authoritative without a rebuild,
             // which is `is_trusted`'s question, not this one's.
@@ -6301,23 +6431,34 @@ impl LinePrefixTables {
     /// `(MAX, 1)` and must take the on-demand rebuild.
     #[inline]
     pub(crate) fn is_trusted(&self, line: usize) -> bool {
-        if line < self.trusted {
+        let LinePrefixTables::PerLine { spans, trusted, .. } = self else {
+            return true;
+        };
+        if line < *trusted {
             return true;
         }
         matches!(
-            self.spans.get(line).copied().map(Self::decode_slot),
+            spans.get(line).copied().map(Self::decode_slot),
             Some(LineSlot::Ascii)
         )
     }
 
     #[inline]
     pub(crate) fn len(&self) -> usize {
-        self.spans.len()
+        match self {
+            LinePrefixTables::AllAscii => 0,
+            LinePrefixTables::PerLine { spans, .. } => spans.len(),
+        }
     }
 
+    /// True when there is no per-line slot table to length-check: all-ASCII sources carry no
+    /// slots at all, and the default fixture value has an empty slot table.
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.spans.is_empty()
+        match self {
+            LinePrefixTables::AllAscii => true,
+            LinePrefixTables::PerLine { spans, .. } => spans.is_empty(),
+        }
     }
 }
 
@@ -6683,13 +6824,21 @@ fn scan_line_starts_and_ascii_capped(
         trusted = spans.len();
     }
     debug_assert!(trusted <= spans.len());
+    if ascii {
+        // The scan built the slots while it still did not know the whole source was ASCII;
+        // retain nothing.  Every line's char column is its byte column, so `AllAscii` is
+        // the complete answer and the 8 B/line slot table is pure dead weight.
+        drop(spans);
+        drop(entries);
+        return (starts, ascii, hash, LinePrefixTables::AllAscii);
+    }
     spans.shrink_to_fit();
     entries.shrink_to_fit();
     (
         starts,
         ascii,
         hash,
-        LinePrefixTables {
+        LinePrefixTables::PerLine {
             entries: entries.to::<Arc<[(u32, u32)]>>(),
             spans: spans.to::<Arc<[(u32, u32)]>>(),
             trusted,
@@ -6776,7 +6925,7 @@ impl<'a> LineIndex<'a> {
     pub(crate) fn from_shared_with_fp(
         source: &'a str,
         tables: SharedSourceTables,
-        fingerprint: u128,
+        fingerprint: crate::diagnostics::render::Fingerprint,
     ) -> Self {
         let SharedSourceTables {
             starts,
@@ -6810,9 +6959,9 @@ impl<'a> LineIndex<'a> {
         // check below is a tripwire for the paths where that keying is bypassed, not the
         // primary defense (`source_fingerprint` samples 8..64 windows — one per 8 KiB, up to
         // ~512 bytes — and *all* bytes once `len <= 64`; a long source still has unsampled gaps,
-        // which its own doc records).  `ascii` cannot simply be
-        // derived from `char_prefixes.is_empty()`: that predicate is the *missing-table*
-        // sentinel, not "all ASCII" (an all-ASCII source still has one `spans` slot per line).
+        // which its own doc records).  `ascii` cannot simply be derived from
+        // `char_prefixes.is_empty()`: that predicate is the *missing-table* sentinel (and is
+        // also true for `LinePrefixTables::AllAscii`, which retains no slots at all).
         // The residual window is now adversarial text reached through bypassed tiers, not a
         // mixed-tables entry the cache layer can spell.
         //
@@ -6953,6 +7102,9 @@ impl<'a> LineIndex<'a> {
         }
     }
 
+    /// `(line, char_col)` for `byte_offset`: the line index and the
+    /// character (not byte) column within that line, for display purposes.
+    ///
     /// Same mapping as [`byte_to_linecol`], via binary search.
     ///
     /// **Recorded:** a monotone cursor (`line_of_from` already exists) would make an ascending
@@ -6972,8 +7124,6 @@ impl<'a> LineIndex<'a> {
         }
     }
 
-    /// `(line, char_col)` for `byte_offset`: the line index and the
-    /// character (not byte) column within that line, for display purposes.
     /// Byte length of the source this index was built from.
     ///
     /// Exists so a renderer holding a caller-supplied index can prove the index describes the
@@ -7036,6 +7186,13 @@ impl<'a> LineIndex<'a> {
             line.is_char_boundary(b),
             "char_col: byte_col {byte_col} is not a char boundary on line {line_idx}"
         );
+        // Proven-ASCII source: the answer is the clamped byte column, before consulting
+        // the prefix tables (an all-ASCII source now carries `AllAscii` with no slots, and
+        // any fixture with empty per-line tables would otherwise fall into the rebuild
+        // memo for a correct-but-wasted walk).
+        if self.ascii {
+            return b;
+        }
         // Pure lookup: the tables are built by the source scan, so there is no
         // lock, no per-line build and no memo on this path.  An empty vector is
         // the high-byte gate's sentinel (a real source always has ≥1 line), and
@@ -7322,6 +7479,7 @@ mod tests {
     fn store_superseded_evicts_the_oldest_view_directly() {
         let view = |lang: u8| super::SupersededView {
             lang,
+            kind_epoch: 0,
             message: std::borrow::Cow::Borrowed("m"),
             labels: Default::default(),
             help: None,
@@ -7542,6 +7700,59 @@ mod tests {
             1,
             "the panic path must not clear user-set suggestions"
         );
+    }
+
+    /// The poison path must keep the user label tail while dropping the stale derived block,
+    /// mirroring the help/suggestions preservation policy.
+    #[test]
+    fn poison_for_render_preserves_user_labels() {
+        use crate::diagnostics::i18n::acquire_test_lang_lock;
+        let _lang = acquire_test_lang_lock();
+        let span = crate::ast::Span::new(crate::ast::FileId::DUMMY, 0, 1);
+        let mut d =
+            Diagnostic::error_kind(crate::diagnostics::kind::DiagnosticKind::TypeMismatch {
+                expected: "int".into(),
+                found: "string".into(),
+                span,
+                found_span: None,
+                reason: None,
+                context: None,
+            })
+            .with_label(span, "user label");
+        d.humanize();
+        assert!(
+            d.labels().iter().any(|l| matches!(
+                &l.message,
+                crate::diagnostics::label::LabelText::Text(t) if t == "user label"
+            )),
+            "fixture must carry the user label after humanize"
+        );
+        let before = d.labels().len();
+        assert!(before > 1, "fixture must have a derived block plus the user label");
+        d.poison_for_render();
+        assert!(
+            d.labels().iter().any(|l| matches!(
+                &l.message,
+                crate::diagnostics::label::LabelText::Text(t) if t == "user label"
+            )),
+            "the panic path must preserve the user label tail"
+        );
+        assert_eq!(d.labels().len(), 1, "the derived prefix must be dropped");
+    }
+
+    /// One width ceiling for every consumer: explain and the terminal renderer cannot disagree.
+    #[test]
+    fn layout_width_ceiling_is_shared_with_the_renderer() {
+        assert_eq!(
+            DiagOpts::MAX_LAYOUT_WIDTH,
+            crate::diagnostics::glyph::GlyphRenderer::MAX_WIDTH
+        );
+        let mut opts = DiagOpts {
+            max_width: DiagOpts::MAX_LAYOUT_WIDTH + 100,
+            ..DiagOpts::default()
+        };
+        opts.clamp_layout();
+        assert_eq!(opts.max_width, DiagOpts::MAX_LAYOUT_WIDTH);
     }
 
     /// Two threads reading a **dirty** `MultiSpan` both produce the same sorted, deduped view:
@@ -7841,9 +8052,6 @@ mod tests {
         assert_eq!(diag.code.as_ref().unwrap().code(), "E030");
     }
 
-    /// Identity must follow the *canonical* spelling.  A verbatim
-    /// `unknown("e030")` equals `new("e030")` under `PartialEq`, so it must
-    /// also hash to the same `stable_id` and be matched by `--allow e030`.
     /// A kind-built diagnostic that was never humanized must not render an empty
     /// message in release (where the `debug_assert` is gone).
     ///
@@ -8138,6 +8346,9 @@ mod tests {
         assert!(rendered.contains("p7"), "nested parts must still be walked");
     }
 
+    /// Identity must follow the *canonical* spelling.  A verbatim
+    /// `unknown("e030")` equals `new("e030")` under `PartialEq`, so it must
+    /// also hash to the same `stable_id` and be matched by `--allow e030`.
     #[test]
     fn stable_id_and_filter_use_canonical_code() {
         let known = Diagnostic::error("same").with_code(ErrCode::new("e030"));
@@ -8912,9 +9123,6 @@ mod tests {
         }
     }
 
-    /// Filter codes resolve case-insensitively, like every other code API:
-    /// `--allow e030` must suppress the canonical `E030` diagnostic instead
-    /// of silently matching nothing.
     /// An empty `--only-files` pattern is dropped, not admitted: `memmem`'s
     /// empty needle matches at position 0 of *every* file name, so admitting it
     /// would leak every diagnostic through the filter while `is_empty` reported
@@ -9444,11 +9652,21 @@ mod tests {
         ];
         for src in corpus {
             let idx = LineIndex::new(src);
-            assert_eq!(
-                idx.char_prefixes_arc().len(),
-                idx.starts.len(),
-                "one slot per line for {src:?}"
-            );
+            if src.is_ascii() {
+                assert!(
+                    matches!(
+                        idx.char_prefixes_arc(),
+                        super::LinePrefixTables::AllAscii
+                    ),
+                    "an all-ASCII source must retain no per-line slots: {src:?}"
+                );
+            } else {
+                assert_eq!(
+                    idx.char_prefixes_arc().len(),
+                    idx.starts.len(),
+                    "one slot per line for {src:?}"
+                );
+            }
             for line_idx in 0..idx.starts.len() {
                 let line = idx.line(line_idx);
                 let want = build_line_sparse(line);
@@ -11266,7 +11484,7 @@ mod tests {
             &[Span::new(FileId::DUMMY, 100, 105)][..],
             "the prior diagnostic's span must be untouched"
         );
-        assert_eq!(prior.source, None);
+        assert_eq!(prior.source(), None);
     }
 
     /// `Joined` rendering hoists one `Lang::current()` load for the whole composition; the

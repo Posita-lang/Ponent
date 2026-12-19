@@ -179,7 +179,29 @@ fn fingerprint_window_geometry(len: usize) -> (usize, usize) {
     (windows, len.saturating_sub(8))
 }
 
-pub(crate) fn source_fingerprint(s: &str) -> u128 {
+/// Content fingerprint, guaranteed non-zero.
+///
+/// Zero is reserved as the "unknown / cannot pointer-key" sentinel that producer-facing cache
+/// entries must never carry; making it unrepresentable means such an entry cannot be constructed
+/// at all instead of being refused at four call sites by convention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Fingerprint(std::num::NonZeroU128);
+
+impl Fingerprint {
+    /// Wrap a hash value; an exact zero is remapped to `1` so the invariant is absolute.
+    #[inline]
+    pub(crate) fn from_hash(h: u128) -> Self {
+        let h = if h == 0 { 1 } else { h };
+        Self(std::num::NonZeroU128::new(h).expect("remapped nonzero"))
+    }
+
+    #[inline]
+    pub(crate) fn get(self) -> u128 {
+        self.0.get()
+    }
+}
+
+pub(crate) fn source_fingerprint(s: &str) -> Fingerprint {
     let b = s.as_bytes();
     let mut lo = 0xcbf2_9ce4_8422_2325u64;
     let mut hi = 0x9e37_79b9_7f4a_7c15u64;
@@ -219,10 +241,10 @@ pub(crate) fn source_fingerprint(s: &str) -> u128 {
     }
     feed_u64(len);
     let fp = (u128::from(hi) << 64) | u128::from(lo);
-    // `0` is the "unknown / cannot pointer-key" sentinel that `from_entries`,
-    // `preload_line_index` and tier-0's `find` all refuse.  A real fingerprint landing on it is
-    // 2^-128, but the invariant is documented as absolute and costs one compare to enforce.
-    if fp == 0 { 1 } else { fp }
+    // `0` is the "unknown / cannot pointer-key" sentinel that the producer-facing entries
+    // refuse; a real fingerprint landing on it is 2^-128, and the newtype remaps it to 1 so the
+    // invariant is absolute.
+    Fingerprint::from_hash(fp)
 }
 
 #[derive(Clone)]
@@ -287,18 +309,8 @@ impl SharedSources {
     pub(crate) fn from_entries(entries: &[PreloadedSource]) -> Arc<Self> {
         let mut map = FxHashMap::default();
         for e in entries {
-            // Same policy as the tier-0 check: a sentinel entry ("tables built
-            // without source text") cannot be pointer-keyed, because nothing could
-            // ever verify its `(ptr, len)`.  Admitting one made the *other* tiers'
-            // ABA tripwire skippable (`fingerprint != 0` guards) for that entry
-            // forever — tier-0's fix was not propagated here.
-            debug_assert!(
-                e.tables.fingerprint() != 0,
-                "sentinel entry passed to SharedSources::from_entries — a table built without source text cannot be pointer-keyed"
-            );
-            if e.tables.fingerprint() == 0 {
-                continue;
-            }
+            // `Fingerprint` is non-zero by construction, so the old "table built without source
+            // text" sentinel cannot reach this producer-facing path at all.
             map.insert(
                 SourceKey {
                     ptr: e.ptr,
@@ -367,9 +379,24 @@ impl<'a, T> CtxCell<'a, T> {
 /// allocates the ~16 KB `SectionScratch` and a URL map, so "free" would be
 /// false; the hoisted [`Self::hoisted`] variant borrows both from the
 /// emitter for the per-call path.
+/// Whether the per-ctx line-index LRU needs a content fingerprint check on hit.
+///
+/// `RenderCtx::new` is public and may be reused after a caller frees and reallocates a source at
+/// the same `(ptr, len)`, so it must verify every hit (`Verify`).  Batch-internal constructors
+/// (`hoisted*`, `for_parallel_worker`) live for one emit/batch and every insertion they make is
+/// content-verified, so they can trust their `(ptr, len)` entries (`BatchVerified`); debug builds
+/// still run the tripwire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LruTrust {
+    Verify,
+    BatchVerified,
+}
+
 pub struct RenderCtx<'a> {
     pub opts: &'a DiagOpts,
     pub uri: Option<&'a str>,
+    /// Trust level for the line-index LRU hit check (see [`LruTrust`]).
+    lru_trust: LruTrust,
     /// Per-batch LRU of line indexes, most-recently-used first.
     ///
     /// Every `Diagnostic<'src>` in a batch borrows a source that is alive for
@@ -417,7 +444,10 @@ pub struct RenderCtx<'a> {
     /// `Arc<RwLock<…>>` so the workers of one parallel batch share a single
     /// cache — `canonicalize` runs once per batch per file, not once per
     /// worker per file (uncontended, the lock costs two atomic ops).
-    file_urls: FileUrlMap,
+    ///
+    /// Behind a `OnceLock` so the unhoisted constructor allocates nothing until
+    /// a renderer actually asks for a hyperlink URL.
+    file_urls: std::sync::OnceLock<FileUrlMap>,
     /// Per-batch scratch buffers reused across every `render_diagnostic_into`
     /// call made through this ctx, so the 13 `SectionScratch` buffers
     /// (`rendered`, `row_buf`, `connector`, `lanes`, `ranges_buf`, …) grow
@@ -503,10 +533,13 @@ impl<'a> RenderCtx<'a> {
         Self {
             opts,
             uri,
+            lru_trust: LruTrust::Verify,
             source_index: RefCell::new(SmallVec::new()),
             line_columns: RefCell::new([const { None }; LINE_COLUMNS_SLOTS]),
             line_cache: None,
-            file_urls: Arc::default(),
+            // Lazily allocated on the first hyperlink render: machine-format batches never
+            // touch `file_url`, and the old `Arc::default()` paid one allocation per ctx.
+            file_urls: std::sync::OnceLock::new(),
             scratch: CtxCell::owned(SectionScratch::new()),
             shared: None,
             prebuilt: None,
@@ -533,10 +566,11 @@ impl<'a> RenderCtx<'a> {
         Self {
             opts,
             uri,
+            lru_trust: LruTrust::BatchVerified,
             source_index: RefCell::new(SmallVec::new()),
             line_columns: RefCell::new([const { None }; LINE_COLUMNS_SLOTS]),
             line_cache: Some(&shared.line_cache),
-            file_urls: Arc::clone(&shared.file_urls),
+            file_urls: std::sync::OnceLock::from(Arc::clone(&shared.file_urls)),
             scratch: CtxCell::borrowed(&shared.scratch),
             shared: None,
             prebuilt: None,
@@ -558,10 +592,11 @@ impl<'a> RenderCtx<'a> {
         Self {
             opts,
             uri,
+            lru_trust: LruTrust::BatchVerified,
             source_index: RefCell::new(SmallVec::new()),
             line_columns: RefCell::new([const { None }; LINE_COLUMNS_SLOTS]),
             line_cache: Some(&shared.line_cache),
-            file_urls: Arc::clone(&shared.file_urls),
+            file_urls: std::sync::OnceLock::from(Arc::clone(&shared.file_urls)),
             scratch: CtxCell::borrowed(&shared.scratch),
             shared: None,
             prebuilt: Some(prebuilt),
@@ -632,7 +667,7 @@ impl<'a> RenderCtx<'a> {
     /// shared-tier check, stable-tier text compare, or `SharedSourceTables::of` from this source), so
     /// one check at insertion covers every later hit.
     #[cfg(debug_assertions)]
-    fn debug_assert_tables_fingerprint(tables: &SharedSourceTables, expected: u128) {
+    fn debug_assert_tables_fingerprint(tables: &SharedSourceTables, expected: Fingerprint) {
         // Takes the value the caller already content-verified.  Recomputing `source_fingerprint`
         // here paid an up-to-64-window scan per insertion for a comparison the caller could make
         // for free, and it contradicted the module's own "one content, one fingerprint" rule.
@@ -664,19 +699,22 @@ impl<'a> RenderCtx<'a> {
         if pos > 0 {
             cache[..=pos].rotate_right(1);
         }
-        // Debug-only ABA tripwire on the **hit** path.  The `(ptr, len)` trust rests on every live
-        // source in a batch being distinct, which the borrow checker enforces for the emitter's own
-        // constructors but not for a `pub` `RenderCtx` reused across calls (source freed between
-        // renders, a new one allocated at the same address/length).  In debug builds every entry
-        // carries a real fingerprint (`need_fp` includes `cfg!(debug_assertions)` and `preload`
-        // refuses the `0` sentinel), so recomputing is exact and turns silent wrong line numbers
-        // into a panic in every test suite.  Release keeps the O(1) hit.
-        #[cfg(debug_assertions)]
-        debug_assert_eq!(
-            cache[0].tables.fingerprint(),
-            crate::diagnostics::render::source_fingerprint(source),
-            "(ptr, len) ABA: the LRU entry belongs to a different source"
-        );
+        // Public `RenderCtx::new` can be reused after a caller frees and reallocates a source at
+        // the same `(ptr, len)`, so it verifies content on every hit.  Batch-internal contexts
+        // (`BatchVerified`) verify once at insertion and skip the per-diagnostic re-hash in
+        // release; debug builds keep the tripwire everywhere.
+        if self.lru_trust == LruTrust::Verify || cfg!(debug_assertions) {
+            if cache[0].tables.fingerprint()
+                != crate::diagnostics::render::source_fingerprint(source)
+            {
+                debug_assert!(
+                    self.lru_trust == LruTrust::Verify,
+                    "(ptr, len) ABA in a batch-verified LRU: the entry belongs to a different source"
+                );
+                cache.remove(0);
+                return None;
+            }
+        }
         Some(cache[0].tables.clone())
     }
 
@@ -732,7 +770,7 @@ impl<'a> RenderCtx<'a> {
         // `source_fp`, contradicting this module's "one content, one fingerprint" note.  It is
         // computed inside the arm, so a source with no prebuilt entry (the common serial path)
         // still pays nothing.
-        let mut tier0_fp: Option<u128> = None;
+        let mut tier0_fp: Option<Fingerprint> = None;
         let tier0_hit = if let Some(prebuilt) = self.prebuilt {
             // `partition_point`, not `binary_search_by_key`: a duplicate `(ptr, len)` can exist
             // (a stale cross-batch entry beside the fresh one), and `binary_search` returns an
@@ -757,7 +795,7 @@ impl<'a> RenderCtx<'a> {
                 tier0_fp = Some(fp);
                 prebuilt[lo..hi]
                     .iter()
-                    .find(|e| e.tables.fingerprint() != 0 && e.tables.fingerprint() == fp)
+                    .find(|e| e.tables.fingerprint() == fp)
                     .map(|e| (e, fp))
             }
         } else {
@@ -816,12 +854,12 @@ impl<'a> RenderCtx<'a> {
         // `cfg!(debug_assertions)` arm so their tripwire keeps a real value).
         let need_fp =
             tier0_fp.is_some() || self.shared.is_some() || stable_enabled || cfg!(debug_assertions);
-        let source_fp = if need_fp {
-            tier0_fp.unwrap_or_else(|| source_fingerprint(source))
+        let source_fp: Option<Fingerprint> = if need_fp {
+            Some(tier0_fp.unwrap_or_else(|| source_fingerprint(source)))
         } else {
-            0
+            None
         };
-        if let Some(shared) = &self.shared {
+        if let (Some(shared), Some(fp)) = (&self.shared, source_fp) {
             // Poison is impossible-in-practice and harmless here: the guard
             // only ever spans infallible map operations, so a poisoned map's
             // contents are still valid.  Recovering instead of `expect` keeps
@@ -840,7 +878,7 @@ impl<'a> RenderCtx<'a> {
                 // `lru_tables` tripwire on the entry was equally vacuous.  A mismatch is a
                 // producer bug (the batch-liveness invariant was violated); it must degrade
                 // to a fresh scan, never to wrong line numbers.
-                let fp = source_fp;
+                let _ = fp;
                 debug_assert_eq!(
                     e.fingerprint(),
                     fp,
@@ -883,7 +921,7 @@ impl<'a> RenderCtx<'a> {
         // copy-edit, and the failure mode was a *release panic inside the render path* if either
         // side was ever tightened — the exact class this subsystem's containment policy forbids.
         // Bound once above; this is the same gate the fingerprint computation used.
-        let cold_fingerprint = stable_enabled.then_some(source_fp);
+        let cold_fingerprint = if stable_enabled { source_fp } else { None };
         if let Some(fingerprint) = cold_fingerprint {
             if let Some(cache_ref) = self.line_cache {
                 let mut cache = cache_ref.borrow_mut();
@@ -946,7 +984,8 @@ impl<'a> RenderCtx<'a> {
         // once for the shared one); one up-to-64-byte fingerprint per rebuild makes
         // "one content, one fingerprint" locally obvious.
         let rebuilt_fingerprint = source_fp;
-        let shared_entry = if let Some(shared) = &self.shared {
+        let shared_and_fp = self.shared.as_ref().zip(rebuilt_fingerprint);
+        let shared_entry = if let Some((shared, rebuilt_fp)) = shared_and_fp {
             let mut map = shared.map.write().unwrap_or_else(|e| e.into_inner());
             let key = SourceKey { ptr, len };
             // A **mismatched** entry is the one case where reusing the existing table is
@@ -962,7 +1001,7 @@ impl<'a> RenderCtx<'a> {
             // branches agreeing about what "mismatch" means.
             let e = match map.entry(key) {
                 std::collections::hash_map::Entry::Occupied(mut e) => {
-                    if e.get().fingerprint() != rebuilt_fingerprint {
+                    if e.get().fingerprint() != rebuilt_fp {
                         e.insert(fresh());
                     }
                     e.into_mut()
@@ -1039,6 +1078,7 @@ impl<'a> RenderCtx<'a> {
         scratch: SectionScratch,
     ) -> Self {
         let mut cx = Self::new(opts, uri);
+        cx.lru_trust = LruTrust::BatchVerified;
         cx.scratch = CtxCell::owned(scratch);
         cx.set_shared_sources(shared_sources);
         cx.set_file_urls(file_urls);
@@ -1046,12 +1086,11 @@ impl<'a> RenderCtx<'a> {
         // attributed to `prebuild_sources`, not to the preload that happens to read the same
         // slices.
         debug_assert_prebuilt_sorted(prebuilt);
-        // `preload` MUST be seeded before `prebuilt` is installed.  A seeded LRU hit short-circuits
-        // both the tier-0 binary search and the release-mode fingerprint, which is the whole point
-        // of preloading; installing `prebuilt` first would let a worker's first render miss tier 0
-        // and take the shared-tier lock for a source the emitter already handed it.
-        // `preload` and `prebuilt` may name the same sources — the LRU entry then shadows the
-        // tier-0 entry for the batch lifetime, which is the intended overlap.
+        // Both `preload` and `prebuilt` are installed before any render, and `line_index`
+        // consults the per-ctx LRU *first*.  Their relative install order is therefore immaterial:
+        // the seeded entries shadow the tier-0 entries by design (the LRU hit short-circuits the
+        // tier-0 search).  `preload` and `prebuilt` may name the same sources — the LRU entry
+        // shadows the tier-0 entry for the batch lifetime, which is the intended overlap.
         cx.preload_line_index(preload);
         cx.prebuilt = Some(prebuilt);
         cx
@@ -1069,7 +1108,7 @@ impl<'a> RenderCtx<'a> {
     /// used by the parallel render path so all workers share one
     /// `canonicalize` per file per batch.
     pub(crate) fn set_file_urls(&mut self, urls: FileUrlMap) {
-        self.file_urls = urls;
+        self.file_urls = std::sync::OnceLock::from(urls);
     }
 
     /// Seed the cache with pre-built line tables, keyed by source identity
@@ -1115,13 +1154,6 @@ impl<'a> RenderCtx<'a> {
         let entries = &entries[..entries.len().min(PRELOAD_SLOTS)];
         let mut cache = self.source_index.borrow_mut();
         for e in entries.iter().rev() {
-            debug_assert!(
-                e.tables.fingerprint() != 0,
-                "sentinel entry seeded into the LRU — a table built without source                  text cannot be pointer-keyed (see `from_entries`)"
-            );
-            if e.tables.fingerprint() == 0 {
-                continue;
-            }
             if cache.len() >= CACHE_SLOTS {
                 cache.pop();
             }
@@ -1152,14 +1184,15 @@ impl<'a> RenderCtx<'a> {
         // the write lock is held only to obtain/insert the slot, never across
         // `canonicalize`; the per-name `OnceLock` serializes the expensive
         // syscall so a batch with W workers and F files pays F calls, not W·F.
+        let file_urls = self.file_urls.get_or_init(Arc::default);
         let slot = {
-            let map = self.file_urls.read().unwrap_or_else(|e| e.into_inner());
+            let map = file_urls.read().unwrap_or_else(|e| e.into_inner());
             map.get(name).map(Arc::clone)
         };
         let slot = match slot {
             Some(slot) => slot,
             None => {
-                let mut map = self.file_urls.write().unwrap_or_else(|e| e.into_inner());
+                let mut map = file_urls.write().unwrap_or_else(|e| e.into_inner());
                 // Double-checked locking: a racing worker may have inserted the slot between
                 // the read-lock miss and here, and this re-check is what keeps the miss path
                 // from building and dropping a key `String` for a slot that now exists — the
@@ -1504,7 +1537,7 @@ q2
 ";
         assert_eq!(same_len_a.len(), same_len_b.len());
 
-        let entry = |src: &str, fingerprint: u128| PreloadedSource {
+        let entry = |src: &str, fingerprint: Fingerprint| PreloadedSource {
             ptr: src.as_ptr() as usize,
             tables: SharedSourceTables::from_scan_for_test(
                 Arc::from(LineIndex::new(src).starts_arc().to_vec()),
@@ -1516,7 +1549,9 @@ q2
             ),
         };
         let mut prebuilt = vec![
-            entry(a, 0), // sentinel: must never be trusted
+            // An entry whose fingerprint cannot match any real source (the old 0 sentinel is now
+            // remapped to 1 by `Fingerprint::from_hash`); it must never be trusted.
+            entry(a, Fingerprint::from_hash(0)),
             entry(b, source_fingerprint(b)),
             entry(same_len_a, source_fingerprint(same_len_a)),
             entry(same_len_b, source_fingerprint(same_len_b)),

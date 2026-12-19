@@ -141,6 +141,8 @@ impl<'src, 'input> Parser<'src, 'input> {
                 | Token::Async
                 | Token::At
                 | Token::Layout
+                | Token::Const
+                | Token::Static
         )
     }
 
@@ -252,6 +254,8 @@ pub mod keyword_sets {
             "let",
             "layout",
             "generate",
+            "const",
+            "static",
         ];
     }
 

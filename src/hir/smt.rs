@@ -689,9 +689,7 @@ impl SmtSolver {
             | TypeData::Array { .. }
             | TypeData::DynTrait { .. } => PrincipalShape::Constructor(0, 0),
 
-            TypeData::AssociatedType { self_ty, .. } => {
-                return Self::fast_concrete_shape(ctx, *self_ty);
-            }
+            TypeData::AssociatedType { .. } => PrincipalShape::Unknown,
 
             TypeData::Error
             | TypeData::GenericParam { .. }
@@ -821,7 +819,25 @@ impl SmtSolver {
                 let tag = traits.first().map(|t| t.0 as i64).unwrap_or(0);
                 format!("(type-dyn-trait {})", tag)
             }
-            TypeData::AssociatedType { self_ty, .. } => Self::type_to_smt_term(ctx, *self_ty),
+            TypeData::AssociatedType {
+                trait_id,
+                name,
+                self_ty,
+                args,
+            } => {
+                let mut term = format!(
+                    "(type-associated {} {} {}",
+                    trait_id.0,
+                    name.as_str(),
+                    Self::type_to_smt_term(ctx, *self_ty)
+                );
+                for &arg in args {
+                    term.push(' ');
+                    term.push_str(&Self::type_to_smt_term(ctx, arg));
+                }
+                term.push(')');
+                term
+            }
             TypeData::Error => "type-unknown".into(),
             TypeData::GenericParam { .. } => "type-unknown".into(),
             TypeData::Float { bits } => {
@@ -881,9 +897,21 @@ pub enum RawQueryOutcome {
 /// drops the candidate (fail-closed).  `pub(crate)`: also used by the
 /// checker's loop-`decreases` verification query.
 pub(crate) fn expr_to_smt(e: &crate::ast::Expr, out: &mut String) -> bool {
+    expr_to_smt_named(e, out, &|s| s.as_str().to_string())
+}
+
+/// Like [`expr_to_smt`], but emits each identifier through `name_of` so
+/// callers can align an AST obligation with another query's variable
+/// names (the loop-`decreases` query maps vars onto the Bii IR's `x_i` /
+/// `xp_i` names).
+pub(crate) fn expr_to_smt_named(
+    e: &crate::ast::Expr,
+    out: &mut String,
+    name_of: &dyn Fn(crate::symbol::Symbol) -> String,
+) -> bool {
     match e {
         crate::ast::Expr::Ident(s, _) => {
-            out.push_str(&s.as_str());
+            out.push_str(&name_of(*s));
             true
         }
         crate::ast::Expr::Literal(crate::ast::Literal::Int(v), _) => {
@@ -914,11 +942,11 @@ pub(crate) fn expr_to_smt(e: &crate::ast::Expr, out: &mut String) -> bool {
             out.push('(');
             out.push_str(smt_op);
             out.push(' ');
-            if !expr_to_smt(left, out) {
+            if !expr_to_smt_named(left, out, name_of) {
                 return false;
             }
             out.push(' ');
-            if !expr_to_smt(right, out) {
+            if !expr_to_smt_named(right, out, name_of) {
                 return false;
             }
             out.push(')');
@@ -930,7 +958,7 @@ pub(crate) fn expr_to_smt(e: &crate::ast::Expr, out: &mut String) -> bool {
             ..
         } => {
             out.push_str("(- 0 ");
-            let ok = expr_to_smt(expr, out);
+            let ok = expr_to_smt_named(expr, out, name_of);
             out.push(')');
             ok
         }
@@ -1033,7 +1061,30 @@ pub(crate) fn expr_to_smt_bv(
     widths: &FxSmallMap<32, crate::symbol::Symbol, u8>,
     signed: Option<&std::collections::HashSet<&'static str>>,
 ) -> bool {
-    expr_to_smt_bv_at(e, out, None, widths, signed)
+    expr_to_smt_bv_at(e, out, None, widths, signed, None)
+}
+
+/// Width of a BV expression for external obligation encoders (e.g. the
+/// non-negativity half of loop `decreases` verification). Fail-closed on
+/// mixed widths, matching [`expr_to_smt_bv`].
+pub(crate) fn expr_bv_width(
+    e: &crate::ast::Expr,
+    widths: &FxSmallMap<32, crate::symbol::Symbol, u8>,
+) -> Result<Option<u8>, ()> {
+    expr_var_width(e, widths)
+}
+
+/// Like [`expr_to_smt_bv`], with identifier renaming (see
+/// [`expr_to_smt_named`]). Widths and signedness remain keyed by the
+/// original source symbols.
+pub(crate) fn expr_to_smt_bv_named(
+    e: &crate::ast::Expr,
+    out: &mut String,
+    widths: &FxSmallMap<32, crate::symbol::Symbol, u8>,
+    signed: Option<&std::collections::HashSet<&'static str>>,
+    name_of: &dyn Fn(crate::symbol::Symbol) -> String,
+) -> bool {
+    expr_to_smt_bv_at(e, out, None, widths, signed, Some(name_of))
 }
 
 /// The uniform bit-width of every variable in `e`: `Ok(None)` if `e` has
@@ -1068,6 +1119,7 @@ fn expr_to_smt_bv_at(
     ctx_w: Option<u8>,
     widths: &FxSmallMap<32, crate::symbol::Symbol, u8>,
     signed: Option<&std::collections::HashSet<&'static str>>,
+    name_of: Option<&dyn Fn(crate::symbol::Symbol) -> String>,
 ) -> bool {
     match e {
         crate::ast::Expr::Ident(s, _) => {
@@ -1077,7 +1129,11 @@ fn expr_to_smt_bv_at(
             {
                 return false; // mixed-width operand — fail closed.
             }
-            out.push_str(s.as_str());
+            if let Some(f) = name_of {
+                out.push_str(&f(*s));
+            } else {
+                out.push_str(&s.as_str());
+            }
             true
         }
         crate::ast::Expr::Literal(crate::ast::Literal::Int(v), _) => {
@@ -1183,11 +1239,11 @@ fn expr_to_smt_bv_at(
             out.push('(');
             out.push_str(smt_op);
             out.push(' ');
-            if !expr_to_smt_bv_at(left, out, Some(w), widths, signed) {
+            if !expr_to_smt_bv_at(left, out, Some(w), widths, signed, name_of) {
                 return false;
             }
             out.push(' ');
-            if !expr_to_smt_bv_at(right, out, Some(w), widths, signed) {
+            if !expr_to_smt_bv_at(right, out, Some(w), widths, signed, name_of) {
                 return false;
             }
             out.push(')');
@@ -1199,7 +1255,7 @@ fn expr_to_smt_bv_at(
             ..
         } => {
             out.push_str("(bvneg ");
-            let ok = expr_to_smt_bv_at(expr, out, ctx_w, widths, signed);
+            let ok = expr_to_smt_bv_at(expr, out, ctx_w, widths, signed, name_of);
             out.push(')');
             ok
         }

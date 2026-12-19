@@ -1296,7 +1296,7 @@ fn encode_sequential_transition(
             // The OLD LoopInstr path (sequential SSA
             // transition) does not support saturating arithmetic — fail
             // closed so the checker falls back.
-            LoopInstr::AddSat(..) => return None,
+            LoopInstr::AddSat(..) | LoopInstr::CopyAddSatVar(..) => return None,
         }
     }
     for i in 0..n {
@@ -1885,7 +1885,7 @@ fn build_refine_query_skeleton(
             LoopInstr::If(..) => {}
             // `+?`/`-?` assignments are ignored for guard collection
             // (the transfer encoding fails closed on them).
-            LoopInstr::AddSat(..) => {}
+            LoopInstr::AddSat(..) | LoopInstr::CopyAddSatVar(..) => {}
         }
     }
     let guard = if guard_parts.is_empty() {
@@ -2494,8 +2494,89 @@ pub(crate) fn cond_to_smt(
     }
 }
 
+fn join_and(mut parts: Vec<String>) -> String {
+    if parts.len() == 1 {
+        parts.into_iter().next().unwrap()
+    } else {
+        format!("(and {})", parts.join(" "))
+    }
+}
+
+fn encode_edge_next(
+    problem: &crate::hir::loop_ir::BiiLoopProblem,
+    edge: &crate::hir::loop_ir::TransitionEdge,
+    bv: bool,
+    bws: &[u8],
+    signed_all: &[bool],
+) -> Option<String> {
+    let n = problem.vars.len();
+    let mut next_parts = Vec::new();
+    for (i, next_e) in edge.next_values.iter().enumerate() {
+        let ctx_bw = bws.get(i).copied().unwrap_or(64) as u32;
+        // A saturating transfer (`x_i := x_i +? c`) encodes the successor
+        // as `clamp(x_i + c)` — the same piecewise semantics the Clamp
+        // rows carry (`template_formula`'s primed Interval branch).
+        let next_s = match next_e {
+            crate::hir::loop_ir::ScalarExpr::Add(l, r, sem)
+                if *sem == crate::hir::loop_ir::ArithSem::Saturate =>
+            {
+                let c = match r.as_ref() {
+                    crate::hir::loop_ir::ScalarExpr::Const(c) => c,
+                    _ => return None, // non-constant saturate step — fail closed.
+                };
+                let x = expr_to_smt(l, bv, bws, signed_all, n, ctx_bw)?;
+                let (bw, signed) = problem.vars.get(i).map(|v| (v.bw, v.signed))?;
+                clamp_expr(&x, c.to_i128()?, bv, bw, signed)
+            }
+            _ => expr_to_smt(next_e, bv, bws, signed_all, n, ctx_bw)?,
+        };
+        next_parts.push(format!("(= xp_{i} {next_s})"));
+    }
+    Some(if next_parts.is_empty() {
+        "true".to_string()
+    } else {
+        join_and(next_parts)
+    })
+}
+
+/// The edge step antecedent used by both inductiveness and loop-transition
+/// queries: `G(X) ∧ ranges ∧ edge.guard ∧ definedness ∧ next(X,X')`.
+/// Excludes `A(X)`, which inductiveness and decreases supply from different
+/// sources (a template vs synthesized candidate expressions).
+pub(crate) fn encode_edge_transition(
+    problem: &crate::hir::loop_ir::BiiLoopProblem,
+    edge: &crate::hir::loop_ir::TransitionEdge,
+    bv: bool,
+    bws: &[u8],
+) -> Option<String> {
+    if edge.kind != crate::hir::loop_ir::EdgeKind::Back {
+        return None; // only Back edges participate in transition queries.
+    }
+    let n = problem.vars.len();
+    let signed_all: Vec<bool> = problem
+        .vars
+        .iter()
+        .chain(problem.params.iter())
+        .map(|v| v.signed)
+        .collect();
+    let g = cond_to_smt(&problem.loop_guard, bv, bws, &signed_all, n)?;
+    let mut ante = vec![
+        g,
+        param_range_conds(&problem.params, bv),
+        var_range_conds(&problem.vars, bv),
+    ];
+    if let Some(guard) = &edge.guard {
+        ante.push(cond_to_smt(guard, bv, bws, &signed_all, n)?);
+    }
+    if let Some(def) = &edge.definedness {
+        ante.push(cond_to_smt(def, bv, bws, &signed_all, n)?);
+    }
+    ante.push(encode_edge_next(problem, edge, bv, bws, &signed_all)?);
+    Some(join_and(ante))
+}
+
 /// Shared edge-wise inductiveness snippet: one back edge →
-/// `(=> (and A(X) G(X) [guard] [def] next(X,X')) A(X'))`.
+/// `(=> (and A(X) step(X,X')) A(X'))`.
 /// Used by both synthesis (`build_refine_query_problem`) and the
 /// independent verifier (`verify_template_against_problem`) to
 /// avoid encoding drift.
@@ -2549,62 +2630,9 @@ fn encode_edge_inductiveness(
     } else {
         template_formula(rows, n, true, bv, bws, &signed_all, &raw_saturate)
     };
-    let g = cond_to_smt(&problem.loop_guard, bv, bws, &signed_all, n)?;
-    let mut ante = vec![a_x, g];
-    // Param AND loop-variable type-range conditions are spliced into the
-    // quantified antecedent — both are quantifier-scoped, and the loop
-    // variables' declared type domains are exactly the reachable states
-    // under trap semantics (the LIA counterpart of `apply_type_bounds`).
-    ante.push(param_range_conds(&problem.params, bv));
-    ante.push(var_range_conds(&problem.vars, bv));
-    if let Some(guard) = &edge.guard {
-        ante.push(cond_to_smt(guard, bv, bws, &signed_all, n)?);
-    }
-    if let Some(def) = &edge.definedness {
-        ante.push(cond_to_smt(def, bv, bws, &signed_all, n)?);
-    }
-    let mut next_parts = Vec::new();
-    for (i, next_e) in edge.next_values.iter().enumerate() {
-        let ctx_bw = bws.get(i).copied().unwrap_or(64) as u32;
-        // A saturating transfer (`x_i := x_i +? c`) encodes the successor
-        // as `clamp(x_i + c)` — the same piecewise semantics the Clamp
-        // rows carry (`template_formula`'s primed Interval branch).  A
-        // raw `+` would silently drop the clamp, mixing two different
-        // transfer semantics inside one query (the antecedent's Clamp
-        // rows say `clamp(x + c) ≤ u'`, the transition says
-        // `xp = x + c` — inconsistent whenever the addition saturates).
-        let next_s = match next_e {
-            crate::hir::loop_ir::ScalarExpr::Add(l, r, sem)
-                if *sem == crate::hir::loop_ir::ArithSem::Saturate =>
-            {
-                let c = match r.as_ref() {
-                    crate::hir::loop_ir::ScalarExpr::Const(c) => c,
-                    _ => return None, // non-constant saturate step — fail closed.
-                };
-                let x = expr_to_smt(l, bv, bws, &signed_all, n, ctx_bw)?;
-                // next_values are indexed by the loop variables — an
-                // out-of-range index is an IR inconsistency, NOT a
-                // recoverable default: fail closed rather than clamp with
-                // a guessed (8, false) width/signedness (LIA would then
-                // reason over the WRONG [0,255] range silently).
-                let (bw, signed) = problem.vars.get(i).map(|v| (v.bw, v.signed))?;
-                clamp_expr(&x, c.to_i128()?, bv, bw, signed)
-            }
-            _ => expr_to_smt(next_e, bv, bws, &signed_all, n, ctx_bw)?,
-        };
-        next_parts.push(format!("(= xp_{i} {next_s})"));
-    }
-    let next_cond = if next_parts.is_empty() {
-        "true".to_string()
-    } else {
-        format!("(and {})", next_parts.join(" "))
-    };
-    let ante_cond = if ante.len() == 1 {
-        ante.into_iter().next().unwrap()
-    } else {
-        format!("(and {})", ante.join(" "))
-    };
-    Some(format!("(=> (and {ante_cond} {next_cond}) {a_xp})"))
+    let step = encode_edge_transition(problem, edge, bv, bws)?;
+    let ante_cond = join_and(vec![a_x, step]);
+    Some(format!("(=> {ante_cond} {a_xp})"))
 }
 
 /// BiiLoopProblem `Refine` query : one ∀ for Init plus one
@@ -2756,8 +2784,9 @@ fn build_refine_query_problem_skeleton(
         }
         swrite!(
             smt,
-            ") (=> (and {} {} (not {})) {})))\n",
+            ") (=> (and {} {} {} (not {})) {})))\n",
             a_x,
+            param_range_conds(&problem.params, bv),
             var_range_conds(&problem.vars, bv),
             g_s,
             post_s
@@ -2940,8 +2969,9 @@ fn build_bounded_leap_query_problem(
         }
         swrite!(
             smt,
-            ") (=> (and {} {} (not {})) {})))\n",
+            ") (=> (and {} {} {} (not {})) {})))\n",
             a_x,
+            param_range_conds(&problem.params, bv),
             var_range_conds(&problem.vars, bv),
             g_s,
             post_s
@@ -3519,11 +3549,7 @@ fn dbm_proves_inductiveness(
         if let Some(g) = &edge.guard {
             base_conds.push(g.clone());
         }
-        // definedness is an ANTECEDENT of inductiveness (mirroring
-        // `encode_edge_inductiveness`) and the CONSEQUENT of check 3.
-        if let Some(d) = &edge.definedness {
-            base_conds.push(d.clone());
-        }
+        let base_len = base_conds.len();
         let mut paths: Vec<(
             Vec<crate::hir::loop_ir::Cond>,
             Vec<crate::hir::loop_ir::ScalarExpr>,
@@ -3543,7 +3569,16 @@ fn dbm_proves_inductiveness(
                     dbm.set_mirrored(a, b, c);
                 }
             }
-            // G ∧ guard ∧ def ∧ path conditions.
+            // Path branch conditions refine conditional definedness:
+            // on a fixed branch `cond ⇒ then_def` / `¬cond ⇒ else_def`
+            // collapses to the taken arm's definition obligations.
+            let mut assumptions = Vec::new();
+            if let Some(extra) = conds.get(base_len..) {
+                for c in extra {
+                    collect_assumption_atoms(c, &mut assumptions);
+                }
+            }
+            // G ∧ guard ∧ path conditions.
             for c in conds {
                 let mut edges = Vec::new();
                 if !cond_to_edges(c, false, &mut edges) {
@@ -3551,6 +3586,18 @@ fn dbm_proves_inductiveness(
                 }
                 for (a, b, cc) in edges {
                     dbm.set_mirrored(a, b, cc);
+                }
+            }
+            if let Some(d) = &edge.definedness {
+                let simplified = simplify_cond_with_assumptions(d, &assumptions);
+                if !matches!(simplified, crate::hir::loop_ir::Cond::True) {
+                    let mut edges = Vec::new();
+                    if !cond_to_edges(&simplified, false, &mut edges) {
+                        return None;
+                    }
+                    for (a, b, cc) in edges {
+                        dbm.set_mirrored(a, b, cc);
+                    }
                 }
             }
             // T(X, X′): primed difference edges per loop variable.
@@ -3605,25 +3652,10 @@ fn dbm_proves_inductiveness(
             }
         }
         if dbm.close_with(ClosureMode::IntegerExact) {
-            // def must be an And-chain (the lowering only produces
-            // And(Cmp)); each conjunct's negation is separately refuted
-            // (A ⟹ c1 ∧ c2 ⟺ ∀i: A ⟹ ci).
-            let mut conjuncts = Vec::new();
-            if !split_and(def, &mut conjuncts) {
-                return None;
-            }
-            for c in &conjuncts {
-                let mut edges = Vec::new();
-                if !cond_to_edges(c, true, &mut edges) {
-                    return None;
-                }
-                let mut m = dbm.clone();
-                for (a, b, cc) in edges {
-                    m.set_mirrored(a, b, cc);
-                }
-                if m.close_with(ClosureMode::IntegerExact) {
-                    return Some(false);
-                }
+            match dbm_implies_cond(&dbm, def) {
+                Some(true) => {}
+                Some(false) => return Some(false),
+                None => return None,
             }
         }
     }
@@ -4083,6 +4115,157 @@ fn split_and(c: &crate::hir::loop_ir::Cond, out: &mut Vec<crate::hir::loop_ir::C
         }
     }
 }
+
+/// Flatten positive conjuncts of a path condition into assumptions
+/// usable by [`simplify_cond_with_assumptions`]. Non-And subterms are
+/// kept whole; `True` is dropped.
+fn collect_assumption_atoms(c: &crate::hir::loop_ir::Cond, out: &mut Vec<crate::hir::loop_ir::Cond>) {
+    use crate::hir::loop_ir::Cond as C;
+    match c {
+        C::And(a, b) => {
+            collect_assumption_atoms(a, out);
+            collect_assumption_atoms(b, out);
+        }
+        C::True => {}
+        _ => out.push(c.clone()),
+    }
+}
+
+/// Evaluate a literal under a set of assumed-true path conditions.
+/// Recognizes both a condition and its direct negation.
+fn cond_literal_under_assumptions(
+    c: &crate::hir::loop_ir::Cond,
+    assumptions: &[crate::hir::loop_ir::Cond],
+) -> Option<bool> {
+    use crate::hir::loop_ir::Cond as C;
+    if assumptions.iter().any(|a| a == c) {
+        return Some(true);
+    }
+    for a in assumptions {
+        match (a, c) {
+            (C::Not(inner), _) if inner.as_ref() == c => return Some(false),
+            (_, C::Not(inner)) if inner.as_ref() == a => return Some(false),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Boolean simplification of `c` under path assumptions. Used by the
+/// DBM fast path to collapse `(cond ⇒ then_def) ∧ (¬cond ⇒ else_def)`
+/// on a fixed if-path to the taken arm's definition obligation.
+fn simplify_cond_with_assumptions(
+    c: &crate::hir::loop_ir::Cond,
+    assumptions: &[crate::hir::loop_ir::Cond],
+) -> crate::hir::loop_ir::Cond {
+    use crate::hir::loop_ir::Cond as C;
+    if let Some(v) = cond_literal_under_assumptions(c, assumptions) {
+        return if v { C::True } else { C::False };
+    }
+    match c {
+        C::And(a, b) => {
+            let a = simplify_cond_with_assumptions(a, assumptions);
+            let b = simplify_cond_with_assumptions(b, assumptions);
+            match (a, b) {
+                (C::False, _) | (_, C::False) => C::False,
+                (C::True, b) => b,
+                (a, C::True) => a,
+                (a, b) => C::And(Box::new(a), Box::new(b)),
+            }
+        }
+        C::Or(a, b) => {
+            let a = simplify_cond_with_assumptions(a, assumptions);
+            let b = simplify_cond_with_assumptions(b, assumptions);
+            match (a, b) {
+                (C::True, _) | (_, C::True) => C::True,
+                (C::False, b) => b,
+                (a, C::False) => a,
+                (a, b) => C::Or(Box::new(a), Box::new(b)),
+            }
+        }
+        C::Not(inner) => {
+            let inner = simplify_cond_with_assumptions(inner, assumptions);
+            match inner {
+                C::True => C::False,
+                C::False => C::True,
+                C::Not(x) => *x,
+                other => C::Not(Box::new(other)),
+            }
+        }
+        C::True | C::False | C::Cmp { .. } => c.clone(),
+    }
+}
+
+/// Decide whether the closed DBM premise implies `c`: `Some(true)` =
+/// implied, `Some(false)` = satisfiable counterexample, `None` = shape
+/// outside the DBM fragment (fall back to SMT). Or-clauses are proved
+/// via `P ⇒ a ∨ b  ⟺  P ∧ ¬a ⇒ b`, keeping the check in the convex
+/// difference-constraint fragment.
+fn dbm_implies_cond(dbm: &Dbm, c: &crate::hir::loop_ir::Cond) -> Option<bool> {
+    use crate::hir::loop_ir::Cond as C;
+    match c {
+        C::True => Some(true),
+        C::False => Some(dbm.bottom),
+        C::And(a, b) => {
+            let ra = dbm_implies_cond(dbm, a)?;
+            if !ra {
+                return Some(false);
+            }
+            dbm_implies_cond(dbm, b)
+        }
+        C::Or(a, b) => {
+            let mut edges = Vec::new();
+            if !cond_to_edges(a, true, &mut edges) {
+                return None;
+            }
+            let mut m = dbm.clone();
+            for (x, y, cc) in edges {
+                m.set_mirrored(x, y, cc);
+            }
+            if !m.close_with(ClosureMode::IntegerExact) {
+                return Some(true); // ¬a is inconsistent: clause holds vacuously
+            }
+            dbm_implies_cond(&m, b)
+        }
+        C::Not(inner) => match inner.as_ref() {
+            C::True => Some(dbm.bottom),
+            C::False => Some(true),
+            C::Not(x) => dbm_implies_cond(dbm, x),
+            C::And(a, b) => {
+                let or = C::Or(
+                    Box::new(C::Not(a.clone())),
+                    Box::new(C::Not(b.clone())),
+                );
+                dbm_implies_cond(dbm, &or)
+            }
+            C::Or(a, b) => {
+                let and = C::And(
+                    Box::new(C::Not(a.clone())),
+                    Box::new(C::Not(b.clone())),
+                );
+                dbm_implies_cond(dbm, &and)
+            }
+            C::Cmp { .. } => dbm_implies_atom(dbm, c),
+        },
+        C::Cmp { .. } => dbm_implies_atom(dbm, c),
+    }
+}
+
+fn dbm_implies_atom(dbm: &Dbm, c: &crate::hir::loop_ir::Cond) -> Option<bool> {
+    let mut edges = Vec::new();
+    if !cond_to_edges(c, true, &mut edges) {
+        return None;
+    }
+    let mut m = dbm.clone();
+    for (a, b, cc) in edges {
+        m.set_mirrored(a, b, cc);
+    }
+    if m.close_with(ClosureMode::IntegerExact) {
+        Some(false) // premise + ¬c satisfiable → implication fails
+    } else {
+        Some(true)
+    }
+}
 /// Result of independent template verification.
 #[derive(Debug)]
 pub(crate) enum VerifyOutcome {
@@ -4128,8 +4311,9 @@ pub(crate) enum VerifyOutcome {
 /// A sat (counterexample) result → `Counterexample`; unknown / error /
 /// encoding failure (timeout included) → `Inconclusive` (the caller falls
 /// back). Shares `encode_edge_inductiveness` with synthesis to avoid
-/// encoding drift. `definedness` is all None in the current lowering
-/// (item 3 dormant); params (external symbols) are universally
+/// encoding drift. `definedness` carries lower-edge no-trap conditions
+/// synthesized by `loop_instrs_to_loop_problem` for trap-policy loops;
+/// params (external symbols) are universally
 /// quantified.
 pub(crate) fn verify_template_against_problem(
     solver: &SmtSolver,
@@ -4280,8 +4464,10 @@ pub(crate) fn verify_template_against_problem(
             return VerifyOutcome::Inconclusive;
         };
         let mut ante = vec![a_x.clone(), g];
-        // Param type-range conditions, quantifier-scoped.
+        // Param and loop-variable type-range conditions, quantifier-scoped
+        // (same as the inductiveness antecedent in encode_edge_transition).
         ante.push(param_range_conds(&problem.params, bv));
+        ante.push(var_range_conds(&problem.vars, bv));
         if let Some(guard) = &edge.guard {
             match cond_to_smt(guard, bv, &bws_all, &signed_all, vars_len) {
                 Some(s) => ante.push(s),
@@ -4323,6 +4509,7 @@ pub(crate) fn verify_template_against_problem(
 
         let mut ante = vec![a_x.clone(), format!("(not {g})")];
         ante.push(param_range_conds(&problem.params, bv));
+        ante.push(var_range_conds(&problem.vars, bv));
         let ante_cond = if ante.len() == 1 {
             ante.into_iter().next().unwrap()
         } else {
@@ -4577,7 +4764,7 @@ fn build_bounded_leap_query(
             LoopInstr::If(..) => {}
             // `+?`/`-?` assignments are ignored for guard collection
             // (the transfer encoding fails closed on them).
-            LoopInstr::AddSat(..) => {}
+            LoopInstr::AddSat(..) | LoopInstr::CopyAddSatVar(..) => {}
         }
     }
     let guard = if guard_parts.is_empty() {
@@ -7152,7 +7339,10 @@ mod tests {
     /// (SMT path — the DBM fast path is gated !bv) re-confirms Verified.
     #[test]
     fn test_mixed_diff_bii_singleton_bv() {
-        let solver = SmtSolver::new("z3");
+        // Solver-bound like `test_mixed_sum_diff_negative_bv`: the operative
+        // bound is the deterministic `BII_QUERY_RLIMIT`, not the 5000 ms
+        // per-query wall clock, which is marginal on a loaded host.
+        let solver = SmtSolver::with_timeout("z3", 1_800_000);
         if !solver.check_version() {
             eprintln!("z3 unavailable — skipping test_mixed_diff_bii_singleton_bv");
             return;
@@ -7217,7 +7407,19 @@ mod tests {
     /// lift under BV.
     #[test]
     fn test_mixed_sum_diff_negative_bv() {
-        let solver = SmtSolver::new("z3");
+        // Solver-bound: the BV ∃∀ Refine/verify queries are budgeted by the
+        // deterministic work bound `BII_QUERY_RLIMIT` (installed by the
+        // driver via `with_query_rlimit`), NOT by a wall clock — the module
+        // contract says elapsed time must not truncate the search. The
+        // default 5000 ms per-query clock fires first on a loaded host (the
+        // suite runs ~2900 tests in parallel): the first Refine query —
+        // which is satisfiable, e.g. the candidate `u_1 ≤ 127` admits the
+        // inductive template `y ∈ [0,127]` — came back "undecided after
+        // 5073 ms (budget 5000 ms): timeout" (RawQueryOutcome::Unknown), and
+        // the driver correctly failed closed with `None` (nothing adopted
+        // yet). Use the same headroom as the other solver-bound tests in
+        // this file so the rlimit is the operative bound, as designed.
+        let solver = SmtSolver::with_timeout("z3", 1_800_000);
         if !solver.check_version() {
             eprintln!("z3 unavailable — skipping test_mixed_sum_diff_negative_bv");
             return;

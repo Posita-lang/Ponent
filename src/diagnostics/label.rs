@@ -162,7 +162,7 @@ pub struct Label<'a> {
 pub enum LabelIdentity<'a> {
     Text(&'a str),
     Slug(&'static str),
-    Slug1(&'static str, Cow<'a, str>),
+    Slug1(&'static str, &'a str),
     SlugN(&'static str, &'a [(&'static str, Cow<'a, str>)]),
 }
 
@@ -173,7 +173,7 @@ impl<'a> LabelText<'a> {
         match self {
             LabelText::Text(text) => LabelIdentity::Text(text.as_ref()),
             LabelText::Slug(slug) => LabelIdentity::Slug(slug),
-            LabelText::Slug1(slug, arg) => LabelIdentity::Slug1(slug, arg.clone()),
+            LabelText::Slug1(slug, arg) => LabelIdentity::Slug1(slug, arg.as_ref()),
             LabelText::SlugN(slug, pairs) => LabelIdentity::SlugN(slug, pairs),
         }
     }

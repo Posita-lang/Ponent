@@ -826,7 +826,17 @@ impl<'input> TypeContext<'input> {
             | TypeData::Exists { base: body, .. }
             | TypeData::Poly { body, .. } => ck(self, *body, kappa_map),
             TypeData::Mu { body, .. } | TypeData::Nu { body, .. } => ck(self, *body, kappa_map),
-            TypeData::AssociatedType { self_ty, .. } => ck(self, *self_ty, kappa_map),
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                let result = ck(self, *self_ty, kappa_map);
+                if args
+                    .iter()
+                    .any(|&arg| matches!(ck(self, arg, kappa_map), Characteristic::Undecidable))
+                {
+                    Characteristic::Undecidable
+                } else {
+                    result
+                }
+            }
             _ => Characteristic::FiniteExhaustible(usize::MAX),
         }
     }

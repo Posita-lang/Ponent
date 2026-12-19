@@ -579,6 +579,8 @@ fn compile_frontend<'a>(
             return Err(diagnostics);
         }
     };
+    let mut parse_warnings = std::mem::take(&mut parser.warnings);
+    attach_source_to_diags(&mut parse_warnings, source, file);
     let target = match resolve_target(&opts.target) {
         Ok(t) => t,
         Err(msg) => return Err(vec![Diagnostic::error(msg)]),
@@ -598,6 +600,7 @@ fn compile_frontend<'a>(
         file,
         opts.enable_experimental,
     );
+    all_diags.extend(parse_warnings);
     // From here the session owns the pipeline state, so a query can be handed
     // all of it through one provider.
     let mut session = CompilerSession::new(ctx, symbols, trait_env, resolution_map, target);
@@ -743,9 +746,16 @@ fn run_mir<'a>(
         use std::io::Write as _;
         let stdout = std::io::stdout();
         let mut out = std::io::BufWriter::new(stdout.lock());
+        let lowering_context = mir::build::MirLoweringContext::from_program(hir_program);
         for item in &hir_program.items {
             if matches!(item, hir::hir::HirStmt::FunctionDef { .. }) {
-                let _ = writeln!(out, "{}", mir::build::lower_function(item).pretty());
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    mir::build::lower_function_with_context(item, &lowering_context).pretty()
+                );
+            } else if let Some(body) = mir::build::lower_global_binding(item, &lowering_context) {
+                let _ = writeln!(out, "{}", body.pretty());
             }
         }
         let _ = out.flush();

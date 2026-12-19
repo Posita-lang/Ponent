@@ -377,8 +377,11 @@ fn collect_generic_params_rec<'input>(
             }
             collect_generic_params_rec(*ret, ctx, set, bound);
         }
-        TypeData::AssociatedType { self_ty, .. } => {
-            collect_generic_params_rec(*self_ty, ctx, set, bound)
+        TypeData::AssociatedType { self_ty, args, .. } => {
+            collect_generic_params_rec(*self_ty, ctx, set, bound);
+            for arg in args {
+                collect_generic_params_rec(*arg, ctx, set, bound);
+            }
         }
         TypeData::Forall {
             param_index, body, ..
@@ -443,15 +446,11 @@ fn collect_bare_generic_params<'input>(
         TypeData::GenericParam { index, .. } => {
             set.insert(*index);
         }
-        TypeData::Adt { args, .. } => {
-            for a in args {
-                if let TypeData::GenericParam { index, .. } = ctx.get(*a) {
-                    set.insert(*index);
-                } else {
-                    set.extend(collect_bare_generic_params(*a, ctx));
-                }
-            }
-        }
+        // A parameter appearing inside an ADT constructor is covered by that
+        // constructor (e.g. `T` in `Option<T>` is not a bare head variable).
+        // Such impls are structurally decreasing and need no where-clause
+        // context for the Coverage condition.
+        TypeData::Adt { .. } => {}
         TypeData::Tuple { elems } => {
             for e in elems {
                 if let TypeData::GenericParam { index, .. } = ctx.get(*e) {
@@ -797,6 +796,7 @@ mod tests {
         // Must register the type in the symbol table so the orphan rule check can find it
         let binding = crate::hir::symbol::TypeBinding {
             def_id: type_id,
+            is_pub: true,
             params: vec![],
             kind: crate::hir::symbol::TypeKind::Struct,
             span: crate::ast::Span::new(FileId::DUMMY, 0, 0),

@@ -268,8 +268,7 @@ impl HtmlRenderer {
         // Output is context-window-sized, not file-sized; cap the hint so a
         // large source does not over-reserve.
         let hint = diag
-            .source
-            .as_ref()
+            .source()
             .map_or(512, |s| (s.len() / 4).clamp(512, 16 * 1024));
         out.reserve(hint);
         let html = out;
@@ -335,7 +334,7 @@ impl HtmlRenderer {
         // resolve the primary span to `file:line:col` (1-based) instead of the
         // opaque byte range; build the line index up front so both the span
         // header and the source section below share it.
-        let source_ctx = diag.source.as_ref();
+        let source_ctx = diag.source();
         let mut idx_opt: Option<LineIndex<'_>> = None;
         if let Some(source) = source_ctx {
             // Only build it when something below actually reads line/column:
@@ -366,7 +365,7 @@ impl HtmlRenderer {
 
         if let Some(span) = diag.spans.first() {
             html.push_str("<div class='span'>at ");
-            match (&idx_opt, diag.source.as_ref()) {
+            match (&idx_opt, diag.source()) {
                 (Some(idx), Some(source)) => {
                     // Stream the location: the old `format!` built one
                     // `String` and `escape` built a second, per diagnostic.

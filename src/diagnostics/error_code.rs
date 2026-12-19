@@ -382,6 +382,25 @@ fn cached_slot_string(
         .get_or_init(|| build().into_boxed_str())
 }
 
+/// Look up a port-set slot cache, bypassing it under the per-thread test override.
+///
+/// The axiom "an override is present ⇒ never consult or populate a port-set cache" is the
+/// soundness argument for per-thread ports (`override_ports_do_not_leak_across_threads`).  One
+/// definition so a future port-set consumer cannot forget the bypass; under
+/// `cfg(not(test))` the branch compiles out and release code is unchanged.
+#[inline]
+fn cached_port_slot(
+    cache: &'static SlotCache,
+    slot: u16,
+    build: impl FnOnce() -> String,
+) -> std::borrow::Cow<'static, str> {
+    #[cfg(test)]
+    if port_is_overridden() {
+        return std::borrow::Cow::Owned(build());
+    }
+    std::borrow::Cow::Borrowed(cached_slot_string(cache, slot, build))
+}
+
 /// Set the port for the local explain server.  Called by the CLI before
 /// displaying error code URLs.
 ///
@@ -558,7 +577,9 @@ pub(crate) fn explain_url_with_port(code: &str, port: Option<u16>) -> String {
 /// Build the local explain-server URL for a raw (possibly unknown) code.
 ///
 /// Single source of truth for the `http://127.0.0.1:<port>/<code>` form, used
-/// by [`ErrCode::url`] and by the CLI when opening the browser.  The code is
+/// by the CLI when opening the browser and by tests.  The `ErrCode::url` path reaches
+/// the same format through `explain_url_with_port` → `explain_server_url_into` (the
+/// format itself lives there so the two callers cannot drift).  The code is
 /// percent-encoded as one path segment so untrusted input cannot escape the
 /// segment or smuggle control characters into the URL.
 pub(crate) fn explain_server_url(port: u16, code: &str) -> CompactString {
@@ -905,9 +926,6 @@ pub(crate) struct ErrCodeInner {
     pub(crate) canonical: &'static str,
     /// Resolved registry entry, when there is one.
     pub(crate) entry: Option<&'static CodeEntry>,
-    /// `true` for a validated registry spelling: `display` is printable ASCII
-    /// and needs no terminal sanitization.
-    pub(crate) known: bool,
     /// Documentation URL (no explain server running).
     pub(crate) doc_url: &'static str,
     /// OSC 8 hyperlink wrapping that URL.
@@ -1250,6 +1268,17 @@ fn other_repr(raw: CompactString, canonical: Option<&'static ErrCodeInner>) -> E
     let slot = canonical
         .map(|inner| inner.slot)
         .or_else(|| code_slot(raw.as_str()).map(|s| s as u16));
+    // Pin the two documented invariants consumers lean on: B ⇒ slot == inner.slot, and the
+    // C-state theorem (canonical.is_none() ∧ slot.is_some() ⇒ the raw spelling is canonical),
+    // which licenses the port-unset DOC arm's omitted `cacheable` guard and the intern
+    // substitution.  Debug-only: one Option compare on a cold path, zero release cost.
+    debug_assert_eq!(
+        slot,
+        canonical
+            .map(|i| i.slot)
+            .or_else(|| code_slot(raw.as_str()).map(|s| s as u16)),
+        "slot must derive from exactly the documented sources"
+    );
     // The one class whose payload is fully determined by its slot: shape-valid, unregistered, and
     // therefore a single possible spelling per slot.  Share it instead of rebuilding the payload and
     // its memos per diagnostic.  `get_or_init` parks a losing racer, the same protocol as the URL
@@ -1716,14 +1745,10 @@ impl ErrCode {
         // fixed once (`set_explain_port`), so it keeps its slot cache — except
         // under the per-thread test override, where "one port per process" no
         // longer holds and a cross-thread hit would serve another port's URL.
-        #[cfg(test)]
-        if port_is_overridden() {
-            return std::borrow::Cow::Owned(explain_url_with_port(self.canonical(), Some(port)));
-        }
         static URL_CACHE: SlotCache = new_slot_cache();
-        std::borrow::Cow::Borrowed(cached_slot_string(&URL_CACHE, slot, || {
+        cached_port_slot(&URL_CACHE, slot, || {
             explain_url_with_port(self.canonical(), Some(port))
-        }))
+        })
     }
 
     /// The diagnostic URL, formatted as an ANSI hyperlink if the terminal supports it.
@@ -1812,14 +1837,8 @@ impl ErrCode {
         // Same override exception as `url`: the wrapper embeds the port through
         // its URL, so a cross-thread hit under the test override would serve
         // another port's hyperlink.
-        #[cfg(test)]
-        if port_is_overridden() {
-            return std::borrow::Cow::Owned(self.url_ansi_build(Some(port)));
-        }
         static URL_ANSI_CACHE: SlotCache = new_slot_cache();
-        std::borrow::Cow::Borrowed(cached_slot_string(&URL_ANSI_CACHE, slot, || {
-            self.url_ansi_build(Some(port))
-        }))
+        cached_port_slot(&URL_ANSI_CACHE, slot, || self.url_ansi_build(Some(port)))
     }
 
     /// Uncached core of [`url_ansi`](Self::url_ansi): build the OSC 8 hyperlink
@@ -2112,7 +2131,6 @@ const _: () = {
             const_str::equal!(CODE_INNER[i].display, entry.code),
             "CODE_INNER/CODE_TABLE disagree on the display spelling"
         );
-        assert!(CODE_INNER[i].known, "a registry entry must be marked known");
         // Pointer identity is not expressible in const eval ("pointers do not have
         // an integer value"), so the pairing is checked on the payload's own
         // identifying fields — which is what a reordering would break anyway: if the
@@ -2385,7 +2403,7 @@ pub fn category_siblings_of(code: &str, max: usize) -> &'static [&'static str] {
 mod tests {
     /// The user-visible contract of [`set_explain_port`]: a render made before
     /// the port is known keeps the documentation host, a render after it yields
-    /// the localhost link, and the country does not stick.  Driven through the
+    /// the localhost link, and the override does not stick.  Driven through the
     /// test-only override because the real global is set-once.
     #[test]
     fn url_flips_between_doc_and_localhost_across_the_override() {
@@ -2415,14 +2433,17 @@ mod tests {
         );
     }
 
-    /// `of` is the compile-time twin of `new` for canonical registry spellings: same object, but
-    /// an unregistered or misshapen literal is a build error at the call site rather than a runtime
-    /// "unknown error" degradation the scanner-only guard never sees in dist builds.
+    /// The generated compile-time `ErrCode` consts match `new` for canonical registry
+    /// spellings: a typo'd constant fails to compile at the call site, with no runtime
+    /// `ErrCode::of` index rebuild and no panic path.
     #[test]
     fn const_of_matches_new_for_registry_codes() {
         // Const context: this fails to COMPILE if `E030` is ever dropped from the registry.
-        const E030: ErrCode = ErrCode::of("E030");
+        const E030: ErrCode = super::codes::E030;
+        // `of` remains as the const-context alias; it must agree with the generated const.
+        const VIA_OF: ErrCode = ErrCode::of("E030");
         let runtime = ErrCode::new("E030");
+        assert_eq!(E030, VIA_OF);
         assert_eq!(E030.code(), runtime.code());
         assert_eq!(E030.title(), runtime.title());
         assert_eq!(E030.category(), runtime.category());
@@ -3394,7 +3415,6 @@ mod tests {
         assert_eq!(super::CODE_INNER.len(), super::CODE_TABLE.len());
         for (i, inner) in super::CODE_INNER.iter().enumerate() {
             let entry = &super::CODE_TABLE[i];
-            assert!(inner.known, "{}", entry.code);
             assert_eq!(inner.display, entry.code);
             assert_eq!(inner.canonical, entry.code);
             assert!(std::ptr::eq(

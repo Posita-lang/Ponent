@@ -76,6 +76,7 @@ pub(crate) enum LoopInstr {
     ConstVar(usize, i128),
     CopyVar(usize, usize),
     CopyAddVar(usize, usize, i128),
+    CopyAddSatVar(usize, usize, i128),
     TestLe(usize, i128),
     TestGe(usize, i128),
     TestDiffLe(usize, usize, i128),
@@ -237,6 +238,7 @@ fn apply_loop_instr(
         LoopInstr::ConstVar(i, c) => dbm.assign_const_var(*i, *c),
         LoopInstr::CopyVar(i, j) => dbm.assign_copy_var(*i, *j),
         LoopInstr::CopyAddVar(i, j, c) => dbm.assign_copy_add_var(*i, *j, *c),
+        LoopInstr::CopyAddSatVar(i, j, c) => dbm.assign_copy_add_var(*i, *j, *c),
         LoopInstr::TestLe(i, c) => dbm.test_le_var(*i, *c),
         LoopInstr::TestGe(i, c) => dbm.test_ge_var(*i, *c),
         LoopInstr::TestDiffLe(i, j, c) => dbm.test_diff_le(*i, *j, *c),
@@ -319,6 +321,7 @@ fn fuse_adjacent_instrs(instrs: &[LoopInstr]) -> Vec<LoopInstr> {
                         | LoopInstr::CopyVar(j, _)
                         | LoopInstr::AddSat(j, _)
                         | LoopInstr::CopyAddVar(j, _, _)
+                        | LoopInstr::CopyAddSatVar(j, _, _)
                             if *i == *j =>
                         {
                             dead = true;
@@ -351,6 +354,7 @@ fn fuse_adjacent_instrs(instrs: &[LoopInstr]) -> Vec<LoopInstr> {
                         | LoopInstr::CopyVar(j, _)
                         | LoopInstr::AddSat(j, _)
                         | LoopInstr::CopyAddVar(j, _, _)
+                        | LoopInstr::CopyAddSatVar(j, _, _)
                             if *i == *j =>
                         {
                             dead = true;
@@ -513,7 +517,7 @@ fn collect_thresholds(ins: &LoopInstr, out: &mut Vec<i128>) {
             out.push(c.saturating_sub(1));
         }
         LoopInstr::TestDiffLe(_, _, c) => out.push(*c),
-        LoopInstr::CopyAddVar(_, _, c) => out.push(*c),
+        LoopInstr::CopyAddVar(_, _, c) | LoopInstr::CopyAddSatVar(_, _, c) => out.push(*c),
         LoopInstr::CopyVar(..) => {}
         LoopInstr::If(_, t, e) => {
             for i in t.iter().chain(e.iter()) {
@@ -548,7 +552,8 @@ fn writes_var(instrs: &[LoopInstr], v: usize) -> bool {
         | LoopInstr::AddSat(i, _)
         | LoopInstr::ConstVar(i, _)
         | LoopInstr::CopyVar(i, _)
-        | LoopInstr::CopyAddVar(i, _, _) => *i == v,
+        | LoopInstr::CopyAddVar(i, _, _)
+        | LoopInstr::CopyAddSatVar(i, _, _) => *i == v,
         LoopInstr::TestLe(..) | LoopInstr::TestGe(..) | LoopInstr::TestDiffLe(..) => false,
         LoopInstr::If(_, t, e) => writes_var(t, v) || writes_var(e, v),
     })
@@ -710,113 +715,136 @@ pub(crate) fn hir_loop_to_loop_instrs<'input>(
     let mut instrs = Vec::new();
 
     // 2. The guard first.
-    match cond {
-        HirExpr::BinaryOp {
-            op, left, right, ..
-        } => {
-            let (i, j, c) = match (left.as_ref(), right.as_ref()) {
-                (HirExpr::Ident(i, _, _), HirExpr::Literal(crate::ast::Literal::Int(c), _, _)) => {
-                    (i, None, Some(c.clone()))
-                }
-                (HirExpr::Ident(i, _, _), HirExpr::Ident(j, _, _)) => (i, Some(j), None),
-                // Wrap expressions in conditions (`i +% 0 < j`): only the
-                // IDENTITY wrap (`+% 0`) is faithful to the diff-guard
-                // abstraction — a non-zero wrap makes the condition a
-                // modular relation that `i − j ≤ c` cannot express
-                // without wrap drift (the guard would model a different
-                // loop). Fail closed (untranslatable) on non-identity
-                // wraps rather than verify the wrong loop.
-                (
-                    HirExpr::BinaryOp {
-                        op: crate::ast::BinOp::AddWrap,
-                        left,
-                        right,
-                        ..
-                    },
-                    HirExpr::Ident(j, _, _),
-                ) => {
-                    let (
-                        HirExpr::Ident(i, _, _),
-                        HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
-                    ) = (left.as_ref(), right.as_ref())
-                    else {
-                        return None;
-                    };
-                    if *c != 0 {
-                        return None;
-                    }
-                    (i, Some(j), None)
-                }
-                // Mirror: `j > i +% 0` / `j >= i +% 0` — the wrap is on
-                // the RIGHT operand. SOURCE order (lhs = outer, rhs =
-                // inner): the op arms below handle the direction
-                // (`<`/`<=` keep the pair, `>`/`>=` swap), so every
-                // operator is correct for both wrap shapes.
-                (
-                    HirExpr::Ident(outer, _, _),
-                    HirExpr::BinaryOp {
-                        op: crate::ast::BinOp::AddWrap,
-                        left,
-                        right,
-                        ..
-                    },
-                ) => {
-                    let (
-                        HirExpr::Ident(inner, _, _),
-                        HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
-                    ) = (left.as_ref(), right.as_ref())
-                    else {
-                        return None;
-                    };
-                    if *c != 0 {
-                        return None;
-                    }
-                    // Source order (lhs = outer, rhs = inner): the op arms
-                    // below handle the direction (`<`/`<=` keep the pair,
-                    // `>`/`>=` swap).
-                    (outer, Some(inner), None)
-                }
-                _ => return None,
+    let HirExpr::BinaryOp {
+        op, left, right, ..
+    } = cond
+    else {
+        return None;
+    };
+    // Normalize `Literal op Ident` to `Ident op' Literal` so `10 > i`
+    // follows the same path as `i < 10` (mirrors `hir_cond_to_cond`).
+    let (op, left, right) = if matches!(
+        left.as_ref(),
+        HirExpr::Literal(crate::ast::Literal::Int(_), _, _)
+    ) && matches!(right.as_ref(), HirExpr::Ident(_, _, _))
+    {
+        (flip_cmp_op(*op)?, right.as_ref(), left.as_ref())
+    } else {
+        (*op, left.as_ref(), right.as_ref())
+    };
+    let (i, j, c) = match (left, right) {
+        (
+            HirExpr::Ident(i, _, _),
+            HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
+        ) => (i, None, Some(c.clone())),
+        (HirExpr::Ident(i, _, _), HirExpr::Ident(j, _, _)) => (i, Some(j), None),
+        // Wrap expressions in conditions (`i +% 0 < j`): only the
+        // IDENTITY wrap (`+% 0`) is faithful to the diff-guard
+        // abstraction — a non-zero wrap makes the condition a
+        // modular relation that `i − j ≤ c` cannot express
+        // without wrap drift (the guard would model a different
+        // loop). Fail closed (untranslatable) on non-identity
+        // wraps rather than verify the wrong loop.
+        (
+            HirExpr::BinaryOp {
+                op: crate::ast::BinOp::AddWrap,
+                left,
+                right,
+                ..
+            },
+            HirExpr::Ident(j, _, _),
+        ) => {
+            let (
+                HirExpr::Ident(i, _, _),
+                HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
+            ) = (left.as_ref(), right.as_ref())
+            else {
+                return None;
             };
-
-            match (op, j, c) {
-                (crate::ast::BinOp::Lt, None, Some(c)) => {
-                    // `i < c` ⟺ `i ≤ c-1`; `c = i128::MIN` cannot decrement
-                    // — the guard `i < MIN` is always false, so the loop is
-                    // untranslatable (fail-closed, no panic/wrap).
-                    instrs.push(LoopInstr::TestLe(idx(*i)?, c.checked_sub(1)?));
-                }
-                (crate::ast::BinOp::Le, None, Some(c)) => {
-                    instrs.push(LoopInstr::TestLe(idx(*i)?, c.to_i128()?));
-                }
-                // Constant lower bound: `i > c` ⟺ `i ≥ c+1`; `c =
-                // i128::MAX` cannot increment — `i > MAX` is always false
-                // (i is i128), the loop never runs, untranslatable
-                // (fail-closed, symmetric with `i < MIN`).
-                (crate::ast::BinOp::Gt, None, Some(c)) => {
-                    instrs.push(LoopInstr::TestGe(idx(*i)?, c.checked_add(1)?));
-                }
-                (crate::ast::BinOp::Ge, None, Some(c)) => {
-                    instrs.push(LoopInstr::TestGe(idx(*i)?, c.to_i128()?));
-                }
-                (crate::ast::BinOp::Lt, Some(j), None) => {
-                    instrs.push(LoopInstr::TestDiffLe(idx(*i)?, idx(*j)?, -1));
-                }
-                (crate::ast::BinOp::Le, Some(j), None) => {
-                    instrs.push(LoopInstr::TestDiffLe(idx(*i)?, idx(*j)?, 0));
-                }
-                // `i > j` ⟺ `j − i ≤ −1` — the pair (i, j) is SOURCE order,
-                // so `>`/`>=` must swap the operands (unlike `<`/`<=`).
-                // This covers the plain `j > i` shape AND the wrap mirrors
-                // `j > i +% 0` / `i > j +% 0`, all with source order (i, j).
-                (crate::ast::BinOp::Gt, Some(j), None) => {
-                    instrs.push(LoopInstr::TestDiffLe(idx(*j)?, idx(*i)?, -1));
-                }
-                (crate::ast::BinOp::Ge, Some(j), None) => {
-                    instrs.push(LoopInstr::TestDiffLe(idx(*j)?, idx(*i)?, 0));
-                }
-                _ => return None,
+            if *c != 0 {
+                return None;
             }
+            (i, Some(j), None)
+        }
+        // Mirror: `j > i +% 0` / `j >= i +% 0` — the wrap is on the
+        // RIGHT operand. SOURCE order (lhs = outer, rhs =
+        // inner): the op arms below handle the direction
+        // (`<`/`<=` keep the pair, `>`/`>=` swap), so every
+        // operator is correct for both wrap shapes.
+        (
+            HirExpr::Ident(outer, _, _),
+            HirExpr::BinaryOp {
+                op: crate::ast::BinOp::AddWrap,
+                left,
+                right,
+                ..
+            },
+        ) => {
+            let (
+                HirExpr::Ident(inner, _, _),
+                HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
+            ) = (left.as_ref(), right.as_ref())
+            else {
+                return None;
+            };
+            if *c != 0 {
+                return None;
+            }
+            (outer, Some(inner), None)
+        }
+        _ => return None,
+    };
+
+    match (op, j, c) {
+        (crate::ast::BinOp::Lt, None, Some(c)) => {
+            // `i < c` ⟺ `i ≤ c-1`; `c = i128::MIN` cannot decrement —
+            // the guard `i < MIN` is always false, so the loop is
+            // untranslatable (fail-closed, no panic/wrap).
+            instrs.push(LoopInstr::TestLe(idx(*i)?, c.checked_sub(1)?));
+        }
+        (crate::ast::BinOp::Le, None, Some(c)) => {
+            instrs.push(LoopInstr::TestLe(idx(*i)?, c.to_i128()?));
+        }
+        // Constant lower bound: `i > c` ⟺ `i ≥ c+1`; `c =
+        // i128::MAX` cannot increment — `i > MAX` is always false
+        // (i is i128), the loop never runs, untranslatable
+        // (fail-closed, symmetric with `i < MIN`).
+        (crate::ast::BinOp::Gt, None, Some(c)) => {
+            instrs.push(LoopInstr::TestGe(idx(*i)?, c.checked_add(1)?));
+        }
+        (crate::ast::BinOp::Ge, None, Some(c)) => {
+            instrs.push(LoopInstr::TestGe(idx(*i)?, c.to_i128()?));
+        }
+        // `i == c` is the conjunction `i ≤ c ∧ i ≥ c`; keeping both
+        // inequalities preserves the DBM representation.
+        (crate::ast::BinOp::Eq, None, Some(c)) => {
+            let i_idx = idx(*i)?;
+            let v = c.to_i128()?;
+            instrs.push(LoopInstr::TestLe(i_idx, v));
+            instrs.push(LoopInstr::TestGe(i_idx, v));
+        }
+        (crate::ast::BinOp::Lt, Some(j), None) => {
+            instrs.push(LoopInstr::TestDiffLe(idx(*i)?, idx(*j)?, -1));
+        }
+        (crate::ast::BinOp::Le, Some(j), None) => {
+            instrs.push(LoopInstr::TestDiffLe(idx(*i)?, idx(*j)?, 0));
+        }
+        // `i > j` ⟺ `j − i ≤ −1` — the pair (i, j) is SOURCE order,
+        // so `>`/`>=` must swap the operands (unlike `<`/`<=`).
+        // This covers the plain `j > i` shape AND the wrap mirrors
+        // `j > i +% 0` / `i > j +% 0`, all with source order (i, j).
+        (crate::ast::BinOp::Gt, Some(j), None) => {
+            instrs.push(LoopInstr::TestDiffLe(idx(*j)?, idx(*i)?, -1));
+        }
+        (crate::ast::BinOp::Ge, Some(j), None) => {
+            instrs.push(LoopInstr::TestDiffLe(idx(*j)?, idx(*i)?, 0));
+        }
+        // `i == j` is `i − j ≤ 0 ∧ j − i ≤ 0`.
+        (crate::ast::BinOp::Eq, Some(j), None) => {
+            let i_idx = idx(*i)?;
+            let j_idx = idx(*j)?;
+            instrs.push(LoopInstr::TestDiffLe(i_idx, j_idx, 0));
+            instrs.push(LoopInstr::TestDiffLe(j_idx, i_idx, 0));
         }
         _ => return None,
     }
@@ -828,203 +856,17 @@ pub(crate) fn hir_loop_to_loop_instrs<'input>(
                 name: Some(n),
                 value: Some(v),
                 ..
-            } => match v.as_ref() {
-                // `i := i + c` (and the wrap variant `i := i +% c` — the
-                // wrap loop is then recognized by `hir_uses_wrap` and
-                // synthesized/verified under bit-vector semantics; the
-                // saturating `i := i +? c` becomes AddSat).
-                HirExpr::BinaryOp {
-                    op, left, right, ..
-                } if matches!(left.as_ref(), HirExpr::Ident(l, _, _) if l == n) => {
-                    if let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) = right.as_ref() {
-                        match op {
-                            crate::ast::BinOp::AddSaturate => {
-                                instrs.push(LoopInstr::AddSat(idx(*n)?, c.to_i128()?));
-                            }
-                            // Type-level policy (suffix > type policy >
-                            // default trap) — a
-                            // PLAIN `+` on a saturating type is
-                            // saturating; `+%` (explicit wrap) overrides
-                            // the policy.
-                            crate::ast::BinOp::Add
-                                if policy_of(*n) == Some(crate::ast::OverflowPolicy::Saturate) =>
-                            {
-                                instrs.push(LoopInstr::AddSat(idx(*n)?, c.to_i128()?));
-                            }
-                            crate::ast::BinOp::Add | crate::ast::BinOp::AddWrap => {
-                                instrs.push(LoopInstr::AddVar(idx(*n)?, c.to_i128()?));
-                            }
-                            _ => return None,
-                        }
-                    } else {
-                        return None;
-                    }
-                }
-                // `i := i - c` (and `i := i -% c`) — the decreasing-counter
-                // shape (`while i > 0 { i = i - 1; }`), without which no
-                // descending loop was translatable and a `decreases`
-                // clause on it was unconditionally rejected. The
-                // saturating `i := i -? c` becomes AddSat(−c).
-                HirExpr::BinaryOp {
-                    op, left, right, ..
-                } if matches!(left.as_ref(), HirExpr::Ident(l, _, _) if l == n) => {
-                    if let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) = right.as_ref() {
-                        match op {
-                            crate::ast::BinOp::SubSaturate => {
-                                instrs.push(LoopInstr::AddSat(idx(*n)?, -c));
-                            }
-                            // Plain `-` on a saturating type (type-level
-                            // policy — suffix overrides).
-                            crate::ast::BinOp::Sub
-                                if policy_of(*n) == Some(crate::ast::OverflowPolicy::Saturate) =>
-                            {
-                                instrs.push(LoopInstr::AddSat(idx(*n)?, -c));
-                            }
-                            crate::ast::BinOp::Sub | crate::ast::BinOp::SubWrap => {
-                                instrs.push(LoopInstr::AddVar(idx(*n)?, -c));
-                            }
-                            _ => return None,
-                        }
-                    } else {
-                        return None;
-                    }
-                }
-                // `i := c`
-                HirExpr::Literal(crate::ast::Literal::Int(c), _, _) => {
-                    instrs.push(LoopInstr::ConstVar(idx(*n)?, c.to_i128()?));
-                }
-                // `i := j`
-                HirExpr::Ident(j, _, _) => {
-                    instrs.push(LoopInstr::CopyVar(idx(*n)?, idx(*j)?));
-                }
-                _ => return None,
-            },
-
-            // The standard counter syntax `i = i + 1` / `i += 1` is
-            // lowered to `HirStmt::Assign` (not `VariableDef`) — without
-            // this branch every ordinary loop was untranslatable and the
-            // BII/octagon/invariant pipeline was inert (a declared
-            // invariant was unconditionally rejected).
+            } => {
+                instrs.push(lower_simple_assignment(*n, None, v.as_ref(), &idx, policy_of)?);
+            }
             HirStmt::Assign {
                 target, op, value, ..
             } => {
-                // Target must be a plain variable (`i`).
                 let HirExpr::Ident(n, _, _) = target.as_ref() else {
                     return None;
                 };
-                match op {
-                    // `i += c` (compound assignment): `op: Some(Add)`, and
-                    // the wrap variant `i +%= c` (`op: Some(AddWrap)`);
-                    // likewise the decreasing forms `i -= c` / `i -%= c`;
-                    // the saturating `i +?= c` / `i -?= c` become AddSat.
-                    Some(
-                        crate::ast::BinOp::Add
-                        | crate::ast::BinOp::AddWrap
-                        | crate::ast::BinOp::AddSaturate
-                        | crate::ast::BinOp::Sub
-                        | crate::ast::BinOp::SubWrap
-                        | crate::ast::BinOp::SubSaturate,
-                    ) => {
-                        if let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) = value.as_ref()
-                        {
-                            let (saturating, delta) = match op {
-                                Some(crate::ast::BinOp::AddSaturate) => (true, c.to_i128()?),
-                                Some(crate::ast::BinOp::SubSaturate) => (true, -c),
-                                Some(crate::ast::BinOp::Sub | crate::ast::BinOp::SubWrap) => {
-                                    (false, -c)
-                                }
-                                // Plain `+=` on a saturating type
-                                // (type-level policy — suffix overrides).
-                                Some(crate::ast::BinOp::Add)
-                                    if policy_of(*n)
-                                        == Some(crate::ast::OverflowPolicy::Saturate) =>
-                                {
-                                    (true, c.to_i128()?)
-                                }
-                                _ => (false, c.to_i128()?),
-                            };
-                            if saturating {
-                                instrs.push(LoopInstr::AddSat(idx(*n)?, delta));
-                            } else {
-                                instrs.push(LoopInstr::AddVar(idx(*n)?, delta));
-                            }
-                        } else {
-                            return None;
-                        }
-                    }
-                    None => match value.as_ref() {
-                        // `i = i + c` (and the wrap/saturate variants
-                        // `i = i +% c` / `i = i +? c`).
-                        HirExpr::BinaryOp {
-                            op, left, right, ..
-                        } if matches!(left.as_ref(), HirExpr::Ident(l, _, _) if l == n) => {
-                            if let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) =
-                                right.as_ref()
-                            {
-                                match op {
-                                    crate::ast::BinOp::AddSaturate => {
-                                        instrs.push(LoopInstr::AddSat(idx(*n)?, c.to_i128()?));
-                                    }
-                                    // Plain `+` on a saturating type.
-                                    crate::ast::BinOp::Add
-                                        if policy_of(*n)
-                                            == Some(crate::ast::OverflowPolicy::Saturate) =>
-                                    {
-                                        instrs.push(LoopInstr::AddSat(idx(*n)?, c.to_i128()?));
-                                    }
-                                    crate::ast::BinOp::Add | crate::ast::BinOp::AddWrap => {
-                                        instrs.push(LoopInstr::AddVar(idx(*n)?, c.to_i128()?));
-                                    }
-                                    _ => return None,
-                                }
-                            } else {
-                                return None;
-                            }
-                        }
-                        // `i = i - c` (and the wrap/saturate variants
-                        // `i = i -% c` / `i = i -? c`).
-                        HirExpr::BinaryOp {
-                            op, left, right, ..
-                        } if matches!(left.as_ref(), HirExpr::Ident(l, _, _) if l == n) => {
-                            if let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) =
-                                right.as_ref()
-                            {
-                                match op {
-                                    crate::ast::BinOp::SubSaturate => {
-                                        instrs.push(LoopInstr::AddSat(idx(*n)?, -c));
-                                    }
-                                    // Plain `-` on a saturating type.
-                                    crate::ast::BinOp::Sub
-                                        if policy_of(*n)
-                                            == Some(crate::ast::OverflowPolicy::Saturate) =>
-                                    {
-                                        instrs.push(LoopInstr::AddSat(idx(*n)?, -c));
-                                    }
-                                    crate::ast::BinOp::Sub | crate::ast::BinOp::SubWrap => {
-                                        instrs.push(LoopInstr::AddVar(idx(*n)?, -c));
-                                    }
-                                    _ => return None,
-                                }
-                            } else {
-                                return None;
-                            }
-                        }
-                        // `i = c`
-                        HirExpr::Literal(crate::ast::Literal::Int(c), _, _) => {
-                            instrs.push(LoopInstr::ConstVar(idx(*n)?, c.to_i128()?));
-                        }
-                        // `i = j`
-                        HirExpr::Ident(j, _, _) => {
-                            instrs.push(LoopInstr::CopyVar(idx(*n)?, idx(*j)?));
-                        }
-                        _ => return None,
-                    },
-                    _ => return None,
-                }
+                instrs.push(lower_simple_assignment(*n, *op, value.as_ref(), &idx, policy_of)?);
             }
-            // `if` branches: the condition becomes an
-            // `Ite`-merged path in the lowering; both arms are
-            // straight-line assignment blocks.
             HirStmt::If {
                 cond,
                 then_branch,
@@ -1121,6 +963,103 @@ where
     })
 }
 
+/// Lower one scalar assignment (`n := rhs` or `n op= rhs`) to a
+/// `LoopInstr`. Shared by the loop body and nested `if` blocks so the two
+/// paths cannot drift on saturating arithmetic, wrap suffixes, or
+/// `CopyAddVar` (`i := j + c`) shapes. Unsupported forms fail closed.
+fn lower_simple_assignment<'input, F>(
+    n: Symbol,
+    op: Option<crate::ast::BinOp>,
+    value: &crate::hir::hir::HirExpr<'input>,
+    idx: &F,
+    policy_of: &dyn Fn(Symbol) -> Option<crate::ast::OverflowPolicy>,
+) -> Option<LoopInstr>
+where
+    F: Fn(Symbol) -> Option<usize>,
+{
+    use crate::ast::BinOp;
+    use crate::hir::hir::HirExpr;
+
+    let n_idx = idx(n)?;
+    let saturating_policy = policy_of(n) == Some(crate::ast::OverflowPolicy::Saturate);
+
+    if let Some(op) = op {
+        let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) = value else {
+            return None;
+        };
+        let c = c.to_i128()?;
+        let (saturating, delta) = match op {
+            BinOp::AddSaturate => (true, c),
+            BinOp::SubSaturate => (true, c.checked_neg()?),
+            BinOp::Sub | BinOp::SubWrap => (false, c.checked_neg()?),
+            BinOp::Add if saturating_policy => (true, c),
+            BinOp::Add | BinOp::AddWrap => (false, c),
+            _ => return None,
+        };
+        return Some(if saturating {
+            LoopInstr::AddSat(n_idx, delta)
+        } else {
+            LoopInstr::AddVar(n_idx, delta)
+        });
+    }
+
+    match value {
+        HirExpr::Literal(crate::ast::Literal::Int(c), _, _) => {
+            Some(LoopInstr::ConstVar(n_idx, c.to_i128()?))
+        }
+        HirExpr::Ident(j, _, _) => Some(LoopInstr::CopyVar(n_idx, idx(*j)?)),
+        HirExpr::BinaryOp {
+            op, left, right, ..
+        } => {
+            let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) = right.as_ref() else {
+                return None;
+            };
+            let c = c.to_i128()?;
+            let HirExpr::Ident(lhs, _, _) = left.as_ref() else {
+                return None;
+            };
+            if *lhs == n {
+                let (saturating, delta) = match op {
+                    BinOp::AddSaturate => (true, c),
+                    BinOp::Add if saturating_policy => (true, c),
+                    BinOp::Add | BinOp::AddWrap => (false, c),
+                    BinOp::SubSaturate => (true, c.checked_neg()?),
+                    BinOp::Sub if saturating_policy => (true, c.checked_neg()?),
+                    BinOp::Sub | BinOp::SubWrap => (false, c.checked_neg()?),
+                    _ => return None,
+                };
+                Some(if saturating {
+                    LoopInstr::AddSat(n_idx, delta)
+                } else {
+                    LoopInstr::AddVar(n_idx, delta)
+                })
+            } else {
+                // `n := j + c` / `n := j - c` — copy with constant offset.
+                // The saturating forms (`+?`/`-?`, or plain `+`/`-` on a
+                // saturating type) keep the clamp via CopyAddSatVar.
+                let (saturating, delta) = match op {
+                    BinOp::AddSaturate => (true, c),
+                    BinOp::SubSaturate => (true, c.checked_neg()?),
+                    BinOp::AddWrap | BinOp::SubWrap => {
+                        (false, if *op == BinOp::AddWrap { c } else { c.checked_neg()? })
+                    }
+                    BinOp::Add if saturating_policy => (true, c),
+                    BinOp::Sub if saturating_policy => (true, c.checked_neg()?),
+                    BinOp::Add => (false, c),
+                    BinOp::Sub => (false, c.checked_neg()?),
+                    _ => return None,
+                };
+                Some(if saturating {
+                    LoopInstr::CopyAddSatVar(n_idx, idx(*lhs)?, delta)
+                } else {
+                    LoopInstr::CopyAddVar(n_idx, idx(*lhs)?, delta)
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Translate a straight-line statement block (assignment forms and
 /// nested `if`) into loop instructions. Guard
 /// translations (`Test*`) come only from the loop-header condition.
@@ -1140,148 +1079,16 @@ where
                 name: Some(n),
                 value: Some(v),
                 ..
-            } => match v.as_ref() {
-                // `i := i + c` (and the wrap variant `i := i +% c`).
-                HirExpr::BinaryOp {
-                    op: crate::ast::BinOp::Add | crate::ast::BinOp::AddWrap,
-                    left,
-                    right,
-                    ..
-                } if matches!(left.as_ref(), HirExpr::Ident(l, _, _) if l == n) => {
-                    if let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) = right.as_ref() {
-                        out.push(LoopInstr::AddVar(idx(*n)?, c.to_i128()?));
-                    } else {
-                        return None;
-                    }
-                }
-                // `i := i - c` (and `i := i -% c`).
-                HirExpr::BinaryOp {
-                    op: crate::ast::BinOp::Sub | crate::ast::BinOp::SubWrap,
-                    left,
-                    right,
-                    ..
-                } if matches!(left.as_ref(), HirExpr::Ident(l, _, _) if l == n) => {
-                    if let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) = right.as_ref() {
-                        out.push(LoopInstr::AddVar(idx(*n)?, -c));
-                    } else {
-                        return None;
-                    }
-                }
-                // `i := c`
-                HirExpr::Literal(crate::ast::Literal::Int(c), _, _) => {
-                    out.push(LoopInstr::ConstVar(idx(*n)?, c.to_i128()?));
-                }
-                // `i := j`
-                HirExpr::Ident(j, _, _) => {
-                    out.push(LoopInstr::CopyVar(idx(*n)?, idx(*j)?));
-                }
-                _ => return None,
-            },
+            } => {
+                out.push(lower_simple_assignment(*n, None, v.as_ref(), idx, policy_of)?);
+            }
             HirStmt::Assign {
                 target, op, value, ..
             } => {
                 let HirExpr::Ident(n, _, _) = target.as_ref() else {
                     return None;
                 };
-                match op {
-                    Some(
-                        crate::ast::BinOp::Add
-                        | crate::ast::BinOp::AddWrap
-                        | crate::ast::BinOp::AddSaturate
-                        | crate::ast::BinOp::Sub
-                        | crate::ast::BinOp::SubWrap
-                        | crate::ast::BinOp::SubSaturate,
-                    ) => {
-                        if let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) = value.as_ref()
-                        {
-                            let (saturating, delta) = match op {
-                                Some(crate::ast::BinOp::AddSaturate) => (true, c.to_i128()?),
-                                Some(crate::ast::BinOp::SubSaturate) => (true, -c),
-                                Some(crate::ast::BinOp::Sub | crate::ast::BinOp::SubWrap) => {
-                                    (false, -c)
-                                }
-                                // Plain `+=` on a saturating type
-                                // (type-level policy — suffix overrides).
-                                Some(crate::ast::BinOp::Add)
-                                    if policy_of(*n)
-                                        == Some(crate::ast::OverflowPolicy::Saturate) =>
-                                {
-                                    (true, c.to_i128()?)
-                                }
-                                _ => (false, c.to_i128()?),
-                            };
-                            if saturating {
-                                out.push(LoopInstr::AddSat(idx(*n)?, delta));
-                            } else {
-                                out.push(LoopInstr::AddVar(idx(*n)?, delta));
-                            }
-                        } else {
-                            return None;
-                        }
-                    }
-                    None => match value.as_ref() {
-                        HirExpr::BinaryOp {
-                            op, left, right, ..
-                        } if matches!(left.as_ref(), HirExpr::Ident(l, _, _) if l == n) => {
-                            if let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) =
-                                right.as_ref()
-                            {
-                                match op {
-                                    crate::ast::BinOp::AddSaturate => {
-                                        out.push(LoopInstr::AddSat(idx(*n)?, c.to_i128()?));
-                                    }
-                                    // Plain `+` on a saturating type.
-                                    crate::ast::BinOp::Add
-                                        if policy_of(*n)
-                                            == Some(crate::ast::OverflowPolicy::Saturate) =>
-                                    {
-                                        out.push(LoopInstr::AddSat(idx(*n)?, c.to_i128()?));
-                                    }
-                                    crate::ast::BinOp::Add | crate::ast::BinOp::AddWrap => {
-                                        out.push(LoopInstr::AddVar(idx(*n)?, c.to_i128()?));
-                                    }
-                                    _ => return None,
-                                }
-                            } else {
-                                return None;
-                            }
-                        }
-                        HirExpr::BinaryOp {
-                            op, left, right, ..
-                        } if matches!(left.as_ref(), HirExpr::Ident(l, _, _) if l == n) => {
-                            if let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) =
-                                right.as_ref()
-                            {
-                                match op {
-                                    crate::ast::BinOp::SubSaturate => {
-                                        out.push(LoopInstr::AddSat(idx(*n)?, -c));
-                                    }
-                                    // Plain `-` on a saturating type.
-                                    crate::ast::BinOp::Sub
-                                        if policy_of(*n)
-                                            == Some(crate::ast::OverflowPolicy::Saturate) =>
-                                    {
-                                        out.push(LoopInstr::AddSat(idx(*n)?, -c));
-                                    }
-                                    crate::ast::BinOp::Sub | crate::ast::BinOp::SubWrap => {
-                                        out.push(LoopInstr::AddVar(idx(*n)?, -c));
-                                    }
-                                    _ => return None,
-                                }
-                            } else {
-                                return None;
-                            }
-                        }
-                        HirExpr::Literal(crate::ast::Literal::Int(c), _, _) => {
-                            out.push(LoopInstr::ConstVar(idx(*n)?, c.to_i128()?));
-                        }
-                        HirExpr::Ident(j, _, _) => {
-                            out.push(LoopInstr::CopyVar(idx(*n)?, idx(*j)?));
-                        }
-                        _ => return None,
-                    },
-                    _ => return None,
-                }
+                out.push(lower_simple_assignment(*n, *op, value.as_ref(), idx, policy_of)?);
             }
             // Nested `if` — recursively translated.
             HirStmt::If {
@@ -1549,6 +1356,180 @@ mod tests {
         let (_, instrs) =
             hir_loop_to_loop_instrs(&cond, &plain_stmt, &|_| None).expect("must lower");
         assert!(instrs.iter().any(|i| matches!(i, LoopInstr::AddVar(0, 10))));
+    }
+
+    #[test]
+    fn test_hir_loop_to_loop_instrs_copy_add_and_if_saturate() {
+        use crate::hir::hir::{HirExpr, HirStmt};
+        use crate::hir::types::TypeContext;
+
+        let mut ctx = TypeContext::new();
+        let ty = ctx.int(8, true);
+        let span = crate::ast::Span::new(FileId::DUMMY, 0, 0);
+        let i = Symbol::intern("i");
+        let j = Symbol::intern("j");
+        let cond = HirExpr::BinaryOp {
+            left: Box::new(HirExpr::Ident(i, ty, span)),
+            op: crate::ast::BinOp::Lt,
+            right: Box::new(HirExpr::Literal(
+                crate::ast::Literal::Int(crate::ast::IntLit::Small(10)),
+                ty,
+                span,
+            )),
+            ty,
+            span,
+        };
+        let copy_add = HirStmt::Assign {
+            target: Box::new(HirExpr::Ident(j, ty, span)),
+            op: None,
+            value: Box::new(HirExpr::BinaryOp {
+                left: Box::new(HirExpr::Ident(i, ty, span)),
+                op: crate::ast::BinOp::Add,
+                right: Box::new(HirExpr::Literal(
+                    crate::ast::Literal::Int(crate::ast::IntLit::Small(3)),
+                    ty,
+                    span,
+                )),
+                ty,
+                span,
+            }),
+            span,
+        };
+        let copy_sat = HirStmt::Assign {
+            target: Box::new(HirExpr::Ident(j, ty, span)),
+            op: None,
+            value: Box::new(HirExpr::BinaryOp {
+                left: Box::new(HirExpr::Ident(i, ty, span)),
+                op: crate::ast::BinOp::AddSaturate,
+                right: Box::new(HirExpr::Literal(
+                    crate::ast::Literal::Int(crate::ast::IntLit::Small(2)),
+                    ty,
+                    span,
+                )),
+                ty,
+                span,
+            }),
+            span,
+        };
+        let sat_stmt = HirStmt::VariableDef {
+            kind: crate::ast::VariableKind::Set,
+            mutable: true,
+            type_captures: Vec::new(),
+            name: Some(i),
+            value: Some(Box::new(HirExpr::BinaryOp {
+                left: Box::new(HirExpr::Ident(i, ty, span)),
+                op: crate::ast::BinOp::AddSaturate,
+                right: Box::new(HirExpr::Literal(
+                    crate::ast::Literal::Int(crate::ast::IntLit::Small(1)),
+                    ty,
+                    span,
+                )),
+                ty,
+                span,
+            })),
+            ty,
+            pattern: None,
+            else_branch: None,
+            span,
+        };
+        let if_stmt = HirStmt::If {
+            cond: Box::new(HirExpr::BinaryOp {
+                left: Box::new(HirExpr::Ident(i, ty, span)),
+                op: crate::ast::BinOp::Lt,
+                right: Box::new(HirExpr::Literal(
+                    crate::ast::Literal::Int(crate::ast::IntLit::Small(5)),
+                    ty,
+                    span,
+                )),
+                ty,
+                span,
+            }),
+            then_branch: vec![sat_stmt],
+            else_branch: None,
+            span,
+        };
+        let body = [copy_add, copy_sat, if_stmt];
+        let (vars, instrs) =
+            hir_loop_to_loop_instrs(&cond, &body, &|_| None).expect("must lower");
+        let i_idx = vars.iter().position(|s| *s == i).unwrap();
+        let j_idx = vars.iter().position(|s| *s == j).unwrap();
+        assert!(
+            instrs
+                .iter()
+                .any(|ins| matches!(ins, LoopInstr::CopyAddVar(a, b, 3) if *a == j_idx && *b == i_idx)),
+            "j := i + 3 must lower to CopyAddVar; got {instrs:?}"
+        );
+        assert!(
+            instrs.iter().any(|ins| matches!(
+                ins,
+                LoopInstr::CopyAddSatVar(a, b, 2) if *a == j_idx && *b == i_idx
+            )),
+            "j := i +? 2 must lower to CopyAddSatVar; got {instrs:?}"
+        );
+        assert!(
+            instrs.iter().any(|ins| matches!(
+                ins,
+                LoopInstr::If(_, then, _)
+                    if then.iter().any(|t| matches!(t, LoopInstr::AddSat(a, 1) if *a == i_idx))
+            )),
+            "saturating assignment inside if must lower to AddSat; got {instrs:?}"
+        );
+    }
+
+    #[test]
+    fn test_hir_loop_to_loop_instrs_guard_normalization_and_eq() {
+        use crate::hir::hir::{HirExpr, HirStmt};
+        use crate::hir::types::TypeContext;
+
+        let mut ctx = TypeContext::new();
+        let ty = ctx.int(8, true);
+        let span = crate::ast::Span::new(FileId::DUMMY, 0, 0);
+        let i = Symbol::intern("i");
+        let lit = |n: i128| {
+            HirExpr::Literal(
+                crate::ast::Literal::Int(crate::ast::IntLit::Small(n)),
+                ty,
+                span,
+            )
+        };
+        let ident = || HirExpr::Ident(i, ty, span);
+        let body = [HirStmt::Assign {
+            target: Box::new(ident()),
+            op: None,
+            value: Box::new(HirExpr::BinaryOp {
+                left: Box::new(ident()),
+                op: crate::ast::BinOp::Add,
+                right: Box::new(lit(1)),
+                ty,
+                span,
+            }),
+            span,
+        }];
+
+        // `10 > i` normalizes to `i < 10` -> TestLe(0, 9).
+        let cond = HirExpr::BinaryOp {
+            left: Box::new(lit(10)),
+            op: crate::ast::BinOp::Gt,
+            right: Box::new(ident()),
+            ty,
+            span,
+        };
+        let (_, instrs) =
+            hir_loop_to_loop_instrs(&cond, &body, &|_| None).expect("literal-left guard must lower");
+        assert!(instrs.iter().any(|x| matches!(x, LoopInstr::TestLe(0, 9))));
+
+        // `i == 3` -> TestLe(0,3) and TestGe(0,3).
+        let cond = HirExpr::BinaryOp {
+            left: Box::new(ident()),
+            op: crate::ast::BinOp::Eq,
+            right: Box::new(lit(3)),
+            ty,
+            span,
+        };
+        let (_, instrs) =
+            hir_loop_to_loop_instrs(&cond, &body, &|_| None).expect("Eq guard must lower");
+        assert!(instrs.iter().any(|x| matches!(x, LoopInstr::TestLe(0, 3))));
+        assert!(instrs.iter().any(|x| matches!(x, LoopInstr::TestGe(0, 3))));
     }
 
     /// Regression: `apply_type_bounds` lower bounds must encode

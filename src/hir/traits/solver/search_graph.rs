@@ -145,19 +145,29 @@ impl GoalKey {
             Predicate::ProjectionEq {
                 trait_id,
                 self_ty,
-                assoc_name,
+                args,
+                assoc_name: _,
                 value,
             } => {
                 let resolved_self = ctx.resolve_binding(*self_ty);
                 if ctx.is_infer_var(resolved_self) {
                     return None;
                 }
+                let mut resolved_args = Vec::with_capacity(args.len() + 1);
+                for arg in args {
+                    let resolved = ctx.resolve_binding(*arg);
+                    if ctx.is_infer_var(resolved) {
+                        return None;
+                    }
+                    resolved_args.push(resolved);
+                }
                 let resolved_value = ctx.resolve_binding(*value);
+                resolved_args.push(resolved_value);
                 (
                     GoalKind::Projection,
                     Some(*trait_id),
                     resolved_self,
-                    vec![resolved_value],
+                    resolved_args,
                 )
             }
             Predicate::ProjectionNormalize { projection, target } => {
@@ -165,12 +175,21 @@ impl GoalKey {
                 if ctx.is_infer_var(resolved_self) {
                     return None;
                 }
+                let mut resolved_args = Vec::with_capacity(projection.args.len() + 1);
+                for arg in &projection.args {
+                    let resolved = ctx.resolve_binding(*arg);
+                    if ctx.is_infer_var(resolved) {
+                        return None;
+                    }
+                    resolved_args.push(resolved);
+                }
                 let resolved_target = ctx.resolve_binding(*target);
+                resolved_args.push(resolved_target);
                 (
                     GoalKind::Projection,
                     Some(projection.trait_id),
                     resolved_self,
-                    vec![resolved_target],
+                    resolved_args,
                 )
             }
             Predicate::CopyLike { kind: _, ty } => {
@@ -328,6 +347,7 @@ pub enum CanonicalTy {
         trait_id: DefId,
         name: Symbol,
         self_ty: Box<CanonicalTy>,
+        args: Vec<CanonicalTy>,
     },
     Opaque {
         def_id: DefId,
@@ -460,10 +480,15 @@ pub fn ty_to_canonical<'input>(
             trait_id,
             name,
             self_ty,
+            args,
         } => CanonicalTy::AssociatedType {
             trait_id: *trait_id,
             name: *name,
             self_ty: Box::new(ty_to_canonical(*self_ty, ctx, bound)),
+            args: args
+                .iter()
+                .map(|&arg| ty_to_canonical(arg, ctx, bound))
+                .collect(),
         },
         TypeData::Opaque { def_id, hidden } => CanonicalTy::Opaque {
             def_id: *def_id,
@@ -692,11 +717,15 @@ fn hash_type_canonical<'input>(ty: TypeId, ctx: &TypeContext<'input>, state: &mu
             trait_id,
             name,
             self_ty,
+            args,
         } => {
             24u64.hash(state);
             trait_id.hash(state);
             name.hash(state);
             hash_type_canonical(*self_ty, ctx, state);
+            for arg in args {
+                hash_type_canonical(*arg, ctx, state);
+            }
         }
         TypeData::Coproduct { alternatives } => {
             25u64.hash(state);
@@ -785,14 +814,31 @@ fn predicate_has_unresolved_vars<'input>(predicate: &Predicate, ctx: &TypeContex
         Predicate::AutoTrait { self_ty, .. } => ty_has_unresolved_vars(*self_ty, ctx),
         Predicate::Sized { ty } => ty_has_unresolved_vars(*ty, ctx),
         Predicate::CopyLike { ty, .. } => ty_has_unresolved_vars(*ty, ctx),
-        Predicate::ProjectionEq { self_ty, value, .. } => {
-            ty_has_unresolved_vars(*self_ty, ctx) || ty_has_unresolved_vars(*value, ctx)
+        Predicate::ProjectionEq {
+            self_ty,
+            args,
+            value,
+            ..
+        } => {
+            ty_has_unresolved_vars(*self_ty, ctx)
+                || args.iter().any(|a| ty_has_unresolved_vars(*a, ctx))
+                || ty_has_unresolved_vars(*value, ctx)
         }
         Predicate::ProjectionNormalize { projection, target } => {
-            ty_has_unresolved_vars(projection.self_ty, ctx) || ty_has_unresolved_vars(*target, ctx)
+            ty_has_unresolved_vars(projection.self_ty, ctx)
+                || projection
+                    .args
+                    .iter()
+                    .any(|a| ty_has_unresolved_vars(*a, ctx))
+                || ty_has_unresolved_vars(*target, ctx)
         }
         Predicate::NormalizesTo { projection, target } => {
-            ty_has_unresolved_vars(projection.self_ty, ctx) || ty_has_unresolved_vars(*target, ctx)
+            ty_has_unresolved_vars(projection.self_ty, ctx)
+                || projection
+                    .args
+                    .iter()
+                    .any(|a| ty_has_unresolved_vars(*a, ctx))
+                || ty_has_unresolved_vars(*target, ctx)
         }
         Predicate::Eq { a, b } => {
             ty_has_unresolved_vars(*a, ctx) || ty_has_unresolved_vars(*b, ctx)
@@ -895,6 +941,7 @@ pub fn canonicalize_goal_key<'input>(
         Predicate::ProjectionEq {
             trait_id,
             self_ty,
+            args,
             assoc_name,
             value,
         } => {
@@ -902,6 +949,9 @@ pub fn canonicalize_goal_key<'input>(
             h(CanonicalTy::TraitRef(*trait_id));
             h(CanonicalTy::AssocName(*assoc_name));
             h(ty_to_canonical(*self_ty, ctx, &[]));
+            for arg in args {
+                h(ty_to_canonical(*arg, ctx, &[]));
+            }
             h(ty_to_canonical(*value, ctx, &[]));
         }
         Predicate::ProjectionNormalize { projection, target } => {
@@ -1000,8 +1050,16 @@ fn collect_infer_ids_from_predicate<'input>(
         Predicate::CopyLike { ty, .. } => {
             collect_from_ty(*ty, ctx, seen, var_values, var_universes)
         }
-        Predicate::ProjectionEq { self_ty, value, .. } => {
+        Predicate::ProjectionEq {
+            self_ty,
+            args,
+            value,
+            ..
+        } => {
             collect_from_ty(*self_ty, ctx, seen, var_values, var_universes);
+            for arg in args {
+                collect_from_ty(*arg, ctx, seen, var_values, var_universes);
+            }
             collect_from_ty(*value, ctx, seen, var_values, var_universes);
         }
         Predicate::ProjectionNormalize { projection, target } => {
@@ -1141,12 +1199,15 @@ pub fn canonicalize_response<'input>(
         pairs.into_iter().map(|(infer_id, _)| infer_id).collect()
     };
 
-    // Build var_universes: all inferred variables share the same universe
-    // (from the evaluation context).  Parallel to var_values.
-    // TODO: Per-variable universe tracking.  Currently all variables share
-    // `max_universe`.  When `collect_infer_ids_from_predicate` records
-    // per-variable universes during canonicalization, this vec will contain
-    // distinct values for each canonical variable.
+    // `var_universes` is collected in lockstep with `var_values` (both are
+    // pushed exactly once per canonical index by `collect_from_ty`), so each
+    // canonical variable keeps its original InferVar universe.  Fall back to
+    // `max_universe` only for defensive entries collected without a universe.
+    debug_assert_eq!(
+        var_values.len(),
+        var_universes.len(),
+        "canonical variable metadata must stay aligned"
+    );
     let var_universes: Vec<usize> = var_universes
         .iter()
         .map(|u| u.unwrap_or(max_universe))
@@ -1258,11 +1319,13 @@ pub fn instantiate_canonical<'input>(
             Predicate::ProjectionEq {
                 trait_id,
                 self_ty,
+                args,
                 assoc_name,
                 value,
             } => Predicate::ProjectionEq {
                 trait_id: *trait_id,
                 self_ty: replace_infer(*self_ty, sol, ctx),
+                args: args.iter().map(|a| replace_infer(*a, sol, ctx)).collect(),
                 assoc_name: *assoc_name,
                 value: replace_infer(*value, sol, ctx),
             },
@@ -2057,6 +2120,7 @@ mod tests {
             &mut self,
             _: DefId,
             _: TypeId,
+            _: &[TypeId],
             _: Symbol,
             _: TypeId,
             _: &crate::hir::traits::solver::obligation::ObligationCause,
@@ -2401,6 +2465,27 @@ mod tests {
         sg.pop_goal();
         sg.pop_goal();
         assert!(sg.is_empty());
+    }
+
+    /// Canonical response collection must track each InferVar's universe
+    /// independently and in lockstep with `var_values`, deduplicating repeated
+    /// variables without dropping the universe entry for their first appearance.
+    #[test]
+    fn test_collect_from_ty_preserves_per_variable_universes() {
+        let mut ctx = TypeContext::new();
+        let low = ctx.alloc_infer_var(7, 0);
+        let high = ctx.alloc_infer_var(9, 3);
+        let mut seen = HashMap::default();
+        let mut var_values: Vec<Option<TypeId>> = Vec::new();
+        let mut var_universes: Vec<Option<usize>> = Vec::new();
+
+        collect_from_ty(low, &ctx, &mut seen, &mut var_values, &mut var_universes);
+        collect_from_ty(high, &ctx, &mut seen, &mut var_values, &mut var_universes);
+        // Repeating an existing variable must not append a second entry.
+        collect_from_ty(low, &ctx, &mut seen, &mut var_values, &mut var_universes);
+
+        assert_eq!(var_values.len(), 2);
+        assert_eq!(var_universes, vec![Some(0), Some(3)]);
     }
 
     /// Random access pattern fuzz test: exercises the search graph with

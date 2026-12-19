@@ -459,6 +459,30 @@ pub fn walk_hir_stmt<'hir, V: HirVisitor<'hir>>(visitor: &mut V, stmt: &HirStmt<
         | HirStmt::ExternFunction { .. }
         | HirStmt::Constraint { .. }
         | HirStmt::ImplBlock { .. } => (),
+        HirStmt::Const {
+            name,
+            ty,
+            value,
+            ..
+        } => {
+            visitor.visit_ident(name);
+            visitor.visit_type_id(*ty);
+            visitor.visit_hir_expr(value);
+            ()
+        }
+        HirStmt::Static {
+            name,
+            ty,
+            value,
+            ..
+        } => {
+            visitor.visit_ident(name);
+            visitor.visit_type_id(*ty);
+            if let Some(value) = value {
+                visitor.visit_hir_expr(value);
+            }
+            ()
+        }
         HirStmt::Generate { for_type, body, .. } => {
             visitor.visit_type_id(*for_type);
             for s in body {

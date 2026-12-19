@@ -115,9 +115,14 @@ fn freshen_generics_bound<'input>(
             trait_id,
             name,
             self_ty,
+            args,
         } => {
             let new_self = freshen_generics_bound(self_ty, ctx, map, bound);
-            ctx.associated_type(trait_id, name, new_self)
+            let new_args = args
+                .iter()
+                .map(|&arg| freshen_generics_bound(arg, ctx, map, bound))
+                .collect();
+            ctx.associated_type(trait_id, name, new_self, new_args)
         }
         TypeData::Coproduct { alternatives } => {
             let new_alts = alternatives
@@ -327,9 +332,13 @@ fn generic_params_untouched_all<'input>(
     ctx: &TypeContext<'input>,
 ) -> bool {
     fn gp_untouched<'input>(ty: TypeId, ctx: &TypeContext<'input>) -> bool {
-        let resolved = ctx.resolve_binding(ty);
-        match ctx.get(resolved) {
-            TypeData::GenericParam { .. } => resolved == ty,
+        // Inspect the SPECIFIC impl's original structure rather than resolving
+        // composite bindings first: unification of identical wrappers may bind
+        // `Ref { ty: T } -> Ref { ty: ?0 }`, after which comparing the fresh
+        // child against T falsely reports a violation even though T itself was
+        // never bound.
+        match ctx.get_raw(ty) {
+            TypeData::GenericParam { .. } => ctx.resolve_binding(ty) == ty,
             TypeData::Adt { args, .. } => args.iter().all(|a| gp_untouched(*a, ctx)),
             TypeData::Tuple { elems } => elems.iter().all(|e| gp_untouched(*e, ctx)),
             TypeData::Ref { ty, .. } => gp_untouched(*ty, ctx),
@@ -342,7 +351,10 @@ fn generic_params_untouched_all<'input>(
             TypeData::Ptr { size, pointee, .. } => {
                 gp_untouched(*size, ctx) && gp_untouched(*pointee, ctx)
             }
-            TypeData::AssociatedType { self_ty, .. } => gp_untouched(*self_ty, ctx),
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                gp_untouched(*self_ty, ctx)
+                    && args.iter().all(|arg| gp_untouched(*arg, ctx))
+            }
             TypeData::Coproduct { alternatives } => {
                 alternatives.iter().all(|a| gp_untouched(*a, ctx))
             }
@@ -641,7 +653,12 @@ fn contains_generic_param<'input>(data: &TypeData, ctx: &TypeContext<'input>) ->
         | TypeData::Mu { body, .. }
         | TypeData::Nu { body, .. }
         | TypeData::Poly { body, .. } => contains_generic_param_by_id(*body, ctx),
-        TypeData::AssociatedType { self_ty, .. } => contains_generic_param_by_id(*self_ty, ctx),
+        TypeData::AssociatedType { self_ty, args, .. } => {
+            contains_generic_param_by_id(*self_ty, ctx)
+                || args
+                    .iter()
+                    .any(|arg| contains_generic_param_by_id(*arg, ctx))
+        }
         TypeData::Coproduct { alternatives } => alternatives
             .iter()
             .any(|a| contains_generic_param_by_id(*a, ctx)),

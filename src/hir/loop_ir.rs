@@ -28,8 +28,8 @@ pub enum ArithSem {
     /// `+%` / `-%` or type-level `with overflow = wrap`: total modular
     /// arithmetic (BV).
     Wrap,
-    /// `+?` / `-?`: clamp, piecewise — not supported by the current
-    /// template domain (semantics under discussion).
+    /// `+?` / `-?`: clamp, piecewise — lowered to Clamp template rows
+    /// and piecewise iterator transfers.
     Saturate,
     /// Default and `+!`: partial, requires definedness.
     Trap,
@@ -307,20 +307,26 @@ pub(crate) fn loop_instrs_to_loop_problem(
                     ArithSem::Wrap,
                 );
             }
+            LoopInstr::CopyAddSatVar(i, j, c) => {
+                // `i := clamp(j + c)` — saturating is total (no trap def),
+                // and the source may be a separated param.
+                let src = if *j < vars.len() {
+                    values[*j].clone()
+                } else {
+                    ScalarExpr::Var(*j)
+                };
+                let bw = bit_widths.get(*i).copied().unwrap_or(64);
+                let is_signed = signed.get(*i).copied().unwrap_or(false);
+                values[*i] = expand_sat_to_ite(src, *c, bw, is_signed);
+            }
             LoopInstr::If(cond, then, else_) => {
                 let cond = fix_signed(cond, signed, vars.len());
 
-                // Unified walker: SSA advancement + def collection, handling nested If internally.
-                // Each arm's no-trap condition is pushed UNCONDITIONALLY
-                // (no branch-condition guard): the edge's `definedness`
-                // is AND-folded from `def_parts` and must stay an
-                // And-chain of Cmps for the DBM proof path
-                // (`dbm_proves_inductiveness` Check 2 encodes it as a
-                // positive antecedent, which cannot represent a
-                // disjunction). Requiring both arms' no-trap
-                // unconditionally is a sound over-approximation
-                // (fail-closed), stronger than the branch-refined
-                // `(cond → then_def) ∧ (¬cond → else_def)`.
+                // Unified walker: SSA advancement + def collection, handling
+                // nested If internally. Each arm's no-trap condition is
+                // refined by the branch condition:
+                // `(cond ⇒ then_defs) ∧ (¬cond ⇒ else_defs)`.
+                let mut then_defs = Vec::new();
                 let then_vals = apply_block_with_defs(
                     &values,
                     then,
@@ -328,8 +334,9 @@ pub(crate) fn loop_instrs_to_loop_problem(
                     signed,
                     vars.len(),
                     trap,
-                    &mut def_parts,
+                    &mut then_defs,
                 )?;
+                let mut else_defs = Vec::new();
                 let else_vals = apply_block_with_defs(
                     &values,
                     else_,
@@ -337,8 +344,9 @@ pub(crate) fn loop_instrs_to_loop_problem(
                     signed,
                     vars.len(),
                     trap,
-                    &mut def_parts,
+                    &mut else_defs,
                 )?;
+                push_conditional_defs(&cond, then_defs, else_defs, &mut def_parts);
                 for i in 0..vars.len() {
                     if then_vals[i] != else_vals[i] {
                         values[i] = ScalarExpr::Ite(
@@ -451,7 +459,8 @@ pub(crate) fn separate_loop_params(
             | LoopInstr::AddSat(i, _)
             | LoopInstr::ConstVar(i, _)
             | LoopInstr::CopyVar(i, _)
-            | LoopInstr::CopyAddVar(i, _, _) => {
+            | LoopInstr::CopyAddVar(i, _, _)
+            | LoopInstr::CopyAddSatVar(i, _, _) => {
                 if *i < assigned.len() {
                     assigned[*i] = true;
                 }
@@ -518,6 +527,9 @@ pub(crate) fn separate_loop_params(
             LoopInstr::ConstVar(i, c) => LoopInstr::ConstVar(remap[*i], *c),
             LoopInstr::CopyVar(i, j) => LoopInstr::CopyVar(remap[*i], remap[*j]),
             LoopInstr::CopyAddVar(i, j, c) => LoopInstr::CopyAddVar(remap[*i], remap[*j], *c),
+            LoopInstr::CopyAddSatVar(i, j, c) => {
+                LoopInstr::CopyAddSatVar(remap[*i], remap[*j], *c)
+            }
             // `if` blocks are remapped recursively (both arms).
             LoopInstr::If(c, then, else_) => LoopInstr::If(
                 c.clone(),
@@ -570,7 +582,7 @@ pub(crate) fn separate_loop_params(
 /// Advance the SSA and collect stay-in-range trap defs. Returns the instruction block's exit SSA.
 ///
 /// The SSA is advanced for **every** assignment form (`AddVar`, `AddWrap`, `AddSat`,
-/// `ConstVar`, `CopyVar`, `CopyAddVar`), so the pre-value used by a subsequent `AddVar`'s def
+/// `ConstVar`, `CopyVar`, `CopyAddVar`, `CopyAddSatVar`), so the pre-value used by a subsequent `AddVar`'s def
 /// and the SSA consumed by the transition are consistent by construction — SSA advancement
 /// and def generation have this single source; the two walkers cannot drift.
 ///
@@ -640,6 +652,21 @@ fn apply_block_with_defs(
                 let is_signed = signed.get(*i).copied().unwrap_or(false);
                 v[*i] = expand_sat_to_ite(v[*i].clone(), *c, bw, is_signed);
             }
+            LoopInstr::CopyAddSatVar(i, j, c) => {
+                // `i := clamp(j + c)` — source may be a separated param.
+                // Saturate is total (no def); expand so the SSA uses the
+                // clamped value. Do not add a Clamp template row: Clamp rows
+                // encode `clamp(x_i + c)` for the destination's own current
+                // value, which is only valid when the source is `x_i`.
+                let src = if *j < vars_len {
+                    v[*j].clone()
+                } else {
+                    ScalarExpr::Var(*j)
+                };
+                let bw = bit_widths.get(*i).copied().unwrap_or(64);
+                let is_signed = signed.get(*i).copied().unwrap_or(false);
+                v[*i] = expand_sat_to_ite(src, *c, bw, is_signed);
+            }
             LoopInstr::ConstVar(i, c) => {
                 v[*i] = ScalarExpr::Const(BigInt::from(*c));
             }
@@ -652,11 +679,14 @@ fn apply_block_with_defs(
             }
             LoopInstr::If(cond, then, else_) => {
                 let cond = fix_signed(cond, signed, vars_len);
+                let mut then_defs = Vec::new();
                 let then_vals =
-                    apply_block_with_defs(&v, then, bit_widths, signed, vars_len, trap, def_parts)?;
+                    apply_block_with_defs(&v, then, bit_widths, signed, vars_len, trap, &mut then_defs)?;
+                let mut else_defs = Vec::new();
                 let else_vals = apply_block_with_defs(
-                    &v, else_, bit_widths, signed, vars_len, trap, def_parts,
+                    &v, else_, bit_widths, signed, vars_len, trap, &mut else_defs,
                 )?;
+                push_conditional_defs(&cond, then_defs, else_defs, def_parts);
                 for k in 0..v.len() {
                     if then_vals[k] != else_vals[k] {
                         v[k] = ScalarExpr::Ite(
@@ -763,6 +793,43 @@ fn contains_saturate(e: &ScalarExpr) -> bool {
             *sem == ArithSem::Saturate || contains_saturate(l) || contains_saturate(r)
         }
         ScalarExpr::Ite(_, t, f) => contains_saturate(t) || contains_saturate(f),
+    }
+}
+
+/// Conjunction of a block's trap conditions (empty = no trap obligation).
+fn and_conds(parts: Vec<Cond>) -> Cond {
+    parts.into_iter().fold(Cond::True, |acc, c| {
+        if matches!(acc, Cond::True) {
+            c
+        } else {
+            Cond::And(Box::new(acc), Box::new(c))
+        }
+    })
+}
+
+/// Refine branch trap obligations: `(cond ⇒ then_defs) ∧ (¬cond ⇒ else_defs)`.
+/// Disjunctions intentionally fall back from the DBM fast path to the SMT
+/// verifier (`cond_to_edges` cannot encode a positive disjunction), while
+/// avoiding the stronger unconditional both-arms over-approximation.
+fn push_conditional_defs(
+    cond: &Cond,
+    then_defs: Vec<Cond>,
+    else_defs: Vec<Cond>,
+    def_parts: &mut Vec<Cond>,
+) {
+    let then_cond = and_conds(then_defs);
+    let else_cond = and_conds(else_defs);
+    if !matches!(then_cond, Cond::True) {
+        def_parts.push(Cond::Or(
+            Box::new(Cond::Not(Box::new(cond.clone()))),
+            Box::new(then_cond),
+        ));
+    }
+    if !matches!(else_cond, Cond::True) {
+        def_parts.push(Cond::Or(
+            Box::new(cond.clone()),
+            Box::new(else_cond),
+        ));
     }
 }
 
@@ -1159,6 +1226,75 @@ mod tests {
                 signed: false,
             })
         );
+    }
+
+    /// A `CopyAddSatVar` lowers to a piecewise `Ite` and must not add a
+    /// destination-keyed Clamp template row (the source may be another var).
+    #[test]
+    fn test_copy_add_sat_var_lowers_to_ite_without_clamp_row() {
+        let vars = vec![Symbol::intern("i"), Symbol::intern("j")];
+        let init = vec![LoopInstr::ConstVar(0, 0), LoopInstr::ConstVar(1, 0)];
+        let body = vec![
+            LoopInstr::TestLe(0, 5),
+            LoopInstr::CopyAddSatVar(1, 0, 120),
+            LoopInstr::AddVar(0, 1),
+        ];
+        let problem = loop_instrs_to_loop_problem(
+            &vars,
+            &init,
+            &body,
+            &[8, 8],
+            &[false, false],
+            &[],
+            false,
+        )
+        .expect("must lower");
+        assert!(
+            problem.saturates.is_empty(),
+            "CopyAddSatVar must not emit a destination-keyed Clamp row"
+        );
+        assert!(
+            matches!(
+                problem.back_edges[0].next_values[1],
+                ScalarExpr::Ite(..)
+            ),
+            "CopyAddSatVar must lower to piecewise Ite"
+        );
+    }
+
+    /// A trapping instruction inside an `if` arm must contribute a
+    /// branch-refined obligation `(cond ⇒ then_def) ∧ (¬cond ⇒ else_def)`,
+    /// not an unconditional both-arms conjunction.
+    #[test]
+    fn test_definedness_if_branch_refined() {
+        let vars = vec![Symbol::intern("i")];
+        let cond = Cond::Cmp {
+            op: CmpOp::Le,
+            lhs: Box::new(ScalarExpr::Var(0)),
+            rhs: Box::new(ScalarExpr::Const(BigInt::from(0))),
+            signed: false,
+        };
+        let body = vec![
+            LoopInstr::TestLe(0, 5),
+            LoopInstr::If(
+                Box::new(cond),
+                vec![LoopInstr::AddVar(0, 1)],
+                vec![LoopInstr::ConstVar(0, 0)],
+            ),
+        ];
+        let problem = loop_instrs_to_loop_problem(&vars, &[], &body, &[8], &[false], &[], true)
+            .expect("must lower");
+        let def = problem.back_edges[0]
+            .definedness
+            .as_ref()
+            .expect("then-arm trap must yield a definedness condition");
+        match def {
+            Cond::Or(not_cond, _) => assert!(
+                matches!(**not_cond, Cond::Not(_)),
+                "expected (¬cond ∨ then_def), got {def:?}"
+            ),
+            other => panic!("expected branch-refined Or, got {other:?}"),
+        }
     }
 
     /// The trap stay-in-range def follows the variable's OWN

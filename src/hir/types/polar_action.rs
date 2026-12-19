@@ -441,11 +441,14 @@ fn functor_action_go<'input>(
             trait_id,
             name,
             self_ty,
+            args,
         } => {
             // AssociatedType — the same variance-authority ruling as the Opaque arm: the
             // projection's self-type edge sign is the variance module's
             // call (the authority kappa's graph builder defers to).
-            if !mentions_param_free(ctx, *self_ty, x) {
+            if !mentions_param_free(ctx, *self_ty, x)
+                && !args.iter().any(|&arg| mentions_param_free(ctx, arg, x))
+            {
                 return Some(ty);
             }
             match child_edge_sign(ctx, ty, *self_ty) {
@@ -460,7 +463,7 @@ fn functor_action_go<'input>(
                         fuel,
                         depth + 1,
                     )?;
-                    Some(ctx.associated_type(*trait_id, *name, new_self))
+                    Some(ctx.associated_type(*trait_id, *name, new_self, args.clone()))
                 }
                 _ => None,
             }

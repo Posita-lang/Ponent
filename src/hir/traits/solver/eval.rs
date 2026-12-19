@@ -138,6 +138,7 @@ enum CanonTy {
         trait_id: DefId,
         name: Symbol,
         self_ty: Box<CanonTy>,
+        args: Vec<CanonTy>,
     },
     DynTrait {
         traits: Vec<DefId>,
@@ -326,10 +327,15 @@ fn canonicalize_type<'input>(
             trait_id,
             name,
             self_ty,
+            args,
         } => CanonTy::AssociatedType {
             trait_id: *trait_id,
             name: *name,
             self_ty: Box::new(canonicalize_type(ctx, *self_ty, bound)),
+            args: args
+                .iter()
+                .map(|&arg| canonicalize_type(ctx, arg, bound))
+                .collect(),
         },
         TypeData::DynTrait { traits } => CanonTy::DynTrait {
             traits: traits.clone(),

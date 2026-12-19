@@ -454,6 +454,10 @@ pub struct FnBodyCheck<'input> {
         crate::ast::Span,
         crate::hir::traits::solver::obligation::Predicate,
     )>,
+    /// Drop-requiring types and field layouts observed while checking this
+    /// function body; merged into the driver checker's program-level metadata.
+    pub drop_type_ids: Vec<TypeId>,
+    pub drop_fields: Vec<(TypeId, Vec<(Symbol, TypeId)>)>,
     pub diagnostics: Vec<crate::diagnostics::Diagnostic<'input>>,
 }
 
@@ -522,6 +526,11 @@ fn hash_ast_expr_leaf(h: &mut FxHasher, e: &crate::ast::Expr<'_>) {
             h.write_u8(4);
             hash_seq(h, syms, |h, s| s.hash(h));
         }
+        crate::ast::Expr::GenericPath(syms, args, span) => {
+            h.write_u8(200);
+            hash_seq(h, syms, |h, s| s.hash(h));
+            hash_seq(h, args, hash_generic_arg);
+        }
         // #5: `hash_ast_expr` is span-free for every shape, so the fallback
         // no longer reintroduces span sensitivity; `hash_debug` did.
         other => hash_ast_expr(h, other),
@@ -589,9 +598,10 @@ fn hash_ast_type(h: &mut FxHasher, ty: &crate::ast::Type<'_>) {
             h.write_u8(*mutable as u8);
             hash_opt(h, lifetime, |h, s| s.hash(h));
         }
-        T::Pointer(inner, span) => {
+        T::Pointer(inner, mutable, span) => {
             h.write_u8(3);
             hash_ast_type(h, inner);
+            h.write_u8(*mutable as u8);
         }
         T::Slice(inner, span) => {
             h.write_u8(4);
@@ -945,8 +955,10 @@ fn hash_ast_item(h: &mut FxHasher, item: &crate::ast::Item<'_>) {
             finally,
             is_comptime,
             is_async,
+            is_pub,
         } => {
             h.write_u8(0);
+            h.write_u8(*is_pub as u8);
             hash_seq(h, attributes, hash_attribute);
             hash_seq(h, contracts, hash_contract);
             name.hash(h);
@@ -966,8 +978,10 @@ fn hash_ast_item(h: &mut FxHasher, item: &crate::ast::Item<'_>) {
             params,
             definition,
             contracts,
+            is_pub,
         } => {
             h.write_u8(1);
+            h.write_u8(*is_pub as u8);
             hash_seq(h, attributes, hash_attribute);
             name.hash(h);
             hash_seq(h, params, hash_type_param);
@@ -978,15 +992,21 @@ fn hash_ast_item(h: &mut FxHasher, item: &crate::ast::Item<'_>) {
             span: _,
             attributes,
             name,
+            type_params,
             super_traits,
+            where_clause,
             methods,
             associated_types,
+            is_pub,
         } => {
             h.write_u8(2);
+            h.write_u8(*is_pub as u8);
             hash_seq(h, attributes, hash_attribute);
             name.hash(h);
+            hash_seq(h, type_params, hash_type_param);
             // Changing what a trait extends changes the obligations every implementation inherits.
             hash_seq(h, super_traits, hash_ast_type);
+            hash_where_clause(h, where_clause);
             hash_seq(h, methods, hash_trait_method);
             hash_seq(h, associated_types, hash_associated_type);
         }
@@ -1027,8 +1047,10 @@ fn hash_ast_item(h: &mut FxHasher, item: &crate::ast::Item<'_>) {
             return_type,
             span: _,
             attributes,
+            is_pub,
         } => {
             h.write_u8(5);
+            h.write_u8(*is_pub as u8);
             abi.hash(h);
             name.hash(h);
             hash_seq(h, params, hash_ast_param);
@@ -1040,8 +1062,10 @@ fn hash_ast_item(h: &mut FxHasher, item: &crate::ast::Item<'_>) {
             params,
             predicates,
             span: _,
+            is_pub,
         } => {
             h.write_u8(6);
+            h.write_u8(*is_pub as u8);
             name.hash(h);
             hash_seq(h, params, hash_type_param);
             hash_seq(h, predicates, hash_where_predicate);
@@ -1054,8 +1078,10 @@ fn hash_ast_item(h: &mut FxHasher, item: &crate::ast::Item<'_>) {
             name,
             attributes,
             span: _,
+            is_pub,
         } => {
             h.write_u8(8);
+            h.write_u8(*is_pub as u8);
             name.hash(h);
             hash_seq(h, attributes, hash_attribute);
         }
@@ -1084,6 +1110,36 @@ fn hash_ast_item(h: &mut FxHasher, item: &crate::ast::Item<'_>) {
             hash_ast_stmts(h, body);
         }
         I::Error(_) => h.write_u8(11),
+        I::Const {
+            attributes,
+            name,
+            ty,
+            value,
+            span: _,
+            is_pub,
+        } => {
+            h.write_u8(12);
+            h.write_u8(*is_pub as u8);
+            hash_seq(h, attributes, hash_attribute);
+            name.hash(h);
+            hash_ast_type(h, *ty);
+            hash_ast_expr(h, *value);
+        }
+        I::Static {
+            attributes,
+            name,
+            ty,
+            value,
+            span: _,
+            is_pub,
+        } => {
+            h.write_u8(13);
+            h.write_u8(*is_pub as u8);
+            hash_seq(h, attributes, hash_attribute);
+            name.hash(h);
+            hash_ast_type(h, *ty);
+            hash_opt(h, value, |h, v| hash_ast_expr(h, *v));
+        }
     }
 }
 
@@ -1419,11 +1475,13 @@ fn hash_ast_expr(h: &mut FxHasher, e: &crate::ast::Expr<'_>) {
         }
         E::StructLit {
             path,
+            args,
             fields,
             span: _,
         } => {
             h.write_u8(11);
             hash_seq(h, path, |h, s| s.hash(h));
+            hash_seq(h, args, hash_generic_arg);
             hash_seq(h, fields, |h, (name, e)| {
                 name.hash(h);
                 hash_ast_expr(h, e);
@@ -1447,6 +1505,11 @@ fn hash_ast_expr(h: &mut FxHasher, e: &crate::ast::Expr<'_>) {
         E::Path(syms, _) => {
             h.write_u8(14);
             hash_seq(h, syms, |h, s| s.hash(h));
+        }
+        E::GenericPath(syms, args, _) => {
+            h.write_u8(200);
+            hash_seq(h, syms, |h, s| s.hash(h));
+            hash_seq(h, args, hash_generic_arg);
         }
         E::Tuple(es, _) => {
             h.write_u8(15);
@@ -2094,10 +2157,18 @@ fn hash_expr(h: &mut FxHasher, e: &crate::hir::hir::HirExpr<'_>) {
             hash_stmts(&mut *h, body);
             ty.hash(&mut *h);
         }
-        E::Try { expr, ty, span: _ } => {
+        E::Try {
+            expr,
+            ty,
+            error_ty,
+            error_conversion,
+            span: _,
+        } => {
             h.write_u8(17);
             hash_expr(&mut *h, expr);
             ty.hash(&mut *h);
+            error_ty.hash(&mut *h);
+            error_conversion.hash(&mut *h);
         }
         E::UnsafeBlock { body, ty, span: _ } => {
             h.write_u8(18);
@@ -2108,6 +2179,8 @@ fn hash_expr(h: &mut FxHasher, e: &crate::hir::hir::HirExpr<'_>) {
             expr,
             branches,
             ty,
+            error_ty,
+            error_conversion,
             span: _,
         } => {
             h.write_u8(19);
@@ -2118,6 +2191,8 @@ fn hash_expr(h: &mut FxHasher, e: &crate::hir::hir::HirExpr<'_>) {
                 hash_stmts(&mut *h, &b.body);
             });
             ty.hash(&mut *h);
+            error_ty.hash(&mut *h);
+            error_conversion.hash(&mut *h);
         }
         E::LeaveWith { expr, ty, span: _ } => {
             h.write_u8(20);
@@ -2340,12 +2415,16 @@ fn hash_stmt(h: &mut FxHasher, s: &crate::hir::hir::HirStmt<'_>) {
             span: _,
             attributes,
             name,
+            type_params,
+            where_clause,
             methods,
             associated_types,
         } => {
             h.write_u8(3);
             hash_seq(&mut *h, attributes, hash_attribute);
             name.hash(&mut *h);
+            hash_seq(&mut *h, type_params, hash_type_param);
+            hash_where_clause(&mut *h, where_clause);
             hash_seq(&mut *h, methods, hash_trait_method);
             hash_seq(&mut *h, associated_types, hash_associated_type);
         }
@@ -2574,6 +2653,7 @@ fn hash_stmt(h: &mut FxHasher, s: &crate::hir::hir::HirStmt<'_>) {
             for_type,
             methods,
             associated_types,
+            is_drop,
         } => {
             h.write_u8(26);
             // NOTE: `HirStmt::ImplBlock` carries NO `doc` field (unlike
@@ -2582,6 +2662,7 @@ fn hash_stmt(h: &mut FxHasher, s: &crate::hir::hir::HirStmt<'_>) {
             hash_seq(&mut *h, attributes, hash_attribute);
             hash_opt(&mut *h, trait_path, |h, d| d.hash(h));
             for_type.hash(&mut *h);
+            is_drop.hash(&mut *h);
             hash_seq(&mut *h, methods, hash_impl_method);
             hash_seq(&mut *h, associated_types, hash_associated_type);
         }
@@ -2596,6 +2677,32 @@ fn hash_stmt(h: &mut FxHasher, s: &crate::hir::hir::HirStmt<'_>) {
         }
         S::Stripped { span: _ } => h.write_u8(28),
         S::Error => h.write_u8(29),
+        S::Const {
+            attributes,
+            name,
+            ty,
+            value,
+            span: _,
+        } => {
+            h.write_u8(30);
+            hash_seq(&mut *h, attributes, hash_attribute);
+            name.hash(&mut *h);
+            ty.hash(&mut *h);
+            hash_expr(&mut *h, value);
+        }
+        S::Static {
+            attributes,
+            name,
+            ty,
+            value,
+            span: _,
+        } => {
+            h.write_u8(31);
+            hash_seq(&mut *h, attributes, hash_attribute);
+            name.hash(&mut *h);
+            ty.hash(&mut *h);
+            hash_opt(&mut *h, value, |h, v| hash_expr(h, v));
+        }
     }
 }
 
@@ -2664,6 +2771,14 @@ impl<'input> StableHash for FnBodyCheck<'input> {
             });
             hash_seq(&mut h, &self.trait_obligations, |h, (_, pred)| {
                 pred.hash(&mut *h)
+            });
+            hash_seq(&mut h, &self.drop_type_ids, |h, ty| ty.hash(&mut *h));
+            hash_seq(&mut h, &self.drop_fields, |h, (ty, fields)| {
+                ty.hash(&mut *h);
+                hash_seq(h, fields, |h, (name, field_ty)| {
+                    name.hash(&mut *h);
+                    field_ty.hash(&mut *h);
+                });
             });
             hash_seq(&mut h, &self.diagnostics, |h, d| {
                 h.write_u8(d.level() as u8);
@@ -2835,6 +2950,8 @@ impl<'q, 'src: 'q> Query<'q, 'src> for CheckFnBody {
                 pending_gadt: Vec::new(),
                 residual_obligations: Vec::new(),
                 trait_obligations: Vec::new(),
+                drop_type_ids: Vec::new(),
+                drop_fields: Vec::new(),
                 // The failure is value-shaped but must also be OBSERVABLE:
                 // a caller that only inspects the diagnostics (or the
                 // driver's error tally) sees this error instead of silently
@@ -2861,6 +2978,8 @@ impl<'q, 'src: 'q> Query<'q, 'src> for CheckFnBody {
                 pending_gadt: Vec::new(),
                 residual_obligations: Vec::new(),
                 trait_obligations: Vec::new(),
+                drop_type_ids: Vec::new(),
+                drop_fields: Vec::new(),
                 diagnostics: Vec::new(),
             };
         }
@@ -2974,6 +3093,8 @@ impl<'q, 'src: 'q> Query<'q, 'src> for CheckFnBody {
                 pending_gadt: Vec::new(),
                 residual_obligations: Vec::new(),
                 trait_obligations: Vec::new(),
+                drop_type_ids: Vec::new(),
+                drop_fields: Vec::new(),
                 diagnostics: Vec::new(),
             };
         };
@@ -3492,6 +3613,8 @@ mod stable_hash_tests {
             pending_gadt: vec![],
             residual_obligations: vec![],
             trait_obligations: vec![],
+            drop_type_ids: vec![],
+            drop_fields: vec![],
             diagnostics: vec![],
         }
     }
@@ -3622,6 +3745,8 @@ mod stable_hash_tests {
             pending_gadt: vec![],
             residual_obligations: vec![],
             trait_obligations: vec![],
+            drop_type_ids: vec![],
+            drop_fields: vec![],
             diagnostics: vec![],
         };
         assert_eq!(

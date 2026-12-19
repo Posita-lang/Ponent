@@ -33,6 +33,7 @@ pub struct VariableBinding {
     pub mutable: bool,
     pub span: Span,
     pub def_id: DefId,
+    pub is_pub: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -96,10 +97,12 @@ pub struct FunctionSignature<'input> {
 pub struct FunctionBinding<'input> {
     pub def_id: DefId,
     pub signature: FunctionSignature<'input>,
+    pub is_pub: bool,
     pub is_comptime: bool,
     pub is_async: bool,
     pub is_pure: bool,
     pub is_ieee_contracts: bool,
+    pub is_extern: bool,
     pub contracts: Vec<Contract<'input>>,
     pub hints: Vec<Expr<'input>>,
     pub attributes: Vec<Attribute<'input>>,
@@ -108,6 +111,7 @@ pub struct FunctionBinding<'input> {
 #[derive(Debug, Clone)]
 pub struct TypeBinding<'input> {
     pub def_id: DefId,
+    pub is_pub: bool,
     pub params: Vec<TypeParam<'input>>,
     pub kind: TypeKind,
     pub span: Span,
@@ -147,9 +151,28 @@ pub struct TypeBinding<'input> {
     pub pad: Option<u64>,
 }
 
+/// A trait reference resolved to its declaration and generic arguments.
+///
+/// `args` contains only the trait's declared generic parameters (indices
+/// `1..` in the method-signature GenericParam namespace, where index 0 is
+/// the implicit `Self`). This mirrors rustc's `TraitRef { def_id, args }`.
+#[derive(Debug, Clone)]
+pub struct ResolvedTraitRef {
+    pub trait_id: DefId,
+    pub args: Vec<TypeId>,
+}
+
 #[derive(Debug, Clone)]
 pub struct TraitBinding<'input> {
     pub def_id: DefId,
+    pub is_pub: bool,
+    /// Declared generic parameters (`trait Foo<T, U>`). Their signature
+    /// GenericParam indices start at 1, after the implicit `Self` at index 0.
+    pub type_params: Vec<TypeParam<'input>>,
+    /// Resolved bounds declared on trait parameters (inline or `where`),
+    /// stored as `(subject, trait_id, args)`. Implementations substitute
+    /// these and become sub-obligations of every trait-ref match.
+    pub where_bounds: Vec<(TypeId, DefId, Vec<TypeId>)>,
     pub methods: Vec<(Symbol, FunctionSignature<'input>)>,
     /// Methods that declare a default body. An implementation may omit these — the declaration supplies
     /// the behaviour — so the impl-completeness check must not demand a `def` for them, and the impl block
@@ -157,8 +180,8 @@ pub struct TraitBinding<'input> {
     pub default_methods: Vec<DefaultMethod<'input>>,
     pub associated_types: Vec<(Symbol, Option<Type<'input>>)>,
     /// Direct supertraits this trait extends, e.g. `trait Copy: Clone { }`
-    /// stores `Clone`'s DefId here.
-    pub super_traits: Vec<DefId>,
+    /// stores `Clone`'s DefId (and any resolved generic arguments).
+    pub super_traits: Vec<ResolvedTraitRef>,
     pub span: Span,
     pub attributes: Vec<Attribute<'input>>,
     pub crate_id: CrateId,
@@ -193,6 +216,7 @@ pub struct ConstraintPredicate {
 
 #[derive(Debug, Clone)]
 pub struct ConstraintBinding<'input> {
+    pub is_pub: bool,
     /// Each predicate is a subject type with its trait bounds,
     /// matching the syntax `Subject: Bound1 + Bound2`.
     pub predicates: Vec<ConstraintPredicate>,

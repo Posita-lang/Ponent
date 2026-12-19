@@ -113,11 +113,19 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
         }
         Expr::StructLit {
             path,
+            args,
             fields,
             span,
         } => {
             for s in *path {
                 visitor.visit_path_segment(*s, span);
+            }
+            for arg in *args {
+                match arg {
+                    crate::ast::GenericArg::Positional(ty)
+                    | crate::ast::GenericArg::Named(_, ty) => visitor.visit_ty(ty),
+                    crate::ast::GenericArg::Const(ac) => visitor.visit_expr(ac.value),
+                }
             }
             for (name, e) in *fields {
                 visitor.visit_field_name(*name, span);
@@ -163,6 +171,19 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
         Expr::Path(segs, span) => {
             for s in *segs {
                 visitor.visit_path_segment(*s, span);
+            }
+            ()
+        }
+        Expr::GenericPath(segs, args, span) => {
+            for s in *segs {
+                visitor.visit_path_segment(*s, span);
+            }
+            for arg in *args {
+                match arg {
+                    crate::ast::GenericArg::Positional(ty)
+                    | crate::ast::GenericArg::Named(_, ty) => visitor.visit_ty(ty),
+                    crate::ast::GenericArg::Const(ac) => visitor.visit_expr(ac.value),
+                }
             }
             ()
         }
@@ -623,7 +644,9 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
         }
         Item::TraitDef {
             name,
+            type_params,
             super_traits,
+            where_clause,
             methods,
             associated_types,
             span,
@@ -634,8 +657,35 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
             for attr in attributes.iter() {
                 visitor.visit_attribute(attr);
             }
+            for tp in type_params.iter() {
+                visitor.visit_ident(tp.name, &tp.span);
+                for b in tp.bounds {
+                    visitor.visit_ty(b);
+                }
+                match tp.kind {
+                    TypeParamKind::Const { ref ty, default } => {
+                        visitor.visit_ty(ty);
+                        if let Some(d) = default {
+                            visitor.visit_expr(d);
+                        }
+                    }
+                    TypeParamKind::Type | TypeParamKind::Lifetime => {}
+                }
+            }
             for t in *super_traits {
                 visitor.visit_ty(t);
+            }
+            if let Some(wc) = where_clause {
+                for pred in wc.predicates.iter() {
+                    visitor.visit_ty(&pred.ty);
+                    for bound in pred.bounds.iter() {
+                        visitor.visit_ty(bound);
+                    }
+                }
+                for eq in wc.equalities.iter() {
+                    visitor.visit_ty(&eq.left);
+                    visitor.visit_ty(&eq.right);
+                }
             }
             for m in methods.iter() {
                 visitor.visit_ident(m.name, &m.span);
@@ -775,6 +825,7 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
             params,
             predicates,
             span,
+            ..
         } => {
             visitor.visit_ident(*name, span);
             for tp in params.iter() {
@@ -801,10 +852,43 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
             ()
         }
         Item::Edition(..) => (),
+        Item::Const {
+            name,
+            ty,
+            value,
+            span,
+            attributes,
+            ..
+        } => {
+            visitor.visit_ident(*name, span);
+            for attr in attributes.iter() {
+                visitor.visit_attribute(attr);
+            }
+            visitor.visit_ty(ty);
+            visitor.visit_expr(value);
+        }
+        Item::Static {
+            name,
+            ty,
+            value,
+            span,
+            attributes,
+            ..
+        } => {
+            visitor.visit_ident(*name, span);
+            for attr in attributes.iter() {
+                visitor.visit_attribute(attr);
+            }
+            visitor.visit_ty(ty);
+            if let Some(value) = value {
+                visitor.visit_expr(value);
+            }
+        }
         Item::LayoutDef {
             name,
             span,
             attributes,
+            ..
         } => {
             visitor.visit_ident(*name, span);
             for attr in attributes.iter() {
@@ -889,7 +973,7 @@ pub fn walk_ty<'ast, 'input, V: Visitor<'ast, 'input>>(
             }
             visitor.visit_ty(inner)
         }
-        Type::Pointer(inner, _) | Type::Slice(inner, _) => visitor.visit_ty(inner),
+        Type::Pointer(inner, _, _) | Type::Slice(inner, _) => visitor.visit_ty(inner),
         Type::Array(elem, size, _) => {
             visitor.visit_ty(elem);
             visitor.visit_expr(size)
@@ -1261,7 +1345,9 @@ fn item_binds(item: &Item<'_>, sym: Symbol) -> bool {
         | Item::TypeDef { name, .. }
         | Item::TraitDef { name, .. }
         | Item::Constraint { name, .. }
-        | Item::LayoutDef { name, .. } => *name == sym,
+        | Item::LayoutDef { name, .. }
+        | Item::Const { name, .. }
+        | Item::Static { name, .. } => *name == sym,
         // `import a::b as value` binds `value` at block level (and a braced item list binds each
         // listed name).  Omitted from the table since it was added — a rename then walked through
         // the binder.
@@ -1553,7 +1639,7 @@ pub fn replace_ident_in_expr<'input>(
                     })
                 }
             }
-            Expr::StructLit { path, fields, span } => {
+            Expr::StructLit { path, args, fields, span } => {
                 // `path` is a **type** name: value renames never touch it (nor the field names,
                 // which were already excluded).
                 let mut changed = false;
@@ -1570,6 +1656,7 @@ pub fn replace_ident_in_expr<'input>(
                 } else {
                     arena.alloc(Expr::StructLit {
                         path: *path,
+                        args: *args,
                         fields: alloc_slice(arena, new_fields),
                         span: *span,
                     })
@@ -1609,7 +1696,7 @@ pub fn replace_ident_in_expr<'input>(
                     arena.alloc(Expr::Move(ne, *s))
                 }
             }
-            Expr::Path(_, _) => {
+            Expr::Path(_, _) | Expr::GenericPath(_, _, _) => {
                 // A qualified path names modules/types, never a local value — renaming a
                 // segment (`value::f(x)` → `_where_1::f(x)`) corrupted a module name.  Value
                 // references reach the renamer as bare `Expr::Ident`, which this match handles
@@ -2565,6 +2652,7 @@ pub fn replace_ident_in_item<'input>(
             finally,
             is_comptime,
             is_async,
+            is_pub,
         } => {
             // The item's own name is a binder as well: renaming `value` in
             // `def value() { value() }` used to rewrite the recursive call while keeping the
@@ -2603,6 +2691,7 @@ pub fn replace_ident_in_item<'input>(
                 },
                 is_comptime: *is_comptime,
                 is_async: *is_async,
+                is_pub: *is_pub,
             })
         }
         Item::TypeDef {
@@ -2612,6 +2701,7 @@ pub fn replace_ident_in_item<'input>(
             params,
             definition,
             contracts,
+            is_pub,
         } => {
             // An item's own name is a binder.  When it *is* the rename target, the body and
             // contracts keep referring to it: renaming a recursive call while the name stays would
@@ -2633,28 +2723,35 @@ pub fn replace_ident_in_item<'input>(
                 } else {
                     go_contract_slice(arena, contracts, old_name, new_name)
                 },
+                is_pub: *is_pub,
             })
         }
         Item::TraitDef {
             span,
             attributes,
             name,
+            type_params,
             super_traits,
+            where_clause,
             methods,
             associated_types,
+            is_pub,
         } => {
             let shadowed = *name == old_name;
             arena.alloc(Item::TraitDef {
                 span: *span,
                 attributes: attributes.clone(),
                 name: *name,
+                type_params: go_type_params(arena, type_params, old_name, new_name),
                 super_traits: super_traits.clone(),
+                where_clause: where_clause.clone(),
                 methods: if shadowed {
                     methods.clone()
                 } else {
                     go_trait_methods(arena, methods, old_name, new_name)
                 },
                 associated_types: associated_types.clone(),
+                is_pub: *is_pub,
             })
         }
         Item::ImplBlock {
@@ -2695,6 +2792,7 @@ pub fn replace_ident_in_item<'input>(
             return_type,
             span,
             attributes,
+            is_pub,
         } => arena.alloc(Item::ExternFunction {
             abi: abi.clone(),
             name: *name,
@@ -2702,27 +2800,76 @@ pub fn replace_ident_in_item<'input>(
             return_type: return_type.clone(),
             span: *span,
             attributes: attributes.clone(),
+            is_pub: *is_pub,
         }),
         Item::Constraint {
             name,
             params,
             predicates,
             span,
+            is_pub,
         } => arena.alloc(Item::Constraint {
             name: *name,
             params: params.clone(),
             predicates: predicates.clone(),
             span: *span,
+            is_pub: *is_pub,
         }),
         Item::Edition(s, span) => arena.alloc(Item::Edition(s.clone(), *span)),
+        Item::Const {
+            span,
+            attributes,
+            name,
+            ty,
+            value,
+            is_pub,
+        } => {
+            let shadowed = *name == old_name;
+            arena.alloc(Item::Const {
+                span: *span,
+                attributes: attributes.clone(),
+                name: *name,
+                ty,
+                value: if shadowed {
+                    *value
+                } else {
+                    replace_ident_in_expr(arena, *value, old_name, new_name)
+                },
+                is_pub: *is_pub,
+            })
+        }
+        Item::Static {
+            span,
+            attributes,
+            name,
+            ty,
+            value,
+            is_pub,
+        } => {
+            let shadowed = *name == old_name;
+            arena.alloc(Item::Static {
+                span: *span,
+                attributes: attributes.clone(),
+                name: *name,
+                ty,
+                value: if shadowed {
+                    *value
+                } else {
+                    value.map(|v| replace_ident_in_expr(arena, v, old_name, new_name))
+                },
+                is_pub: *is_pub,
+            })
+        }
         Item::LayoutDef {
             name,
             attributes,
             span,
+            is_pub,
         } => arena.alloc(Item::LayoutDef {
             name: *name,
             attributes: attributes.clone(),
             span: *span,
+            is_pub: *is_pub,
         }),
         Item::ComptimeBlock {
             captures,

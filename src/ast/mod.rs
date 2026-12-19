@@ -497,6 +497,7 @@ pub enum Expr<'input> {
     },
     StructLit {
         path: &'input [Symbol],
+        args: &'input [GenericArg<'input>],
         fields: &'input [(Symbol, Expr<'input>)],
         span: Span,
     },
@@ -511,6 +512,9 @@ pub enum Expr<'input> {
     /// distinct from FieldAccess (`.`). Used for associated fn calls,
     /// enum variant construction, etc.
     Path(&'input [Symbol], Span),
+    /// Generic static path: `Channel<Int<32>>::new` / `Type<Args>::method`.
+    /// The generic arguments attach to the leading type path segment.
+    GenericPath(&'input [Symbol], &'input [GenericArg<'input>], Span),
     Tuple(&'input [Expr<'input>], Span),
     Array(&'input [Expr<'input>], Span),
     Closure {
@@ -686,6 +690,7 @@ pub enum Item<'input> {
         finally: Option<&'input [&'input Stmt<'input>]>,
         is_comptime: bool,
         is_async: bool,
+        is_pub: bool,
     },
     /// `type Name = ...` — a type definition (alias, struct, enum,
     /// trait body, impl block, constraint, or opaque type).
@@ -696,17 +701,24 @@ pub enum Item<'input> {
         params: &'input [TypeParam<'input>],
         definition: TypeDefinition<'input>,
         contracts: &'input [Contract<'input>],
+        is_pub: bool,
     },
-    /// `trait Name { ... }` — a trait definition.
+    /// `trait Name<T, U> { ... }` — a generic trait definition.
     TraitDef {
         span: Span,
         attributes: &'input [Attribute<'input>],
         name: Symbol,
+        /// Trait generic parameters. Indexing follows rustc's model: `Self`
+        /// is the implicit parameter at index 0 and these parameters occupy
+        /// indices 1.., so trait generic arguments line up with `Predicate::Trait.args`.
+        type_params: &'input [TypeParam<'input>],
         /// `trait Derived: Base + Other { … }` — the traits this one extends. Every implementation of
         /// `Derived` also owes each supertrait's declared contract.
         super_traits: &'input [Type<'input>],
+        where_clause: Option<WhereClause<'input>>,
         methods: &'input [TraitMethod<'input>],
         associated_types: &'input [AssociatedType<'input>],
+        is_pub: bool,
     },
     /// `impl Trait for Type { ... }` — an impl block.
     ImplBlock {
@@ -736,6 +748,7 @@ pub enum Item<'input> {
         return_type: Type<'input>,
         span: Span,
         attributes: &'input [Attribute<'input>],
+        is_pub: bool,
     },
     /// `constraint Name<T> { T: Bound + ... }` — a named constraint
     /// (where-clause bundle).
@@ -744,14 +757,35 @@ pub enum Item<'input> {
         params: &'input [TypeParam<'input>],
         predicates: &'input [WherePredicate<'input>],
         span: Span,
+        is_pub: bool,
     },
     /// `edition = "2024";` — language edition declaration.
     Edition(String, Span),
+    /// `const NAME: T = expr;` — compile-time constant binding.
+    Const {
+        span: Span,
+        attributes: &'input [Attribute<'input>],
+        name: Symbol,
+        ty: &'input Type<'input>,
+        value: &'input Expr<'input>,
+        is_pub: bool,
+    },
+    /// `static NAME: T = expr;` / `static NAME: T;` — immutable runtime
+    /// binding with a single storage location.
+    Static {
+        span: Span,
+        attributes: &'input [Attribute<'input>],
+        name: Symbol,
+        ty: &'input Type<'input>,
+        value: Option<&'input Expr<'input>>,
+        is_pub: bool,
+    },
     /// `layout Name { packed, little_endian; }` — a layout alias.
     LayoutDef {
         name: Symbol,
         attributes: &'input [Attribute<'input>],
         span: Span,
+        is_pub: bool,
     },
     /// `comptime { ... }` — a comptime evaluation block.
     ComptimeBlock {
@@ -787,9 +821,26 @@ impl<'input> Item<'input> {
             | Item::Constraint { span, .. }
             | Item::LayoutDef { span, .. }
             | Item::ComptimeBlock { span, .. }
-            | Item::Generate { span, .. } => *span,
+            | Item::Generate { span, .. }
+            | Item::Const { span, .. }
+            | Item::Static { span, .. } => *span,
             Item::Edition(_, span) => *span,
             Item::Error(span) => *span,
+        }
+    }
+
+    /// Whether this item is exported from its module with `pub`.
+    pub fn is_pub(&self) -> bool {
+        match self {
+            Item::FunctionDef { is_pub, .. }
+            | Item::TypeDef { is_pub, .. }
+            | Item::TraitDef { is_pub, .. }
+            | Item::ExternFunction { is_pub, .. }
+            | Item::Constraint { is_pub, .. }
+            | Item::Const { is_pub, .. }
+            | Item::Static { is_pub, .. }
+            | Item::LayoutDef { is_pub, .. } => *is_pub,
+            _ => false,
         }
     }
 }
@@ -942,6 +993,7 @@ impl<'input> LValue<'input> {
         match e {
             Expr::Ident(..)
             | Expr::Path(..)
+            | Expr::GenericPath(..)
             | Expr::FieldAccess { .. }
             | Expr::Index { .. }
             | Expr::AttrAccess { .. }
@@ -1212,7 +1264,7 @@ pub enum Type<'input> {
         lifetime: Option<Symbol>,
         span: Span,
     },
-    Pointer(&'input Type<'input>, Span),
+    Pointer(&'input Type<'input>, bool, Span),
     Slice(&'input Type<'input>, Span),
     Array(&'input Type<'input>, &'input Expr<'input>, Span),
     Tuple(&'input [Type<'input>], Span),
@@ -1322,6 +1374,219 @@ pub enum EnsuresTarget<'input> {
     OnCancel,
 }
 
+pub fn collect_path_labels_in_expr<'input>(expr: &Expr<'input>, out: &mut Vec<Symbol>) {
+    fn push_label(out: &mut Vec<Symbol>, label: Symbol) {
+        if !out.contains(&label) {
+            out.push(label);
+        }
+    }
+    fn collect_stmts<'input>(stmts: &[&'input Stmt<'input>], out: &mut Vec<Symbol>) {
+        for stmt in stmts {
+            collect_path_labels_in_stmt(stmt, out);
+        }
+    }
+    match expr {
+        Expr::Ident(name, _) if name.as_str().starts_with('@') => push_label(out, *name),
+        Expr::Ident(..)
+        | Expr::Literal(..)
+        | Expr::Path(..)
+        | Expr::GenericPath(..)
+        | Expr::TypeInfo(..)
+        | Expr::LayoutOf(..)
+        | Expr::CompileError(..)
+        | Expr::Error(..) => {}
+        Expr::TypeAnnotated { expr, .. }
+        | Expr::UnaryOp { expr, .. }
+        | Expr::Move(expr, _)
+        | Expr::Cast { expr, .. }
+        | Expr::Try { expr, .. }
+        | Expr::LeaveWith { expr, .. }
+        | Expr::Await { expr, .. }
+        | Expr::PolyBox { expr, .. }
+        | Expr::PolyUnbox { expr, .. }
+        | Expr::Old(expr, _) => collect_path_labels_in_expr(expr, out),
+        Expr::BinaryOp { left, right, .. } => {
+            collect_path_labels_in_expr(left, out);
+            collect_path_labels_in_expr(right, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            collect_path_labels_in_expr(callee, out);
+            for arg in *args {
+                collect_path_labels_in_expr(arg, out);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            collect_path_labels_in_expr(base, out);
+            collect_path_labels_in_expr(index, out);
+        }
+        Expr::FieldAccess { base, .. } | Expr::AttrAccess { base, .. } => {
+            collect_path_labels_in_expr(base, out);
+        }
+        Expr::Range { start, end, .. } => {
+            if let Some(start) = start {
+                collect_path_labels_in_expr(start, out);
+            }
+            if let Some(end) = end {
+                collect_path_labels_in_expr(end, out);
+            }
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, value) in *fields {
+                collect_path_labels_in_expr(value, out);
+            }
+        }
+        Expr::EnumLit { payload, .. } => {
+            if let Some(payload) = payload {
+                collect_path_labels_in_expr(payload, out);
+            }
+        }
+        Expr::Tuple(elems, _) | Expr::Array(elems, _) => {
+            for elem in *elems {
+                collect_path_labels_in_expr(elem, out);
+            }
+        }
+        Expr::Closure { body, .. } => collect_stmts(body, out),
+        Expr::UnsafeBlock { body, .. } | Expr::Task { body, .. } => collect_stmts(body, out),
+        Expr::Catch { expr, branches, .. } => {
+            collect_path_labels_in_expr(expr, out);
+            for branch in *branches {
+                collect_stmts(branch.body, out);
+            }
+        }
+        Expr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_path_labels_in_expr(cond, out);
+            collect_stmts(then_branch, out);
+            if let Some(else_branch) = else_branch {
+                collect_stmts(else_branch, out);
+            }
+        }
+        Expr::IfLet {
+            scrutinee,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_path_labels_in_expr(scrutinee, out);
+            collect_stmts(then_branch, out);
+            if let Some(else_branch) = else_branch {
+                collect_stmts(else_branch, out);
+            }
+        }
+        Expr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_path_labels_in_expr(scrutinee, out);
+            for arm in *arms {
+                if let Some(guard) = arm.guard {
+                    collect_path_labels_in_expr(guard, out);
+                }
+                collect_path_labels_in_expr(&arm.body, out);
+            }
+        }
+        Expr::Block(stmts, _) => collect_stmts(stmts, out),
+        Expr::Quantified { range, body, .. } => {
+            collect_path_labels_in_expr(range, out);
+            collect_path_labels_in_expr(body, out);
+        }
+    }
+}
+
+pub fn collect_path_labels_in_stmt<'input>(stmt: &Stmt<'input>, out: &mut Vec<Symbol>) {
+    fn collect_stmts<'input>(stmts: &[&'input Stmt<'input>], out: &mut Vec<Symbol>) {
+        for stmt in stmts {
+            collect_path_labels_in_stmt(stmt, out);
+        }
+    }
+    match stmt {
+        Stmt::Expression(expr) => collect_path_labels_in_expr(expr, out),
+        Stmt::Item(_) | Stmt::Trigger { .. } => {}
+        Stmt::VariableDef {
+            value,
+            else_branch,
+            ..
+        } => {
+            if let Some(value) = value {
+                collect_path_labels_in_expr(value, out);
+            }
+            if let Some(else_branch) = else_branch {
+                collect_stmts(else_branch, out);
+            }
+        }
+        Stmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_path_labels_in_expr(cond, out);
+            collect_stmts(then_branch, out);
+            if let Some(else_branch) = else_branch {
+                collect_stmts(else_branch, out);
+            }
+        }
+        Stmt::IfLet {
+            scrutinee,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_path_labels_in_expr(scrutinee, out);
+            collect_stmts(then_branch, out);
+            if let Some(else_branch) = else_branch {
+                collect_stmts(else_branch, out);
+            }
+        }
+        Stmt::While {
+            cond, body, ..
+        } => {
+            collect_path_labels_in_expr(cond, out);
+            collect_stmts(body, out);
+        }
+        Stmt::WhileLet {
+            scrutinee, body, ..
+        } => {
+            collect_path_labels_in_expr(scrutinee, out);
+            collect_stmts(body, out);
+        }
+        Stmt::For {
+            iterable, body, ..
+        } => {
+            collect_path_labels_in_expr(iterable, out);
+            collect_stmts(body, out);
+        }
+        Stmt::Loop { body, .. } => collect_stmts(body, out),
+        Stmt::Return { value, .. } => {
+            if let Some(value) = value {
+                collect_path_labels_in_expr(value, out);
+            }
+        }
+        Stmt::Assign { target, value, .. } => {
+            collect_path_labels_in_expr(target.expr(), out);
+            collect_path_labels_in_expr(value, out);
+        }
+        Stmt::ScopeCleanup {
+            when_condition,
+            body,
+            ..
+        } => {
+            if let Some(cond) = when_condition {
+                collect_path_labels_in_expr(cond, out);
+            }
+            collect_stmts(body, out);
+        }
+        Stmt::Unsafe { body, .. } | Stmt::Isolate { body, .. } => collect_stmts(body, out),
+        Stmt::GhostVariableDef { inner, .. } => collect_path_labels_in_stmt(inner, out),
+        Stmt::Leave { .. }
+        | Stmt::Continue { .. }
+        | Stmt::Error(_) => {}
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Contract<'input> {
     Requires(&'input Expr<'input>, Span),
@@ -1362,7 +1627,7 @@ impl<'input> Type<'input> {
         match self {
             Type::Path(_, span)
             | Type::Reference { span, .. }
-            | Type::Pointer(_, span)
+            | Type::Pointer(_, _, span)
             | Type::Slice(_, span)
             | Type::Array(_, _, span)
             | Type::Tuple(_, span)
@@ -1426,6 +1691,7 @@ impl<'input> Expr<'input> {
             Expr::StructLit { span, .. } => *span,
             Expr::EnumLit { span, .. } => *span,
             Expr::Path(_, span) => *span,
+            Expr::GenericPath(_, _, span) => *span,
             Expr::Move(_, span) => *span,
             Expr::Tuple(_, span) => *span,
             Expr::Array(_, span) => *span,
@@ -1586,6 +1852,7 @@ fn ast_expr_display(e: &Expr<'_>) -> String {
         Expr::Literal(l, _) => ast_literal_display(l),
         Expr::Ident(s, _) => s.to_string(),
         Expr::Path(p, _) => p.iter().map(|s| s.as_str()).join_exact("::"),
+        Expr::GenericPath(p, _, _) => p.iter().map(|s| s.as_str()).join_exact("::"),
         Expr::UnaryOp { op, expr, .. } => {
             format!("{}{}", ast_unary_op_str(*op), ast_expr_display(expr))
         }
@@ -1659,7 +1926,9 @@ pub(crate) fn ast_type_display(ty: &Type) -> String {
             let m = if *mutable { "mut " } else { "" };
             format!("&{lt}{m}{}", ast_type_display(inner))
         }
-        Type::Pointer(inner, _) => format!("*{}", ast_type_display(inner)),
+        Type::Pointer(inner, mutable, _) => {
+            format!("{} {}", if *mutable { "*mut" } else { "*const" }, ast_type_display(inner))
+        }
         Type::Slice(inner, _) => format!("[{}]", ast_type_display(inner)),
         Type::Array(inner, len, _) => {
             format!("[{}; {}]", ast_type_display(inner), ast_expr_display(len))

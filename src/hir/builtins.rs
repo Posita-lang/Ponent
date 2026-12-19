@@ -8,9 +8,22 @@ use smallvec::smallvec;
 
 /// Insert a trait with no associated types into the symbol table.
 fn insert_trait<'input>(symbols: &mut SymbolTable<'input>, name: &str, def_id: &mut DefId) {
+    insert_trait_with_params(symbols, name, def_id, Vec::new());
+}
+
+/// Insert a trait with explicit generic parameters and no associated types.
+fn insert_trait_with_params<'input>(
+    symbols: &mut SymbolTable<'input>,
+    name: &str,
+    def_id: &mut DefId,
+    type_params: Vec<TypeParam<'input>>,
+) {
     *def_id = symbols.allocate_def_id();
     let binding = TraitBinding {
         def_id: *def_id,
+        is_pub: true,
+        type_params,
+        where_bounds: vec![],
         methods: vec![],
         default_methods: vec![],
         associated_types: vec![],
@@ -39,6 +52,9 @@ fn insert_trait_with_assoc_types<'input>(
     *def_id = symbols.allocate_def_id();
     let binding = TraitBinding {
         def_id: *def_id,
+        is_pub: true,
+        type_params: vec![],
+        where_bounds: vec![],
         methods: vec![],
         default_methods: vec![],
         associated_types,
@@ -418,6 +434,7 @@ pub fn register_builtins<'input>(
         };
         let binding = TypeBinding {
             def_id,
+            is_pub: true,
             params: vec![result_t, result_e],
             kind: TypeKind::Enum,
             span: Span::new(FileId::DUMMY, 0, 0),
@@ -477,6 +494,7 @@ pub fn register_builtins<'input>(
         };
         let binding = TypeBinding {
             def_id,
+            is_pub: true,
             params: vec![option_t],
             kind: TypeKind::Enum,
             span: Span::new(FileId::DUMMY, 0, 0),
@@ -544,6 +562,7 @@ pub fn register_builtins<'input>(
         };
         let binding = TypeBinding {
             def_id: future_enum_def_id,
+            is_pub: true,
             params: vec![future_t],
             kind: TypeKind::Enum,
             span: Span::new(FileId::DUMMY, 0, 0),
@@ -603,7 +622,7 @@ pub fn register_builtins<'input>(
             resolved_methods: vec![],
             assoc_tys: vec![(Symbol::intern("Output"), future_output_ty)],
             has_auto_deref: false,
-            context: vec![],
+            context: vec![future_output_ty],
             arity: 1, // Future<T> has one generic param T
             trait_args: vec![],
             where_clause_bounds: Vec::new(),
@@ -654,7 +673,7 @@ pub fn register_builtins<'input>(
                 resolved_methods: vec![],
                 assoc_tys: vec![(Symbol::intern("Item"), range_t)],
                 has_auto_deref: false,
-                context: vec![],
+                context: vec![range_t],
                 arity: 1,
                 trait_args: vec![],
                 where_clause_bounds: Vec::new(),
@@ -670,9 +689,16 @@ pub fn register_builtins<'input>(
     }
 
     // Register standard traits for error suggestions and future use
-    insert_trait(symbols, "From", &mut DefId(0));
-    insert_trait(symbols, "Into", &mut DefId(0));
+    let from_t = TypeParam {
+        name: Symbol::intern("T"),
+        bounds: &[],
+        kind: TypeParamKind::Type,
+        span: Span::new(FileId::DUMMY, 0, 0),
+    };
+    insert_trait_with_params(symbols, "From", &mut DefId(0), vec![from_t.clone()]);
+    insert_trait_with_params(symbols, "Into", &mut DefId(0), vec![from_t]);
     insert_trait(symbols, "Sized", &mut DefId(0));
+    insert_trait(symbols, "Drop", &mut DefId(0));
     // NOTE: `Deref` / `DerefMut` are NOT placeholder-registered — they
     // are USER-DEFINABLE traits (SYNTAX.md §Method-Call Auto-
     // Dereferencing: `@auto_deref impl Deref for Rc<T>`).  A placeholder
@@ -696,6 +722,7 @@ pub fn register_builtins<'input>(
         };
         let binding = TypeBinding {
             def_id: symbols.allocate_def_id(),
+            is_pub: true,
             params: vec![channel_t],
             kind: TypeKind::Enum,
             span: Span::new(FileId::DUMMY, 0, 0),

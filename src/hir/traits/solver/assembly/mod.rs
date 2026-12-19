@@ -445,12 +445,14 @@ pub(super) fn assemble_and_evaluate_candidates<'input, D: SolverDelegate<'input>
         Predicate::ProjectionEq {
             trait_id,
             self_ty,
+            args,
             assoc_name,
             value,
         } => {
             return ecx.delegate.handle_projection_eq(
                 *trait_id,
                 *self_ty,
+                args,
                 *assoc_name,
                 *value,
                 &obligation.cause,
@@ -644,6 +646,48 @@ fn assemble_impl_candidates<'input, D: SolverDelegate<'input>>(
     }
 }
 
+/// Expand a caller-bound trait reference through its supertrait graph,
+/// substituting each supertrait's generic arguments with the current
+/// instantiation (`Self` -> receiver type, trait params 1.. -> args).
+fn collect_effective_caller_bounds<'input>(
+    root_trait_id: DefId,
+    root_args: &[TypeId],
+    receiver_ty: TypeId,
+    symbols: &crate::hir::symbol::SymbolTable<'input>,
+    ctx: &mut TypeContext<'input>,
+) -> Vec<(DefId, Vec<TypeId>)> {
+    let mut out = Vec::new();
+    let mut pending = vec![(root_trait_id, root_args.to_vec())];
+    let mut visited: Vec<(DefId, Vec<TypeId>)> = Vec::new();
+    while let Some((trait_id, args)) = pending.pop() {
+        if visited
+            .iter()
+            .any(|(id, visited_args)| *id == trait_id && *visited_args == args)
+        {
+            continue;
+        }
+        visited.push((trait_id, args.clone()));
+        out.push((trait_id, args.clone()));
+        let Some(binding) = symbols.lookup_trait_by_def_id(trait_id) else {
+            continue;
+        };
+        let mut subst = Subst::new();
+        subst.insert(0, receiver_ty);
+        for (i, &arg) in args.iter().enumerate() {
+            subst.insert(i + 1, arg);
+        }
+        for super_trait in &binding.super_traits {
+            let super_args: Vec<TypeId> = super_trait
+                .args
+                .iter()
+                .map(|&arg| ctx.subst(arg, &subst))
+                .collect();
+            pending.push((super_trait.trait_id, super_args));
+        }
+    }
+    out
+}
+
 fn assemble_caller_bound_candidates<'input, D: SolverDelegate<'input>>(
     ecx: &mut EvalCtxt<'_, 'input, D>,
     predicate: &Predicate,
@@ -652,29 +696,54 @@ fn assemble_caller_bound_candidates<'input, D: SolverDelegate<'input>>(
 ) {
     let trait_id = resolved.trait_id;
     let caller_bounds_ptr = ecx.caller_bounds;
-    // BORROW BARRIER: same as above — prevents borrow conflict between
-    // ecx.caller_bounds (immutable field access) and ecx.ctx() (mutable
-    // method call) when the caller_bound reference is later used.
-    let _ctx = ecx.ctx();
-    // SAFETY: `caller_bounds_ptr` points to the caller-bounds slice owned by
-    // `ecx`; the borrow barrier above (`let _ctx = ecx.ctx()`) ensures ecx is
-    // not immutably borrowed here, and `caller_bounds` is only read below.
-    let caller_bounds = unsafe { &*caller_bounds_ptr };
-    for bound in caller_bounds {
-        let (bound_trait_id, self_ty, args) = match bound {
-            Predicate::Trait {
-                trait_id,
-                self_ty,
-                args,
-            } => (trait_id, self_ty, Some(args)),
-            Predicate::AutoTrait { trait_id, self_ty } => (trait_id, self_ty, None),
-            _ => continue,
-        };
-        if Some(*bound_trait_id) == trait_id {
-            let args_vec = args.cloned().unwrap_or_default();
-            predicate
-                .consider_caller_bound_candidate(ecx, *self_ty, &args_vec, resolved, candidates);
+    let symbols_ptr: *const crate::hir::symbol::SymbolTable<'input> =
+        ecx.delegate.symbols();
+    let effective_candidates = {
+        let ctx = ecx.ctx();
+        // SAFETY: raw pointers target data owned by the delegate / EvalCtxt
+        // that remains alive for this call, and are only read while ctx is
+        // mutably borrowed.
+        let caller_bounds = unsafe { &*caller_bounds_ptr };
+        let symbols = unsafe { &*symbols_ptr };
+        let mut expanded = Vec::<(TypeId, Vec<TypeId>)>::new();
+        for bound in caller_bounds {
+            let (bound_trait_id, self_ty, bound_args) = match bound {
+                Predicate::Trait {
+                    trait_id,
+                    self_ty,
+                    args,
+                } => (trait_id, self_ty, Some(args)),
+                Predicate::AutoTrait { trait_id, self_ty } => (trait_id, self_ty, None),
+                _ => continue,
+            };
+            let args_for_root = bound_args.cloned().unwrap_or_default();
+            let effective_traits = collect_effective_caller_bounds(
+                *bound_trait_id,
+                &args_for_root,
+                *self_ty,
+                symbols,
+                ctx,
+            );
+            for (effective_trait_id, effective_args) in effective_traits {
+                if Some(effective_trait_id) != trait_id {
+                    continue;
+                }
+                if expanded
+                    .iter()
+                    .any(|(existing_ty, existing_args)| {
+                        *existing_ty == *self_ty && *existing_args == effective_args
+                    })
+                {
+                    continue;
+                }
+                expanded.push((*self_ty, effective_args));
+            }
         }
+        expanded
+    };
+    for (self_ty, args) in effective_candidates {
+        predicate
+            .consider_caller_bound_candidate(ecx, self_ty, &args, resolved, candidates);
     }
 }
 
@@ -1087,5 +1156,87 @@ mod tests {
             concrete,
             "the param must be bound to the var's resolved type"
         );
+    }
+
+    #[test]
+    fn test_caller_bound_supertrait_closure_substitutes_trait_args() {
+        use crate::hir::symbol::{ResolvedTraitRef, TraitBinding};
+        use crate::hir::types::CrateId;
+        use crate::symbol::Symbol;
+
+        fn register<'input>(
+            symbols: &mut crate::hir::symbol::SymbolTable<'input>,
+            name: &str,
+            id: DefId,
+            super_traits: Vec<ResolvedTraitRef>,
+        ) {
+            symbols
+                .insert_trait(
+                    Symbol::intern(name),
+                    TraitBinding {
+                        def_id: id,
+                        is_pub: true,
+                        type_params: vec![],
+                        where_bounds: vec![],
+                        methods: vec![],
+                        default_methods: vec![],
+                        associated_types: vec![],
+                        super_traits,
+                        span: crate::ast::DUMMY_SPAN,
+                        attributes: vec![],
+                        crate_id: symbols.local_crate_id,
+                    },
+                    crate::ast::DUMMY_SPAN,
+                )
+                .expect("trait registration should succeed");
+        }
+
+        let mut ctx = TypeContext::new();
+        let mut symbols =
+            crate::hir::symbol::SymbolTable::new(CrateId(DefId(0)));
+        let grand_id = symbols.allocate_def_id();
+        let base_id = symbols.allocate_def_id();
+        let sub_id = symbols.allocate_def_id();
+        let base_param = ctx.generic_param(1, Symbol::intern("X"));
+        let sub_param = ctx.generic_param(1, Symbol::intern("Y"));
+        let receiver = ctx.generic_param(0, Symbol::intern("T"));
+        register(&mut symbols, "TestGrand", grand_id, vec![]);
+        register(
+            &mut symbols,
+            "TestBase",
+            base_id,
+            vec![ResolvedTraitRef {
+                trait_id: grand_id,
+                args: vec![base_param],
+            }],
+        );
+        register(
+            &mut symbols,
+            "TestSub",
+            sub_id,
+            vec![ResolvedTraitRef {
+                trait_id: base_id,
+                args: vec![sub_param],
+            }],
+        );
+
+        let int_ty = ctx.int(32, true);
+        let bool_ty = ctx.bool();
+        let expanded = collect_effective_caller_bounds(
+            sub_id,
+            &[int_ty],
+            receiver,
+            &symbols,
+            &mut ctx,
+        );
+        assert!(expanded.iter().any(|(id, args)| {
+            *id == base_id && args.as_slice() == [int_ty]
+        }));
+        assert!(expanded.iter().any(|(id, args)| {
+            *id == grand_id && args.as_slice() == [int_ty]
+        }));
+        assert!(!expanded.iter().any(|(id, args)| {
+            *id == base_id && args.as_slice() == [bool_ty]
+        }));
     }
 }

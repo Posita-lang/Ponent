@@ -579,9 +579,18 @@ impl ActiveShard {
     }
 
     fn retain(&mut self, mut keep: impl FnMut(&ActiveKey, &ActiveKeyStatus) -> bool) {
+        // Preserve the old table's capacity: `mem::take` leaves an empty Vec, so the first
+        // `insert` below regrew from 16 and a large active shard paid repeated rehashes every
+        // time a poison-lift/clear pass retained most of its entries.
+        let capacity = self.slots.len();
         let old = std::mem::take(&mut self.slots);
         self.len = 0;
         self.tombstones = 0;
+        if capacity > 0 {
+            self.slots = Vec::with_capacity(capacity);
+            self.slots
+                .resize_with(capacity, || ActiveSlot::Vacant);
+        }
         for slot in old {
             if let ActiveSlot::Occupied(key, status) = slot {
                 if keep(&key, &status) {
@@ -599,7 +608,11 @@ impl ActiveShard {
     }
 
     fn clear(&mut self) {
-        self.slots.clear();
+        // Reset slots in place so `clear_all` does not throw away the open-addressing slab and
+        // force the next registrations to regrow/rehash under write locks (matching `retain`).
+        for slot in &mut self.slots {
+            *slot = ActiveSlot::Vacant;
+        }
         self.len = 0;
         self.tombstones = 0;
     }
@@ -639,9 +652,20 @@ const WAIT_SHARDS: usize = 64;
 /// slices keep the two indices independent.
 #[inline]
 fn wait_shard_of(id: job::ExecId) -> usize {
+    thread_local! {
+        static WAIT_SHARD_CACHE: std::cell::Cell<Option<(job::ExecId, usize)>> =
+            const { std::cell::Cell::new(None) };
+    }
+    if let Some((cached_id, shard)) = WAIT_SHARD_CACHE.with(std::cell::Cell::get)
+        && cached_id == id
+    {
+        return shard;
+    }
     let mut h = rustc_hash::FxHasher::default();
     id.hash(&mut h);
-    (h.finish() >> 58) as usize & (WAIT_SHARDS - 1)
+    let shard = (h.finish() >> 58) as usize & (WAIT_SHARDS - 1);
+    WAIT_SHARD_CACHE.with(|c| c.set(Some((id, shard))));
+    shard
 }
 
 /// Compute the shard index for an active key: the 64-bit hash selects
@@ -3488,6 +3512,7 @@ pub struct DefIdCache<V> {
     overflow: RwLock<OverflowTier<V>>,
     stats_hits: AtomicU64,
     stats_misses: AtomicU64,
+    stats_evictions: AtomicU64,
     /// Maximum staged values in the **overflow tier** (`0` = unlimited), from
     /// [`QueryDescriptor::cache_capacity`](crate::hir::query::QueryDescriptor).  The dense tier
     /// is already bounded by `DEFID_DENSE_LIMIT` slots; the overflow map previously had no value
@@ -3514,12 +3539,23 @@ pub struct DefIdCache<V> {
 /// are deliberately never co-held — see `probe_with_epoch`'s doc).
 #[derive(Debug)]
 struct OverflowTier<V> {
-    map: FxHashMap<usize, DefIdEntry<V>>,
+    map: FxHashMap<usize, OverflowEntry<V>>,
     /// Values currently staged here (the budget the eviction loop enforces).
     valued: usize,
-    /// Ids staged here in first-stage order; a stale id (value already taken) is skipped at pop
-    /// time.  A re-stage of a still-valued id does not extend its FIFO position.
-    clock: std::collections::VecDeque<usize>,
+    /// `(id, fifo_seq)` staged in first-stage order; a stale slot (value taken, or entry
+    /// re-staged under a new sequence) is skipped at pop time.  A re-stage of a still-valued id
+    /// does not extend its FIFO position.
+    clock: std::collections::VecDeque<(usize, u64)>,
+    /// Monotonic FIFO sequence source; tags every entry's first-stage queue slot so a stale
+    /// slot can never evict a freshly re-staged live entry with the same id.
+    next_seq: u64,
+}
+
+/// One overflow-tier entry: the node/value slot plus the sequence of its current FIFO slot.
+#[derive(Debug)]
+struct OverflowEntry<V> {
+    entry: DefIdEntry<V>,
+    fifo_seq: u64,
 }
 
 impl<V> Default for OverflowTier<V> {
@@ -3528,6 +3564,7 @@ impl<V> Default for OverflowTier<V> {
             map: FxHashMap::default(),
             valued: 0,
             clock: std::collections::VecDeque::new(),
+            next_seq: 0,
         }
     }
 }
@@ -3594,6 +3631,7 @@ impl<V: Clone + std::fmt::Debug> DefIdCache<V> {
             overflow: RwLock::new(OverflowTier::default()),
             stats_hits: AtomicU64::new(0),
             stats_misses: AtomicU64::new(0),
+            stats_evictions: AtomicU64::new(0),
             capacity,
             staged: AtomicUsize::new(0),
             orphan_nodes: AtomicU64::new(0),
@@ -3693,7 +3731,8 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
         {
             let _tw = sync_order::Acquired::acquire(sync_order::Fam::CacheShard, "defid.probe");
             let overflow = self.overflow.read();
-            if let Some(entry) = overflow.map.get(&idx) {
+            if let Some(wrapper) = overflow.map.get(&idx) {
+                let entry = &wrapper.entry;
                 // Same None-value epoch rule as the dense arm.
                 let epoch = if entry.value.is_some() {
                     capture(entry.node)
@@ -3714,8 +3753,18 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
         };
         let _tw = sync_order::Acquired::acquire(sync_order::Fam::CacheShard, "defid.probe");
         let mut overflow = self.overflow.write();
-        if let Some(entry) = overflow.map.get(&idx) {
-            // Race loser.
+        if let Some(wrapper) = overflow.map.get(&idx) {
+            let entry = &wrapper.entry;
+            // Race loser.  Counted like the dense arm and `DefaultCache`, so sparse-key
+            // cold herds are measurable instead of invisible.
+            let orphans = self.orphan_nodes.fetch_add(1, Ordering::Relaxed) + 1;
+            #[cfg(debug_assertions)]
+            if orphans % ORPHAN_NODE_WARN_EVERY == 0 {
+                eprintln!(
+                    "NOTE: DefIdCache race losers minted {orphans} orphan dep nodes \
+                     (cold-key contention); they are released by clear_all"
+                );
+            }
             let epoch = if entry.value.is_some() {
                 capture(entry.node)
             } else {
@@ -3730,9 +3779,12 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
         }
         overflow.map.insert(
             idx,
-            DefIdEntry {
-                node: fresh_node,
-                value: None,
+            OverflowEntry {
+                entry: DefIdEntry {
+                    node: fresh_node,
+                    value: None,
+                },
+                fifo_seq: 0,
             },
         );
         // Fresh registration: same zero-epoch rule as the dense arm.
@@ -3788,34 +3840,42 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
                 let mut overflow = self.overflow.write();
                 let tier = &mut *overflow;
                 let old = match tier.map.get_mut(&idx) {
-                    Some(entry) => {
+                    Some(wrapper) => {
                         // Unconditional (not debug-only) — same justification
                         // as the dense branch above.
                         assert_eq!(
-                            entry.node, node,
+                            wrapper.entry.node, node,
                             "stage: node must match the probe-registered slot"
                         );
-                        let old = std::mem::replace(&mut entry.value, Some(v));
-                        // None→Some transition: one more staged value, and (re)enter the FIFO.
+                        let old = std::mem::replace(&mut wrapper.entry.value, Some(v));
+                        // None→Some transition: one more staged value, and (re)enter the FIFO
+                        // with a fresh sequence tag so older stale slots cannot evict this entry.
                         if old.is_none() {
                             tier.valued += 1;
                             self.staged.fetch_add(1, Ordering::Relaxed);
-                            tier.clock.push_back(idx);
+                            tier.next_seq = tier.next_seq.wrapping_add(1);
+                            wrapper.fifo_seq = tier.next_seq;
+                            tier.clock.push_back((idx, wrapper.fifo_seq));
                         }
                         old
                     }
                     // Defensive totality: stage without a prior probe.
                     None => {
+                        tier.next_seq = tier.next_seq.wrapping_add(1);
+                        let seq = tier.next_seq;
                         tier.map.insert(
                             idx,
-                            DefIdEntry {
-                                node,
-                                value: Some(v),
+                            OverflowEntry {
+                                entry: DefIdEntry {
+                                    node,
+                                    value: Some(v),
+                                },
+                                fifo_seq: seq,
                             },
                         );
                         tier.valued += 1;
                         self.staged.fetch_add(1, Ordering::Relaxed);
-                        tier.clock.push_back(idx);
+                        tier.clock.push_back((idx, seq));
                         None
                     }
                 };
@@ -3824,13 +3884,17 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
                 // never touches the dense tier (the two are ours alone here; taking the dense lock
                 // would break the never-co-held rule).  A `0` capacity means unlimited.
                 while self.capacity > 0 && tier.valued > self.capacity {
-                    let Some(victim) = tier.clock.pop_front() else {
+                    let Some((victim, victim_seq)) = tier.clock.pop_front() else {
                         break;
                     };
-                    if let Some(entry) = tier.map.get_mut(&victim)
-                        && let Some(v) = entry.value.take()
-                    {
+                    let evicted = tier
+                        .map
+                        .get_mut(&victim)
+                        .filter(|wrapper| wrapper.fifo_seq == victim_seq)
+                        .and_then(|wrapper| wrapper.entry.value.take());
+                    if let Some(v) = evicted {
                         tier.valued -= 1;
+                        self.stats_evictions.fetch_add(1, Ordering::Relaxed);
                         let _ =
                             self.staged
                                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -3840,12 +3904,17 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
                     }
                 }
                 // Bound the clock's metadata: a repeated stage/unstage cycle pushes one id per
-                // re-stage, so the queue can outgrow the live set.  Rebuilding from the map's
-                // keys restores ≈one entry per distinct overflow id (FIFO order becomes
-                // approximately first-stage order, documented on the field).
+                // re-stage, so the queue can outgrow the live set.  Rebuilding from the live
+                // staged entries restores ≈one tagged slot per distinct overflow id (FIFO order
+                // becomes approximately first-stage order, documented on the field).
                 if tier.clock.len() > 2 * tier.map.len() + 64 {
-                    tier.clock.clear();
-                    tier.clock.extend(tier.map.keys().copied());
+                    let OverflowTier { map, clock, .. } = tier;
+                    clock.clear();
+                    for (id, wrapper) in map.iter() {
+                        if wrapper.entry.value.is_some() {
+                            clock.push_back((*id, wrapper.fifo_seq));
+                        }
+                    }
                 }
                 old
             };
@@ -3873,8 +3942,8 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
                 // 1); only its value leaves.
                 let mut overflow = self.overflow.write();
                 let (old, node) = {
-                    let entry = overflow.map.get_mut(&idx)?;
-                    (entry.value.take(), entry.node)
+                    let wrapper = overflow.map.get_mut(&idx)?;
+                    (wrapper.entry.value.take(), wrapper.entry.node)
                 };
                 if old.is_some() {
                     overflow.valued = overflow.valued.saturating_sub(1);
@@ -3904,7 +3973,11 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
                 .and_then(|e| e.as_ref())
                 .map(|e| e.node)
         } else {
-            self.overflow.read().map.get(&idx).map(|e| e.node)
+            self.overflow
+                .read()
+                .map
+                .get(&idx)
+                .map(|wrapper| wrapper.entry.node)
         }
     }
 
@@ -3925,7 +3998,7 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
             let dropped: Vec<V> = overflow
                 .map
                 .values_mut()
-                .filter_map(|e| e.value.take())
+                .filter_map(|wrapper| wrapper.entry.value.take())
                 .collect();
             overflow.valued = 0;
             overflow.clock.clear();
@@ -3974,8 +4047,8 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
             }
         }
         drop(entries);
-        for (idx, entry) in self.overflow.read().map.iter() {
-            if let Some(v) = &entry.value {
+        for (idx, wrapper) in self.overflow.read().map.iter() {
+            if let Some(v) = &wrapper.entry.value {
                 f(&crate::hir::types::DefId(*idx), v);
             }
         }
@@ -3987,7 +4060,7 @@ impl<V: Clone + std::fmt::Debug> QueryCacheType<crate::hir::types::DefId, V> for
         CacheStats {
             hits: self.stats_hits.load(Ordering::Relaxed),
             misses: self.stats_misses.load(Ordering::Relaxed),
-            evictions: 0,
+            evictions: self.stats_evictions.load(Ordering::Relaxed),
             entries: self.len(),
         }
     }
@@ -4458,6 +4531,35 @@ const EVAL_ALWAYS_NODE_WARN_EVERY: u64 = 10_000;
 const ORPHAN_NODE_WARN_EVERY: u64 = 100_000;
 
 #[derive(Debug)]
+/// One untracked-memo entry.  `generation` and `program_epoch` are the two validity stamps;
+/// `fifo_seq` ties the map entry to its queue slot so stale/replaced slots can never evict a
+/// newer live entry.
+struct UntrackedEntry<'q, 'src: 'q, Q: Query<'q, 'src>> {
+    generation: u64,
+    program_epoch: Option<usize>,
+    fifo_seq: u64,
+    value: Stored<'q, 'src, Q>,
+}
+
+/// Memo-only store for `descriptor.untracked` queries.
+struct UntrackedMemo<'q, 'src: 'q, Q: Query<'q, 'src>> {
+    generation: u64,
+    next_seq: u64,
+    map: FxHashMap<Q::Key, UntrackedEntry<'q, 'src, Q>>,
+    queue: std::collections::VecDeque<(Q::Key, u64)>,
+}
+
+impl<'q, 'src: 'q, Q: Query<'q, 'src>> UntrackedMemo<'q, 'src, Q> {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            next_seq: 0,
+            map: FxHashMap::default(),
+            queue: std::collections::VecDeque::new(),
+        }
+    }
+}
+
 pub(crate) struct QueryVTable<'q, 'src, Q: Query<'q, 'src>> {
     pub descriptor: QueryDescriptor,
     /// FxHash digest of `TypeId::of::<Q>()`, computed ONCE here so the
@@ -4512,18 +4614,11 @@ pub(crate) struct QueryVTable<'q, 'src, Q: Query<'q, 'src>> {
     /// The insert-time generation check discards such a result; only the
     /// rare race wastes the compute.
     ///
-    /// The THIRD element is the FIFO insertion queue backing overflow
-    /// eviction: `get_untracked` evicts `pop_front()`'s first LIVE entry
-    /// instead of the old bucket-arbitrary `map.keys().next()`.  FIFO by
-    /// FIRST insertion (a replaced entry keeps its queue slot) — not
-    /// recency — but it is deterministic, which is what lets a test name
-    /// the survivor; a stale queue entry (removed by `invalidate` without
-    /// its queue slot) is skipped lazily at pop time.
-    untracked: crate::sync::RwLock<(
-        u64,
-        FxHashMap<Q::Key, (u64, Option<usize>, Stored<'q, 'src, Q>)>,
-        std::collections::VecDeque<Q::Key>,
-    )>,
+    /// FIFO by FIRST insertion (a replaced entry keeps its queue slot) — not recency — but it is
+    /// deterministic, which is what lets a test name the survivor.  Queue slots carry the entry's
+    /// `fifo_seq`, so a stale slot (left by `invalidate` or an eviction) is skipped at pop time
+    /// and can never remove a freshly re-inserted live entry with the same key.
+    untracked: crate::sync::RwLock<UntrackedMemo<'q, 'src, Q>>,
     /// Leak gauge (see the descriptor's BUG-MAGNET note): an eval_always
     /// query mints a monotone dep node per DISTINCT KEY (post cache-merge —
     /// NOT per request; repeat requests hit the memo) and nothing releases
@@ -4644,11 +4739,7 @@ impl<'src, 'q, Q: Query<'q, 'src>> QueryVTable<'q, 'src, Q> {
             cycle_recovery: Q::cycle_recovery(),
             cycle_processor: Q::cycle_processor(),
             active: thread_local::ThreadLocal::new(),
-            untracked: crate::sync::RwLock::new((
-                0,
-                FxHashMap::default(),
-                std::collections::VecDeque::new(),
-            )),
+            untracked: crate::sync::RwLock::new(UntrackedMemo::new()),
             eval_always_nodes: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -5360,11 +5451,47 @@ impl Drop for QuiesceWriteBarrier<'_> {
 /// depths below).  A frame nested on a DIFFERENT system therefore holds
 /// that foreign system's guard too — its depth there is 1 — which is what
 /// closes the d10 erase window for provider/system mispairings.
+/// The quiesce-pin state of one [`InFlightGuard`].
+///
+/// The three legal states are exhaustive and mutually exclusive: an outermost frame holds its
+/// system's read pin, an outermost frame parked on a job latch has released it and must re-take
+/// it on unpark, and a nested frame holds no pin of its own.  Encoding them as one enum removes
+/// the old `(parked: bool, _pin: Option<..>)` product's illegal combinations (for example
+/// `parked == true` with a held pin, or a parked nested frame).
+enum PinState<'a> {
+    Held(QuiescePin<'a>),
+    Parked,
+    Nested,
+}
+
+/// RAII guard for one installed wait edge (see [`QuerySystem::register_wait`]).
+///
+/// `register_wait` installs the current thread's single edge and bumps `wait_count`; every exit
+/// after that must retract it.  The guard makes the manual `remove_wait` calls unwind-safe: the
+/// normal path calls [`Self::remove_now`] so the edge is gone before re-resolving, and any panic
+/// in between removes it on drop instead of leaking a stale edge/`wait_count` for this `ExecId`.
+struct WaitEdgeGuard<'a, 'q, 'src, S: Scheduler> {
+    system: &'a QuerySystem<'q, 'src, S>,
+    armed: bool,
+}
+
+impl<S: Scheduler> WaitEdgeGuard<'_, '_, '_, S> {
+    fn remove_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.system.remove_wait();
+        }
+    }
+}
+
+impl<S: Scheduler> Drop for WaitEdgeGuard<'_, '_, '_, S> {
+    fn drop(&mut self) {
+        self.remove_now();
+    }
+}
+
 struct InFlightGuard<'q, 'a, 'src, S: Scheduler> {
-    _pin: Option<QuiescePin<'a>>,
-    /// True while the pin was voluntarily released for a latch wait
-    /// (`park_wait`) and must be re-taken by `unpark`.
-    parked: bool,
+    pin: PinState<'a>,
     /// The owning system — needed by `unpark` (re-take the read pin)
     /// and by the outermost drop (drain deferred mutations, d11).
     system: &'a QuerySystem<'q, 'src, S>,
@@ -5441,9 +5568,9 @@ impl<'a, 'src, 'q, S: Scheduler> QuiescedSystem<'a, 'q, 'src, S> {
                 let _tw =
                     sync_order::Acquired::acquire(sync_order::Fam::CacheShard, "clear.untracked");
                 let mut lock = vt.untracked.write();
-                lock.0 = lock.0.wrapping_add(1);
-                lock.1.clear();
-                lock.2.clear();
+                lock.generation = lock.generation.wrapping_add(1);
+                lock.map.clear();
+                lock.queue.clear();
             } else {
                 vt.cache
                     .as_ref()
@@ -5760,8 +5887,7 @@ impl<'q, 'src: 'q, 'a, S: Scheduler> InFlightGuard<'q, 'a, 'src, S> {
         }
         if prev > 0 {
             return InFlightGuard {
-                _pin: None,
-                parked: false,
+                pin: PinState::Nested,
                 system,
                 total,
             };
@@ -5777,8 +5903,7 @@ impl<'q, 'src: 'q, 'a, S: Scheduler> InFlightGuard<'q, 'a, 'src, S> {
         // starvation-freedom; a pathological mutation stream can delay a
         // reader's re-take after `unpark`, bounded only by mutation rarity.
         InFlightGuard {
-            _pin: Some(system.quiesce.read()),
-            parked: false,
+            pin: PinState::Held(system.quiesce.read()),
             system,
             total,
         }
@@ -5831,10 +5956,14 @@ impl<'q, 'src: 'q, 'a, S: Scheduler> InFlightGuard<'q, 'a, 'src, S> {
         if !self.is_outer() {
             return;
         }
-        if let Some(pin) = self._pin.as_mut() {
-            pin.release();
+        match std::mem::replace(&mut self.pin, PinState::Parked) {
+            PinState::Held(mut pin) => pin.release(),
+            PinState::Parked => {}
+            PinState::Nested => {
+                self.pin = PinState::Nested;
+                unreachable!("outermost InFlightGuard had no held pin")
+            }
         }
-        self.parked = true;
     }
 
     /// Re-take the read pin after a wait (see `park_wait`).  The re-take
@@ -5842,9 +5971,12 @@ impl<'q, 'src: 'q, 'a, S: Scheduler> InFlightGuard<'q, 'a, 'src, S> {
     /// a mutation drains — exactly what queuing behind the old write lock
     /// did.
     fn unpark(&mut self) {
-        if self.parked {
-            self.parked = false;
-            self._pin = Some(self.system.quiesce.read());
+        match std::mem::replace(&mut self.pin, PinState::Nested) {
+            PinState::Parked => {
+                let pin = self.system.quiesce.read();
+                self.pin = PinState::Held(pin);
+            }
+            other => self.pin = other,
         }
     }
 
@@ -5899,7 +6031,12 @@ impl<'q, 'src: 'q, 'a, S: Scheduler> Drop for InFlightGuard<'q, 'a, '_, S> {
             s.total = s.total.saturating_sub(1);
             (prev, s.total)
         });
-        self._pin = None; // release the read pin (if outermost for this system)
+        debug_assert!(
+            !matches!(self.pin, PinState::Parked),
+            "InFlightGuard dropped while parked: the quiesce read pin was never re-taken"
+        );
+        // Release the held read pin (if outermost) before the deferred-drain below.
+        self.pin = PinState::Nested;
         // ORDERING IS LOAD-BEARING: `frames` is decremented BEFORE the
         // drain below.  `Drop for QuerySystem` asserts `frames == 0` and
         // then drains — that assert is only sound because an outermost
@@ -6049,7 +6186,7 @@ tagged_query_set! {
 
 mod node_to_key {
     use super::{TaggedQueryKey, dep_graph};
-    use parking_lot::RwLock;
+    use crate::sync::RwLock;
     use rustc_hash::FxHashMap;
     use std::any::TypeId;
 
@@ -6489,20 +6626,6 @@ impl<'src, 'q, S: Scheduler> ResolveCache<'src, 'q, S> {
 enum VtableResolve<'q, 'src, Q: Query<'q, 'src>> {
     Cached(Arc<QueryVTable<'q, 'src, Q>>),
     Owned(Arc<QueryVTable<'q, 'src, Q>>),
-    /// Transient placeholder written by [`Self::release_borrow`] and
-    /// immediately replaced by the next `resolve_vtable`.  It is never
-    /// dereferenced: the wake path only needs the old view dropped before
-    /// re-resolving.  `Deref` panics on this arm so any future use outside
-    /// that two-statement window is loud rather than silent.
-    Vacant,
-}
-
-impl<'src, 'q, Q: Query<'q, 'src>> VtableResolve<'q, 'src, Q> {
-    /// Drop the held `Arc` in place, without cloning one.
-    #[inline]
-    fn release_borrow(&mut self) {
-        *self = VtableResolve::Vacant;
-    }
 }
 
 impl<'src, 'q, Q: Query<'q, 'src>> std::ops::Deref for VtableResolve<'q, 'src, Q> {
@@ -6510,9 +6633,6 @@ impl<'src, 'q, Q: Query<'q, 'src>> std::ops::Deref for VtableResolve<'q, 'src, Q
     fn deref(&self) -> &QueryVTable<'q, 'src, Q> {
         match self {
             VtableResolve::Cached(a) | VtableResolve::Owned(a) => a,
-            VtableResolve::Vacant => {
-                unreachable!("VtableResolve::Vacant dereferenced outside its release window")
-            }
         }
     }
 }
@@ -7738,12 +7858,11 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
             let _tw =
                 sync_order::Acquired::acquire(sync_order::Fam::CacheShard, "get_untracked.read");
             let lock = vtable.untracked.read();
-            let (current_gen, map, _) = &*lock;
-            let cur_gen = *current_gen;
+            let cur_gen = lock.generation;
             if self.epoch.load(Ordering::Relaxed) == world_epoch {
-                if let Some(&(entry_gen, entry_epoch, ref value)) = map.get(&key) {
-                    if entry_gen == cur_gen && entry_epoch == program_epoch {
-                        return Ok(value.clone());
+                if let Some(entry) = lock.map.get(&key) {
+                    if entry.generation == cur_gen && entry.program_epoch == program_epoch {
+                        return Ok(entry.value.clone());
                     }
                     // No assert here, deliberately.  Two distinct
                     // mismatch shapes, and the epoch tag already handles
@@ -7801,8 +7920,9 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
             let _tw =
                 sync_order::Acquired::acquire(sync_order::Fam::CacheShard, "get_untracked.insert");
             let mut lock = vtable.untracked.write();
-            let (ref mut current_gen, ref mut map, ref mut queue) = *lock;
-            if *current_gen != captured_gen || self.epoch.load(Ordering::Relaxed) != world_epoch {
+            if lock.generation != captured_gen
+                || self.epoch.load(Ordering::Relaxed) != world_epoch
+            {
                 // A `clear`/`invalidate` raced this compute (the untracked
                 // twin of d19: get_untracked holds no quiesce pin, so the
                 // wipe could interleave between the compute's start and
@@ -7818,39 +7938,57 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
             // the map never needed room for (over-eviction ⇒ a later
             // recompute).  `contains_key` costs the same O(1) probe the
             // `insert().is_some()` below pays either way.
-            let already_present = map.contains_key(&key);
-            if cap != 0 && !already_present && map.len() >= cap {
-                // FIFO eviction by FIRST insertion (see `untracked`'s
-                // field doc): pop until a LIVE key surfaces — a stale
-                // queue entry (removed by `invalidate`, which prunes its
-                // slot, or replaced in place) is skipped, not tolerated
-                // as a wasted eviction.
-                while let Some(k) = queue.pop_front() {
-                    if map.remove(&k).is_some() {
+            let already_present = lock.map.contains_key(&key);
+            if cap != 0 && !already_present && lock.map.len() >= cap {
+                // FIFO eviction by FIRST insertion: pop until a slot whose key + sequence still
+                // matches a live entry surfaces.  A stale slot (from invalidate or an earlier
+                // eviction/re-insert) is skipped, so it cannot remove a newer live entry for the
+                // same key.
+                while let Some((k, seq)) = lock.queue.pop_front() {
+                    let live = lock
+                        .map
+                        .get(&k)
+                        .is_some_and(|entry| entry.fifo_seq == seq);
+                    if live {
+                        lock.map.remove(&k);
                         break;
                     }
                 }
             }
-            // First insertion pushes the queue slot; a REPLACE (a stale
-            // gen/epoch entry re-computed under the same key) keeps its
-            // original position — FIFO by first insertion, the property
-            // the doc names.
-            let replaced = map
-                .insert(key.clone(), (captured_gen, program_epoch, value.clone()))
-                .is_some();
-            if !replaced {
-                queue.push_back(key);
-            }
+            // First insertion pushes the queue slot; a REPLACE (a stale gen/epoch entry
+            // re-computed under the same key) keeps its original FIFO sequence.
+            let existing_seq = lock.map.get(&key).map(|entry| entry.fifo_seq);
+            let fifo_seq = match existing_seq {
+                Some(seq) => seq,
+                None => {
+                    lock.next_seq = lock.next_seq.wrapping_add(1);
+                    let seq = lock.next_seq;
+                    lock.queue.push_back((key.clone(), seq));
+                    seq
+                }
+            };
+            lock.map.insert(
+                key,
+                UntrackedEntry {
+                    generation: captured_gen,
+                    program_epoch,
+                    fifo_seq,
+                    value: value.clone(),
+                },
+            );
             // Bound the metadata: `queue` otherwise retains one slot per DISTINCT key ever
             // inserted, so a workload touching N keys with a small cap holds O(N) slots against
             // a map of `cap` entries.  Stale slots are skipped lazily at pop time, but the memory
             // is still unbounded in distinct keys.  Rebuilding from the live map when the queue
-            // exceeds twice its size is amortized O(n) and restores queue ≈ live entries; FIFO
-            // order becomes map-iteration order after a rebuild (approximately first-insertion),
-            // which the field doc records.
-            if queue.len() > 2 * map.len() {
+            // exceeds twice its size is amortized O(n) and restores queue ≈ live entries with
+            // their live sequence tags; FIFO order becomes map-iteration order after a rebuild
+            // (approximately first-insertion), which the field doc records.
+            if lock.queue.len() > 2 * lock.map.len() {
+                let UntrackedMemo { queue, map, .. } = &mut *lock;
                 queue.clear();
-                queue.extend(map.keys().cloned());
+                for (k, entry) in map.iter() {
+                    queue.push_back((k.clone(), entry.fifo_seq));
+                }
             }
         }
         Ok(value)
@@ -8133,43 +8271,70 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
         // completion tail exactly (resolve the latch BEFORE removing the
         // entry, then sweep wait edges), so a thread already parked on this
         // job wakes with the value we served instead of a phantom retry.
-        if !vtable.descriptor.eval_always
-            && let Some(cache) = vtable.cache.as_ref()
-            && cache.node_of(&key).is_some()
-        {
-            let (re_node, re_cached, _re_fresh, re_epoch) = probe(&vtable, &self.dep_graph, &key);
-            if re_node == node_index
-                && let Some(value) = re_cached
-                && let Some(served) = self.try_serve_green_as_is::<Q>(re_node, value, re_epoch)
-            {
-                // Undo `commit_enter`'s TLS frame (no dep-graph task frame
-                // exists yet on this path), then publish completion.
-                vtable.leave(self.system_id(), self.epoch());
-                // Same `ActiveShard` tripwire discipline as every other site: without it the
-                // ORD row this path exercises (`ActiveShard → LatchPark`, via `job.latch.set()`)
-                // goes unenforced.
-                let _tw = sync_order::Acquired::acquire(
-                    sync_order::Fam::ActiveShard,
-                    "get_shared.dup_guard",
-                );
-                let mut active = self.active_keys[active_shard(&akey)].write();
-                if let Some(ActiveKeyStatus::Started(job)) = active.get(&akey) {
-                    job.latch.set();
+        let mut dup_leave_pending = true;
+        let dup_guard = panic::catch_unwind(AssertUnwindSafe(
+            || -> Option<Stored<'q, 'src, Q>> {
+                if !vtable.descriptor.eval_always
+                    && let Some(cache) = vtable.cache.as_ref()
+                    && cache.node_of(&key).is_some()
+                {
+                    let (re_node, re_cached, _re_fresh, re_epoch) =
+                        probe(&vtable, &self.dep_graph, &key);
+                    if re_node == node_index
+                        && let Some(value) = re_cached
+                        && let Some(served) =
+                            self.try_serve_green_as_is::<Q>(re_node, value, re_epoch)
+                    {
+                        // Undo `commit_enter`'s TLS frame (no dep-graph task frame
+                        // exists yet on this path), then publish completion.
+                        vtable.leave(self.system_id(), self.epoch());
+                        dup_leave_pending = false;
+                        // Same `ActiveShard` tripwire discipline as every other site: without it the
+                        // ORD row this path exercises (`ActiveShard → LatchPark`, via `job.latch.set()`)
+                        // goes unenforced.
+                        let _tw = sync_order::Acquired::acquire(
+                            sync_order::Fam::ActiveShard,
+                            "get_shared.dup_guard",
+                        );
+                        let mut active = self.active_keys[active_shard(&akey)].write();
+                        if let Some(ActiveKeyStatus::Started(job)) = active.get(&akey) {
+                            job.latch.set();
+                        }
+                        let completed = match active.remove(&akey) {
+                            Some(ActiveKeyStatus::Started(job)) => Some(job.id),
+                            _ => None,
+                        };
+                        drop(active);
+                        // Release the tripwire registration before the sweep too: `clear_waiters_of_me`
+                        // takes wait_graph shard locks, so keeping `ActiveShard` "held" across it would
+                        // make §0 row #2 (`active_keys.w → wait_graph.w`) live on this path.  Same shape as
+                        // `abort_with_poison`, which defers the sweep for exactly this reason.
+                        drop(_tw);
+                        if let Some(id) = completed {
+                            self.clear_waiters_of_me(id);
+                        }
+                        return Some(served);
+                    }
                 }
-                let completed = match active.remove(&akey) {
-                    Some(ActiveKeyStatus::Started(job)) => Some(job.id),
-                    _ => None,
-                };
-                drop(active);
-                // Release the tripwire registration before the sweep too: `clear_waiters_of_me`
-                // takes wait_graph shard locks, so keeping `ActiveShard` "held" across it would
-                // make §0 row #2 (`active_keys.w → wait_graph.w`) live on this path.  Same shape as
-                // `abort_with_poison`, which defers the sweep for exactly this reason.
-                drop(_tw);
-                if let Some(id) = completed {
-                    self.clear_waiters_of_me(id);
-                }
-                return Ok(served);
+                None
+            },
+        ));
+        match dup_guard {
+            Ok(Some(served)) => return Ok(served),
+            Ok(None) => {}
+            Err(payload) => {
+                // No `start_task`/`set_finishing` frame exists yet on this path, but the
+                // `Started` entry and one-shot latch are installed: poison them through the
+                // shared tail so a panic here can never strand parked waiters.  The TLS frame
+                // is still pending unless the success arm already called `leave`.
+                self.abort_with_poison::<Q>(
+                    &vtable,
+                    &key,
+                    &akey,
+                    node_index,
+                    dup_leave_pending,
+                    payload,
+                )
             }
         }
 
@@ -8589,8 +8754,12 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
         // edge that did not yet exist). In that case we will fast-path on the
         // latch without blocking, and the edge we just inserted is a phantom
         // "blocked thread" other walkers could follow — retract it and retry.
+        let mut wait_edge = WaitEdgeGuard {
+            system: self,
+            armed: true,
+        };
         if !self.job_still_active::<Q>(akey, &job) {
-            self.remove_wait();
+            wait_edge.remove_now();
             // The owner just published; its value is already in the cache —
             // serve it rather than recompute. Same validity discipline as the
             // wake path (a non-quiesced fan-out may already have marked the
@@ -8607,8 +8776,8 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
         // the three-way cycle with the invalidator's write lock.
         in_flight.park_wait();
         let wait_result = job.latch.wait_on();
-        // Remove the wait edge on both the Ok and Err paths.
-        self.remove_wait();
+        // Remove the wait edge on both the Ok and Err paths (and unwind via the guard).
+        wait_edge.remove_now();
         in_flight.unpark();
         // The owner poisoned the job: the exact error the inline `?` produced.
         if wait_result.is_err() {
@@ -8637,14 +8806,12 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
         // refreshed values are written back through the out-params: the
         // attempt loop re-enters `acquire_key_slot` against the current world
         // (and publishes when computing).
-        // Drop the old `Cached`/`Owned` `Arc` BEFORE resolving by clearing the slot in place
-        // (`release_borrow`).  Under the previous `Cached(RefCell borrow)` design, assigning the
-        // fresh resolve while the old guard was still alive made its `try_borrow_mut` fail and
-        // forced the slow `Owned` path for every woken waiter (d18).  The current `Cached` arm
-        // holds an `Arc` clone, so no borrow is at stake — but clearing first still avoids
-        // building the new resolve only to overwrite the old one, and keeps the d18 shape the
-        // tests pin.
-        vtable.release_borrow();
+        // Drop the old `Cached`/`Owned` `Arc` by assigning the freshly resolved value
+        // directly.  Under the previous `Cached(RefCell borrow)` design, assigning the fresh
+        // resolve while the old guard was still alive made its `try_borrow_mut` fail and forced
+        // the slow `Owned` path for every woken waiter (d18).  The current `Cached` arm holds an
+        // `Arc` clone, so no borrow is at stake; the old Arc drops after the new one is built and
+        // there is no transient "vacant" state a panic could observe.
         *vtable = self.resolve_vtable::<Q>();
         let (node2, cached2, fresh2, capture_epoch) = probe(vtable, &self.dep_graph, key);
         *node_index = node2;
@@ -9330,12 +9497,15 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
     /// Digest-gated invalidation: invalidate `Q(key)` only when the
     /// caller-provided `input_digest` differs from the digest recorded at
     /// the previous gated call (or when none was recorded yet — the first
-    /// gated call invalidates conservatively).  Returns `true` when the
-    /// node was invalidated, `false` when the digest proved the content
-    /// unchanged and NOTHING was touched: no red bit, no generation/`rev`
+    /// gated call for a registered node invalidates conservatively).  Returns
+    /// `true` when the node was invalidated, `false` when the digest proved the
+    /// content unchanged and NOTHING was touched: no red bit, no generation/`rev`
     /// bump, no cache unstage — every downstream `verified_gen`/
     /// `verified_lvl` stamp survives, so the whole dependency subtree
-    /// stays served from cache.
+    /// stays served from cache.  An unregistered/cold key has nothing cached and
+    /// no node to record a digest against, so it returns `false` without touching
+    /// anything; use [`Self::note_input_digest`] after the fan-out creates its
+    /// nodes for the next iteration's gate.
     ///
     /// This is the zero-cost first half of the durability proposal: the
     /// caller holds a cheap equivalence proof for the node's INPUT
@@ -9520,24 +9690,24 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
                 // captured the pre-bump generation, so its insert-time
                 // validation (see `get_untracked`) discards the stale
                 // result — d19's letter, untracked edition.
-                // Destructure so `queue.retain` can read `map` (disjoint
-                // fields) without a second lock.
-                let (ref mut current_gen, ref mut map, ref mut queue) = *lock;
-                *current_gen = current_gen.wrapping_add(1);
-                map.remove(key);
+                lock.generation = lock.generation.wrapping_add(1);
+                lock.map.remove(key);
                 // Do NOT scan/remove the queue slot: an
                 // `iter().position()` + `VecDeque::remove` per invalidate is
                 // O(n) and makes bulk invalidation O(n²).  Stale slots are
-                // skipped lazily at pop time; compact only when the queue
-                // outgrows both the capacity and the live map, so memory
-                // stays O(live keys).
+                // skipped lazily at pop time (their sequence tag no longer
+                // matches a live entry); compact only when the queue outgrows
+                // both the capacity and the live map, so memory stays O(live keys).
                 let cap = vtable.descriptor.cache_capacity;
                 let trigger = cap
                     .saturating_mul(2)
-                    .max(map.len().saturating_mul(2))
+                    .max(lock.map.len().saturating_mul(2))
                     .saturating_add(64);
+                let UntrackedMemo { queue, map, .. } = &mut *lock;
                 if queue.len() > trigger {
-                    queue.retain(|k| map.contains_key(k));
+                    queue.retain(|(k, seq)| {
+                        map.get(k).is_some_and(|entry| entry.fifo_seq == *seq)
+                    });
                 }
                 return;
             }
@@ -9665,9 +9835,9 @@ impl<'q, 'src: 'q, S: Scheduler> QuerySystem<'q, 'src, S> {
                         "clear_quiesced.untracked",
                     );
                     let mut lock = vtable.untracked.write();
-                    lock.0 = lock.0.wrapping_add(1);
-                    lock.1.clear();
-                    lock.2.clear();
+                    lock.generation = lock.generation.wrapping_add(1);
+                    lock.map.clear();
+                    lock.queue.clear();
                 } else {
                     vtable
                         .cache

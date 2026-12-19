@@ -2444,11 +2444,9 @@ impl InferenceContext {
     }
 
     /// Create a new type variable with a specific universe index.
-    /// Currently, the universe is accepted but not stored — the body is
-    /// identical to `new_type_var`.  When per-variable universe tracking
-    /// is implemented, this function will store `universe` in the
-    /// InferVar's metadata for correct HRTB scoping during canonical
-    /// instantiation.
+    /// The universe is stored on the `TypeData::InferVar` node so
+    /// per-variable universe tracking survives canonicalization and
+    /// instantiation for correct HRTB scoping.
     pub fn new_type_var_with_universe<'input>(
         &mut self,
         ctx: &mut TypeContext<'input>,
@@ -2838,8 +2836,9 @@ impl InferenceContext {
                 TypeData::Ptr { pointee, .. } => {
                     stack.push(*pointee);
                 }
-                TypeData::AssociatedType { self_ty, .. } => {
+                TypeData::AssociatedType { self_ty, args, .. } => {
                     stack.push(*self_ty);
+                    stack.extend(args.iter().copied());
                 }
                 _ => {}
             }
@@ -4815,8 +4814,11 @@ impl InferenceContext {
                         TypeData::Ptr { pointee, .. } => {
                             stack.push(Action::Visit(*pointee));
                         }
-                        TypeData::AssociatedType { self_ty, .. } => {
+                        TypeData::AssociatedType { self_ty, args, .. } => {
                             stack.push(Action::Visit(*self_ty));
+                            for &arg in args {
+                                stack.push(Action::Visit(arg));
+                            }
                         }
                         // `hidden` is a TypeId revealed outside the defining
                         // scope — a skolem hidden inside it must block
@@ -4918,8 +4920,9 @@ impl InferenceContext {
                 TypeData::Ptr { pointee, .. } => {
                     stack.push(*pointee);
                 }
-                TypeData::AssociatedType { self_ty, .. } => {
+                TypeData::AssociatedType { self_ty, args, .. } => {
                     stack.push(*self_ty);
+                    stack.extend(args.iter().copied());
                 }
                 _ => {}
             }
@@ -4984,8 +4987,9 @@ impl InferenceContext {
                 TypeData::Ptr { pointee, .. } => {
                     stack.push(*pointee);
                 }
-                TypeData::AssociatedType { self_ty, .. } => {
+                TypeData::AssociatedType { self_ty, args, .. } => {
                     stack.push(*self_ty);
+                    stack.extend(args.iter().copied());
                 }
                 TypeData::Opaque {
                     hidden: Some(hidden),
@@ -5037,8 +5041,9 @@ impl InferenceContext {
                 TypeData::Ptr { pointee, .. } => {
                     stack.push(*pointee);
                 }
-                TypeData::AssociatedType { self_ty, .. } => {
+                TypeData::AssociatedType { self_ty, args, .. } => {
                     stack.push(*self_ty);
+                    stack.extend(args.iter().copied());
                 }
                 _ => {}
             }
@@ -5084,8 +5089,9 @@ impl InferenceContext {
                 TypeData::Ptr { pointee, .. } => {
                     stack.push(*pointee);
                 }
-                TypeData::AssociatedType { self_ty, .. } => {
+                TypeData::AssociatedType { self_ty, args, .. } => {
                     stack.push(*self_ty);
+                    stack.extend(args.iter().copied());
                 }
                 _ => {}
             }
@@ -5278,8 +5284,9 @@ impl InferenceContext {
                 TypeData::Ptr { pointee, .. } => {
                     stack.push(*pointee);
                 }
-                TypeData::AssociatedType { self_ty, .. } => {
+                TypeData::AssociatedType { self_ty, args, .. } => {
                     stack.push(*self_ty);
+                    stack.extend(args.iter().copied());
                 }
                 _ => {} // concrete leaf — no nested vars
             }
@@ -5334,8 +5341,9 @@ impl InferenceContext {
                 TypeData::Ptr { pointee, .. } => {
                     stack.push(*pointee);
                 }
-                TypeData::AssociatedType { self_ty, .. } => {
+                TypeData::AssociatedType { self_ty, args, .. } => {
                     stack.push(*self_ty);
+                    stack.extend(args.iter().copied());
                 }
                 _ => {} // concrete leaf — no variables
             }
@@ -7565,6 +7573,12 @@ impl InferenceContext {
         &self.var_type_ids
     }
 
+    /// Read-only match branch table for solver delegates that discharge
+    /// `Predicate::Match` through the new solver evaluation path.
+    pub(crate) fn match_branches(&self) -> &[MatchBranchSet] {
+        &self.match_branches
+    }
+
     /// Returns the type variables (kind, shape, etc.) for the defaulting logic.
     pub fn type_vars(&self) -> &[TypeVar] {
         &self.type_vars
@@ -8107,12 +8121,18 @@ pub(crate) fn replace_infer<'input>(
             trait_id,
             name,
             self_ty,
+            args,
         } => {
             let new_self = replace_infer(self_ty, solution, ctx);
+            let new_args = args
+                .iter()
+                .map(|&arg| replace_infer(arg, solution, ctx))
+                .collect();
             ctx.alloc(TypeData::AssociatedType {
                 trait_id,
                 name,
                 self_ty: new_self,
+                args: new_args,
             })
         }
         TypeData::Forall {

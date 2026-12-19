@@ -104,6 +104,7 @@ pub trait SolverDelegate<'input> {
         &mut self,
         trait_id: DefId,
         self_ty: TypeId,
+        args: &[TypeId],
         assoc_name: crate::symbol::Symbol,
         target: TypeId,
         cause: &super::obligation::ObligationCause,
@@ -125,15 +126,14 @@ pub trait SolverDelegate<'input> {
     /// Returns `Ok(continuation_obligations)` if the match was discharged,
     /// or `Err(())` if no branch matched and no else_ fallback exists.
     ///
-    /// The default implementation returns `Err(())` — the actual match
-    /// discharging logic is in `InferenceContext` (old solver) and will
-    /// be migrated incrementally.
+    /// The default implementation returns `Err(())` fail-closed for
+    /// delegates without a branch table; `SelectionContext` overrides it
+    /// with the `InferenceContext`-backed match discharge implementation.
     fn discharge_match(
         &mut self,
         _scrutinee: TypeId,
         _branches_id: (usize, usize),
     ) -> Result<Vec<super::obligation::Obligation>, ()> {
-        // TODO: ты ещё долго собираешься это откладывать?
         Err(())
     }
 

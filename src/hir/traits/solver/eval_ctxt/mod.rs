@@ -116,7 +116,9 @@ pub enum GoalStalledOn {
     InferVar(usize),
     /// Stalled on a projection.
     Projection,
-    /// Stalled on a placeholder/universe.
+    /// Stalled on a placeholder/universe. Reserved for higher-ranked
+    /// placeholder obligations; today rigid placeholders are evaluated
+    /// directly and `ImplSource::Deferred` carries only `stalled_on` TypeIds.
     Placeholder,
 }
 
@@ -321,8 +323,9 @@ impl<'a, 'input, D: SolverDelegate<'input>> EvalCtxt<'a, 'input, D> {
             });
         }
         // Delegate to the solver delegate's discharge_match implementation.
-        // This requires access to the match_branches table which is
-        // owned by InferenceContext (the old solver).
+        // SelectionContext supplies the match branch table through its
+        // `match_branches` slice and overrides discharge_match; minimal
+        // delegates keep the fail-closed default.
         match self.delegate.discharge_match(scrutinee, branches_id) {
             Ok(continuation) => {
                 // The match was discharged successfully.  Return the
@@ -354,7 +357,7 @@ impl<'a, 'input, D: SolverDelegate<'input>> EvalCtxt<'a, 'input, D> {
         recursion_depth: usize,
     ) -> Result<ImplSource, SolveError> {
         let ctx = self.ctx();
-        let (_universe, skolem_ty) = ctx.enter_universe();
+        let (_universe, _skolem_ty) = ctx.enter_universe();
         // The body will be resolved with the skolem in scope — return it
         // as a nested obligation.  The skolem is tracked by the SearchGraph
         // via the universe mechanism, so it cannot escape.

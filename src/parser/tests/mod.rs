@@ -941,6 +941,35 @@ fn test_trait_def() {
 }
 
 #[test]
+fn test_generic_trait_def_parses_type_params_and_where_clause() {
+    let src = "trait Convert<T: Show, U> where T: Eq + Ord { def convert(self, x: T) -> U; }";
+    let program = check_parse(src);
+    assert_eq!(program.items.len(), 1);
+    match &program.items[0] {
+        Item::TraitDef {
+            name,
+            type_params,
+            where_clause,
+            methods,
+            ..
+        } => {
+            assert!(name.eq_str("Convert"));
+            assert_eq!(type_params.len(), 2);
+            assert!(type_params[0].name.eq_str("T"));
+            assert_eq!(type_params[0].bounds.len(), 1);
+            assert!(type_params[1].name.eq_str("U"));
+            let wc = where_clause
+                .as_ref()
+                .expect("generic trait where clause must be parsed");
+            assert_eq!(wc.predicates.len(), 1);
+            assert_eq!(wc.predicates[0].bounds.len(), 2);
+            assert_eq!(methods.len(), 1);
+        }
+        _ => panic!("expected TraitDef"),
+    }
+}
+
+#[test]
 fn test_constraint() {
     // Proper colon-based syntax: `Subject: Bound1 + Bound2`
     let src = "constraint MyConstraint { T: Display + Debug }";
@@ -2207,7 +2236,11 @@ fn test_ensures_label() {
         Item::FunctionDef { contracts, .. } => {
             assert_eq!(contracts.len(), 1);
             match &contracts[0] {
-                Contract::Ensures { expr, .. } => {
+                Contract::Ensures { expr, labels, .. } => {
+                    assert!(
+                        labels.iter().any(|l| l.as_str() == "@even"),
+                        "ensures labels must be populated at parse time: {labels:?}"
+                    );
                     // The expression should be `@even > 0`, which parses as
                     // a BinaryOp with Ident("@even") on the left.
                     match expr {
@@ -2315,4 +2348,278 @@ fn test_from_import_is_rejected() {
     let src = "from std import { io };";
     let diags = check_parse_err(src);
     assert!(!diags.is_empty(), "`from ... import` must not parse");
+}
+
+#[test]
+fn test_top_level_const_and_static_bindings() {
+    let program = check_parse(
+        "const MAX: UInt<32> = 10;\n\
+         static VERSION: UInt<32> = 2;\n\
+         static DEFAULT: UInt<32>;",
+    );
+    assert_eq!(program.items.len(), 3);
+    match &program.items[0] {
+        Item::Const { name, .. } => assert_eq!(name.as_str(), "MAX"),
+        other => panic!("expected Item::Const, got {other:?}"),
+    }
+    match &program.items[1] {
+        Item::Static { name, value, .. } => {
+            assert_eq!(name.as_str(), "VERSION");
+            assert!(value.is_some(), "explicit static initializer must be kept");
+        }
+        other => panic!("expected Item::Static, got {other:?}"),
+    }
+    match &program.items[2] {
+        Item::Static { name, value, .. } => {
+            assert_eq!(name.as_str(), "DEFAULT");
+            assert!(value.is_none(), "defaulted static has no initializer");
+        }
+        other => panic!("expected defaulted Item::Static, got {other:?}"),
+    }
+
+    let mut_diag = check_parse_err("static mut COUNTER: UInt<32> = 0;");
+    assert!(
+        mut_diag
+            .iter()
+            .any(|d| d.message().contains("`static mut` is not supported")),
+        "`static mut` must be rejected with a targeted diagnostic: {mut_diag:?}"
+    );
+    let mut_first = &mut_diag[0];
+    assert_eq!(
+        mut_first.code().map(ToString::to_string).as_deref(),
+        Some("E003"),
+        "static mut diagnostic must carry a stable error code"
+    );
+    assert!(
+        mut_first
+            .help()
+            .is_some_and(|h| h.contains("Global<T, P>")),
+        "static mut help must point at Global<T, P>: {mut_diag:?}"
+    );
+    assert!(
+        mut_first
+            .suggestions()
+            .iter()
+            .any(|s| s.message.contains("Global")),
+        "static mut diagnostic must retain its structured suggestion: {mut_diag:?}"
+    );
+    let top_set = check_parse_err("let x = 1;");
+    assert!(
+        top_set
+            .iter()
+            .any(|d| d.message().contains("`const NAME: T = ...;`")),
+        "top-level let must point at const/static bindings: {top_set:?}"
+    );
+    assert_eq!(
+        top_set[0].code().map(ToString::to_string).as_deref(),
+        Some("E003"),
+        "top-level statement rejection must carry E003"
+    );
+    assert!(
+        top_set[0].help().is_some_and(|h| h.contains("immutable")),
+        "top-level let help must explain immutable bindings: {top_set:?}"
+    );
+}
+
+#[test]
+fn test_pointer_mutability_syntax() {
+    let program = check_parse(
+        "def f(a: *const Int<32>, b: *mut Int<32>, c: Ptr<size = UInt<16>, pointee = Int<8>> with mutability = mut) -> Int<32> { return 0; }",
+    );
+    let Item::FunctionDef { params, .. } = &program.items[0] else {
+        panic!("expected FunctionDef");
+    };
+    assert!(
+        matches!(params[0].ty.as_ref(), Some(Type::Pointer(_, false, _))),
+        "*const T must parse as immutable raw pointer: {:?}",
+        params[0].ty
+    );
+    assert!(
+        matches!(params[1].ty.as_ref(), Some(Type::Pointer(_, true, _))),
+        "*mut T must parse as mutable raw pointer: {:?}",
+        params[1].ty
+    );
+    let Some(Type::Generic(_, args, _)) = params[2].ty.as_ref() else {
+        panic!("Ptr<...> must parse as a generic type, got {:?}", params[2].ty);
+    };
+    assert!(
+        args.iter().any(|arg| matches!(
+            arg,
+            GenericArg::Named(name, Type::Path(parts, _))
+                if name.eq_str("mutability")
+                    && parts.first().is_some_and(|part| part.eq_str("mut"))
+        )),
+        "Ptr<...> with mutability = mut must carry the mutability argument: {args:?}"
+    );
+}
+
+#[test]
+fn test_pub_visibility_on_declarations() {
+    let source = "\
+        pub def public_fn() -> Int<32> { return 0; }
+        def private_fn() -> Int<32> { return 0; }
+        pub type PublicTy = Int<32>;
+        pub trait PublicTr { def m(&self) -> Int<32>; }
+        pub const PUBLIC_CONST: Int<32> = 1;
+        pub static PUBLIC_STATIC: Int<32> = 1;
+        pub extern \"C\" def public_ext() -> Int<32>;
+        pub layout PublicLayout { packed; }
+        pub constraint PublicConstraint<T> { T: Display }
+    ";
+    let program = check_parse(source);
+    let visibility: Vec<bool> = program.items.iter().map(Item::is_pub).collect();
+    assert_eq!(
+        visibility,
+        vec![true, false, true, true, true, true, true, true, true],
+        "pub must be recorded per declaration and default to private"
+    );
+}
+
+#[test]
+fn test_pub_modifier_rejects_duplicates_and_non_declarations() {
+    let duplicate = check_parse_err("pub pub def f() -> Int<32> { return 0; }");
+    assert!(
+        duplicate
+            .iter()
+            .any(|d| d.message().contains("duplicate `pub`")),
+        "duplicate pub must be rejected: {duplicate:?}"
+    );
+
+    let unsupported = check_parse_err("pub impl Copy for Int<32> { }");
+    assert!(
+        unsupported
+            .iter()
+            .any(|d| d.message().contains("only allowed on named declarations")),
+        "pub on non-declaration must be rejected: {unsupported:?}"
+    );
+}
+
+#[test]
+fn test_bare_pointer_is_deprecated_but_still_parses() {
+    let arena = leaked_arena();
+    let mut parser = Parser::new(
+        "def f(p: *Int<32>) -> Int<32> { return 0; }",
+        FileId::DUMMY,
+        arena,
+    );
+    let program = parser
+        .parse_program()
+        .expect("bare `*T` remains a deprecated alias for `*const T`");
+    assert_eq!(program.items.len(), 1);
+    assert!(
+        parser
+            .warnings
+            .iter()
+            .any(|d| d.is_warning() && d.message().contains("deprecated")),
+        "bare `*T` must emit a deprecation warning: {:?}",
+        parser.warnings
+    );
+}
+
+#[test]
+fn test_generic_path_call_expression() {
+    let program = check_parse(
+        "def f() -> Int<32> { set x = Channel<Int<32>>::new(16); return 0; }",
+    );
+    let Item::FunctionDef { body, .. } = &program.items[0] else {
+        panic!("expected FunctionDef");
+    };
+    let Stmt::VariableDef { value: Some(value), .. } = &body.as_ref().unwrap()[0] else {
+        panic!("expected variable definition");
+    };
+    let Expr::Call { callee, .. } = *value else {
+        panic!("expected call expression, got {value:?}");
+    };
+    let Expr::GenericPath(path, args, _) = &**callee else {
+        panic!("expected GenericPath callee, got {callee:?}");
+    };
+    assert!(
+        path.len() == 2
+            && path[0].eq_str("Channel")
+            && path[1].eq_str("new"),
+        "generic path segments must be preserved: {path:?}"
+    );
+    assert_eq!(args.len(), 1, "Channel must carry one generic argument");
+}
+
+#[test]
+fn test_less_than_expression_is_not_parsed_as_generic_path() {
+    let program = check_parse(
+        "def f(a: Int<32>, b: Int<32>) -> Bool { return a < b; }",
+    );
+    let Item::FunctionDef { body, .. } = &program.items[0] else {
+        panic!("expected FunctionDef");
+    };
+    let Stmt::Return {
+        value: Some(value), ..
+    } = &body.as_ref().unwrap()[0]
+    else {
+        panic!("expected return statement");
+    };
+    let expr = *value;
+    assert!(
+        matches!(expr, Expr::BinaryOp { op: BinOp::Lt, .. }),
+        "`a < b` must remain a comparison expression, got {expr:?}"
+    );
+}
+
+#[test]
+fn test_generic_path_requires_following_double_colon() {
+    // No `::` follows `<...>`, so `<` must stay an infix comparison;
+    // this source must not parse as a generic path.
+    let program = check_parse(
+        "def f(a: Int<32>, b: Int<32>) -> Bool { return a < b > b; }",
+    );
+    let Item::FunctionDef { body, .. } = &program.items[0] else {
+        panic!("expected FunctionDef");
+    };
+    let Stmt::Return {
+        value: Some(value), ..
+    } = &body.as_ref().unwrap()[0]
+    else {
+        panic!("expected return statement");
+    };
+    let expr = *value;
+    assert!(
+        matches!(
+            expr,
+            Expr::BinaryOp {
+                op: BinOp::Gt,
+                left,
+                ..
+            } if matches!(&**left, Expr::BinaryOp { op: BinOp::Lt, .. })
+        ),
+        "a < b > b must parse as nested comparisons, got {expr:?}"
+    );
+}
+
+#[test]
+fn test_generic_struct_literal_records_type_arguments() {
+    let program = check_parse(
+        "def f(v: Int<32>) -> Box<Int<32>> { return Box<Int<32>> { value = v }; }",
+    );
+    let Item::FunctionDef { body, .. } = &program.items[0] else {
+        panic!("expected FunctionDef");
+    };
+    let Stmt::Return {
+        value: Some(value), ..
+    } = &body.as_ref().unwrap()[0]
+    else {
+        panic!("expected return statement");
+    };
+    let Expr::StructLit {
+        path,
+        args,
+        fields,
+        ..
+    } = &**value
+    else {
+        panic!("expected generic struct literal, got {:?}", *value);
+    };
+    assert!(
+        path.len() == 1 && path[0].eq_str("Box"),
+        "struct literal path must be preserved: {path:?}"
+    );
+    assert_eq!(args.len(), 1, "struct literal must carry type arguments");
+    assert_eq!(fields.len(), 1, "struct literal field must be preserved");
 }

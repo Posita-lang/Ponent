@@ -91,6 +91,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             params: bump.alloc_slice_clone(&params),
             definition: TypeDefinition::Alias(ty, bump.alloc_slice_clone(&modifiers)),
             contracts: &[],
+            is_pub: false,
         })
     }
 
@@ -156,6 +157,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 bump.alloc_slice_clone(&modifiers),
             ),
             contracts: &[],
+            is_pub: false,
         })
     }
 
@@ -184,6 +186,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             params: bump.alloc_slice_clone(&params),
             definition: TypeDefinition::Opaque(trait_ty, bump.alloc_slice_clone(&modifiers)),
             contracts: &[],
+            is_pub: false,
         })
     }
 
@@ -339,6 +342,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 bump.alloc_slice_clone(&enum_modifiers),
             ),
             contracts: &[],
+            is_pub: false,
         })
     }
 
@@ -589,6 +593,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             name,
             attributes: bump.alloc_slice_clone(&attributes),
             span: Span::new(self.file_id, start, end),
+            is_pub: false,
         })
     }
 

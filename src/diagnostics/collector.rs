@@ -447,7 +447,12 @@ pub(crate) fn compute_verdicts_refs_into(
 /// who tunes the constant.
 #[inline]
 pub(crate) fn verdict_workers(len: usize) -> usize {
-    const PARALLEL_VERDICT_MIN: usize = 64;
+    // A spawn costs ~50 µs/thread and a verdict ~0.2–1 µs/diag, so the break-even for two
+    // workers sits around 500–1000 diagnostics.  64 put parallelism at 128 diagnostics, paying
+    // 2–8 spawns to save less; 512 keeps the linear worker growth (`len / 512 = 97` at 10⁵,
+    // still full host parallelism) while removing the sub-break-even band the LSP per-publish
+    // shape lands in.
+    const PARALLEL_VERDICT_MIN: usize = 512;
     if len < PARALLEL_VERDICT_MIN {
         return 1;
     }
@@ -493,19 +498,31 @@ fn compute_verdicts_by<F>(
             let units = std::sync::Mutex::new(units);
             let verdict_at = &verdict_at;
             std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                let mut spawned = 0usize;
                 for _ in 0..threads {
                     let units = &units;
-                    scope.spawn(move || {
-                        loop {
-                            let claimed = units.lock().unwrap_or_else(|e| e.into_inner()).pop();
-                            let Some((offset, chunk)) = claimed else {
-                                break;
-                            };
-                            for (i, v) in (offset..offset + chunk.len()).zip(chunk.iter_mut()) {
-                                *v = verdict_at(i);
-                            }
+                    // `Builder::spawn_scoped`, not `scope.spawn`: the latter panics on an OS
+                    // spawn failure, which would kill the entire batch instead of degrading.
+                    // Successful workers drain the shared queue to empty; only the zero-spawned
+                    // case needs the caller-thread drain below.
+                    match std::thread::Builder::new()
+                        .spawn_scoped(scope, move || drain_verdict_units(units, verdict_at))
+                    {
+                        Ok(handle) => {
+                            handles.push(handle);
+                            spawned += 1;
                         }
-                    });
+                        Err(_) => break,
+                    }
+                }
+                for handle in handles {
+                    if let Err(payload) = handle.join() {
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+                if spawned == 0 {
+                    drain_verdict_units(&units, verdict_at);
                 }
             });
             return;
@@ -513,6 +530,23 @@ fn compute_verdicts_by<F>(
     }
     for (i, v) in verdicts.iter_mut().enumerate() {
         *v = verdict_at(i);
+    }
+}
+
+fn drain_verdict_units<'a, F>(
+    units: &std::sync::Mutex<Vec<(usize, &'a mut [crate::diagnostics::FilterVerdict])>>,
+    verdict_at: &F,
+) where
+    F: Fn(usize) -> crate::diagnostics::FilterVerdict,
+{
+    loop {
+        let claimed = units.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let Some((offset, chunk)) = claimed else {
+            break;
+        };
+        for (i, v) in (offset..offset + chunk.len()).zip(chunk.iter_mut()) {
+            *v = verdict_at(i);
+        }
     }
 }
 
@@ -1470,7 +1504,7 @@ impl<'src> DiagCtxt<'src> {
     /// Consume the context: `Err(self)` if it holds any error, `Ok(())` otherwise.
     ///
     /// `Ok(())` **drops** the context, warnings included — nothing is drained or returned.
-    /// Collect through [`Self::into_vec`] (or read [`Self::warnings`]) first if you need them.
+    /// Collect through the [`IntoIterator`] impl (or read [`Self::warnings`]) first if you need them.
     pub fn check(self) -> Result<(), Self> {
         if self.has_errors() { Err(self) } else { Ok(()) }
     }
@@ -2301,7 +2335,7 @@ mod tests {
             ..DiagOpts::default()
         };
         let filter = DiagFilter::from_opts(&opts);
-        for len in [1_000usize, 10_000, 100_000] {
+        for len in [128usize, 256, 512, 1000, 1024, 4096, 10_000, 100_000] {
             let diags: Vec<Diagnostic<'static>> = (0..len)
                 .map(|i| {
                     Diagnostic::error("boom")

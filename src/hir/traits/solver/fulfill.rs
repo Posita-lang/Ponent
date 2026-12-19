@@ -616,6 +616,9 @@ mod tests {
                 crate::symbol::Symbol::intern("Foo"),
                 crate::hir::symbol::TraitBinding {
                     def_id: trait_id,
+                    is_pub: true,
+                    type_params: vec![],
+                    where_bounds: vec![],
                     methods: vec![],
                     default_methods: vec![],
                     associated_types: vec![],

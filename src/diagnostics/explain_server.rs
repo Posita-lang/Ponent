@@ -3261,6 +3261,9 @@ fn serve_explain_persistent_epoll(
                                     // Bound overload slots too: a preconnect
                                     // flood cannot grow the map without limit.
                                     swallow!(stream.shutdown(Shutdown::Both));
+                                    // The connection was never inserted into `conns`, so there is
+                                    // no arm to add; skip the epoll registration as well.
+                                    continue;
                                 } else {
                                     conns.insert(
                                         conn_fd,
@@ -3874,7 +3877,8 @@ fn handle_persistent_connection(
                 swallow!(write_header_too_large(stream));
                 linger_after_half_close(stream);
             } else if malformed {
-                swallow!(write_prepared(stream, bad_request_head(), ""));
+                let resp = bad_request_response();
+                swallow!(write_prepared_parts(stream, resp.head_parts(), resp.body()));
                 linger_after_half_close(stream);
             }
             return Ok(());
@@ -4701,14 +4705,15 @@ fn not_found_page_cached(code: &str) -> std::sync::Arc<OwnedPage> {
             // First observation: build (it must be served anyway), keep it for the
             // possible second strike, and serve it uncached.
             let page = std::sync::Arc::new(build(code));
-            if guard.seen.len() >= SEEN_CAP {
-                // Evict the oldest window entry; one that was admitted since it was
-                // queued is already gone from the map, so keep popping until one dies.
-                while let Some(old) = guard.seen_order.pop_front() {
-                    if guard.seen.remove(&old).is_some() {
-                        break;
-                    }
-                }
+            // Bound the order queue independently of `seen.len()`: strike-2 removals leave
+            // stale queue entries behind, so checking only the map size let an adversarial
+            // stream of distinct paths grow `seen_order` without bound while `seen` oscillated
+            // near one entry.
+            while guard.seen_order.len() >= SEEN_CAP {
+                let Some(old) = guard.seen_order.pop_front() else {
+                    break;
+                };
+                guard.seen.remove(&old);
             }
             guard.seen.insert(key.clone(), std::sync::Arc::clone(&page));
             guard.seen_order.push_back(key.clone());

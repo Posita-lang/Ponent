@@ -264,6 +264,11 @@ struct TracebackInner {
     /// Whether an elided frame carried information the window does not show.  The marker is gated on
     /// this rather than on `dropped`, so a stack whose only omissions are repeats does not claim
     /// unseen output.
+    ///
+    /// The decision is made **at elision time** and is monotone: if an elided frame's identical
+    /// content later re-enters the window, the marker stays armed (that frame was genuinely unseen
+    /// when elided).  This is conservative — the marker can claim omitted output that is now
+    /// partly visible, never the reverse.
     dropped_new: bool,
 }
 
@@ -346,6 +351,10 @@ impl Traceback {
     }
 
     /// Whether an elided frame carried content the window does not show.
+    ///
+    /// Monotone and decided at elision time: it is never cleared (even if the frame's identical
+    /// content re-enters the window), so the marker is conservative rather than dishonest in
+    /// the dangerous direction.
     #[must_use]
     pub fn dropped_new(&self) -> bool {
         self.inner.as_deref().is_some_and(|inner| inner.dropped_new)
@@ -552,16 +561,26 @@ pub trait Humanizer<'src> {
     /// container per diagnostic: the sink writes straight into the
     /// diagnostic's reusable `labels`/`spans` storage.
     ///
-    /// **Labels are resolved eagerly**, against the `Lang` active at call time
-    /// (`Label` carries text, not a slug), while messages stay lazy.  That is the
-    /// existing design, not drift: `humanize` runs immediately before render, so
-    /// the window is small — but a caller that switches `Lang` in between sees
-    /// the labels in the old language.
+    /// **Labels are structural and lazy.**  Each emitted `Label` carries a [`LabelText`] —
+    /// `Text` for already-materialized text, or a Fluent slug and its arguments for a
+    /// kind-derived label.  A kind-derived label does **not** freeze a language during
+    /// `humanize`; it resolves through [`Lang::current`](crate::diagnostics::i18n::Lang::current)
+    /// when a renderer asks for it (see [`LabelText::resolve`]).  The message, by contrast,
+    /// **is** materialized at humanize time in the language frozen by the enclosing
+    /// [`LangSnapshot`], so the two fields have deliberately different freeze windows.
     ///
-    /// **Deferred (P2-8):** each `label_*` accessor allocates a fresh `String`, and a
-    /// language switch re-renders every label.  Removing that needs generated
-    /// `*_into(slug, arg, &mut String)` siblings (a codegen change), which is the
-    /// §A prerequisite rather than a local edit.
+    /// At the emitter boundary the active `Lang` is held stable for the whole emit
+    /// (`EmitInFlight`), so message and labels agree in a batch.  A caller that switches `Lang`
+    /// between humanize and render therefore sees the message in the old language and labels in
+    /// the new one; re-run `humanize` after a switch to refresh the message.
+    ///
+    /// The former "P2-8" deferred note (per-label `*_into` siblings to avoid eager allocation)
+    /// shipped as [`LabelText`]: labels are no longer rendered eagerly, so no such sibling
+    /// generation is needed.
+    ///
+    /// [`LangSnapshot`]: crate::diagnostics::i18n::LangSnapshot
+    /// [`LabelText`]: crate::diagnostics::label::LabelText
+    /// [`LabelText::resolve`]: crate::diagnostics::label::LabelText::resolve
     fn for_each_label(&self, f: &mut dyn FnMut(Label<'src>));
 
     /// Collect [`Self::for_each_label`] into the container `Diagnostic` stores.
@@ -1415,10 +1434,11 @@ fn feed_comptime_identity(
 impl<'src> DiagnosticKind<'src> {
     /// Render this kind's message straight into `out`, without materializing a `DiagMessage`.
     ///
-    /// `Comptime` with a traceback is the reason this exists: `message()` builds a `Joined` of up
+    /// `Comptime` is the reason this exists — with a traceback `message()` builds a `Joined` of up
     /// to `4 + 5 * frames + 4` parts (a `Vec`, a boxed slice, and a `Cow` shell per part) that
-    /// `humanize` immediately consumes.  Every other variant's message is one small slug or a
-    /// static, so the generic walk is already allocation-light there.
+    /// `humanize` immediately consumes, and even with an empty traceback the payload-bearing
+    /// `comptime_message` copies the whole payload before the 512-char cap.  Every other variant's
+    /// message is one small slug or a static, so the generic walk is already allocation-light there.
     ///
     /// Byte-identical to `self.message().render_into(out)`; pinned by
     /// `render_message_into_matches_the_joined_walk`.
@@ -1426,7 +1446,7 @@ impl<'src> DiagnosticKind<'src> {
         match self {
             DiagnosticKind::Comptime {
                 kind, traceback, ..
-            } if !traceback.is_empty() => render_comptime_into(kind, traceback, out),
+            } => render_comptime_into(kind, traceback, out),
             _ => self.message().render_into(out),
         }
     }
@@ -1464,6 +1484,11 @@ fn render_comptime_into(kind: &ComptimeErrorKind, traceback: &Traceback, out: &m
             None => smallvec![],
         };
     render_slug_ref_with(lang_idx, comptime_slug(kind), &pairs, out);
+    // Empty traceback: the base message is the whole message, so stop before the header/call
+    // stack (matches `comptime_message_with_traceback`'s empty arm byte for byte).
+    if traceback.is_empty() {
+        return;
+    }
     out.push_str("\n\n");
     render_slug_ref_with(lang_idx, "comptime-call-stack-header", &[], out);
     out.push('\n');

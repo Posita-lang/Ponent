@@ -587,15 +587,15 @@ fn write_simple_into(
     args: Option<&FluentArgs>,
     out: &mut String,
 ) -> bool {
+    let Some(args) = args else {
+        return false;
+    };
     let Some(idx) = fluent::slug_index(slug) else {
         return false;
     };
     let parts = SIMPLE_SLUGS[idx][slot_lang(lang_idx)]
         .get_or_init(|| cached_primary_pattern(lang_idx, slug).and_then(simple_parts));
     let Some(parts) = parts.as_ref() else {
-        return false;
-    };
-    let Some(args) = args else {
         return false;
     };
     // Validate **and** collect before writing: a partial write followed by a fallback would
@@ -1016,6 +1016,42 @@ fn zero_arg_cached<'m>(slug: &'m str, arg_count: usize) -> Option<Cow<'m, str>> 
     None
 }
 
+/// [`zero_arg_cached`] for a caller that already resolved `lang_idx` (the `*_with` slug renderers):
+/// looks up the zero-argument bundle at the same language as the parameterized parts instead of
+/// re-reading `Lang::current()` (which was both extra TLS traffic and a mixed-language bug under
+/// a language snapshot).
+fn zero_arg_cached_at<'m>(
+    slug: &'m str,
+    arg_count: usize,
+    lang_idx: usize,
+) -> Option<Cow<'m, str>> {
+    if arg_count == 0 {
+        return fluent::zero_arg_slug_at(slug, lang_idx).map(Cow::Borrowed);
+    }
+    #[cfg(debug_assertions)]
+    debug_assert!(
+        fluent::zero_arg_slug_at(slug, lang_idx).is_none(),
+        "slug {slug:?} is zero-arg but was passed {arg_count} argument(s)"
+    );
+    None
+}
+
+/// [`zero_arg_cached_at`] for into-buffer entry points.
+fn push_zero_arg_cached_at(
+    out: &mut String,
+    slug: &str,
+    arg_count: usize,
+    lang_idx: usize,
+) -> bool {
+    match zero_arg_cached_at(slug, arg_count, lang_idx) {
+        Some(cached) => {
+            out.push_str(&cached);
+            true
+        }
+        None => false,
+    }
+}
+
 /// [`zero_arg_cached`] for the into-buffer entry points: pushes the cached rendering and
 /// reports whether the caller is done.
 fn push_zero_arg_cached(out: &mut String, slug: &str, arg_count: usize) -> bool {
@@ -1299,7 +1335,7 @@ pub(crate) fn render_slug_ref_with<'msg, 'src>(
     pairs: &[(&'static str, Cow<'src, str>)],
     out: &mut String,
 ) {
-    if push_zero_arg_cached(out, msg, pairs.len()) {
+    if push_zero_arg_cached_at(out, msg, pairs.len(), lang_idx) {
         return;
     }
     if try_fluent_into_with(msg, pairs, out, lang_idx) {
@@ -1348,13 +1384,13 @@ static PRIMARY_PATTERN_SLOTS: [[OnceLock<Option<&'static Pattern>>; N_LANGS]; fl
     [const { [const { OnceLock::new() }; N_LANGS] }; fluent::N_SLUGS];
 
 fn cached_primary_pattern(lang_idx: usize, msg: &str) -> Option<&'static Pattern> {
-    let caches = PRIMARY_PATTERNS.get_or_init(|| {
-        std::array::from_fn(|_| std::sync::RwLock::new(rustc_hash::FxHashMap::default()))
-    });
     if let Some(idx) = fluent::slug_index(msg) {
         return *PRIMARY_PATTERN_SLOTS[idx][slot_lang(lang_idx)]
             .get_or_init(|| bundle_at(lang_idx).get_message(msg).and_then(|m| m.value()));
     }
+    let caches = PRIMARY_PATTERNS.get_or_init(|| {
+        std::array::from_fn(|_| std::sync::RwLock::new(rustc_hash::FxHashMap::default()))
+    });
     let cache = &caches[lang_idx];
     if let Some(hit) = cache
         .read()
@@ -1499,9 +1535,11 @@ fn try_fluent_into_with<'msg, 'src>(
 /// Consuming variant of [`render_into`]: moves `pairs` by value so
 /// `FluentValue::String(v)` takes ownership of each `Cow` instead of
 /// cloning — `Cow::Borrowed` was already cheap (pointer copy), but
-/// `Cow::Owned` now skips its `String::clone` entirely.  Called only
-/// from `DiagMessage::render_into_owned`, which in turn is called only
-/// from `humanize` (the kind is `take`n, so the message is fresh-owned).
+/// `Cow::Owned` now skips its `String::clone` entirely.  Called from
+/// `DiagMessage::render_into_owned` during `humanize`; `humanize` now
+/// borrows the kind (`self.kind.as_deref()`) rather than taking it, but the
+/// `pairs` it builds for the render are still freshly owned per call, so the
+/// ownership transfer remains sound.
 pub fn render_into_owned<'msg, 'src>(
     msg: &'msg str,
     pairs: SmallVec<[(&'static str, Cow<'src, str>); 4]>,
@@ -1536,7 +1574,7 @@ pub(crate) fn render_slug_owned_with<'msg, 'src>(
     pairs: SmallVec<[(&'static str, Cow<'src, str>); 4]>,
     out: &mut String,
 ) {
-    if push_zero_arg_cached(out, msg, pairs.len()) {
+    if push_zero_arg_cached_at(out, msg, pairs.len(), lang_idx) {
         return;
     }
     if try_fluent_owned_into_with(msg, pairs, out, lang_idx) {

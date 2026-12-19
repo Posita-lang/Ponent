@@ -238,26 +238,13 @@ pub struct TaskDeps {
     /// true dependency edge, so invalidations from the owning system never
     /// reach this graph.
     system_id: usize,
-    reads: SmallVec<[DepNodeIndex; 8]>,
-    /// Parallel to `reads`: each read's dirty epoch captured at `read()`
-    /// time — the read's "start revision".  The finish re-checks these
-    /// after its rev-edge flush: if a read node was dirtied during this
-    /// task's compute, the freshly published value may encode a pre-
-    /// invalidation snapshot that the publish-time fan-out could not
-    /// reach (the reader's reverse edge did not yet exist), so the
-    /// reader must be restored red instead of being served green stale.
-    read_epochs: SmallVec<[u64; 8]>,
-    spilled: Option<HashSet<DepNodeIndex>>,
-    /// Inline open-addressing dedup table over `reads` (BEFORE the
-    /// `spilled` fallback).  The linear `contains` scan this replaces was
-    /// O(k²) per dedup query-batch — 4096 compares at k=64 — and wide
-    /// queries in the 16–64 zone landed exactly in that worst segment;
-    /// probing is O(1) and removes the performance cliff at the bucket
-    /// fallback.  Only membership testing changes: `reads` keeps its
-    /// first-read push order, so the `reads`/`read_epochs` positional
-    /// pairing (`sort_reads_by_shard`) and `reconcile_forward_edges`'s
-    /// "already deduplicated" contract are untouched.
-    dedup: DedupTable,
+    /// Reads in first-read order, each paired with the dirty epoch captured at `read()` time.
+    /// Keeping the pair in one element removes the old parallel `reads`/`read_epochs` length
+    /// invariant; sorting and finish-side epoch re-checks move the pair atomically.
+    reads: SmallVec<[(DepNodeIndex, u64); 8]>,
+    /// Dedup state: one explicit enum instead of the old `(spilled: Option<HashSet>, dedup:
+    /// DedupTable)` pair whose two fields had to stay consistent on every transition.
+    dedup: DedupState,
     /// Owned epochs-table snapshot taken lazily on the FIRST fresh read
     ///.  Every later read in the same task
     /// reads its epoch word from this snapshot instead of paying a TLS
@@ -381,8 +368,19 @@ impl DedupTable {
     }
 }
 
-/// Inline open-addressing dedup capacity; above this many reads the
-/// dedup set spills to a hash table.
+/// Active dedup structure for a task's read set.
+///
+/// The old representation carried `dedup: DedupTable` and `spilled: Option<HashSet>` side by
+/// side, with a cross-field invariant that both agreed after a spill.  Making the two states
+/// mutually exclusive removes that invariant by construction.
+#[derive(Debug)]
+enum DedupState {
+    Inline(DedupTable),
+    Spilled(HashSet<DepNodeIndex>),
+}
+
+/// Inline open-addressing dedup capacity; above this many reads the dedup set spills to a hash
+/// table.
 const LINEAR_DEDUP_MAX: usize = 64;
 
 /// A finished task's read set, kept in the membership structure it already
@@ -471,9 +469,7 @@ impl TaskDeps {
             current_node,
             system_id,
             reads: SmallVec::new(),
-            read_epochs: SmallVec::new(),
-            spilled: None,
-            dedup: DedupTable::new(),
+            dedup: DedupState::Inline(DedupTable::new()),
             epochs: None,
         }
     }
@@ -500,90 +496,73 @@ impl TaskDeps {
         if other == self.current_node {
             return false;
         }
-        if let Some(spilled) = self.spilled.as_mut() {
-            if spilled.insert(other) {
-                self.reads.push(other);
-                return true;
-            }
-            return false;
-        }
-        match self.dedup.insert(other) {
-            InsertOutcome::AlreadyPresent => false,
-            InsertOutcome::Inserted => {
-                self.reads.push(other);
-                if self.reads.len() >= LINEAR_DEDUP_MAX {
-                    self.spilled = Some(self.reads.iter().copied().collect());
+        match &mut self.dedup {
+            DedupState::Spilled(spilled) => {
+                if spilled.insert(other) {
+                    self.reads.push((other, 0));
+                    return true;
                 }
-                true
+                false
             }
-            InsertOutcome::Full => {
-                // Unreachable while "spill before full" holds (debug builds
-                // already asserted inside `insert`), but handled SOUNDLY:
-                // spill NOW, into a set seeded from the reads taken so far,
-                // and store `other` — the outcome contract is "Full means
-                // NOT stored", so the caller must not report a kept entry
-                // that no structure holds (the old `bool` bail-out did
-                // exactly that, appending a duplicate to `reads`).
-                let mut set: HashSet<DepNodeIndex> = self.reads.iter().copied().collect();
-                if set.insert(other) {
-                    self.reads.push(other);
-                    self.spilled = Some(set);
+            DedupState::Inline(dedup) => match dedup.insert(other) {
+                InsertOutcome::AlreadyPresent => false,
+                InsertOutcome::Inserted => {
+                    self.reads.push((other, 0));
+                    if self.reads.len() >= LINEAR_DEDUP_MAX {
+                        let set: HashSet<DepNodeIndex> =
+                            self.reads.iter().map(|&(node, _)| node).collect();
+                        self.dedup = DedupState::Spilled(set);
+                    }
                     true
-                } else {
-                    false
                 }
-            }
+                InsertOutcome::Full => {
+                    // Defensive fallback if the spill-before-full invariant ever breaks: move to
+                    // the set immediately, store `other` only if it is new, and never append a
+                    // duplicate to `reads`.
+                    let mut set: HashSet<DepNodeIndex> =
+                        self.reads.iter().map(|&(node, _)| node).collect();
+                    if set.insert(other) {
+                        self.reads.push((other, 0));
+                        self.dedup = DedupState::Spilled(set);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            },
         }
     }
 
-    /// Supply `epoch` for the entry [`Self::read`] just reported as
-    /// freshly inserted.  Kept SEPARATE from `read` so the epoch capture
-    /// (a TLS snapshot plus an atomic load) is paid once per DISTINCT
-    /// read, not once per call.  The two must stay paired — the
-    /// `reads`/`read_epochs` vectors are positional-by-construction, and
-    /// `sort_reads_by_shard` relies on that pairing surviving.
+    /// Supply `epoch` for the entry [`Self::read`] just reported as freshly inserted.  Kept
+    /// SEPARATE from `read` so the epoch capture (a TLS snapshot plus an atomic load) is paid
+    /// once per DISTINCT read, not once per call.  The pair lives in the same element, so
+    /// sorting cannot separate a node from its captured epoch.
     pub fn read_with_epoch(&mut self, other: DepNodeIndex, epoch: u64) {
-        debug_assert_eq!(
-            self.reads.last().copied(),
-            Some(other),
+        let last = self
+            .reads
+            .last_mut()
+            .expect("read_with_epoch called without a preceding freshly inserted read");
+        assert_eq!(
+            last.0, other,
             "read_with_epoch must immediately follow a `read` that reported \
              the node as freshly inserted"
         );
-        self.read_epochs.push(epoch);
+        last.1 = epoch;
     }
 
-    /// Consume the recorded reads together with their start-revision
-    /// epochs (parallel vectors, same order) and the read set's membership
-    /// index (`ReadsIndex`): the dedup structure `TaskDeps::read` already
-    /// maintained, handed to the finish side so `reconcile_forward_edges`
-    /// probes it instead of re-deriving containment with an O(k) scan per
-    /// stale-edge candidate.  Deliberately unordered: every consumer feeds
-    /// an unordered `HashSet` (`edges` / `rev_edges`), so sorting here was
-    /// O(k log k) of pure waste on every query execution.  Sort at a
-    /// serialization boundary if deterministic order is ever needed.
-    pub fn into_reads_with_epochs(
-        self,
-    ) -> (SmallVec<[DepNodeIndex; 8]>, SmallVec<[u64; 8]>, ReadsIndex) {
-        // The two vectors are POSITIONAL by construction (every `read`
-        // pushes both in lockstep) and `sort_reads_by_shard` swaps them in
-        // lockstep — a length drift would mispair the finish-side epoch
-        // re-check, so pin it in debug builds.
-        debug_assert_eq!(
-            self.reads.len(),
-            self.read_epochs.len(),
-            "TaskDeps: reads and read_epochs must stay positionally paired"
-        );
-        let index = match self.spilled {
-            Some(spilled) => ReadsIndex::Spilled(spilled),
-            None if self.reads.is_empty() => ReadsIndex::Empty,
-            // Below the spill threshold the inline table holds EXACTLY the
-            // reads: every `read` took the `dedup.insert` path, `Inserted`
-            // pushed the entry (and full implies spilled), `AlreadyPresent`
-            // meant a member, and `Full` (unreachable) spilled-and-stored —
-            // so the table can never hold a false member nor miss one.
-            None => ReadsIndex::Table(self.dedup),
+    /// Consume the recorded `(node, epoch)` pairs and the read set's membership index.
+    /// Deliberately unordered: every consumer feeds an unordered set, so sorting here was pure
+    /// waste; `sort_reads_by_shard` sorts the pairs when shard grouping is needed.
+    pub fn into_reads_with_epochs(self) -> (SmallVec<[(DepNodeIndex, u64); 8]>, ReadsIndex) {
+        let TaskDeps {
+            reads, dedup, ..
+        } = self;
+        let index = match dedup {
+            DedupState::Spilled(spilled) => ReadsIndex::Spilled(spilled),
+            DedupState::Inline(_) if reads.is_empty() => ReadsIndex::Empty,
+            DedupState::Inline(table) => ReadsIndex::Table(table),
         };
-        (self.reads, self.read_epochs, index)
+        (reads, index)
     }
 }
 
@@ -1408,6 +1387,7 @@ impl ShardLog {
         let guard = self.index.load();
         let mut log = self.log.lock();
         if log.ops.is_empty() {
+            self.compact_needed.store(false, Ordering::Release);
             return;
         }
         // The mutex is held across the rebuild: pushes serialize on it, so
@@ -1468,10 +1448,36 @@ impl ShardLog {
 /// spuriously invalidated the reader (g3), memoization decayed toward
 /// eager invalidation, and the monotonically growing graph could grow
 /// cycles under an unguarded recursive verifier.
+/// Element that carries a dep-graph read node and can be shard-sorted in place.
+///
+/// Implemented for the finish-side `(DepNodeIndex, epoch)` pair and for plain edge-list
+/// `DepNodeIndex`, so both use one sorting implementation and the pair stays atomic.
+trait ShardKeyed: Copy {
+    fn node(self) -> DepNodeIndex;
+    #[inline]
+    fn shard(self) -> usize {
+        shard_of(self.node())
+    }
+}
+
+impl ShardKeyed for DepNodeIndex {
+    #[inline]
+    fn node(self) -> DepNodeIndex {
+        self
+    }
+}
+
+impl ShardKeyed for (DepNodeIndex, u64) {
+    #[inline]
+    fn node(self) -> DepNodeIndex {
+        self.0
+    }
+}
+
 #[inline]
-fn reconcile_forward_edges(
+fn reconcile_forward_edges<T: ShardKeyed>(
     list: &mut SmallVec<[DepNodeIndex; 4]>,
-    reads: &[DepNodeIndex],
+    reads: &[T],
     reads_index: &ReadsIndex,
 ) -> (SmallVec<[DepNodeIndex; 4]>, SmallVec<[DepNodeIndex; 8]>) {
     // NO dedup pass: `reads` arrives ALREADY deduplicated, in first-read
@@ -1489,7 +1495,12 @@ fn reconcile_forward_edges(
     // empty and the list is left untouched (skipping even the O(k)
     // clear-and-extend write).  One memcmp instead of the O(|list| × k)
     // containment scan below.
-    if list.as_slice() == reads {
+    if list.len() == reads.len()
+        && list
+            .iter()
+            .zip(reads.iter())
+            .all(|(&old, new)| old == new.node())
+    {
         return (SmallVec::new(), SmallVec::new());
     }
     // Stale edges: entries of the previous list the current read set no
@@ -1515,7 +1526,7 @@ fn reconcile_forward_edges(
     } else {
         reads
             .iter()
-            .copied()
+            .map(|r| r.node())
             .filter(|read| !list.contains(read))
             .collect()
     };
@@ -1525,7 +1536,7 @@ fn reconcile_forward_edges(
     // nothing.  `reads` is a separate task-deps slice at every call
     // site, never `list` itself, so clearing first cannot lose input.
     list.clear();
-    list.extend_from_slice(reads);
+    list.extend(reads.iter().map(|r| r.node()));
     (removed, added)
 }
 
@@ -1660,25 +1671,16 @@ thread_local! {
     static SORT_ORDER_POOL: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
-fn sort_reads_by_shard(
-    reads: &mut SmallVec<[DepNodeIndex; 8]>,
-    mut epochs: Option<&mut SmallVec<[u64; 8]>>,
-) {
-    // Lockstep-swap contract: the epochs vector (when present) must cover
-    // exactly the reads it permutes alongside.
-    debug_assert!(
-        epochs.as_ref().is_none_or(|e| e.len() == reads.len()),
-        "sort_reads_by_shard: epochs length must match reads length"
-    );
+fn sort_reads_by_shard<T: ShardKeyed>(reads: &mut SmallVec<[T; 8]>) {
     if reads.len() <= 1 {
-        return; // nothing to permute; pairing trivially intact
+        return; // nothing to permute
     }
     // Already shard-sorted (common: a query reading a contiguous index
     // run, or one whose reads landed in allocation order): no permutation
     // and no allocation at all.
     let mut sorted = true;
     for pair in reads.iter().zip(reads.iter().skip(1)) {
-        if shard_of(*pair.0) > shard_of(*pair.1) {
+        if pair.0.shard() > pair.1.shard() {
             sorted = false;
             break;
         }
@@ -1687,50 +1689,28 @@ fn sort_reads_by_shard(
         return;
     }
     if reads.len() <= 32 {
-        // Small/medium fan-outs: in-place insertion sort, stable, with the
-        // epochs swapped in lockstep so the parallel pairing follows the
-        // same swaps.  Both paths are allocation-free in this band, and
-        // insertion sort still beats counting sort's `starts[64]` init plus
-        // second pass up to about k = 32 — which is where realistic wide
-        // read sets cluster.
+        // Small/medium fan-outs: in-place insertion sort, stable.  The pair/edge element moves
+        // atomically, so no epoch lockstep is needed.
         for i in 1..reads.len() {
             let mut j = i;
-            while j > 0 && shard_of(reads[j - 1]) > shard_of(reads[j]) {
+            while j > 0 && reads[j - 1].shard() > reads[j].shard() {
                 reads.swap(j - 1, j);
-                if let Some(e) = epochs.as_mut() {
-                    e.swap(j - 1, j);
-                }
                 j -= 1;
             }
         }
         return;
     }
     // Large fan-outs: counting sort over the DEP_SHARDS buckets,
-    // O(k + DEP_SHARDS).  Stable (equal shards keep declaration
-    // order), and the same permutation is applied to both vectors
-    // below either way, so the positional pairing is preserved.
+    // O(k + DEP_SHARDS), stable (equal shards keep declaration order).
     //
-    // The permutation is applied IN PLACE by cycle rotation, so
-    // the two `sorted_reads`/`sorted_epochs` output buffers are gone.
-    // `order` is the one remaining allocation — and only for k > 64
-    // (#7 of the perf pass): the counting path is reached for k > 16,
-    // so the `SmallVec<[usize; 8]>` it used ALWAYS heap-allocated
-    // (8 < 17) for the whole 17–64 band.  A `[usize; 64]` stack
-    // buffer (512 B) covers that band allocation-free; `Vec` beyond.
-    // `[0; 64]` instead of `from_fn(|i| i)`: the counting phase below
-    // overwrites `order[0..reads.len()]` completely, so any initial value is
-    // dead — both compile to the same memset, but zero is the honest one
-    //.
+    // The permutation is applied IN PLACE by cycle rotation.  `order` is
+    // TLS-pooled beyond the 64-entry stack buffer so a wide finish does
+    // not pay a fresh heap allocation per publish.
     let mut stack_order: [usize; 64] = [0; 64];
     let mut pooled_order: Option<Vec<usize>> = None;
     let order: &mut [usize] = if reads.len() <= 64 {
         &mut stack_order[..reads.len()]
     } else {
-        // Wide tail (k > 64): the permutation buffer is TLS-POOLED
-        // instead of a fresh `Vec` collect per finish — a
-        // wide-read query paid a malloc/free on every publish otherwise.
-        // Take-and-return after the permutation below, cleared on the way
-        // back in.
         let v = SORT_ORDER_POOL
             .try_with(|c| {
                 c.try_borrow_mut().ok().map(|mut b| {
@@ -1746,8 +1726,8 @@ fn sort_reads_by_shard(
         pooled_order.as_mut().unwrap()
     };
     let mut starts = [0usize; DEP_SHARDS];
-    for &r in reads.iter() {
-        starts[shard_of(r)] += 1;
+    for r in reads.iter() {
+        starts[r.shard()] += 1;
     }
     let mut cursor = 0usize;
     for s in starts.iter_mut() {
@@ -1756,47 +1736,34 @@ fn sort_reads_by_shard(
         *s = bucket_start;
     }
     for (i, &r) in reads.iter().enumerate() {
-        let b = shard_of(r);
+        let b = r.shard();
         order[starts[b]] = i;
         starts[b] += 1;
     }
     // Apply `dst[i] = src[order[i]]` by rotating each cycle once.  The
-    // walk runs along `order` itself (which is the inverse of the value's
-    // destination direction), holding the cycle entry point out of the
-    // vector and pulling each successor into place; overwriting
-    // `order[i] = i` as we go marks the position placed, so each cycle is
-    // visited exactly once and every later `start` in it is skipped.
+    // walk runs along `order` itself, holding the cycle entry point out of
+    // the vector and pulling each successor into place; overwriting
+    // `order[i] = i` as we go marks the position placed.
     // `sort_reads_by_shard_keeps_the_epoch_pairing` pins the exact
     // resulting permutation against a reference stable sort.
-    let mut eps = epochs;
     for start in 0..reads.len() {
         if order[start] == start {
             continue;
         }
         let tmp_r = reads[start];
-        let tmp_e = eps.as_ref().map(|e| e[start]);
         let mut i = start;
         loop {
             let src = order[i];
             order[i] = i;
             if src == start {
                 reads[i] = tmp_r;
-                if let Some(e) = eps.as_mut() {
-                    e[i] = tmp_e.expect("parity: epochs present iff eps was Some");
-                }
                 break;
             }
             reads[i] = reads[src];
-            if let Some(e) = eps.as_mut() {
-                e[i] = e[src];
-            }
             i = src;
         }
     }
-    // Hand the wide-band permutation buffer back to the TLS pool
-    //: the borrow through `order` ends above, so the Vec can
-    // be moved into the pool for the next wide finish on this thread.
-    // Oversized buffers are dropped, not pooled.
+    // Hand the wide-band permutation buffer back to the TLS pool.
     if let Some(mut buf) = pooled_order.take() {
         if buf.capacity() <= SORT_ORDER_POOL_CAP {
             let _ = SORT_ORDER_POOL.try_with(|c| {
@@ -3861,8 +3828,7 @@ impl<S: Scheduler> DepGraph<S> {
         // Diagnostic/test path (no value is published here), so the
         // finish-side stale-restore does not apply; the epochs are still
         // consumed to keep the parallel-vec invariant in one place.
-        let (reads, _read_epochs, reads_index) = task.into_reads_with_epochs();
-        let mut reads = reads;
+        let (mut reads, reads_index) = task.into_reads_with_epochs();
 
         // This node's shard: forward edges, RECONCILED to the current
         // read set (stale edges removed — see `reconcile_forward_edges`).
@@ -3877,8 +3843,8 @@ impl<S: Scheduler> DepGraph<S> {
 
         // The reads' shards: reverse edges only for dependencies this
         // recomputation actually added, one lock per shard.
-        sort_reads_by_shard(&mut reads, None);
-        sort_reads_by_shard(&mut added, None);
+        sort_reads_by_shard(&mut reads);
+        sort_reads_by_shard(&mut added);
         // One log round: new edges and dropped edges share each shard's batch (see
         // `flush_and_prune_rev_edges` for why the per-shard order is unchanged).
         self.flush_and_prune_rev_edges(task_node, &mut added, removed);
@@ -3966,7 +3932,7 @@ impl<S: Scheduler> DepGraph<S> {
     /// so reading them under a short read lock per shard group is
     /// race-free.
     #[cfg(debug_assertions)]
-    fn validate_semantic_reads(&self, task_node: DepNodeIndex, reads: &[DepNodeIndex]) {
+    fn validate_semantic_reads<T: ShardKeyed>(&self, task_node: DepNodeIndex, reads: &[T]) {
         let task_class = self.class_of(task_node).unwrap_or_default();
         if task_class != ContentClass::SEMANTIC {
             return;
@@ -3974,7 +3940,7 @@ impl<S: Scheduler> DepGraph<S> {
         // Group by shard: one read lock per run of equal shard (same
         // batching discipline as `flush_rev_edges`, read instead of
         // write).
-        let mut sorted: SmallVec<[DepNodeIndex; 8]> = reads.iter().copied().collect();
+        let mut sorted: SmallVec<[DepNodeIndex; 8]> = reads.iter().map(|r| r.node()).collect();
         if sorted.len() > 1 {
             sorted.sort_by_key(|&r| shard_of(r));
         }
@@ -4044,13 +4010,13 @@ impl<S: Scheduler> DepGraph<S> {
         } else {
             None
         };
-        let (task_node, mut reads, mut read_epochs, reads_index) = match task {
+        let (task_node, mut reads, reads_index) = match task {
             Some(t) => {
                 let node = t.current_node;
-                let (reads, epochs, index) = t.into_reads_with_epochs();
-                (Some(node), reads, epochs, index)
+                let (reads, index) = t.into_reads_with_epochs();
+                (Some(node), reads, index)
             }
-            None => (None, SmallVec::new(), SmallVec::new(), ReadsIndex::Empty),
+            None => (None, SmallVec::new(), ReadsIndex::Empty),
         };
         debug_assert!(
             task_node.is_none_or(|tn| tn == node),
@@ -4069,7 +4035,7 @@ impl<S: Scheduler> DepGraph<S> {
         // same order, so `reconcile_forward_edges`'s memcmp fast path still
         // hits.  The epoch re-check below stays positional because the
         // permutation is shared.
-        sort_reads_by_shard(&mut reads, Some(&mut read_epochs));
+        sort_reads_by_shard(&mut reads);
 
         // ---- validate before mutate (debug) ----
         // The class assertion runs BEFORE the forward-edge reconcile, the
@@ -4137,7 +4103,7 @@ impl<S: Scheduler> DepGraph<S> {
         let mut suspect = false;
         if fp.is_some() && !reads.is_empty() {
             let mut min_dur = Durability::HIGH;
-            for (i, &r) in reads.iter().enumerate() {
+            for &(r, read_epoch) in reads.iter() {
                 let (epoch, durability) = match suspect_epochs.get(block_of(r.0)) {
                     Some(block) => {
                         let word = block[epoch_word_of(r.0)].load(Ordering::Acquire);
@@ -4148,7 +4114,7 @@ impl<S: Scheduler> DepGraph<S> {
                 if durability < min_dur {
                     min_dur = durability;
                 }
-                if epoch != read_epochs[i] {
+                if epoch != read_epoch {
                     suspect = true;
                 }
             }
@@ -4476,7 +4442,7 @@ impl<S: Scheduler> DepGraph<S> {
             let snap = &suspect_epochs;
             let mut min_dur = Durability::HIGH;
             let mut suspect = false;
-            for (i, &r) in reads.iter().enumerate() {
+            for &(r, read_epoch) in reads.iter() {
                 let (epoch, d) = match snap.get(block_of(r.0)) {
                     Some(b) => {
                         let v = b[epoch_word_of(r.0)].load(Ordering::Acquire);
@@ -4487,7 +4453,7 @@ impl<S: Scheduler> DepGraph<S> {
                 if d < min_dur {
                     min_dur = d;
                 }
-                if epoch != read_epochs[i] {
+                if epoch != read_epoch {
                     suspect = true;
                 }
             }
@@ -6597,19 +6563,19 @@ mod tests {
         ];
         for pat in patterns {
             let n = pat.len();
-            let mut reads: SmallVec<[DepNodeIndex; 8]> =
-                pat.iter().map(|&i| DepNodeIndex(i)).collect();
-            // epochs[i] == i: after sorting, epochs[i] is the reader's
-            // original index, so the pairing is directly checkable.
-            let mut epochs: SmallVec<[u64; 8]> = (0..n as u64).collect();
-            let orig: Vec<DepNodeIndex> = reads.to_vec();
+            let mut reads: SmallVec<[(DepNodeIndex, u64); 8]> = pat
+                .iter()
+                .enumerate()
+                .map(|(i, &node)| (DepNodeIndex(node), i as u64))
+                .collect();
+            let orig: Vec<DepNodeIndex> = reads.iter().map(|&(node, _)| node).collect();
 
-            super::sort_reads_by_shard(&mut reads, Some(&mut epochs));
+            super::sort_reads_by_shard(&mut reads);
 
             // (a) shard-sorted, non-decreasing.
             for w in reads.iter().zip(reads.iter().skip(1)) {
                 assert!(
-                    super::shard_of(*w.0) <= super::shard_of(*w.1),
+                    super::shard_of(w.0.0) <= super::shard_of(w.1.0),
                     "reads not shard-sorted: {reads:?}"
                 );
             }
@@ -6620,17 +6586,17 @@ mod tests {
                 (0..n).map(|i| (super::shard_of(orig[i]), i)).collect();
             expected.sort_by_key(|&(s, _)| s);
             let mut got: Vec<(usize, usize)> = Vec::with_capacity(n);
-            for (i, &e) in epochs.iter().enumerate() {
-                // epochs[i] is the original index of reads[i]; the slot
-                // positions must line up one-to-one.
-                let src = e as usize;
-                assert!(src < n, "epoch {e} out of range for n = {n}");
-                got.push((super::shard_of(orig[src]), src));
+            for &(node, epoch) in reads.iter() {
+                // epoch is the original index of node; node and epoch must
+                // move together through the permutation.
+                let src = epoch as usize;
+                assert!(src < n, "epoch {epoch} out of range for n = {n}");
                 assert_eq!(
-                    got.len(),
-                    i + 1,
-                    "epoch list length disagrees with the read list"
+                    node,
+                    orig[src],
+                    "permutation separated a read node from its captured epoch"
                 );
+                got.push((super::shard_of(node), src));
             }
             assert_eq!(
                 got, expected,

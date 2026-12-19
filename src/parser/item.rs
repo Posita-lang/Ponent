@@ -9,6 +9,20 @@ use crate::lexer::literal::parse_string_literal;
 use crate::symbol::Symbol;
 use smallvec::smallvec;
 
+fn item_pub_flag_mut<'a, 'input>(item: &'a mut Item<'input>) -> Option<&'a mut bool> {
+    match item {
+        Item::FunctionDef { is_pub, .. }
+        | Item::TypeDef { is_pub, .. }
+        | Item::TraitDef { is_pub, .. }
+        | Item::ExternFunction { is_pub, .. }
+        | Item::Constraint { is_pub, .. }
+        | Item::Const { is_pub, .. }
+        | Item::Static { is_pub, .. }
+        | Item::LayoutDef { is_pub, .. } => Some(is_pub),
+        _ => None,
+    }
+}
+
 impl<'src, 'input> Parser<'src, 'input> {
     // -------------------------------------------------------------------------
     // Item dispatch
@@ -22,20 +36,31 @@ impl<'src, 'input> Parser<'src, 'input> {
         // grammar stream (they live in the doc side channel); pull this
         // item's docs back from the channel by anchor position.
         let mut attributes = Vec::new();
+        let mut pub_span = None;
         loop {
             match self.peek() {
                 Some(Token::At) => attributes.push(self.parse_attribute(bump)?),
+                Some(Token::Pub) => {
+                    if pub_span.is_some() {
+                        return Err(Diagnostic::error("duplicate `pub` modifier")
+                            .with_code_str(ErrCode::E004)
+                            .with_help("write `pub` once before the declaration")
+                            .with_span(self.span()));
+                    }
+                    pub_span = Some(self.span());
+                    self.advance();
+                }
                 _ => break,
             }
         }
-        match self.peek() {
-            Some(Token::Comptime) => self.parse_comptime_item(attributes, bump),
+        let mut item = match self.peek() {
+            Some(Token::Comptime) => self.parse_comptime_item(attributes, bump)?,
             Some(Token::Async) => {
                 self.advance();
                 self.expect(Token::Def)?;
                 self.with_restrictions(ParseRestrictions::ALLOW_TYPE_PARAMS, |this| {
                     this.parse_function_def(attributes, false, true, bump)
-                })
+                })?
             }
             Some(Token::Def) => {
                 // Nested function definitions: parse them as function
@@ -44,11 +69,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.advance();
                 self.with_restrictions(ParseRestrictions::ALLOW_TYPE_PARAMS, |this| {
                     this.parse_function_def(attributes, false, false, bump)
-                })
+                })?
             }
-            Some(Token::Edition) => self.parse_edition(),
-            Some(Token::Import) => self.parse_import(bump),
-            Some(Token::Extern) => self.parse_extern_function(attributes, bump),
+            Some(Token::Edition) => self.parse_edition()?,
+            Some(Token::Import) => self.parse_import(bump)?,
+            Some(Token::Extern) => self.parse_extern_function(attributes, bump)?,
             Some(Token::Type) => {
                 // Nested type definitions — blocks may contain items
                 // (rustc-style).  Before this arm existed, `type` fell
@@ -63,32 +88,35 @@ impl<'src, 'input> Parser<'src, 'input> {
                 // itself.
                 self.with_restrictions(ParseRestrictions::ALLOW_TYPE_PARAMS, |this| {
                     this.parse_type_def(attributes, bump)
-                })
+                })?
             }
-            Some(Token::Trait) => self.parse_trait_def(attributes, bump),
+            Some(Token::Trait) => self.parse_trait_def(attributes, bump)?,
             Some(Token::Impl) => self
                 .with_restrictions(ParseRestrictions::ALLOW_TYPE_PARAMS, |this| {
                     this.parse_impl_block(attributes, bump)
-                }),
-            Some(Token::Constraint) => self.parse_constraint(bump),
+                })?,
+            Some(Token::Constraint) => self.parse_constraint(bump)?,
+            Some(Token::Const) => self.parse_const_item(attributes, bump)?,
+            Some(Token::Static) => self.parse_static_item(attributes, bump)?,
             Some(Token::Set) | Some(Token::Let) => {
                 self.advance();
-                Err(Diagnostic::error(
-                    "`set` and `let` statements are not allowed at the top level; only declarations (`def`, `type`, `trait`, `import`, `impl`, `constraint`, `comptime`, `extern`, `edition`) are permitted here",
+                return Err(Diagnostic::error(
+                    "`set` and `let` statements are not allowed at the top level; use `const NAME: T = ...;` or `static NAME: T = ...;` for module-scope bindings",
                 )
                 .with_code_str(ErrCode::E003)
-                .with_span(self.span()))
+                .with_help("top-level bindings are immutable `const` or `static` declarations")
+                .with_span(self.span()));
             }
             Some(Token::Layout) => {
                 self.advance();
-                self.parse_layout_def(attributes, bump)
+                self.parse_layout_def(attributes, bump)?
             }
-            Some(Token::Generate) => self.parse_generate_item(attributes, bump),
+            Some(Token::Generate) => self.parse_generate_item(attributes, bump)?,
             _ => {
                 let tok = self.advance();
                 let mut diag = Diagnostic::error(format!("unexpected token at top level: {}", tok.as_ref().map(|t| t.to_user_string()).unwrap_or_else(|| "end of file".into())))
                     .with_code_str(ErrCode::E003)
-                    .with_help("only items (`def`, `type`, `trait`, `import`, `edition`, `constraint`, `extern`, `impl`, `comptime`, `async`, `layout`, `generate`) are allowed at the top level")
+                    .with_help("only items (`def`, `const`, `static`, `type`, `trait`, `import`, `edition`, `constraint`, `extern`, `impl`, `comptime`, `async`, `layout`, `generate`) are allowed at the top level")
                     .with_span(self.span());
                 if let Some(Token::Ident(name)) = &tok {
                     // Reuse the parser-owned suggestion buffers (error path;
@@ -114,9 +142,23 @@ impl<'src, 'input> Parser<'src, 'input> {
                     return Ok(Item::Error(err_span));
                 }
                 self.cascade_suppressed = true;
-                Err(diag)
+                return Err(diag);
+            }
+        };
+        if let Some(pub_span) = pub_span {
+            match item_pub_flag_mut(&mut item) {
+                Some(flag) => *flag = true,
+                None => {
+                    return Err(Diagnostic::error("`pub` is only allowed on named declarations")
+                        .with_code_str(ErrCode::E004)
+                        .with_help(
+                            "`pub` exports `def`, `type`, `trait`, `extern`, `constraint`, `const`, `static`, or `layout` declarations",
+                        )
+                        .with_span(pub_span));
+                }
             }
         }
+        Ok(item)
     }
 
     // -------------------------------------------------------------------------
@@ -366,6 +408,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             finally,
             is_comptime,
             is_async,
+            is_pub: false,
         })
     }
 
@@ -391,17 +434,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                     )
                     .with_span(self.span())),
             };
-        if matches!(self.peek(), Some(Token::Lt)) {
-            let lt_span = self.span();
-            let _type_params = self.parse_type_params(bump)?;
-            return Err(Diagnostic::error("generic traits are not yet supported")
-                .with_code_str(ErrCode::E004)
-                .with_help("trait definitions cannot have type parameters yet")
-                .with_suggestion(
-                    "remove the type parameters, or express constraints in the trait body",
-                )
-                .with_span(Span::new(self.file_id, lt_span.start, self.span().end)));
-        }
+        let type_params = if matches!(self.peek(), Some(Token::Lt)) {
+            self.parse_type_params(bump)?
+        } else {
+            Vec::new()
+        };
         let mut methods = Vec::new();
         let mut associated_types = Vec::new();
         // Supertraits: `trait Derived: Base + Other { … }`. They are part of the declaration because a
@@ -418,6 +455,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                 }
             }
         }
+        let where_clause = if matches!(self.peek(), Some(Token::Where)) {
+            Some(self.parse_where_clause(bump)?)
+        } else {
+            None
+        };
         if matches!(self.peek(), Some(Token::LBrace)) {
             self.expect(Token::LBrace)?;
             loop {
@@ -543,9 +585,12 @@ impl<'src, 'input> Parser<'src, 'input> {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
             name,
+            type_params: bump.alloc_slice_clone(&type_params),
             super_traits: bump.alloc_slice_clone(&super_traits),
+            where_clause,
             methods: bump.alloc_slice_clone(&methods),
             associated_types: bump.alloc_slice_clone(&associated_types),
+            is_pub: false,
         })
     }
 
@@ -1119,7 +1164,8 @@ impl<'src, 'input> Parser<'src, 'input> {
                     _ => {}
                 }
                 let expr = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| this.parse_expr(bump))?;
-                let labels = Vec::new(); // @label support not yet in lexer
+                let mut labels = Vec::new();
+                crate::ast::collect_path_labels_in_expr(&expr, &mut labels);
                 let end = self.span().end;
                 Ok(Contract::Ensures {
                     expr: Self::alloc_shared(bump, expr),
@@ -1255,6 +1301,87 @@ impl<'src, 'input> Parser<'src, 'input> {
     }
 
     // -------------------------------------------------------------------------
+    // Top-level const / static bindings
+    // -------------------------------------------------------------------------
+
+    pub(super) fn parse_const_item(
+        &mut self,
+        attributes: Vec<Attribute<'input>>,
+        bump: &'input bumpalo::Bump,
+    ) -> Result<Item<'input>, Diagnostic<'src>> {
+        let start = self.span().start;
+        self.advance();
+        let name = match self.advance() {
+            Some(Token::Ident(name)) => name,
+            _ => {
+                return Err(Diagnostic::error("expected constant name after `const`")
+                    .with_code_str(ErrCode::E004)
+                    .with_help("use `const NAME: Type = expr;` for a compile-time constant")
+                    .with_span(self.span()));
+            }
+        };
+        self.expect(Token::Colon)?;
+        let ty = self.parse_type(bump)?;
+        self.expect(Token::Assign)?;
+        let value = Self::alloc_shared(bump, self.parse_expr(bump)?);
+        self.expect(Token::Semicolon)?;
+        let end = self.span().end;
+        Ok(Item::Const {
+            span: Span::new(self.file_id, start, end),
+            attributes: bump.alloc_slice_clone(&attributes),
+            name,
+            ty: Self::alloc_shared(bump, ty),
+            value,
+            is_pub: false,
+        })
+    }
+
+    pub(super) fn parse_static_item(
+        &mut self,
+        attributes: Vec<Attribute<'input>>,
+        bump: &'input bumpalo::Bump,
+    ) -> Result<Item<'input>, Diagnostic<'src>> {
+        let start = self.span().start;
+        self.advance();
+        if matches!(self.peek(), Some(Token::Mut)) {
+            return Err(Diagnostic::error("`static mut` is not supported")
+                .with_code_str(ErrCode::E003)
+                .with_help(
+                    "a top-level `static` binding is immutable; mutable shared state belongs in `Global<T, P>`",
+                )
+                .with_suggestion("write `static NAME: Global<T, Atomic>` or `static NAME: Global<T, Mutex>`")
+                .with_span(self.span()));
+        }
+        let name = match self.advance() {
+            Some(Token::Ident(name)) => name,
+            _ => {
+                return Err(Diagnostic::error("expected static binding name after `static`")
+                    .with_code_str(ErrCode::E004)
+                    .with_help("use `static NAME: Type = expr;` or `static NAME: Type;`")
+                    .with_span(self.span()));
+            }
+        };
+        self.expect(Token::Colon)?;
+        let ty = self.parse_type(bump)?;
+        let value = if matches!(self.peek(), Some(Token::Assign)) {
+            self.advance();
+            Some(Self::alloc_shared(bump, self.parse_expr(bump)?))
+        } else {
+            None
+        };
+        self.expect(Token::Semicolon)?;
+        let end = self.span().end;
+        Ok(Item::Static {
+            span: Span::new(self.file_id, start, end),
+            attributes: bump.alloc_slice_clone(&attributes),
+            name,
+            ty: Self::alloc_shared(bump, ty),
+            value,
+            is_pub: false,
+        })
+    }
+
+    // -------------------------------------------------------------------------
     // Extern function
     // -------------------------------------------------------------------------
 
@@ -1332,6 +1459,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             return_type,
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
+            is_pub: false,
         })
     }
 
@@ -1573,6 +1701,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             params: bump.alloc_slice_clone(&params),
             predicates: bump.alloc_slice_clone(&predicates),
             span: Span::new(self.file_id, start, end),
+            is_pub: false,
         })
     }
 

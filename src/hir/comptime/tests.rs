@@ -1898,6 +1898,8 @@ fn test_eval_try_expr() {
     let expr = HirExpr::Try {
         expr: Box::new(make_int(42)),
         ty: TypeId::NONE,
+        error_ty: TypeId::NONE,
+        error_conversion: None,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
     let r = ec.eval_expr(&expr);
@@ -2344,6 +2346,8 @@ fn test_eval_catch_expr() {
         expr: Box::new(make_int(42)),
         branches: vec![],
         ty: TypeId::NONE,
+        error_ty: TypeId::NONE,
+        error_conversion: None,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
     assert!(matches!(ec.eval_expr(&expr), Ok(ComptimeValue::Int(42))));

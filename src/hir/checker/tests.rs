@@ -11145,6 +11145,152 @@ fn test_while_decreases_not_decreasing_rejected() {
     );
 }
 
+#[test]
+fn test_while_decreases_descending_ge_verified() {
+    let z3_available = smt_backend_available();
+    if !z3_available {
+        eprintln!("z3 unavailable — skipping test_while_decreases_descending_ge_verified");
+        return;
+    }
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut i: Int<8> = 5;
+             while i >= 1 decreases i {
+                 set i = i - 1;
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "a descending loop guarded by >= must verify its decreases: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_while_decreases_if_branch_verified() {
+    let z3_available = smt_backend_available();
+    if !z3_available {
+        eprintln!("z3 unavailable — skipping test_while_decreases_if_branch_verified");
+        return;
+    }
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut i: Int<8> = 0;
+             while i < 10 decreases 10 - i {
+                 if i < 5 { i = i + 1; } else { i = i + 2; }
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "both if arms must participate in the decreases transition: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_while_decreases_if_branch_unprovable_rejected() {
+    let z3_available = smt_backend_available();
+    if !z3_available {
+        eprintln!(
+            "z3 unavailable — skipping test_while_decreases_if_branch_unprovable_rejected"
+        );
+        return;
+    }
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut i: Int<8> = 0;
+             while i < 10 decreases 10 - i {
+                 if i < 5 { i = i + 1; } else { i = i - 1; }
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "the else arm increases the measure and must reject the decreases: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_while_decreases_saturating_verified() {
+    let z3_available = smt_backend_available();
+    if !z3_available {
+        eprintln!("z3 unavailable — skipping test_while_decreases_saturating_verified");
+        return;
+    }
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut i: UInt<8> = 250;
+             while i < 255 decreases 255 - i {
+                 i = i +? 10;
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "a saturating assignment must participate in the decreases transition: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_while_decreases_saturating_copy_add_verified() {
+    let z3_available = smt_backend_available();
+    if !z3_available {
+        eprintln!(
+            "z3 unavailable — skipping test_while_decreases_saturating_copy_add_verified"
+        );
+        return;
+    }
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut i: Int<8> = 0;
+             set mut j: Int<8> = 0;
+             while i < 10 decreases 10 - i {
+                 set j = i +? 120;
+                 set i = i + 1;
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "saturating copy-add must lower through the Bii transition: {:?}",
+        result
+    );
+}
+
+#[test]
+fn test_while_decreases_negative_measure_rejected() {
+    let z3_available = smt_backend_available();
+    if !z3_available {
+        eprintln!(
+            "z3 unavailable — skipping test_while_decreases_negative_measure_rejected"
+        );
+        return;
+    }
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut i: Int<8> = 0;
+             while i < 10 decreases i {
+                 set i = i - 1;
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "a measure that can become negative must be rejected per SYNTAX.md: {:?}",
+        result
+    );
+}
+
 /// A user-provided `@hint(assertion)` on a function must be READ and
 /// verified against the inferred loop invariants — not dead storage.  A
 /// provable hint type-checks.
@@ -13632,6 +13778,100 @@ fn generic_impls_resolve_their_type_parameters() {
     );
 }
 
+/// Top-level `const` / `static` bindings are module-scope immutable values:
+/// functions can read them, assigning them is rejected, and their declared
+/// type must match the initializer.
+#[test]
+fn top_level_const_static_bindings_check_and_are_immutable() {
+    let (program, errors) = check_source_keep_hir(
+        "const LIMIT: Int<32> = 42;\n\
+         static STATIC_V: Int<32> = 7;\n\
+         def main() -> Int<32> { return LIMIT + STATIC_V; }",
+    );
+    assert!(errors.is_empty(), "const/static bindings must check: {errors:?}");
+    assert!(program
+        .items
+        .iter()
+        .any(|item| matches!(item, HirStmt::Const { name, .. } if name.as_str() == "LIMIT")));
+    assert!(program
+        .items
+        .iter()
+        .any(|item| matches!(item, HirStmt::Static { name, .. } if name.as_str() == "STATIC_V")));
+
+    let assigned = check_source(
+        "const LIMIT: Int<32> = 42;\n\
+         def main() -> Int<32> { LIMIT = 1; return 0; }",
+    )
+    .expect_err("assigning a const must be rejected");
+    assert!(
+        assigned
+            .iter()
+            .any(|d| d.contains("immutable top-level binding")),
+        "assignment must name top-level immutability: {assigned:?}"
+    );
+
+    let mismatch = check_source("const BAD: Int<32> = true;")
+        .expect_err("const initializer type mismatch must be rejected");
+    assert!(!mismatch.is_empty(), "type mismatch must produce diagnostics");
+
+    let non_const = check_source(
+        "def load() -> Int<32> { return 1; }\n\
+         static BAD: Int<32> = load();",
+    )
+    .expect_err("runtime function call in static initializer must be rejected");
+    assert!(
+        non_const
+            .iter()
+            .any(|d| d.contains("not a compile-time constant")),
+        "non-constant initializer must report a targeted diagnostic: {non_const:?}"
+    );
+
+    let static_assigned = check_source(
+        "static VALUE: Int<32> = 1;\n\
+         def main() -> Int<32> { VALUE = 2; return 0; }",
+    )
+    .expect_err("assigning a static must be rejected");
+    assert!(
+        static_assigned
+            .iter()
+            .any(|d| d.contains("immutable top-level binding")),
+        "static assignment must name top-level immutability: {static_assigned:?}"
+    );
+
+    check_source("static DEFAULT: UInt<32>;")
+        .expect("a static with a default-valued type must be accepted");
+
+    let duplicate = check_source(
+        "const DUP: Int<32> = 1;\n\
+         const DUP: Int<32> = 2;",
+    )
+    .expect_err("duplicate top-level binding must be rejected");
+    assert!(!duplicate.is_empty(), "duplicate binding must report an error");
+}
+
+/// A `return @label` inside a nested control-flow arm must still satisfy
+/// `ensures @label`: label validation walks nested HIR containers, not just
+/// top-level returns and `if` branches.
+#[test]
+fn ensures_labels_are_collected_through_nested_match_arms() {
+    let result = check_source(
+        "def f(x: Int<32>) -> Int<32>
+             ensures @even > 0
+         {
+             match x {
+                 0 => { return @even 2; },
+                 _ => { return @even 4; },
+             };
+             return @even 6;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "nested return labels must be collected for ensures validation: {:?}",
+        result.err()
+    );
+}
+
 /// A grade written in terms of the owner's `const` parameter is an obligation about an instantiation:
 /// it is discharged where the owner is instantiated with a literal const argument, and a violating
 /// instantiation is reported there.
@@ -13665,5 +13905,579 @@ fn a_method_grade_is_discharged_at_its_instantiation() {
     );
     if let Err(errs) = &accepted {
         panic!("two uses fit a bound of two at this instantiation; diagnostics: {errs:?}");
+    }
+}
+
+#[test]
+fn unsafe_cast_reference_to_integer_is_accepted() {
+    let result = check_source(
+        "def main() -> UInt<64> {
+             set mut x = 1;
+             set r = &mut x;
+             return r as! UInt<64>;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "an `as!` cast from a reference to an integer must be accepted: {:?}",
+        result.err()
+    );
+}
+
+#[test]
+fn isolate_rejects_captured_field_write() {
+    let result = check_source(
+        "type Boxed = struct { value: Int<32> }
+         def main() -> Int<32> {
+             set mut b = Boxed { value = 0 };
+             isolate {
+                 b.value = 1;
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "writing a field of a captured outer place inside isolate must be rejected: {:?}",
+        result
+    );
+}
+
+#[test]
+fn isolate_rejects_captured_deref_write() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut x = 0;
+             set r = &mut x;
+             isolate {
+                 *r = 1;
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "writing through a captured `&mut` reference inside isolate must be rejected: {:?}",
+        result
+    );
+}
+
+#[test]
+fn isolate_rejects_mutating_method_on_captured_receiver() {
+    let result = check_source(
+        "type Counter = struct { n: Int<32> }
+         impl for Counter {
+             def bump(&mut self) -> Int<32> {
+                 self.n = self.n + 1;
+                 return self.n;
+             }
+         }
+         def main() -> Int<32> {
+             set mut c = Counter { n = 0 };
+             isolate {
+                 let _ = c.bump();
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "a `&mut self` method call on a captured receiver inside isolate must be rejected: {:?}",
+        result
+    );
+}
+
+#[test]
+fn isolate_rejects_captured_mutable_reference_argument() {
+    let result = check_source(
+        "def bump(r: &mut Int<32>) -> Int<32> { *r = *r + 1; return *r; }
+         def main() -> Int<32> {
+             set mut x = 0;
+             set r = &mut x;
+             isolate {
+                 let _ = bump(r);
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "passing a captured `&mut` reference to a function inside isolate must be rejected: {:?}",
+        result
+    );
+}
+
+#[test]
+fn isolate_rejects_extern_function_call() {
+    let result = check_source(
+        "extern \"C\" def foreign_value() -> Int<32>;
+         def main() -> Int<32> {
+             isolate {
+                 let _ = foreign_value();
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "calling an extern function inside isolate must be rejected: {:?}",
+        result
+    );
+}
+
+#[test]
+fn isolate_rejects_unsafe_effect_function_call() {
+    let result = check_source(
+        "def raw() -> Int<32> { unsafe { return 0; } }
+         def main() -> Int<32> {
+             isolate {
+                 let _ = raw();
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "calling a function with an unsafe effect inside isolate must be rejected: {:?}",
+        result
+    );
+}
+
+#[test]
+fn static_with_alias_default_materializes_initializer_hir() {
+    let (program, errors) = check_source_keep_hir(
+        "type Answer = Int<32> with default = 42;
+         static DEFAULT: Answer;",
+    );
+    assert!(errors.is_empty(), "default static must check: {errors:?}");
+    let value_is_literal = program.items.iter().any(|item| match item {
+        HirStmt::Static {
+            name,
+            value: Some(value),
+            ..
+        } if name.as_str() == "DEFAULT" => {
+            matches!(&**value, HirExpr::Literal(crate::ast::Literal::Int(v), _, _) if v.to_i128() == Some(42))
+        }
+        _ => false,
+    });
+    assert!(
+        value_is_literal,
+        "static without an initializer must materialize the type default expression into HIR: {program:?}"
+    );
+}
+
+#[test]
+fn static_rejects_runtime_default_initializer() {
+    let result = check_source(
+        "def load() -> Int<32> { return 1; }
+         type Bad = Int<32> with default = load();
+         static BAD: Bad;",
+    );
+    let errs = result.expect_err("static default initializer must be compile-time constant");
+    assert!(
+        errs.iter().any(|e| e.contains("not a compile-time constant")),
+        "runtime default must be rejected with E121-style diagnostic: {errs:?}"
+    );
+}
+
+#[test]
+fn generic_trait_declaration_impl_and_call_check() {
+    let result = check_source(
+        "trait Getter<T> { def get(self) -> T; }
+         type Num = Int<32> with default = 0;
+         impl Getter<Int<32>> for Num {
+             def get(self) -> Int<32> { return 7; }
+         }
+         def main(n: Num) -> Int<32> { return n.get(); }",
+    );
+    if let Err(errs) = &result {
+        panic!("generic trait impl and call must check: {errs:?}");
+    }
+}
+
+#[test]
+fn generic_trait_default_method_substitutes_trait_parameter() {
+    let result = check_source(
+        "trait Identity<T> { def id(self, x: T) -> T { return x; } }
+         type Num = Int<32> with default = 0;
+         impl Identity<Int<32>> for Num { }
+         def main(n: Num) -> Int<32> { return n.id(5); }",
+    );
+    if let Err(errs) = &result {
+        panic!("generic default method must substitute its trait parameter: {errs:?}");
+    }
+}
+
+#[test]
+fn generic_trait_supertrait_default_method_substitutes_arguments() {
+    let result = check_source(
+        "trait Base<T> { def at(self, x: T) -> T; }
+         trait Derived<T>: Base<T> { def twice(self, x: T) -> T { return self.at(x); } }
+         type Num = Int<32> with default = 0;
+         impl Base<Int<32>> for Num { def at(self, x: Int<32>) -> Int<32> { return x; } }
+         impl Derived<Int<32>> for Num { }
+         def main(n: Num) -> Int<32> { return n.twice(5); }",
+    );
+    if let Err(errs) = &result {
+        panic!("generic supertrait default method must check after substitution: {errs:?}");
+    }
+}
+
+#[test]
+fn generic_trait_arity_is_checked_on_impl_and_bound() {
+    let missing = check_source(
+        "trait Need<T> { }
+         type Num = Int<32> with default = 0;
+         impl Need for Num { }",
+    )
+    .expect_err("generic trait impl without arguments must be rejected");
+    assert!(
+        missing.iter().any(|e| e.contains("expects 1 type argument")),
+        "arity diagnostic must mention expected count: {missing:?}"
+    );
+
+    let extra = check_source(
+        "trait Plain { }
+         type Num = Int<32> with default = 0;
+         impl Plain<Int<32>> for Num { }",
+    )
+    .expect_err("non-generic trait impl with arguments must be rejected");
+    assert!(
+        extra.iter().any(|e| e.contains("expects 0 type argument")),
+        "arity diagnostic must mention zero expected args: {extra:?}"
+    );
+}
+
+#[test]
+fn generic_trait_bound_arguments_reach_the_solver() {
+    let positive = check_source(
+        "trait Marker<T> { }
+         type Num = Int<32> with default = 0;
+         impl Marker<Int<32>> for Num { }
+         def require<T>(x: T) -> Int<32> where T: Marker<Int<32>> { return 0; }
+         def main(n: Num) -> Int<32> { return require(n); }",
+    );
+    if let Err(errs) = &positive {
+        panic!("matching generic trait arguments must satisfy the bound: {errs:?}");
+    }
+
+    let negative = check_source(
+        "trait Marker<T> { }
+         type Num = Int<32> with default = 0;
+         impl Marker<Int<32>> for Num { }
+         def require<T>(x: T) -> Int<32> where T: Marker<Bool> { return 0; }
+         def main(n: Num) -> Int<32> { return require(n); }",
+    );
+    assert!(
+        negative.is_err(),
+        "different trait arguments must not satisfy the bound: {:?}",
+        negative
+    );
+}
+
+#[test]
+fn generic_trait_parameter_bounds_are_checked() {
+    let positive = check_source(
+        "trait Marker { }
+         trait Needs<T: Marker> { }
+         type Num = Int<32> with default = 0;
+         impl Marker for Num { }
+         impl Needs<Num> for Num { }
+         def require<T>(x: T) -> Int<32> where T: Needs<Num> { return 0; }
+         def main(n: Num) -> Int<32> { return require(n); }",
+    );
+    if let Err(errs) = &positive {
+        panic!("a satisfied trait-parameter bound must pass: {errs:?}");
+    }
+
+    let negative = check_source(
+        "trait Marker { }
+         trait Needs<T: Marker> { }
+         type Num = Int<32> with default = 0;
+         impl Marker for Num { }
+         impl Needs<Bool> for Num { }
+         def require<T>(x: T) -> Int<32> where T: Needs<Bool> { return 0; }
+         def main(n: Num) -> Int<32> { return require(n); }",
+    );
+    assert!(
+        negative.is_err(),
+        "an unsatisfied trait-parameter bound must fail: {:?}",
+        negative
+    );
+}
+
+#[test]
+fn generic_trait_bound_method_lookup_uses_trait_arguments() {
+    let result = check_source(
+        "trait Getter<T> { def get(self) -> T; }
+         def read<T: Getter<Int<32>>>(x: T) -> Int<32> { return x.get(); }",
+    );
+    if let Err(errs) = &result {
+        panic!("method lookup on a bounded generic parameter must resolve: {errs:?}");
+    }
+
+    let unbound = check_source(
+        "trait Getter<T> { def get(self) -> T; }
+         def read<T>(x: T) -> Int<32> { return x.get(); }",
+    );
+    assert!(
+        unbound.is_err(),
+        "method lookup without a matching trait bound must fail: {:?}",
+        unbound
+    );
+}
+
+#[test]
+fn generic_trait_default_body_bound_method_lookup_uses_trait_arguments() {
+    let result = check_source(
+        "trait Getter<T> { def get(self) -> T; }
+         trait Read<T: Getter<Int<32>>> {
+             def read(self, g: T) -> Int<32> { return g.get(); }
+         }",
+    );
+    if let Err(errs) = &result {
+        panic!("method lookup on a trait parameter bound in a default body must resolve: {errs:?}");
+    }
+}
+
+#[test]
+fn generic_trait_declaration_supertrait_arity_is_checked() {
+    let result = check_source(
+        "trait Base<T> { }
+         trait Bad: Base { }",
+    )
+    .expect_err("a supertrait reference with missing arguments must be rejected");
+    assert!(
+        result.iter().any(|e| e.contains("expects 1 type argument")),
+        "supertrait arity diagnostic must mention expected count: {result:?}"
+    );
+}
+
+#[test]
+fn generic_trait_declaration_parameter_bound_arity_is_checked() {
+    let result = check_source(
+        "trait Marker<T> { }
+         trait Bad<T: Marker> { }",
+    )
+    .expect_err("a trait-parameter bound with missing arguments must be rejected");
+    assert!(
+        result.iter().any(|e| e.contains("expects 1 type argument")),
+        "parameter-bound arity diagnostic must mention expected count: {result:?}"
+    );
+}
+
+#[test]
+fn generic_trait_associated_type_projection_uses_trait_arguments() {
+    let result = check_source(
+        "trait Has<T> { type Out; }
+         type Num = Int<32> with default = 0;
+         impl Has<Int<32>> for Num { type Out = Int<32>; }
+         impl Has<Bool> for Num { type Out = Bool; }
+         def read_int(x: <Num as Has<Int<32>>>::Out) -> Int<32> { return x; }
+         def read_bool(x: <Num as Has<Bool>>::Out) -> Bool { return x; }
+         def main() -> Int<32> {
+             set a: <Num as Has<Int<32>>>::Out = 1;
+             set b: <Num as Has<Bool>>::Out = true;
+             return a;
+         }",
+    );
+    if let Err(errs) = &result {
+        panic!("generic trait projections with distinct args must normalize correctly: {errs:?}");
+    }
+
+    let mismatch = check_source(
+        "trait Has<T> { type Out; }
+         type Num = Int<32> with default = 0;
+         impl Has<Int<32>> for Num { type Out = Int<32>; }
+         def main() -> Int<32> {
+             set a: <Num as Has<Int<32>>>::Out = true;
+             return a;
+         }",
+    );
+    assert!(
+        mismatch.is_err(),
+        "projection must normalize to its concrete impl type: {:?}",
+        mismatch
+    );
+}
+
+#[test]
+fn generic_trait_associated_type_projection_matches_generic_impl() {
+    let result = check_source(
+        "trait Wrap<T> { type Out; }
+         type Box2<U> = struct { v: U }
+         impl<U> Wrap<U> for Box2<U> { type Out = U; }
+         def main(b: Box2<Bool>) -> Bool {
+             set x: <Box2<Bool> as Wrap<Bool>>::Out = true;
+             return x;
+         }",
+    );
+    if let Err(errs) = &result {
+        panic!("generic impl associated type projection must normalize through substitution: {errs:?}");
+    }
+}
+
+#[test]
+fn rigid_generic_projection_normalizes_via_where_assoc_equality() {
+    let positive = check_source(
+        "trait Has<T> { type Out; }
+         def read<T>(x: <T as Has<Int<32>>>::Out) -> Int<32>
+             where T: Has<Int<32>, Out = Int<32>>
+         {
+             return x;
+         }",
+    );
+    if let Err(errs) = &positive {
+        panic!("rigid projection must normalize via where associated-type equality: {errs:?}");
+    }
+
+    let negative = check_source(
+        "trait Has<T> { type Out; }
+         def read<T>(x: <T as Has<Int<32>>>::Out) -> Int<32>
+             where T: Has<Int<32>, Out = Bool>
+         {
+             return x;
+         }",
+    );
+    if negative.is_ok() {
+        panic!("projection normalized to Bool must not satisfy Int<32> return");
+    }
+}
+
+#[test]
+fn pub_visibility_is_recorded_on_symbol_bindings() {
+    let source = "pub def public_fn() -> Int<32> { return 0; }
+                  def private_fn() -> Int<32> { return 0; }
+                  pub type PublicTy = Int<32>;
+                  pub trait PublicTr { def m(&self) -> Int<32>; }
+                  pub const PUBLIC_CONST: Int<32> = 1;";
+    let bump: &'static mut bumpalo::Bump = Box::leak(Box::new(bumpalo::Bump::new()));
+    let arena: &'static crate::arena::SyncArena<'static> =
+        Box::leak(Box::new(crate::arena::SyncArena::new(bump)));
+    let mut parser = Parser::new(source, FileId::DUMMY, arena);
+    let program = parser.parse_program().expect("pub source must parse");
+    let mut ctx = TypeContext::new();
+    ctx.arena = Some(arena);
+    let local_crate_id = CrateId(DefId(0));
+    let mut resolver = NameResolver::new(&mut ctx, local_crate_id, None, false);
+    let (symbols, _trait_env, res_diags, _resolution_map) =
+        resolver.resolve_program(&program);
+    assert!(
+        res_diags.is_empty(),
+        "pub declarations must resolve: {:?}",
+        res_diags
+    );
+
+    let sym = crate::symbol::Symbol::intern;
+    assert!(
+        symbols
+            .lookup_function(sym("public_fn"))
+            .is_some_and(|b| b.is_pub),
+        "pub function binding must be marked public"
+    );
+    assert!(
+        symbols
+            .lookup_function(sym("private_fn"))
+            .is_some_and(|b| !b.is_pub),
+        "private function binding must not be marked public"
+    );
+    assert!(
+        symbols
+            .lookup_type(sym("PublicTy"))
+            .is_some_and(|b| b.is_pub),
+        "pub type binding must be marked public"
+    );
+    assert!(
+        symbols
+            .lookup_trait(sym("PublicTr"))
+            .is_some_and(|b| b.is_pub),
+        "pub trait binding must be marked public"
+    );
+    assert!(
+        symbols
+            .lookup_variable(sym("PUBLIC_CONST"), crate::ast::DUMMY_SPAN)
+            .is_some_and(|b| b.is_pub),
+        "pub const binding must be marked public"
+    );
+}
+
+#[test]
+fn pointer_mutability_syntax_typechecks() {
+    let result = check_source(
+        "def f(a: *const Int<32>, b: *mut Int<32>, c: Ptr<size = UInt<16>, pointee = Int<8>> with mutability = mut) -> Int<32> { return 0; }",
+    );
+    if let Err(errs) = &result {
+        panic!("pointer mutability syntax must typecheck: {errs:?}");
+    }
+}
+
+#[test]
+fn pointer_mutability_subtyping_is_directional() {
+    let downgrade = check_source(
+        "def take(p: *const Int<32>) -> Int<32> { return 0; }
+         def pass(p: *mut Int<32>) -> Int<32> { return take(p); }",
+    );
+    if let Err(errs) = &downgrade {
+        panic!("*mut T must downgrade to *const T: {errs:?}");
+    }
+
+    let upgrade = check_source(
+        "def take(p: *mut Int<32>) -> Int<32> { return 0; }
+         def pass(p: *const Int<32>) -> Int<32> { return take(p); }",
+    );
+    assert!(
+        upgrade.is_err(),
+        "*const T must not implicitly upgrade to *mut T"
+    );
+}
+
+#[test]
+fn generic_static_path_call_typechecks() {
+    let source = "type Box<T> = struct { value: T }
+                  impl<T> Box<T> {
+                      def make(v: T) -> Box<T> { return Box<T> { value = v }; }
+                  }
+                  def f() -> Int<32> {
+                      let b: Box<Int<32>> = Box<Int<32>>::make(7);
+                      return b.value;
+                  }";
+    let result = check_source(source);
+    if let Err(errs) = &result {
+        panic!("generic static path call must typecheck: {errs:?}");
+    }
+}
+
+#[test]
+fn generic_static_path_rejects_wrong_argument_type() {
+    let result = check_source(
+        "type Box<T> = struct { value: T }
+         impl<T> Box<T> {
+             def make(v: T) -> Box<T> { return Box<T> { value = v }; }
+         }
+         def f() -> Int<32> {
+             let b: Box<Int<32>> = Box<Int<32>>::make(true);
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "generic static path must reject an argument incompatible with its type parameter"
+    );
+}
+
+#[test]
+fn generic_static_path_substitutes_impl_type_parameters() {
+    let result = check_source(
+        "type Box<T> = struct { value: T }
+         impl<T> Box<T> {
+             def make(v: T) -> Box<T> { return Box<T> { value = v }; }
+         }
+         def f() -> Bool {
+             let b: Box<Bool> = Box<Bool>::make(true);
+             return b.value;
+         }",
+    );
+    if let Err(errs) = &result {
+        panic!("generic static path must instantiate T = Bool: {errs:?}");
     }
 }

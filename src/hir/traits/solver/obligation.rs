@@ -47,6 +47,7 @@ pub enum Predicate {
     ProjectionEq {
         trait_id: DefId,
         self_ty: TypeId,
+        args: Vec<TypeId>,
         assoc_name: Symbol,
         value: TypeId,
     },

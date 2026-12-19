@@ -448,6 +448,10 @@ impl GlyphRenderer {
     /// keeps a `.max(1)` floor as defence-in-depth against pathological
     /// indents.
     pub(crate) const MIN_WIDTH: usize = 20;
+    /// Widest render width this renderer accepts.  Exported as the model's ceiling
+    /// (`DiagOpts::MAX_LAYOUT_WIDTH`) so `--explain` and terminal diagnostics agree on one
+    /// upper bound; the renderer's own clamp is the binding constraint.
+    pub(crate) const MAX_WIDTH: usize = 8 * super::DEFAULT_MAX_WIDTH;
 
     pub fn new(use_color: bool) -> Self {
         Self::with_opts(use_color, None)
@@ -487,8 +491,7 @@ impl GlyphRenderer {
         // `usize::MAX / 4` the fitness-class arithmetic would need widening,
         // and `intrinsic_badness`'s `as f64` loses precision — no real
         // terminal is wider than this bound.
-        const MAX_RENDER_WIDTH: usize = 8 * super::DEFAULT_MAX_WIDTH;
-        let max_width = max_width.max(Self::MIN_WIDTH).min(MAX_RENDER_WIDTH);
+        let max_width = max_width.max(Self::MIN_WIDTH).min(Self::MAX_WIDTH);
         // `context_lines` is a user CLI knob too — clamp it so the
         // `sp_last + context_lines` window arithmetic cannot overflow.
         let context_lines = context_lines.min(Self::MAX_CONTEXT_LINES);
@@ -661,8 +664,7 @@ impl GlyphRenderer {
         // source rows), not the whole file, so derive a hint from the source
         // size but cap it — a 1 MB file must not reserve tens of KB of buffer.
         let hint = diag
-            .source
-            .as_ref()
+            .source()
             .map_or(256, |s| (s.len() / 8).clamp(256, 8 * 1024));
         out.reserve(hint);
 
@@ -674,7 +676,7 @@ impl GlyphRenderer {
         // ┌─ error[E003]: message
         self.write_header(out, diag);
 
-        if let Some(source) = diag.source {
+        if let Some(source) = diag.source() {
             // Borrowed view of the primary labels plus a small local stash for
             // the synthetic ones built from related errors.  The old code
             // cloned every `Label` into a `Vec<Label>`, which allocates a
@@ -5626,41 +5628,99 @@ pub(crate) fn visible_width_with_tab(s: &str, tab_width: usize) -> usize {
 /// `N` full cluster walks.  Building the table once and binary-searching it makes
 /// each query `O(log clusters)` on a table that is already cache-hot, and lets a
 /// caller consult several offsets of the same line for a single walk.
-pub(crate) struct LineColumns {
-    /// `(B_k, C_k)` for `k = 0..=n`: `B_k` is the byte end of the first `k`
-    /// clusters (`B_0 = 0`, strictly increasing) and `C_k` the display column
-    /// after them.
-    bounds: Vec<(usize, usize)>,
+#[derive(Debug)]
+pub(crate) struct LineCheckpoint {
+    byte: u32,
+    col: u32,
+    width: u32,
+    len: u32,
+}
+
+pub(crate) enum LineColumns {
+    /// Pure ASCII, tab-free line: every grapheme is one byte and one cell, so
+    /// `display(off) == off.min(line_len)` with no table allocation.
+    Trivial(usize),
+    /// Sparse checkpoints for tab and non-ASCII clusters.  Between checkpoints
+    /// every byte is a width-1 ASCII byte, so a query is one binary search plus
+    /// one checkpoint cluster — no per-byte table and no gap walk.
+    Sparse {
+        checkpoints: Vec<LineCheckpoint>,
+        line_len: usize,
+    },
+    /// More checkpoints than [`MAX_DISPLAY_CHECKPOINTS`]: keep only a copy of the
+    /// line and fall back to the scalar walk instead of retaining a huge table.
+    Overflow { line: Box<str>, tab_width: usize },
 }
 
 impl LineColumns {
     pub(crate) fn new(line: &str, tab_width: usize) -> Self {
+        if line.is_ascii() && !line.as_bytes().contains(&b'\t') {
+            // Mirrors `DisplayColumns::new`'s trivial condition; C0/DEL also
+            // have width 1 (see `grapheme_width`), so only tab and non-ASCII
+            // clusters can break the byte == display-column identity.
+            return Self::Trivial(line.len());
+        }
         // `grapheme_width` already clamps a zero tab width; normalise here too so
         // the table cannot disagree with that rule for a caller-supplied 0.
         let tab_width = tab_width.max(1);
-        // A cluster is at least one byte, so `len + 1` is an exact upper bound —
-        // no reallocation, and for pure ASCII this is the only allocation.
-        let mut bounds = Vec::with_capacity(line.len() + 1);
-        bounds.push((0, 0));
+        let mut checkpoints: Vec<LineCheckpoint> = Vec::new();
         let mut col = 0usize;
         let mut byte = 0usize;
         for g in line.graphemes(true) {
-            col += grapheme_width(g, col, tab_width);
+            let width = grapheme_width(g, col, tab_width);
+            if g == "\t" || !g.is_ascii() {
+                if checkpoints.len() >= MAX_DISPLAY_CHECKPOINTS {
+                    return Self::Overflow {
+                        line: line.into(),
+                        tab_width,
+                    };
+                }
+                checkpoints.push(LineCheckpoint {
+                    byte: byte.min(u32::MAX as usize) as u32,
+                    col: col.min(u32::MAX as usize) as u32,
+                    width: width.min(u32::MAX as usize) as u32,
+                    len: g.len().min(u32::MAX as usize) as u32,
+                });
+            }
+            col += width;
             byte += g.len();
-            bounds.push((byte, col));
         }
-        Self { bounds }
+        Self::Sparse {
+            checkpoints,
+            line_len: line.len(),
+        }
     }
 
-    /// Display column of `byte_offset`, i.e. `C_{max{k : B_k <= byte_offset}}`.
-    ///
-    /// An offset inside a cluster resolves to that cluster's *start* column, and
-    /// an offset past the end to the line's full width — exactly the grapheme
-    /// expansion the previous loop implemented, now without the walk.
+    /// Display column of `byte_offset`, i.e. the column after every cluster
+    /// whose end is `<= byte_offset`; an offset inside a cluster resolves to
+    /// that cluster's start column, and an offset past the end to the line's
+    /// full width.
     pub(crate) fn display(&self, byte_offset: usize) -> usize {
-        let k = self.bounds.partition_point(|&(b, _)| b <= byte_offset);
-        // `bounds[0] == (0, 0)` and `0 <= byte_offset`, so `k >= 1`.
-        self.bounds[k - 1].1
+        match self {
+            Self::Trivial(line_len) => byte_offset.min(*line_len),
+            Self::Sparse {
+                checkpoints,
+                line_len,
+            } => {
+                let target = byte_offset.min(*line_len);
+                let at = checkpoints.partition_point(|cp| cp.byte as usize <= target);
+                if at == 0 {
+                    // No event cluster starts at or before target: the prefix is
+                    // pure width-1 ASCII.
+                    return target;
+                }
+                let cp = &checkpoints[at - 1];
+                let start = cp.byte as usize;
+                let end = start.saturating_add(cp.len as usize);
+                if target < end {
+                    return cp.col as usize;
+                }
+                cp.col as usize + cp.width as usize + (target - end)
+            }
+            Self::Overflow { line, tab_width } => {
+                byte_offset_to_display(line, byte_offset, *tab_width)
+            }
+        }
     }
 }
 
@@ -5670,7 +5730,7 @@ impl LineColumns {
 /// line; a single slot removes the repeated walk with no map and no per-line
 /// allocation retained after the line changes.
 #[derive(Default)]
-pub(crate) struct LineColumnsCache(Option<(usize, LineColumns)>);
+pub(crate) struct LineColumnsCache(Option<(usize, usize, LineColumns)>);
 
 impl LineColumnsCache {
     pub(crate) fn display(
@@ -5680,14 +5740,15 @@ impl LineColumnsCache {
         tab_width: usize,
         byte_offset: usize,
     ) -> usize {
-        if let Some((cached_idx, cols)) = &self.0
+        if let Some((cached_idx, cached_tab, cols)) = &self.0
             && *cached_idx == line_idx
+            && *cached_tab == tab_width
         {
             return cols.display(byte_offset);
         }
         let cols = LineColumns::new(line, tab_width);
         let col = cols.display(byte_offset);
-        self.0 = Some((line_idx, cols));
+        self.0 = Some((line_idx, tab_width, cols));
         col
     }
 }
@@ -5705,16 +5766,14 @@ impl LineColumnsCache {
 /// Keyed by `tab_width` because tab expansion is: the table is per `(line, tab_width)`,
 /// built lazily by the caller (`LineIndex::display_columns`).
 #[derive(Debug)]
-pub(crate) struct DisplayColumns {
-    /// `(byte offset, display column before that cluster)`, ascending.
-    checkpoints: Vec<(u32, u32)>,
-    /// `true` when the line is pure ASCII and tab-free — the query is the byte offset.
-    trivial: bool,
-    /// The line had more checkpoints than [`MAX_DISPLAY_CHECKPOINTS`].  `checkpoints` is then
-    /// partial and [`Self::col`] falls back to the scalar walk: the table is a cache, and
-    /// retaining one O(line) table per memo slot for a tab-dense pathological line is the OOM
-    /// shape the high-byte gate exists to avoid.  Slow, not dead.
-    overflowed: bool,
+pub(crate) enum DisplayColumns {
+    /// Pure ASCII, tab-free line: the query is the byte offset.
+    Trivial,
+    /// Sparse `(byte offset, display column before that cluster)` checkpoints, ascending.
+    Table { checkpoints: Vec<(u32, u32)> },
+    /// More checkpoints than [`MAX_DISPLAY_CHECKPOINTS`]; [`Self::col`] falls back to the
+    /// scalar walk so the table stays bounded.
+    Overflowed,
 }
 
 /// Checkpoints a single line's display table may retain (~8 MB of `(u32, u32)`).
@@ -5729,72 +5788,68 @@ impl DisplayColumns {
     ///
     /// One grapheme walk — the same one `byte_offset_to_display` would do per query.
     pub(crate) fn new(line: &str, tab_width: usize) -> Self {
+        if line.is_ascii() && !line.as_bytes().contains(&b'\t') {
+            return Self::Trivial;
+        }
         let mut checkpoints: Vec<(u32, u32)> = Vec::new();
         let mut col = 0usize;
         let mut byte = 0usize;
-        let mut overflowed = false;
-        let mut trivial = line.is_ascii() && !line.as_bytes().contains(&b'\t');
-        if !trivial {
-            for g in line.graphemes(true) {
-                // A tab or a non-ASCII cluster changes the byte↔column relationship from
-                // this offset onward, so it must be a checkpoint.
-                if g == "\t" || !g.is_ascii() {
-                    if checkpoints.len() >= MAX_DISPLAY_CHECKPOINTS {
-                        // Stop growing; the table is no longer usable as a cache and `col`
-                        // walks the line instead.
-                        overflowed = true;
-                        break;
-                    }
-                    // `u32` holds any realistic line; saturate rather than wrap so a
-                    // pathological line degrades to "checkpoint at the end" (correct, just
-                    // useless) instead of wrapping to a small column.
-                    checkpoints.push((
-                        byte.min(u32::MAX as usize) as u32,
-                        col.min(u32::MAX as usize) as u32,
-                    ));
+        for g in line.graphemes(true) {
+            // A tab or a non-ASCII cluster changes the byte↔column relationship from
+            // this offset onward, so it must be a checkpoint.
+            if g == "\t" || !g.is_ascii() {
+                if checkpoints.len() >= MAX_DISPLAY_CHECKPOINTS {
+                    return Self::Overflowed;
                 }
-                col += grapheme_width(g, col, tab_width);
-                byte += g.len();
-            }
-        }
-        Self {
-            checkpoints,
-            trivial,
-            overflowed,
-        }
-    }
-
-    /// Display column of `byte_offset` within the line this table was built for.
-    pub(crate) fn col(&self, line: &str, byte_offset: usize, tab_width: usize) -> usize {
-        if self.trivial {
-            return byte_offset;
-        }
-        if self.overflowed {
-            // The retained prefix cannot answer correctly; pay the scalar walk per query rather
-            // than pin an unbounded table in the memo.
-            return byte_offset_to_display(line, byte_offset, tab_width);
-        }
-        let at = self
-            .checkpoints
-            .partition_point(|&(b, _)| (b as usize) <= byte_offset);
-        let (mut byte, mut col) = match at {
-            0 => (0usize, 0usize),
-            n => {
-                let (b, c) = self.checkpoints[n - 1];
-                (b as usize, c as usize)
-            }
-        };
-        if byte >= line.len() {
-            return col;
-        }
-        for g in line[byte..].graphemes(true) {
-            if byte + g.len() > byte_offset {
-                break;
+                // `u32` holds any realistic line; saturate rather than wrap so a
+                // pathological line degrades to "checkpoint at the end" (correct, just
+                // useless) instead of wrapping to a small column.
+                checkpoints.push((
+                    byte.min(u32::MAX as usize) as u32,
+                    col.min(u32::MAX as usize) as u32,
+                ));
             }
             col += grapheme_width(g, col, tab_width);
             byte += g.len();
         }
-        col
+        Self::Table { checkpoints }
+    }
+
+    /// Display column of `byte_offset` within the line this table was built for.
+    pub(crate) fn col(&self, line: &str, byte_offset: usize, tab_width: usize) -> usize {
+        let checkpoints = match self {
+            Self::Trivial => return byte_offset,
+            Self::Overflowed => {
+                // The retained prefix cannot answer correctly; pay the scalar walk per query rather
+                // than pin an unbounded table in the memo.
+                return byte_offset_to_display(line, byte_offset, tab_width);
+            }
+            Self::Table { checkpoints } => checkpoints,
+        };
+        let target = byte_offset.min(line.len());
+        let at = checkpoints.partition_point(|&(b, _)| (b as usize) <= target);
+        if at == 0 {
+            // No checkpoint starts at or before target: the prefix is pure width-1 ASCII.
+            return target;
+        }
+        let (b, c) = checkpoints[at - 1];
+        let start = b as usize;
+        let col = c as usize;
+        if start >= line.len() {
+            return col;
+        }
+        // Between this checkpoint and the next, everything except this first event cluster is
+        // width-1 ASCII; decode only the cluster itself.
+        let Some(g) = line[start..].graphemes(true).next() else {
+            return col;
+        };
+        let width = grapheme_width(g, col, tab_width);
+        let end = start + g.len();
+        if target < end {
+            col
+        } else {
+            col + width + (target - end)
+        }
     }
 }
 
@@ -5809,11 +5864,21 @@ mod display_columns_tests {
     fn oversized_tab_dense_line_is_capped_and_falls_back() {
         let line = "\t".repeat(super::MAX_DISPLAY_CHECKPOINTS + 8);
         let table = DisplayColumns::new(&line, 4);
-        assert!(table.overflowed, "the retention cap must fire");
         assert!(
-            table.checkpoints.len() <= super::MAX_DISPLAY_CHECKPOINTS,
-            "the retained table outgrew the cap"
+            matches!(table, DisplayColumns::Overflowed),
+            "the retention cap must fire"
         );
+        if let DisplayColumns::Table { checkpoints } = &table {
+            assert!(
+                checkpoints.len() <= super::MAX_DISPLAY_CHECKPOINTS,
+                "the retained table outgrew the cap"
+            );
+        } else {
+            assert!(
+                matches!(table, DisplayColumns::Overflowed),
+                "a capped table should be Overflowed"
+            );
+        }
         for off in [0, 1, line.len() / 2, line.len()] {
             assert_eq!(
                 table.col(&line, off, 4),
@@ -6780,6 +6845,8 @@ mod tests {
             "",
             "a",
             "abc",
+            "abc def 123",
+            "\u{1}\u{7f}\u{7e}",
             "\t\t",
             "a\tb\tc",
             "日本語テキスト",

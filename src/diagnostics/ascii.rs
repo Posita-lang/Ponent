@@ -100,11 +100,10 @@ fn x86_level_init() -> u8 {
     // part (vpbroadcastb is AVX2; the tail would execute an illegal
     // instruction).  One extra cached feature read, paid once per process.
     let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
-    // `avx512f` is probed, not assumed.  `gate_band`'s SAFETY comment already claims
-    // "the init probes it explicitly" — and a comment that carries a safety argument
-    // has to be literally true, by this module's own standard.  It is also the exact
-    // shape of the `has_avx2` probe above: a feature used by the kernels must be
-    // tested, not deduced from a sibling bit.
+    // `avx512f` is probed, not assumed.  `gate_band`'s SAFETY comment argues from this
+    // probe — and a comment that carries a safety argument has to be literally true, by this
+    // module's own standard.  It is also the exact shape of the `has_avx2` probe above: a
+    // feature used by the kernels must be tested, not deduced from a sibling bit.
     let has_avx512f = std::arch::is_x86_feature_detected!("avx512f");
     let level = if std::arch::is_x86_feature_detected!("avx512bw") && has_avx512f && has_avx2 {
         3
@@ -451,22 +450,30 @@ const fn byte_in_gate<const TAB_OK: bool, const NL_OK: bool>(b: u8) -> bool {
 )]
 #[inline]
 fn gate_band(s: &[u8]) -> Option<bool> {
+    // One `x86_level()` load behind the length gate for both wide arms.  They
+    // each used to consult the level separately, so a level-2 host with a
+    // length >= 128 paid two relaxed loads of the level cache line plus two TLS
+    // reads of the forced-tier flag per call.  The outer gate is the AVX-512
+    // floor (64), so the 16..63 band still never touches the level cache line.
     #[cfg(target_arch = "x86_64")]
-    if s.len() >= CLASSIFY_AVX512_MIN_LEN && !swar_forced() && x86_level() >= 3 {
-        // SAFETY: `level >= 3` iff `is_x86_feature_detected!("avx512bw")`
-        // succeeded inside `x86_level_init`, and `avx512f` is implied on every
-        // part implementing both (the init probes it explicitly).
-        return Some(unsafe { x86_64::gate_avx512::<tab_ok, nl_ok>(s) });
-    }
-    #[cfg(target_arch = "x86_64")]
-    if s.len() >= GATE_SSE2_MAX_LEN && !swar_forced() && x86_level() < 2 {
-        // Level-1 host, wide band: there is no AVX2/AVX-512 gate kernel, so the fused
-        // `classify_ascii` (SSE2) would answer these boolean predicates with three mask
-        // computations + three `movemask`s per chunk.  The SSE2 gate computes one violation mask
-        // and one `movemask` per chunk over the same byte set — ~3x less vector work on long rows,
-        // which is the band this arm exists for.  `gate_sse2` covers any `len >= 16` end-to-end
-        // (its own masked overlap tail), so the band needs no upper bound.
-        return Some(unsafe { x86_64::gate_sse2::<tab_ok, nl_ok>(s) });
+    if s.len() >= CLASSIFY_AVX512_MIN_LEN && !swar_forced() {
+        let level = x86_level();
+        if level >= 3 {
+            // SAFETY: `level >= 3` holds exactly when the `avx512bw`, `avx512f` and
+            // `avx2` probes all succeeded inside `x86_level_init`, which is
+            // precisely the kernel's `#[target_feature(enable = "avx512f,avx512bw")]`
+            // precondition.
+            return Some(unsafe { x86_64::gate_avx512::<tab_ok, nl_ok>(s) });
+        }
+        if s.len() >= GATE_SSE2_MAX_LEN && level < 2 {
+            // Level-1 host, wide band: there is no AVX2/AVX-512 gate kernel, so the fused
+            // `classify_ascii` (SSE2) would answer these boolean predicates with three mask
+            // computations + three `movemask`s per chunk.  The SSE2 gate computes one violation mask
+            // and one `movemask` per chunk over the same byte set — ~3x less vector work on long rows,
+            // which is the band this arm exists for.  `gate_sse2` covers any `len >= 16` end-to-end
+            // (its own masked overlap tail), so the band needs no upper bound.
+            return Some(unsafe { x86_64::gate_sse2::<tab_ok, nl_ok>(s) });
+        }
     }
     #[cfg(target_arch = "x86_64")]
     if (CLASSIFY_SSE2_MIN_LEN..GATE_SSE2_MAX_LEN).contains(&s.len()) && !swar_forced() {
@@ -588,6 +595,10 @@ fn running_class(saw_tab: bool, saw_newline: bool) -> AsciiClass {
 /// most `PrintableOrTab`.  Any class `>= stop_at` therefore answers it, which is
 /// what lets a tab-indented line stop at the chunk holding the indentation
 /// instead of scanning the whole line.
+///
+/// It must run wherever the accumulated flags may change: inside the `lt20 != 0` branch in the
+/// SWAR classify (there, flags change only when a control byte is seen), but unconditionally in
+/// the vector kernels, which compute the tab/newline masks every chunk.
 ///
 /// The `saw_*` flags are *running*, so a tab seen earlier pins the class at
 /// `PrintableOrTab` for every later chunk — monotone, as the `max` in
@@ -780,10 +791,11 @@ fn classify_word8(word: u64) -> Option<(bool, bool)> {
 /// contains an offender.  The caller (`short.rs`'s plain-run scan) runs it once per
 /// message byte run, i.e. on every rendered message.
 ///
-/// Exactness: the high-bit test guarantees every lane is `< 0x80`, which is what makes
-/// the two `| HI` subtraction masks per-lane exact (OR-ing `0x80` into each lane stops
-/// borrows from crossing lanes).  A lane is then `v < lo` iff
-/// `!((v|HI) - lo) & HI`, and `v > hi` iff `((v|HI) - (hi+1)) & HI`.
+/// Exactness: there is no high-bit guarantee and none is needed.  Lanes `>= 0x80` are flagged
+/// by the `& HI` term regardless; the two subtraction masks are per-lane exact for lanes
+/// `< 0x80` because `| HI` forces each minuend lane `>= 0x80`, which stops borrows from
+/// crossing lanes.  A lane is then `v < lo` iff `!((v|HI) - lo) & HI`, and `v > hi` iff
+/// `((v|HI) - (hi+1)) & HI`.
 #[must_use]
 pub(crate) fn first_byte_outside_range(s: &[u8], lo: u8, hi: u8) -> usize {
     const HI64: u64 = 0x8080_8080_8080_8080;
@@ -1158,10 +1170,9 @@ fn classify_ascii_bounded(s: &[u8], stop_at: AsciiClass) -> AsciiClass {
     if s.len() >= CLASSIFY_AVX512_MIN_LEN {
         let level = x86_level();
         if level >= 3 {
-            // SAFETY: `level >= 3` iff `is_x86_feature_detected!("avx512bw")` succeeded inside
-            // `x86_level_init`; `avx512f` is implied by `avx512bw` on every part implementing
-            // both, which is exactly what the kernel's
-            // `#[target_feature(enable = "avx512f,avx512bw")]` requires.
+            // SAFETY: `level >= 3` holds exactly when the `avx512bw`, `avx512f` and
+            // `avx2` probes all succeeded inside `x86_level_init`, which is precisely
+            // the kernel's `#[target_feature(enable = "avx512f,avx512bw")]` precondition.
             return unsafe { x86_64::classify_ascii_avx512(s, stop_at) };
         }
         if s.len() >= CLASSIFY_AVX2_MIN_LEN && level >= 2 {
@@ -1358,8 +1369,13 @@ fn classify_swar_wide(s: &[u8], stop_at: AsciiClass) -> AsciiClass {
 /// load were already scanned, so a tail must mask them out before taking `trailing_zeros` /
 /// `first_high_lane`.
 ///
-/// Returns `None` when `i >= len`: an exact multiple of the chunk width leaves nothing to scan,
-/// and `skip` would be `0`, which the mask forms do not express.
+/// Returns `None` when `i >= len`: an exact multiple of the chunk width leaves nothing to scan.
+/// The early return is load-bearing, not an optimisation: at `i == len`, `skip = i - base` would
+/// equal the chunk **width**, and that is the case the mask forms cannot express.  `keep_from`
+/// at width 64 would compute a shift by 64 — in debug the `skip < 64` assert fires, and in
+/// release the shift count wraps and the keep mask selects every lane, including already-scanned
+/// ones — while at widths 16/32 the truncating cast keeps the wrong lanes.  Returning `None`
+/// here is what prevents all of that.
 ///
 /// This is the **one home** for the protocol arithmetic.  It exists because that arithmetic is the
 /// only part testable on a host without the backend, and because six hand-copied sites are exactly
@@ -1533,8 +1549,9 @@ pub(crate) fn next_non_ascii_byte(s: &[u8]) -> usize {
     if s.len() >= NNA_AVX2_MIN_LEN {
         let level = x86_level();
         if level >= 3 && s.len() >= NNA_AVX512_MIN_LEN {
-            // SAFETY: `level >= 3` iff `is_x86_feature_detected!("avx512bw")` succeeded inside
-            // `x86_level_init`; `avx512f` is implied on every part implementing both.
+            // SAFETY: `level >= 3` holds exactly when the `avx512bw`, `avx512f` and
+            // `avx2` probes all succeeded inside `x86_level_init`, which is precisely
+            // the kernel's `#[target_feature(enable = "avx512f,avx512bw")]` precondition.
             return unsafe { x86_64::next_non_ascii_byte_avx512(s) };
         }
         if level >= 2 {
@@ -3659,14 +3676,17 @@ mod tests {
     #[test]
     fn forced_swar_wins_over_an_already_populated_level_cache() {
         let warm = vec![b'a'; 256];
-        // The wide band at 256 is served only by a level-3 (AVX-512) host; the call itself is
-        // what warms `LEVEL`, and the `len >= 64` conjunct runs before the `>= 3` compare, so
-        // `x86_level()` is populated on every host.  A capability-blind `Some(true)` turned this
-        // ordering test into a host lottery on any non-AVX-512 CI member.
+        // The wide band at 256 is served by the AVX-512 gate on a level-3 host and by the SSE2
+        // gate on a level-<2 host; a level-2 host declines it (there is no wide AVX2 gate
+        // kernel).  The call itself is what warms `LEVEL`, and the `len >= 64` conjunct runs
+        // before the level compare, so `x86_level()` is populated on every host.  A
+        // capability-blind `Some(true)` turned this ordering test into a host lottery on
+        // non-wide CI members.
         let served = super::gate_band_strict(&warm);
+        let level = super::x86_level();
         assert_eq!(
             served,
-            (super::x86_level() >= 3).then_some(true),
+            (level >= 3 || level < 2).then_some(true),
             "the unforced warm-up must be served by the arm the host actually has"
         );
         let _ = super::x86_level();
@@ -3705,9 +3725,11 @@ mod tests {
             assert_eq!(super::gate_band_tab(&tab), Some(true), "len {len}");
         }
         // Outside the *narrow* band the answer belongs to another arm: 128 is the
-        // first length of the wide AVX-512 gate (when the host has it) and 15 is
-        // below the SSE2 floor, where the fused classify path decides.
-        let wide = super::x86_level() >= 3;
+        // first length of the wide band, served by the AVX-512 gate on a level-3
+        // host and by the SSE2 gate on a level-<2 host (a level-2 host declines
+        // it); 15 is below the SSE2 floor, where the fused classify path decides.
+        let level = super::x86_level();
+        let wide = level >= 3 || level < 2;
         assert_eq!(
             super::gate_band_strict(&vec![b'a'; 128]),
             wide.then_some(true)
@@ -4283,6 +4305,44 @@ mod tests {
                         super::first_special_or_space(&v),
                         ref_first_special(&v, true),
                         "space len={len} lane={lane} b={b:#04x}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The positive multi-byte events — U+061C and the whole bidi family — at every lane offset,
+    /// in both the 16-byte chunk and a two-chunk 32-byte buffer (including sequences that straddle
+    /// the 16-byte seam).  The random alphabet sweep above exercises these lead bytes mostly as
+    /// negatives; this pins that each complete sequence stops the scan at its lead byte.
+    #[test]
+    fn first_special_flags_every_multi_byte_event_at_every_lane_offset() {
+        let mut sequences: Vec<Vec<u8>> = vec![vec![0xD8, 0x9C]];
+        for b in [0x8Eu8, 0x8F, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE] {
+            sequences.push(vec![0xE2, 0x80, b]);
+        }
+        for b in [0xA6u8, 0xA7, 0xA8, 0xA9] {
+            sequences.push(vec![0xE2, 0x81, b]);
+        }
+        for len in [16usize, 32] {
+            for seq in &sequences {
+                for at in 0..=len - seq.len() {
+                    let mut v = vec![b'a'; len];
+                    v[at..at + seq.len()].copy_from_slice(seq);
+                    assert_eq!(
+                        ref_first_special(&v, false),
+                        at,
+                        "oracle seq {seq:02x?} len {len} at {at}"
+                    );
+                    assert_eq!(
+                        super::first_special(&v),
+                        at,
+                        "gate seq {seq:02x?} len {len} at {at}"
+                    );
+                    assert_eq!(
+                        super::first_special_or_space(&v),
+                        at,
+                        "space seq {seq:02x?} len {len} at {at}"
                     );
                 }
             }

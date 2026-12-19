@@ -182,6 +182,11 @@ pub struct Parser<'src, 'input> {
     peeked: Option<Token<'src>>,
     pending: Vec<Token<'src>>,
     pub diagnostics: Vec<Diagnostic<'src>>,
+    /// Non-fatal diagnostics (e.g. deprecated syntax warnings).  Kept apart
+    /// from `diagnostics` so a warning does not turn a successful parse into
+    /// an `Err`; callers that render diagnostics surface these alongside the
+    /// later phase diagnostics.
+    pub warnings: Vec<Diagnostic<'src>>,
     recursion_depth: usize,
     max_recursion_depth: usize,
     restrictions: ParseRestrictions,
@@ -335,6 +340,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             peeked: None,
             pending: Vec::new(),
             diagnostics,
+            warnings: Vec::new(),
             recursion_depth: 0,
             max_recursion_depth: 256,
             restrictions: ParseRestrictions::STMT_EXPR,
@@ -747,6 +753,11 @@ impl<'src, 'input> Parser<'src, 'input> {
         }
         let end = self.span().end;
         let span = Span::new(self.file_id, start, end);
+        for d in &mut self.warnings {
+            if d.source().is_none() {
+                d.set_source(self.source);
+            }
+        }
         if self.diagnostics.is_empty() {
             Ok(Program {
                 items,

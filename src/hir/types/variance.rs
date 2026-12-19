@@ -260,11 +260,16 @@ impl<'input> TypeContext<'input> {
                 .iter()
                 .map(|&a| VarianceEdge { target: a, sign: 1 })
                 .collect(),
-            TypeData::AssociatedType { self_ty, .. } => {
-                vec![VarianceEdge {
+            TypeData::AssociatedType { self_ty, args, .. } => {
+                let mut edges = vec![VarianceEdge {
                     target: *self_ty,
                     sign: 1,
-                }]
+                }];
+                edges.extend(args.iter().map(|&arg| VarianceEdge {
+                    target: arg,
+                    sign: 0,
+                }));
+                edges
             }
             // Leaves: no edges (GenericParam, primitives, etc.)
             _ => Vec::new(),
@@ -501,8 +506,11 @@ impl<'input> TypeContext<'input> {
                 self.type_contains_free_param(param, *pointee, scope)
                     || self.type_contains_free_param(param, *size, scope)
             }
-            TypeData::AssociatedType { self_ty, .. } => {
+            TypeData::AssociatedType { self_ty, args, .. } => {
                 self.type_contains_free_param(param, *self_ty, scope)
+                    || args
+                        .iter()
+                        .any(|&arg| self.type_contains_free_param(param, arg, scope))
             }
             // A revealed Opaque's hidden type participates in the scan
             // (aligned with `visit_type_children`) — a param living only

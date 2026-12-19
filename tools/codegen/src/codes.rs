@@ -399,7 +399,6 @@ fn generate_table(entries: &[RegistryEntry]) -> String {
             swriteln!(rs, "        slot: {},", prefix * 1000 + n);
         }
         swriteln!(rs, "        entry: Some(&CODE_TABLE[{i}]),");
-        swriteln!(rs, "        known: true,");
         let doc = format!("{DOC_URL_PREFIX}{}.html", e.code);
         swriteln!(rs, "        doc_url: {doc:?},");
         let ansi = format!("\u{1b}]8;;{doc}\u{1b}\\{}\u{1b}]8;;\u{1b}\\", e.code);
@@ -421,6 +420,21 @@ fn generate_table(entries: &[RegistryEntry]) -> String {
     rs.push_str("\nimpl ErrCode {\n");
     for e in entries.iter() {
         swriteln!(rs, "    pub const {}: &'static str = {:?};", e.code, e.code);
+    }
+    rs.push_str("}\n");
+
+    // Emit one compile-time `ErrCode` value per entry in a dedicated module.
+    // `ErrCode::of` is a runtime footgun (it rebuilds the 2048-slot index and can
+    // panic); a generated const gives the same typo safety at the call site with
+    // zero const-eval cost and no runtime failure mode.
+    rs.push_str("\npub mod codes {\n");
+    rs.push_str("    use super::{ErrCode, ErrCodeRepr, CODE_INNER};\n");
+    for (i, e) in entries.iter().enumerate() {
+        swriteln!(
+            rs,
+            "    pub const {}: ErrCode = ErrCode(ErrCodeRepr::Known(&CODE_INNER[{i}]));",
+            e.code
+        );
     }
     rs.push_str("}\n");
 

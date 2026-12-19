@@ -6,6 +6,14 @@ use crate::symbol::Symbol;
 pub struct HirProgram<'input> {
     pub items: Vec<HirStmt<'input>>,
     pub span: Span,
+    /// Concrete `TypeId`s observed during checking whose runtime value needs
+    /// destructor elaboration (directly or through fields).
+    pub drop_type_ids: Vec<TypeId>,
+    /// For drop-requiring aggregate types without their own Drop impl, the
+    /// immediate fields that require a drop, in declaration order. Types with
+    /// their own Drop impl are intentionally absent here: a whole-place drop
+    /// invokes the type's drop glue (including its fields).
+    pub drop_fields: Vec<(TypeId, Vec<(Symbol, TypeId)>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +63,8 @@ pub enum HirStmt<'input> {
         span: Span,
         attributes: Vec<Attribute<'input>>,
         name: Symbol,
+        type_params: Vec<crate::ast::TypeParam<'input>>,
+        where_clause: Option<crate::ast::WhereClause<'input>>,
         methods: Vec<TraitMethod<'input>>,
         associated_types: Vec<AssociatedType<'input>>,
     },
@@ -78,6 +88,22 @@ pub enum HirStmt<'input> {
         span: Span,
     },
     Edition(String, Span),
+    /// Top-level compile-time constant binding.
+    Const {
+        span: Span,
+        attributes: Vec<Attribute<'input>>,
+        name: Symbol,
+        ty: TypeId,
+        value: Box<HirExpr<'input>>,
+    },
+    /// Top-level immutable runtime binding with a single storage location.
+    Static {
+        span: Span,
+        attributes: Vec<Attribute<'input>>,
+        name: Symbol,
+        ty: TypeId,
+        value: Option<Box<HirExpr<'input>>>,
+    },
     Expression(Box<HirExpr<'input>>),
     If {
         cond: Box<HirExpr<'input>>,
@@ -193,6 +219,7 @@ pub enum HirStmt<'input> {
         for_type: TypeId,
         methods: Vec<ImplMethod<'input>>,
         associated_types: Vec<AssociatedType<'input>>,
+        is_drop: bool,
     },
     Generate {
         for_type: TypeId,
@@ -296,6 +323,8 @@ pub enum HirExpr<'input> {
     Try {
         expr: Box<HirExpr<'input>>,
         ty: TypeId,
+        error_ty: TypeId,
+        error_conversion: Option<HirErrorConversion>,
         span: Span,
     },
     UnsafeBlock {
@@ -307,6 +336,8 @@ pub enum HirExpr<'input> {
         expr: Box<HirExpr<'input>>,
         branches: Vec<HirCatchBranch<'input>>,
         ty: TypeId,
+        error_ty: TypeId,
+        error_conversion: Option<HirErrorConversion>,
         span: Span,
     },
     LeaveWith {
@@ -390,6 +421,12 @@ pub enum HirExpr<'input> {
     /// Produced when the comptime evaluator encounters this expression.
     CompileError(String, Span),
     Error(Span),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HirErrorConversion {
+    pub from: TypeId,
+    pub to: TypeId,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -537,6 +574,8 @@ impl<'input> HirStmt<'input> {
             HirStmt::ExternFunction { span, .. } => *span,
             HirStmt::Constraint { span, .. } => *span,
             HirStmt::Edition(_, span) => *span,
+            HirStmt::Const { span, .. } => *span,
+            HirStmt::Static { span, .. } => *span,
             HirStmt::Expression(expr) => expr.span(),
             HirStmt::If { span, .. } => *span,
             HirStmt::IfLet { span, .. } => *span,

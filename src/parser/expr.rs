@@ -559,7 +559,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         Span::new(self.file_id, start, self.span().end),
                     ))
                 } else {
-                    self.parse_struct_lit(vec![], start, bump)
+                    self.parse_struct_lit(vec![], Vec::new(), start, bump)
                 }
             }
             Some(Token::IntSuffix(s))
@@ -884,6 +884,19 @@ impl<'src, 'input> Parser<'src, 'input> {
             _ => unreachable!(),
         };
         path.push(name);
+        let mut generic_args: Option<Vec<GenericArg<'input>>> = None;
+        if matches!(self.peek(), Some(Token::Lt)) {
+            let cp = self.checkpoint();
+            self.advance();
+            match self.parse_generic_arg_list(bump) {
+                Ok(args)
+                    if matches!(self.peek(), Some(Token::ColonColon) | Some(Token::LBrace)) =>
+                {
+                    generic_args = Some(args);
+                }
+                _ => self.restore(cp),
+            }
+        }
         while matches!(self.peek(), Some(Token::ColonColon)) {
             self.advance();
             match self.advance() {
@@ -939,9 +952,19 @@ impl<'src, 'input> Parser<'src, 'input> {
         }
 
         match self.peek() {
-            Some(Token::LBrace) if !restrict => self.parse_struct_lit(path, start, bump),
+            Some(Token::LBrace) if !restrict => {
+                self.parse_struct_lit(path, generic_args.unwrap_or_default(), start, bump)
+            }
             Some(Token::LParen) => {
-                if path.len() == 2 {
+                if let Some(args) = generic_args {
+                    let span = Span::new(self.file_id, start, self.span().end);
+                    let callee = Expr::GenericPath(
+                        bump.alloc_slice_clone(&path),
+                        bump.alloc_slice_clone(&args),
+                        span,
+                    );
+                    self.parse_call(callee, start, bump)
+                } else if path.len() == 2 {
                     let variant = path[1];
                     let enum_path = vec![path[0]];
                     self.parse_enum_lit(enum_path, variant, start, bump)
@@ -963,7 +986,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                 }
             }
             _ => {
-                if path.len() >= 2 {
+                if let Some(args) = generic_args {
+                    let span = Span::new(self.file_id, start, self.span().end);
+                    Ok(Expr::GenericPath(
+                        bump.alloc_slice_clone(&path),
+                        bump.alloc_slice_clone(&args),
+                        span,
+                    ))
+                } else if path.len() >= 2 {
                     let variant = path.pop().expect("Enum pattern must have a variant");
                     let end = self.span().end;
                     Ok(Expr::EnumLit {
@@ -987,6 +1017,7 @@ impl<'src, 'input> Parser<'src, 'input> {
     fn parse_struct_lit(
         &mut self,
         path: Vec<Symbol>,
+        generic_args: Vec<GenericArg<'input>>,
         start: u32,
         bump: &'input bumpalo::Bump,
     ) -> Result<Expr<'input>, Diagnostic<'src>> {
@@ -1032,6 +1063,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         let end = self.span().end;
         Ok(Expr::StructLit {
             path: bump.alloc_slice_clone(&path),
+            args: bump.alloc_slice_clone(&generic_args),
             fields: fields.into_bump_slice(),
             span: Span::new(self.file_id, start, end),
         })
