@@ -139,8 +139,23 @@ impl ContentStore {
         };
         let text = simd_string_from_utf8::from_utf8_slice(text_bytes)
             .map_err(|_| SourceFileError::InvalidUtf8)?;
+        Ok((self.intern_canonical(text), had_bom))
+    }
+
+    /// Intern canonical (BOM-stripped), already UTF-8-validated text.
+    ///
+    /// Callers that validated UTF-8 once (e.g. `loader::load_and_parse`
+    /// decoding bytes with `String::from_utf8`) use this to avoid a second
+    /// SIMD validation pass. The fingerprint is still computed here because
+    /// it is the content-addressed interning key, not merely an artifact of
+    /// validation.
+    ///
+    /// Collision handling is identical to [`Self::intern`]: a fingerprint
+    /// collision is rejected by the `memcmp` guard and overwrites the stale
+    /// slot; existing files keep their strong `Arc<Content>`.
+    pub(crate) fn intern_canonical(&self, text: &str) -> Arc<Content> {
         if text.is_empty() {
-            return Ok((self.empty_ref(), had_bom));
+            return self.empty_ref();
         }
         let fp = Fingerprint::of(text);
         let idx = shard_index(fp);
@@ -158,7 +173,7 @@ impl ContentStore {
                 && let Some(c) = w.upgrade()
                 && c.text.as_ref() == text
             {
-                return Ok((c, had_bom));
+                return c;
             }
         }
 
@@ -170,7 +185,7 @@ impl ContentStore {
         if let Some(c) = w.get(&fp).and_then(Weak::upgrade)
             && c.text.as_ref() == text
         {
-            return Ok((c, had_bom));
+            return c;
         }
         // No live match: install ours, overwriting any dead slot or a
         // collided entry (see collision-handling doc on `intern`).
@@ -185,7 +200,7 @@ impl ContentStore {
             w.retain(|_, weak| weak.strong_count() > 0);
         }
 
-        Ok((built, had_bom))
+        built
     }
 
     /// Sweep dead `Weak` slots from every shard.  Called by

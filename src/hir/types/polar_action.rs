@@ -334,7 +334,7 @@ fn functor_action_go<'input>(
             }
             Some(ctx.coproduct(new_alts))
         }
-        TypeData::Adt { kind, def_id, args } => {
+        TypeData::Adt { kind, def_id, args, lifetimes } => {
             // Nominal application: consult the declared variance for each
             // argument that mentions x.  sign == 1 ⇒ covariant (Pos);
             // sign == -1 ⇒ recurse contravariantly (requires a negative
@@ -393,6 +393,7 @@ fn functor_action_go<'input>(
                 kind: *kind,
                 def_id: *def_id,
                 args: new_args,
+                lifetimes: lifetimes.clone(),
             }))
         }
         TypeData::Array { elem, size } => {
@@ -1005,6 +1006,7 @@ mod tests {
             DefId(8001),
             AdtDef {
                 fields: vec![p0, mut_p1],
+                field_names: vec![],
                 has_drop: false,
             },
         );

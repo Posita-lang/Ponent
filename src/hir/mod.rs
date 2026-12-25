@@ -1,3 +1,4 @@
+pub mod bc_fallback;
 pub mod checker;
 pub mod cfg;
 pub mod cfg_graph;

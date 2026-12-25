@@ -195,6 +195,7 @@ pub struct TraitBinding<'input> {
 #[derive(Debug, Clone)]
 pub struct DefaultMethod<'input> {
     pub name: Symbol,
+    pub type_params: Vec<TypeParam<'input>>,
     pub params: &'input [Param<'input>],
     pub return_type: Type<'input>,
     pub contracts: Vec<Contract<'input>>,

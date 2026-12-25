@@ -13,7 +13,7 @@
 //! `logos` derive was removed, so the old "matches logos" claim no longer
 //! holds and must not be restated.
 
-use super::TriviaKind;
+use super::{TriviaKind, TriviaRun};
 use super::token::{Token, scan_block_comment, scan_whitespace};
 use crate::symbol::Symbol;
 use std::ops::Range;
@@ -24,12 +24,13 @@ use std::ops::Range;
 /// (mirroring `logos::Lexer::span`).
 pub struct Lexer<'src> {
     src: &'src [u8],
+    text: &'src str,
     pos: usize,
     last_span: Range<usize>,
     /// Every skipped run, in source order: `(start, end, kind)`.  The
     /// parser drains this into `DocMap::trivia` instead of re-scanning the
     /// gaps between token spans.
-    trivia: Vec<(usize, usize, TriviaKind)>,
+    trivia: Vec<TriviaRun>,
     /// Documentation comments, in source order — the **third** channel.
     /// They are never grammar tokens (see `Step::Doc`).
     docs: Vec<DocRun<'src>>,
@@ -57,6 +58,7 @@ impl<'src> Lexer<'src> {
     pub fn new(src: &'src str) -> Self {
         Lexer {
             src: src.as_bytes(),
+            text: src,
             pos: 0,
             last_span: 0..0,
             trivia: Vec::new(),
@@ -79,6 +81,15 @@ impl<'src> Lexer<'src> {
         utf8_scalar_len(self.src, start).unwrap_or(1)
     }
 
+    #[inline]
+    fn push_trivia(&mut self, start: usize, end: usize, kind: TriviaKind) {
+        self.trivia.push(TriviaRun {
+            start: start as u32,
+            end: end as u32,
+            kind,
+        });
+    }
+
     /// Drain the skipped-run channel (source order: `(start, end, kind)`).
     ///
     /// The runs cover every byte that does NOT become a grammar token, and the
@@ -88,7 +99,7 @@ impl<'src> Lexer<'src> {
     /// both tokens and trivia, so a consumer keeping them had to know not to
     /// double-count — a convention, not a property.
     #[inline]
-    pub fn take_trivia(&mut self) -> Vec<(usize, usize, TriviaKind)> {
+    pub fn take_trivia(&mut self) -> Vec<TriviaRun> {
         std::mem::take(&mut self.trivia)
     }
 
@@ -108,7 +119,9 @@ impl<'src> Lexer<'src> {
     /// and every matcher stops on a UTF-8 boundary, so this never panics.
     #[inline]
     fn slice(&self, start: usize, end: usize) -> &'src str {
-        std::str::from_utf8(&self.src[start..end]).expect("matcher stopped on char boundary")
+        self.text
+            .get(start..end)
+            .expect("matcher stopped on char boundary")
     }
 }
 
@@ -182,7 +195,7 @@ impl<'src> Iterator for Lexer<'src> {
                 }
                 Step::Doc(s, e, body, is_module) => {
                     // Comment bytes are trivia; the body is the doc channel's.
-                    self.trivia.push((s, e, TriviaKind::Comment));
+                    self.push_trivia(s, e, TriviaKind::Comment);
                     self.docs.push(DocRun {
                         body,
                         is_module,
@@ -194,12 +207,12 @@ impl<'src> Iterator for Lexer<'src> {
                     continue;
                 }
                 Step::Skip(e, kind) => {
-                    self.trivia.push((start, e, kind));
+                    self.push_trivia(start, e, kind);
                     self.pos = e;
                     continue;
                 }
                 Step::Error(s, e, kind) => {
-                    self.trivia.push((s, e, TriviaKind::Invalid));
+                    self.push_trivia(s, e, TriviaKind::Invalid);
                     self.last_span = s..e;
                     self.pos = e;
                     return Some(Err(kind));
@@ -256,6 +269,17 @@ impl<'src> Lexer<'src> {
             b'\'' => self.char_literal(start),
             // ── String literal ──
             b'"' => self.string_literal(start),
+            // ── Unicode comparison spellings `≤` / `≥` (U+2264 / U+2265) ──
+            // `@consume(≤ s)` and hand-written comparisons may use the
+            // mathematical glyphs; map them to the canonical Le/Ge tokens.
+            0xE2 => match (self.byte(1), self.byte(2)) {
+                (Some(0x89), Some(0xA4)) => Step::Emit(Le, start, start + 3),
+                (Some(0x89), Some(0xA5)) => Step::Emit(Ge, start, start + 3),
+                _ => {
+                    let n = self.bad_scalar_len(start);
+                    Step::Error(start, start + n, LexError::UnrecognizedChar)
+                }
+            },
             // ── Punctuation / operators (longest-match lookahead) ──
             b'+' => match self.byte(1) {
                 Some(b'=') => Step::Emit(PlusEq, start, start + 2),
@@ -429,6 +453,10 @@ impl<'src> Lexer<'src> {
             // `b` prefix is exactly what the reader needs to see.  It was reachable only when the
             // byte string was already malformed, so nothing is lost: `b "x"` (with a space) still
             // lexes as `Ident(b)` followed by a string.
+            Err(at) if self.src.get(at) == Some(&b'\n') => {
+                let end = at.saturating_add(1);
+                Step::Error(start, end, LexError::NewlineInString)
+            }
             Err(at) => Step::Error(start, at, self.quoted_error_kind(at)),
         }
     }
@@ -448,6 +476,10 @@ impl<'src> Lexer<'src> {
     fn string_literal(&self, start: usize) -> Step<'src> {
         match try_quoted(self.src, start + 1, b'"') {
             Ok(end) => Step::Emit(Token::StringLiteral(self.slice(start, end)), start, end),
+            Err(at) if self.src.get(at) == Some(&b'\n') => {
+                let end = at.saturating_add(1);
+                Step::Error(start, end, LexError::NewlineInString)
+            }
             Err(at) => Step::Error(start, at, self.quoted_error_kind(at)),
         }
     }

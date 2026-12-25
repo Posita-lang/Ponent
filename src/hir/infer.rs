@@ -8043,7 +8043,7 @@ pub(crate) fn replace_infer<'input>(
         | TypeData::Regex { .. }
         | TypeData::Type => ty,
         TypeData::GenericParam { .. } => ty,
-        TypeData::Adt { kind, def_id, args } => {
+        TypeData::Adt { kind, def_id, args, lifetimes } => {
             let new_args: SmallVec<[TypeId; 4]> = args
                 .iter()
                 .map(|&a| replace_infer(a, solution, ctx))
@@ -8052,6 +8052,7 @@ pub(crate) fn replace_infer<'input>(
                 kind,
                 def_id,
                 args: new_args,
+                lifetimes: lifetimes.clone(),
             })
         }
         TypeData::Tuple { elems } => {

@@ -9,7 +9,7 @@
 //! solver — never a discharge by themselves.
 
 use crate::ast::FileId;
-use crate::hir::loop_ir::Cond;
+use crate::hir::loop_ir::{Cond, ScalarExpr};
 use crate::hir::octagon::{ClosureMode, DBM_INF, Dbm, DbmThresholds, sat_neg};
 use crate::symbol::Symbol;
 use num_bigint::BigInt;
@@ -73,13 +73,26 @@ pub(crate) enum LoopInstr {
     AddVar(usize, i128),
     AddWrap(usize, i128),
     AddSat(usize, i128),
+    MulVar(usize, i128),
+    MulWrap(usize, i128),
+    MulSat(usize, i128),
     ConstVar(usize, i128),
     CopyVar(usize, usize),
     CopyAddVar(usize, usize, i128),
     CopyAddSatVar(usize, usize, i128),
+    CopyMulVar(usize, usize, i128),
+    CopyMulSatVar(usize, usize, i128),
     TestLe(usize, i128),
     TestGe(usize, i128),
     TestDiffLe(usize, usize, i128),
+    /// General boolean test (e.g. a guard involving `+`/`*`) that the
+    /// specialized `Test*` forms cannot express. The DBM path treats it as
+    /// an opaque over-approximating guard when outside the octagon fragment.
+    TestCond(Box<Cond>),
+    /// General scalar assignment `dst := expr` in the current SSA state.
+    /// Covers arithmetic shapes outside the specialized constant forms
+    /// (e.g. variable-variable multiplication `x := x * y`).
+    AssignExpr(usize, Box<ScalarExpr>),
     If(Box<Cond>, Vec<LoopInstr>, Vec<LoopInstr>),
 }
 
@@ -235,13 +248,37 @@ fn apply_loop_instr(
             dbm.assign_add_wrap(*i, *c, lo, hi)
         }
         LoopInstr::AddSat(i, c) => dbm.assign_add_var(*i, *c),
+        LoopInstr::MulVar(i, c) | LoopInstr::MulWrap(i, c) | LoopInstr::MulSat(i, c) => {
+            // `x := c·x`: exact for the two trivial constants, otherwise the
+            // octagon domain cannot express a scaling relation — forget the
+            // variable (existential projection) for a sound over-approximation;
+            // the SMT verifier remains the authority.
+            if *c == 1 {
+                clone_closed(dbm)
+            } else if *c == 0 {
+                dbm.assign_const_var(*i, 0)
+            } else {
+                dbm.forget_var(*i)
+            }
+        }
         LoopInstr::ConstVar(i, c) => dbm.assign_const_var(*i, *c),
         LoopInstr::CopyVar(i, j) => dbm.assign_copy_var(*i, *j),
         LoopInstr::CopyAddVar(i, j, c) => dbm.assign_copy_add_var(*i, *j, *c),
         LoopInstr::CopyAddSatVar(i, j, c) => dbm.assign_copy_add_var(*i, *j, *c),
+        LoopInstr::CopyMulVar(i, j, c) | LoopInstr::CopyMulSatVar(i, j, c) => {
+            if *c == 1 {
+                dbm.assign_copy_var(*i, *j)
+            } else if *c == 0 {
+                dbm.assign_const_var(*i, 0)
+            } else {
+                dbm.forget_var(*i)
+            }
+        }
         LoopInstr::TestLe(i, c) => dbm.test_le_var(*i, *c),
         LoopInstr::TestGe(i, c) => dbm.test_ge_var(*i, *c),
         LoopInstr::TestDiffLe(i, j, c) => dbm.test_diff_le(*i, *j, *c),
+        LoopInstr::TestCond(c) => apply_cond_as_guard(dbm, c),
+        LoopInstr::AssignExpr(i, _) => dbm.forget_var(*i),
         LoopInstr::If(cond, then_arm, else_arm) => {
             let then_dbm = apply_cond_as_guard(dbm, cond);
             let else_dbm = apply_negated_guard(dbm, cond);
@@ -322,6 +359,12 @@ fn fuse_adjacent_instrs(instrs: &[LoopInstr]) -> Vec<LoopInstr> {
                         | LoopInstr::AddSat(j, _)
                         | LoopInstr::CopyAddVar(j, _, _)
                         | LoopInstr::CopyAddSatVar(j, _, _)
+                        | LoopInstr::MulVar(j, _)
+                        | LoopInstr::MulWrap(j, _)
+                        | LoopInstr::MulSat(j, _)
+                        | LoopInstr::CopyMulVar(j, _, _)
+                        | LoopInstr::CopyMulSatVar(j, _, _)
+                        | LoopInstr::AssignExpr(j, _)
                             if *i == *j =>
                         {
                             dead = true;
@@ -355,6 +398,12 @@ fn fuse_adjacent_instrs(instrs: &[LoopInstr]) -> Vec<LoopInstr> {
                         | LoopInstr::AddSat(j, _)
                         | LoopInstr::CopyAddVar(j, _, _)
                         | LoopInstr::CopyAddSatVar(j, _, _)
+                        | LoopInstr::MulVar(j, _)
+                        | LoopInstr::MulWrap(j, _)
+                        | LoopInstr::MulSat(j, _)
+                        | LoopInstr::CopyMulVar(j, _, _)
+                        | LoopInstr::CopyMulSatVar(j, _, _)
+                        | LoopInstr::AssignExpr(j, _)
                             if *i == *j =>
                         {
                             dead = true;
@@ -509,6 +558,9 @@ fn collect_thresholds(ins: &LoopInstr, out: &mut Vec<i128>) {
         LoopInstr::AddVar(_, c)
         | LoopInstr::AddWrap(_, c)
         | LoopInstr::AddSat(_, c)
+        | LoopInstr::MulVar(_, c)
+        | LoopInstr::MulWrap(_, c)
+        | LoopInstr::MulSat(_, c)
         | LoopInstr::ConstVar(_, c)
         | LoopInstr::TestLe(_, c)
         | LoopInstr::TestGe(_, c) => {
@@ -517,8 +569,13 @@ fn collect_thresholds(ins: &LoopInstr, out: &mut Vec<i128>) {
             out.push(c.saturating_sub(1));
         }
         LoopInstr::TestDiffLe(_, _, c) => out.push(*c),
-        LoopInstr::CopyAddVar(_, _, c) | LoopInstr::CopyAddSatVar(_, _, c) => out.push(*c),
+        LoopInstr::CopyAddVar(_, _, c)
+        | LoopInstr::CopyAddSatVar(_, _, c)
+        | LoopInstr::CopyMulVar(_, _, c)
+        | LoopInstr::CopyMulSatVar(_, _, c) => out.push(*c),
         LoopInstr::CopyVar(..) => {}
+        LoopInstr::TestCond(_) => {}
+        LoopInstr::AssignExpr(_, _) => {}
         LoopInstr::If(_, t, e) => {
             for i in t.iter().chain(e.iter()) {
                 collect_thresholds(i, out);
@@ -550,11 +607,20 @@ fn writes_var(instrs: &[LoopInstr], v: usize) -> bool {
         LoopInstr::AddVar(i, _)
         | LoopInstr::AddWrap(i, _)
         | LoopInstr::AddSat(i, _)
+        | LoopInstr::MulVar(i, _)
+        | LoopInstr::MulWrap(i, _)
+        | LoopInstr::MulSat(i, _)
         | LoopInstr::ConstVar(i, _)
         | LoopInstr::CopyVar(i, _)
         | LoopInstr::CopyAddVar(i, _, _)
-        | LoopInstr::CopyAddSatVar(i, _, _) => *i == v,
-        LoopInstr::TestLe(..) | LoopInstr::TestGe(..) | LoopInstr::TestDiffLe(..) => false,
+        | LoopInstr::CopyAddSatVar(i, _, _)
+        | LoopInstr::CopyMulVar(i, _, _)
+        | LoopInstr::CopyMulSatVar(i, _, _)
+        | LoopInstr::AssignExpr(i, _) => *i == v,
+        LoopInstr::TestLe(..)
+        | LoopInstr::TestGe(..)
+        | LoopInstr::TestDiffLe(..)
+        | LoopInstr::TestCond(..) => false,
         LoopInstr::If(_, t, e) => writes_var(t, v) || writes_var(e, v),
     })
 }
@@ -712,142 +778,7 @@ pub(crate) fn hir_loop_to_loop_instrs<'input>(
 
     let idx = |s: Symbol| -> Option<usize> { vars.iter().position(|v| *v == s) };
 
-    let mut instrs = Vec::new();
-
-    // 2. The guard first.
-    let HirExpr::BinaryOp {
-        op, left, right, ..
-    } = cond
-    else {
-        return None;
-    };
-    // Normalize `Literal op Ident` to `Ident op' Literal` so `10 > i`
-    // follows the same path as `i < 10` (mirrors `hir_cond_to_cond`).
-    let (op, left, right) = if matches!(
-        left.as_ref(),
-        HirExpr::Literal(crate::ast::Literal::Int(_), _, _)
-    ) && matches!(right.as_ref(), HirExpr::Ident(_, _, _))
-    {
-        (flip_cmp_op(*op)?, right.as_ref(), left.as_ref())
-    } else {
-        (*op, left.as_ref(), right.as_ref())
-    };
-    let (i, j, c) = match (left, right) {
-        (
-            HirExpr::Ident(i, _, _),
-            HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
-        ) => (i, None, Some(c.clone())),
-        (HirExpr::Ident(i, _, _), HirExpr::Ident(j, _, _)) => (i, Some(j), None),
-        // Wrap expressions in conditions (`i +% 0 < j`): only the
-        // IDENTITY wrap (`+% 0`) is faithful to the diff-guard
-        // abstraction — a non-zero wrap makes the condition a
-        // modular relation that `i − j ≤ c` cannot express
-        // without wrap drift (the guard would model a different
-        // loop). Fail closed (untranslatable) on non-identity
-        // wraps rather than verify the wrong loop.
-        (
-            HirExpr::BinaryOp {
-                op: crate::ast::BinOp::AddWrap,
-                left,
-                right,
-                ..
-            },
-            HirExpr::Ident(j, _, _),
-        ) => {
-            let (
-                HirExpr::Ident(i, _, _),
-                HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
-            ) = (left.as_ref(), right.as_ref())
-            else {
-                return None;
-            };
-            if *c != 0 {
-                return None;
-            }
-            (i, Some(j), None)
-        }
-        // Mirror: `j > i +% 0` / `j >= i +% 0` — the wrap is on the
-        // RIGHT operand. SOURCE order (lhs = outer, rhs =
-        // inner): the op arms below handle the direction
-        // (`<`/`<=` keep the pair, `>`/`>=` swap), so every
-        // operator is correct for both wrap shapes.
-        (
-            HirExpr::Ident(outer, _, _),
-            HirExpr::BinaryOp {
-                op: crate::ast::BinOp::AddWrap,
-                left,
-                right,
-                ..
-            },
-        ) => {
-            let (
-                HirExpr::Ident(inner, _, _),
-                HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
-            ) = (left.as_ref(), right.as_ref())
-            else {
-                return None;
-            };
-            if *c != 0 {
-                return None;
-            }
-            (outer, Some(inner), None)
-        }
-        _ => return None,
-    };
-
-    match (op, j, c) {
-        (crate::ast::BinOp::Lt, None, Some(c)) => {
-            // `i < c` ⟺ `i ≤ c-1`; `c = i128::MIN` cannot decrement —
-            // the guard `i < MIN` is always false, so the loop is
-            // untranslatable (fail-closed, no panic/wrap).
-            instrs.push(LoopInstr::TestLe(idx(*i)?, c.checked_sub(1)?));
-        }
-        (crate::ast::BinOp::Le, None, Some(c)) => {
-            instrs.push(LoopInstr::TestLe(idx(*i)?, c.to_i128()?));
-        }
-        // Constant lower bound: `i > c` ⟺ `i ≥ c+1`; `c =
-        // i128::MAX` cannot increment — `i > MAX` is always false
-        // (i is i128), the loop never runs, untranslatable
-        // (fail-closed, symmetric with `i < MIN`).
-        (crate::ast::BinOp::Gt, None, Some(c)) => {
-            instrs.push(LoopInstr::TestGe(idx(*i)?, c.checked_add(1)?));
-        }
-        (crate::ast::BinOp::Ge, None, Some(c)) => {
-            instrs.push(LoopInstr::TestGe(idx(*i)?, c.to_i128()?));
-        }
-        // `i == c` is the conjunction `i ≤ c ∧ i ≥ c`; keeping both
-        // inequalities preserves the DBM representation.
-        (crate::ast::BinOp::Eq, None, Some(c)) => {
-            let i_idx = idx(*i)?;
-            let v = c.to_i128()?;
-            instrs.push(LoopInstr::TestLe(i_idx, v));
-            instrs.push(LoopInstr::TestGe(i_idx, v));
-        }
-        (crate::ast::BinOp::Lt, Some(j), None) => {
-            instrs.push(LoopInstr::TestDiffLe(idx(*i)?, idx(*j)?, -1));
-        }
-        (crate::ast::BinOp::Le, Some(j), None) => {
-            instrs.push(LoopInstr::TestDiffLe(idx(*i)?, idx(*j)?, 0));
-        }
-        // `i > j` ⟺ `j − i ≤ −1` — the pair (i, j) is SOURCE order,
-        // so `>`/`>=` must swap the operands (unlike `<`/`<=`).
-        // This covers the plain `j > i` shape AND the wrap mirrors
-        // `j > i +% 0` / `i > j +% 0`, all with source order (i, j).
-        (crate::ast::BinOp::Gt, Some(j), None) => {
-            instrs.push(LoopInstr::TestDiffLe(idx(*j)?, idx(*i)?, -1));
-        }
-        (crate::ast::BinOp::Ge, Some(j), None) => {
-            instrs.push(LoopInstr::TestDiffLe(idx(*j)?, idx(*i)?, 0));
-        }
-        // `i == j` is `i − j ≤ 0 ∧ j − i ≤ 0`.
-        (crate::ast::BinOp::Eq, Some(j), None) => {
-            let i_idx = idx(*i)?;
-            let j_idx = idx(*j)?;
-            instrs.push(LoopInstr::TestDiffLe(i_idx, j_idx, 0));
-            instrs.push(LoopInstr::TestDiffLe(j_idx, i_idx, 0));
-        }
-        _ => return None,
-    }
+    let mut instrs = hir_loop_guard_to_instrs(cond, &idx)?;
 
     // 3. The body assignments.
     for s in body {
@@ -903,64 +834,343 @@ fn flip_cmp_op(op: crate::ast::BinOp) -> Option<crate::ast::BinOp> {
     })
 }
 
-/// Translate a comparison expression into a `Cond` for an `if` branch
-/// condition. Signedness is filled by the lowering
-/// (`fix_signed`), which has the per-variable types.
+/// Translate the loop-header guard. The specialized `TestLe`/`TestGe`/
+/// `TestDiffLe` forms are tried first (they stay in the DBM fragment); when
+/// the guard is a general boolean expression (e.g. involving `*`/`+` arithmetic
+/// or boolean connectives), fall back to `TestCond` carrying the structured
+/// `Cond`. Untranslatable guards still fail closed.
+fn hir_loop_guard_to_instrs<'input, F>(
+    cond: &crate::hir::hir::HirExpr<'input>,
+    idx: &F,
+) -> Option<Vec<LoopInstr>>
+where
+    F: Fn(Symbol) -> Option<usize>,
+{
+    use crate::hir::hir::HirExpr;
+
+    let specialized = (|| -> Option<Vec<LoopInstr>> {
+        let mut instrs = Vec::new();
+        let HirExpr::BinaryOp {
+            op, left, right, ..
+        } = cond
+        else {
+            return None;
+        };
+        // Normalize `Literal op Ident` to `Ident op' Literal` so `10 > i`
+        // follows the same path as `i < 10` (mirrors `hir_cond_to_cond`).
+        let (op, left, right) = if matches!(
+            left.as_ref(),
+            HirExpr::Literal(crate::ast::Literal::Int(_), _, _)
+        ) && matches!(right.as_ref(), HirExpr::Ident(_, _, _))
+        {
+            (flip_cmp_op(*op)?, right.as_ref(), left.as_ref())
+        } else {
+            (*op, left.as_ref(), right.as_ref())
+        };
+        let (i, j, c) = match (left, right) {
+            (
+                HirExpr::Ident(i, _, _),
+                HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
+            ) => (i, None, Some(c.clone())),
+            (HirExpr::Ident(i, _, _), HirExpr::Ident(j, _, _)) => (i, Some(j), None),
+            // Wrap expressions in conditions (`i +% 0 < j`): only the
+            // IDENTITY wrap (`+% 0`) is faithful to the diff-guard
+            // abstraction — a non-zero wrap makes the condition a
+            // modular relation that `i − j ≤ c` cannot express
+            // without wrap drift (the guard would model a different
+            // loop). Fail closed (untranslatable) on non-identity
+            // wraps rather than verify the wrong loop.
+            (
+                HirExpr::BinaryOp {
+                    op: crate::ast::BinOp::AddWrap,
+                    left,
+                    right,
+                    ..
+                },
+                HirExpr::Ident(j, _, _),
+            ) => {
+                let (
+                    HirExpr::Ident(i, _, _),
+                    HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
+                ) = (left.as_ref(), right.as_ref())
+                else {
+                    return None;
+                };
+                if *c != 0 {
+                    return None;
+                }
+                (i, Some(j), None)
+            }
+            // Mirror: `j > i +% 0` / `j >= i +% 0` — the wrap is on the
+            // RIGHT operand. SOURCE order (lhs = outer, rhs =
+            // inner): the op arms below handle the direction
+            // (`<`/`<=` keep the pair, `>`/`>=` swap), so every
+            // operator is correct for both wrap shapes.
+            (
+                HirExpr::Ident(outer, _, _),
+                HirExpr::BinaryOp {
+                    op: crate::ast::BinOp::AddWrap,
+                    left,
+                    right,
+                    ..
+                },
+            ) => {
+                let (
+                    HirExpr::Ident(inner, _, _),
+                    HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
+                ) = (left.as_ref(), right.as_ref())
+                else {
+                    return None;
+                };
+                if *c != 0 {
+                    return None;
+                }
+                (outer, Some(inner), None)
+            }
+            _ => return None,
+        };
+
+        match (op, j, c) {
+            (crate::ast::BinOp::Lt, None, Some(c)) => {
+                // `i < c` ⟺ `i ≤ c-1`; `c = i128::MIN` cannot decrement —
+                // the guard `i < MIN` is always false, so the loop is
+                // untranslatable (fail-closed, no panic/wrap).
+                instrs.push(LoopInstr::TestLe(idx(*i)?, c.checked_sub(1)?));
+            }
+            (crate::ast::BinOp::Le, None, Some(c)) => {
+                instrs.push(LoopInstr::TestLe(idx(*i)?, c.to_i128()?));
+            }
+            // Constant lower bound: `i > c` ⟺ `i ≥ c+1`; `c =
+            // i128::MAX` cannot increment — `i > MAX` is always false
+            // (i is i128), the loop never runs, untranslatable
+            // (fail-closed, symmetric with `i < MIN`).
+            (crate::ast::BinOp::Gt, None, Some(c)) => {
+                instrs.push(LoopInstr::TestGe(idx(*i)?, c.checked_add(1)?));
+            }
+            (crate::ast::BinOp::Ge, None, Some(c)) => {
+                instrs.push(LoopInstr::TestGe(idx(*i)?, c.to_i128()?));
+            }
+            // `i == c` is the conjunction `i ≤ c ∧ i ≥ c`; keeping both
+            // inequalities preserves the DBM representation.
+            (crate::ast::BinOp::Eq, None, Some(c)) => {
+                let i_idx = idx(*i)?;
+                let v = c.to_i128()?;
+                instrs.push(LoopInstr::TestLe(i_idx, v));
+                instrs.push(LoopInstr::TestGe(i_idx, v));
+            }
+            (crate::ast::BinOp::Lt, Some(j), None) => {
+                instrs.push(LoopInstr::TestDiffLe(idx(*i)?, idx(*j)?, -1));
+            }
+            (crate::ast::BinOp::Le, Some(j), None) => {
+                instrs.push(LoopInstr::TestDiffLe(idx(*i)?, idx(*j)?, 0));
+            }
+            // `i > j` ⟺ `j − i ≤ −1` — the pair (i, j) is SOURCE order,
+            // so `>`/`>=` must swap the operands (unlike `<`/`<=`).
+            // This covers the plain `j > i` shape AND the wrap mirrors
+            // `j > i +% 0` / `i > j +% 0`, all with source order (i, j).
+            (crate::ast::BinOp::Gt, Some(j), None) => {
+                instrs.push(LoopInstr::TestDiffLe(idx(*j)?, idx(*i)?, -1));
+            }
+            (crate::ast::BinOp::Ge, Some(j), None) => {
+                instrs.push(LoopInstr::TestDiffLe(idx(*j)?, idx(*i)?, 0));
+            }
+            // `i == j` is `i − j ≤ 0 ∧ j − i ≤ 0`.
+            (crate::ast::BinOp::Eq, Some(j), None) => {
+                let i_idx = idx(*i)?;
+                let j_idx = idx(*j)?;
+                instrs.push(LoopInstr::TestDiffLe(i_idx, j_idx, 0));
+                instrs.push(LoopInstr::TestDiffLe(j_idx, i_idx, 0));
+            }
+            _ => return None,
+        }
+        Some(instrs)
+    })();
+
+    if let Some(instrs) = specialized {
+        return Some(instrs);
+    }
+    let c = hir_cond_to_cond(cond, idx)?;
+    Some(vec![LoopInstr::TestCond(Box::new(c))])
+}
+
+/// Translate a HIR arithmetic expression into a `ScalarExpr`.
+///
+/// `plain_sem` is the semantic attached to unsuffixed `+`/`-`/`*`: guards use
+/// `ArithSem::Wrap` (comparisons operate on mathematical integers), while
+/// general assignment lowering uses `ArithSem::Trap` so the lowering can emit
+/// the stay-in-range definedness conditions. Explicit wrap/trap suffixes use
+/// their own semantics; saturating arithmetic is rejected here (the
+/// specialized constant lowering handles it, and the general SMT encoder
+/// fails closed on raw `Saturate`).
+fn hir_expr_to_scalar_with<'input, F>(
+    e: &crate::hir::hir::HirExpr<'input>,
+    idx: &F,
+    plain_sem: crate::hir::loop_ir::ArithSem,
+) -> Option<crate::hir::loop_ir::ScalarExpr>
+where
+    F: Fn(Symbol) -> Option<usize>,
+{
+    use crate::hir::hir::HirExpr;
+    use crate::hir::loop_ir::{ArithSem, ScalarExpr as E};
+
+    match e {
+        HirExpr::Ident(s, _, _) => Some(E::Var(idx(*s)?)),
+        HirExpr::Literal(crate::ast::Literal::Int(c), _, _) => {
+            Some(E::Const(num_bigint::BigInt::from(c.to_i128()?)))
+        }
+        HirExpr::UnaryOp {
+            op: crate::ast::UnaryOp::Neg,
+            expr,
+            ..
+        } => {
+            let inner = hir_expr_to_scalar_with(expr, idx, plain_sem)?;
+            Some(E::Sub(
+                Box::new(E::Const(BigInt::from(0))),
+                Box::new(inner),
+                plain_sem,
+            ))
+        }
+        HirExpr::TypeAnnotated { expr, .. } => {
+            hir_expr_to_scalar_with(expr, idx, plain_sem)
+        }
+        HirExpr::BinaryOp {
+            op, left, right, ..
+        } => {
+            let l = hir_expr_to_scalar_with(left, idx, plain_sem)?;
+            let r = hir_expr_to_scalar_with(right, idx, plain_sem)?;
+            let mk = |sem: ArithSem| match op {
+                crate::ast::BinOp::Add
+                | crate::ast::BinOp::AddWrap
+                | crate::ast::BinOp::AddTrap
+                | crate::ast::BinOp::AddSaturate => Some(E::Add(Box::new(l.clone()), Box::new(r.clone()), sem)),
+                crate::ast::BinOp::Sub
+                | crate::ast::BinOp::SubWrap
+                | crate::ast::BinOp::SubTrap
+                | crate::ast::BinOp::SubSaturate => Some(E::Sub(Box::new(l.clone()), Box::new(r.clone()), sem)),
+                crate::ast::BinOp::Mul
+                | crate::ast::BinOp::MulWrap
+                | crate::ast::BinOp::MulTrap
+                | crate::ast::BinOp::MulSaturate => Some(E::Mul(Box::new(l.clone()), Box::new(r.clone()), sem)),
+                _ => None,
+            };
+            match op {
+                crate::ast::BinOp::Add
+                | crate::ast::BinOp::Sub
+                | crate::ast::BinOp::Mul => mk(plain_sem),
+                crate::ast::BinOp::AddWrap
+                | crate::ast::BinOp::SubWrap
+                | crate::ast::BinOp::MulWrap => mk(ArithSem::Wrap),
+                crate::ast::BinOp::AddTrap
+                | crate::ast::BinOp::SubTrap
+                | crate::ast::BinOp::MulTrap => mk(ArithSem::Trap),
+                crate::ast::BinOp::AddSaturate
+                | crate::ast::BinOp::SubSaturate
+                | crate::ast::BinOp::MulSaturate => None,
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Guard/condition scalar conversion uses mathematical `Wrap` semantics.
+fn hir_expr_to_scalar<'input, F>(
+    e: &crate::hir::hir::HirExpr<'input>,
+    idx: &F,
+) -> Option<crate::hir::loop_ir::ScalarExpr>
+where
+    F: Fn(Symbol) -> Option<usize>,
+{
+    hir_expr_to_scalar_with(e, idx, crate::hir::loop_ir::ArithSem::Wrap)
+}
+
+/// Assignment fallback conversion uses `Trap` for unsuffixed arithmetic so
+/// the lowering emits the matching definedness conditions.
+fn hir_expr_to_assign_scalar<'input, F>(
+    e: &crate::hir::hir::HirExpr<'input>,
+    idx: &F,
+) -> Option<crate::hir::loop_ir::ScalarExpr>
+where
+    F: Fn(Symbol) -> Option<usize>,
+{
+    hir_expr_to_scalar_with(e, idx, crate::hir::loop_ir::ArithSem::Trap)
+}
+
+fn scalar_contains_mul(e: &ScalarExpr) -> bool {
+    match e {
+        ScalarExpr::Var(_) | ScalarExpr::Const(_) => false,
+        ScalarExpr::Add(l, r, _) | ScalarExpr::Sub(l, r, _) => {
+            scalar_contains_mul(l) || scalar_contains_mul(r)
+        }
+        ScalarExpr::Mul(..) => true,
+        ScalarExpr::Ite(_, t, f) => scalar_contains_mul(t) || scalar_contains_mul(f),
+    }
+}
+
+/// Translate a HIR boolean expression into a `Cond`. Signedness is filled by
+/// the lowering (`fix_signed`), which has the per-variable types.
 fn hir_cond_to_cond<'input, F>(e: &crate::hir::hir::HirExpr<'input>, idx: &F) -> Option<Cond>
 where
     F: Fn(Symbol) -> Option<usize>,
 {
     use crate::hir::hir::HirExpr;
-    use crate::hir::loop_ir::{CmpOp as O, Cond as C, ScalarExpr as E};
+    use crate::hir::loop_ir::{CmpOp as O, Cond as C};
 
-    let HirExpr::BinaryOp {
-        op, left, right, ..
-    } = e
-    else {
-        return None;
-    };
-    // Normalize `Literal op Ident` to `Ident op' Literal` (`10 > i` ⟺
-    // `i < 10`) — the lowering previously returned None for this shape,
-    // stranding a common guard form.
-    let (op, left, right) = match (left.as_ref(), right.as_ref()) {
-        (HirExpr::Literal(..), HirExpr::Ident(..)) => match flip_cmp_op(*op) {
-            Some(flipped) => (flipped, right.as_ref(), left.as_ref()),
-            None => return None,
+    match e {
+        HirExpr::Literal(crate::ast::Literal::Bool(true), _, _) => Some(C::True),
+        HirExpr::Literal(crate::ast::Literal::Bool(false), _, _) => Some(C::False),
+        HirExpr::UnaryOp {
+            op: crate::ast::UnaryOp::Not,
+            expr,
+            ..
+        } => Some(C::Not(Box::new(hir_cond_to_cond(expr, idx)?))),
+        HirExpr::TypeAnnotated { expr, .. } => hir_cond_to_cond(expr, idx),
+        HirExpr::BinaryOp {
+            op, left, right, ..
+        } => match op {
+            crate::ast::BinOp::And => Some(C::And(
+                Box::new(hir_cond_to_cond(left, idx)?),
+                Box::new(hir_cond_to_cond(right, idx)?),
+            )),
+            crate::ast::BinOp::Or => Some(C::Or(
+                Box::new(hir_cond_to_cond(left, idx)?),
+                Box::new(hir_cond_to_cond(right, idx)?),
+            )),
+            crate::ast::BinOp::Lt
+            | crate::ast::BinOp::Le
+            | crate::ast::BinOp::Gt
+            | crate::ast::BinOp::Ge
+            | crate::ast::BinOp::Eq
+            | crate::ast::BinOp::Neq => {
+                // Preserve the established canonical form: `Literal op Ident`
+                // is flipped to `Ident op' Literal` (`10 > i` ⟺ `i < 10`).
+                let (op, left, right) = match (left.as_ref(), right.as_ref()) {
+                    (HirExpr::Literal(..), HirExpr::Ident(..)) => match flip_cmp_op(*op) {
+                        Some(flipped) => (flipped, right.as_ref(), left.as_ref()),
+                        None => return None,
+                    },
+                    _ => (*op, left.as_ref(), right.as_ref()),
+                };
+                let op_c = match op {
+                    crate::ast::BinOp::Lt => O::Lt,
+                    crate::ast::BinOp::Le => O::Le,
+                    crate::ast::BinOp::Gt => O::Gt,
+                    crate::ast::BinOp::Ge => O::Ge,
+                    crate::ast::BinOp::Eq => O::Eq,
+                    crate::ast::BinOp::Neq => O::Neq,
+                    _ => unreachable!(),
+                };
+                Some(C::Cmp {
+                    op: op_c,
+                    lhs: Box::new(hir_expr_to_scalar(left, idx)?),
+                    rhs: Box::new(hir_expr_to_scalar(right, idx)?),
+                    signed: false, // filled by the lowering (`fix_signed`).
+                })
+            }
+            _ => None,
         },
-        _ => (*op, left.as_ref(), right.as_ref()),
-    };
-    let (i, j, c) = match (left, right) {
-        (HirExpr::Ident(i, _, _), HirExpr::Literal(crate::ast::Literal::Int(c), _, _)) => {
-            (i, None, Some(c.clone()))
-        }
-        (HirExpr::Ident(i, _, _), HirExpr::Ident(j, _, _)) => (i, Some(j), None),
-        _ => return None,
-    };
-    let lhs = E::Var(idx(*i)?);
-    let (op_c, rhs) = match (op, j, c) {
-        (crate::ast::BinOp::Lt, None, Some(c)) => (O::Lt, E::Const(num_bigint::BigInt::from(c))),
-        (crate::ast::BinOp::Le, None, Some(c)) => (O::Le, E::Const(num_bigint::BigInt::from(c))),
-        (crate::ast::BinOp::Gt, None, Some(c)) => (O::Gt, E::Const(num_bigint::BigInt::from(c))),
-        (crate::ast::BinOp::Ge, None, Some(c)) => (O::Ge, E::Const(num_bigint::BigInt::from(c))),
-        (crate::ast::BinOp::Eq, None, Some(c)) => (O::Eq, E::Const(num_bigint::BigInt::from(c))),
-        (crate::ast::BinOp::Neq, None, Some(c)) => (O::Neq, E::Const(num_bigint::BigInt::from(c))),
-        (crate::ast::BinOp::Lt, Some(j), None) => (O::Lt, E::Var(idx(*j)?)),
-        (crate::ast::BinOp::Le, Some(j), None) => (O::Le, E::Var(idx(*j)?)),
-        (crate::ast::BinOp::Gt, Some(j), None) => (O::Gt, E::Var(idx(*j)?)),
-        (crate::ast::BinOp::Ge, Some(j), None) => (O::Ge, E::Var(idx(*j)?)),
-        // var-vs-var equality: the DBM has `test_diff_eq` and the BII
-        // encoding handles `=` natively — previously this shape bailed
-        // and produced no hints at all.
-        (crate::ast::BinOp::Eq, Some(j), None) => (O::Eq, E::Var(idx(*j)?)),
-        (crate::ast::BinOp::Neq, Some(j), None) => (O::Neq, E::Var(idx(*j)?)),
-        _ => return None,
-    };
-    Some(C::Cmp {
-        op: op_c,
-        lhs: Box::new(lhs),
-        rhs: Box::new(rhs),
-        signed: false, // filled by the lowering (`fix_signed`).
-    })
+        _ => None,
+    }
 }
 
 /// Lower one scalar assignment (`n := rhs` or `n op= rhs`) to a
@@ -988,6 +1198,19 @@ where
             return None;
         };
         let c = c.to_i128()?;
+        let mul_saturating = match op {
+            BinOp::MulSaturate => Some(true),
+            BinOp::Mul if saturating_policy => Some(true),
+            BinOp::Mul | BinOp::MulWrap | BinOp::MulTrap => Some(false),
+            _ => None,
+        };
+        if let Some(saturating) = mul_saturating {
+            return Some(if saturating {
+                LoopInstr::MulSat(n_idx, c)
+            } else {
+                LoopInstr::MulVar(n_idx, c)
+            });
+        }
         let (saturating, delta) = match op {
             BinOp::AddSaturate => (true, c),
             BinOp::SubSaturate => (true, c.checked_neg()?),
@@ -1003,61 +1226,112 @@ where
         });
     }
 
-    match value {
-        HirExpr::Literal(crate::ast::Literal::Int(c), _, _) => {
-            Some(LoopInstr::ConstVar(n_idx, c.to_i128()?))
-        }
-        HirExpr::Ident(j, _, _) => Some(LoopInstr::CopyVar(n_idx, idx(*j)?)),
+    let simple = (|| -> Option<LoopInstr> {
+        match value {
+            HirExpr::Literal(crate::ast::Literal::Int(c), _, _) => {
+                Some(LoopInstr::ConstVar(n_idx, c.to_i128()?))
+            }
+            HirExpr::Ident(j, _, _) => Some(LoopInstr::CopyVar(n_idx, idx(*j)?)),
         HirExpr::BinaryOp {
             op, left, right, ..
         } => {
-            let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) = right.as_ref() else {
-                return None;
-            };
-            let c = c.to_i128()?;
-            let HirExpr::Ident(lhs, _, _) = left.as_ref() else {
-                return None;
-            };
-            if *lhs == n {
-                let (saturating, delta) = match op {
-                    BinOp::AddSaturate => (true, c),
-                    BinOp::Add if saturating_policy => (true, c),
-                    BinOp::Add | BinOp::AddWrap => (false, c),
-                    BinOp::SubSaturate => (true, c.checked_neg()?),
-                    BinOp::Sub if saturating_policy => (true, c.checked_neg()?),
-                    BinOp::Sub | BinOp::SubWrap => (false, c.checked_neg()?),
+            // Multiplication forms are commutative and accept a constant on
+            // either side (`x * 2`, `2 * x`, `x *% 2`, `x *? 2`, ...).
+            if matches!(
+                op,
+                BinOp::Mul | BinOp::MulWrap | BinOp::MulSaturate | BinOp::MulTrap
+            ) {
+                let (lhs_ident, c) = match (left.as_ref(), right.as_ref()) {
+                    (
+                        HirExpr::Ident(x, _, _),
+                        HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
+                    ) => (x, c.to_i128()?),
+                    (
+                        HirExpr::Literal(crate::ast::Literal::Int(c), _, _),
+                        HirExpr::Ident(x, _, _),
+                    ) => (x, c.to_i128()?),
                     _ => return None,
                 };
-                Some(if saturating {
-                    LoopInstr::AddSat(n_idx, delta)
+                let saturating = *op == BinOp::MulSaturate
+                    || (*op == BinOp::Mul && saturating_policy);
+                if *lhs_ident == n {
+                    Some(if saturating {
+                        LoopInstr::MulSat(n_idx, c)
+                    } else {
+                        LoopInstr::MulVar(n_idx, c)
+                    })
                 } else {
-                    LoopInstr::AddVar(n_idx, delta)
-                })
+                    let src = idx(*lhs_ident)?;
+                    Some(if saturating {
+                        LoopInstr::CopyMulSatVar(n_idx, src, c)
+                    } else {
+                        LoopInstr::CopyMulVar(n_idx, src, c)
+                    })
+                }
             } else {
-                // `n := j + c` / `n := j - c` — copy with constant offset.
-                // The saturating forms (`+?`/`-?`, or plain `+`/`-` on a
-                // saturating type) keep the clamp via CopyAddSatVar.
-                let (saturating, delta) = match op {
-                    BinOp::AddSaturate => (true, c),
-                    BinOp::SubSaturate => (true, c.checked_neg()?),
-                    BinOp::AddWrap | BinOp::SubWrap => {
-                        (false, if *op == BinOp::AddWrap { c } else { c.checked_neg()? })
-                    }
-                    BinOp::Add if saturating_policy => (true, c),
-                    BinOp::Sub if saturating_policy => (true, c.checked_neg()?),
-                    BinOp::Add => (false, c),
-                    BinOp::Sub => (false, c.checked_neg()?),
-                    _ => return None,
+                let HirExpr::Literal(crate::ast::Literal::Int(c), _, _) = right.as_ref() else {
+                    return None;
                 };
-                Some(if saturating {
-                    LoopInstr::CopyAddSatVar(n_idx, idx(*lhs)?, delta)
+                let c = c.to_i128()?;
+                let HirExpr::Ident(lhs, _, _) = left.as_ref() else {
+                    return None;
+                };
+                if *lhs == n {
+                    let (saturating, delta) = match op {
+                        BinOp::AddSaturate => (true, c),
+                        BinOp::Add if saturating_policy => (true, c),
+                        BinOp::Add | BinOp::AddWrap => (false, c),
+                        BinOp::SubSaturate => (true, c.checked_neg()?),
+                        BinOp::Sub if saturating_policy => (true, c.checked_neg()?),
+                        BinOp::Sub | BinOp::SubWrap => (false, c.checked_neg()?),
+                        _ => return None,
+                    };
+                    Some(if saturating {
+                        LoopInstr::AddSat(n_idx, delta)
+                    } else {
+                        LoopInstr::AddVar(n_idx, delta)
+                    })
                 } else {
-                    LoopInstr::CopyAddVar(n_idx, idx(*lhs)?, delta)
-                })
+                    // `n := j + c` / `n := j - c` — copy with constant offset.
+                    // The saturating forms (`+?`/`-?`, or plain `+`/`-` on a
+                    // saturating type) keep the clamp via CopyAddSatVar.
+                    let (saturating, delta) = match op {
+                        BinOp::AddSaturate => (true, c),
+                        BinOp::SubSaturate => (true, c.checked_neg()?),
+                        BinOp::AddWrap | BinOp::SubWrap => {
+                            (false, if *op == BinOp::AddWrap { c } else { c.checked_neg()? })
+                        }
+                        BinOp::Add if saturating_policy => (true, c),
+                        BinOp::Sub if saturating_policy => (true, c.checked_neg()?),
+                        BinOp::Add => (false, c),
+                        BinOp::Sub => (false, c.checked_neg()?),
+                        _ => return None,
+                    };
+                    Some(if saturating {
+                        LoopInstr::CopyAddSatVar(n_idx, idx(*lhs)?, delta)
+                    } else {
+                        LoopInstr::CopyAddVar(n_idx, idx(*lhs)?, delta)
+                    })
+                }
             }
         }
         _ => None,
+        }
+    })();
+    if simple.is_some() {
+        return simple;
     }
+    // General fallback for expressions outside the specialized constant
+    // forms — currently expressions containing `Mul` (e.g. `x := x * y`,
+    // `x := (x + y) * z`). Saturating policy would require piecewise
+    // expansion that this general path does not implement: fail closed.
+    // Trap/wrap semantics carry `ArithSem::Trap` nodes whose definedness
+    // conditions are emitted by `loop_instrs_to_loop_problem`.
+    if saturating_policy {
+        return None;
+    }
+    let parsed = hir_expr_to_assign_scalar(value, idx)?;
+    scalar_contains_mul(&parsed).then(|| LoopInstr::AssignExpr(n_idx, Box::new(parsed)))
 }
 
 /// Translate a straight-line statement block (assignment forms and

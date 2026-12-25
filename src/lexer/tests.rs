@@ -47,11 +47,11 @@ fn trivia_spans_partition_the_source_for_generated_inputs() {
         }
         let runs = lexer.take_trivia();
         assert!(
-            runs.windows(2).all(|w| w[0].1 <= w[1].0),
+            runs.windows(2).all(|w| w[0].end <= w[1].start),
             "trivia runs must be in source order: {src:?}"
         );
-        for (s, e, _kind) in runs {
-            spans.push((s, e));
+        for run in runs {
+            spans.push((run.start as usize, run.end as usize));
         }
         spans.sort_unstable();
         let mut cursor = 0usize;
@@ -1027,6 +1027,349 @@ fn doc_comment_beats_line_comment_on_equal_length() {
     let mut lex = Token::lexer("//x");
     assert!(lex.next().is_none());
     assert!(lex.take_docs().is_empty());
+}
+
+/// Minimal, independent reference lexer for the differential oracle's ASCII
+/// subset.  It intentionally uses a simple byte-at-a-time scanner rather than
+/// calling into `handrolled.rs`; token/span equality against this scanner
+/// catches state-machine drift that same-implementation determinism tests
+/// cannot.
+fn reference_lex<'a>(src: &'a str) -> Option<Vec<(Token<'a>, usize, usize)>> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let start = i;
+        let b = bytes[i];
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let text = &src[start..i];
+            let tok = match text {
+                "def" => Token::Def,
+                "set" => Token::Set,
+                "type" => Token::Type,
+                "const" => Token::Const,
+                "static" => Token::Static,
+                "with" => Token::With,
+                "default" => Token::Default,
+                "return" => Token::Return,
+                "if" => Token::If,
+                "else" => Token::Else,
+                "for" => Token::For,
+                "in" => Token::In,
+                "while" => Token::While,
+                "loop" => Token::Loop,
+                "leave" => Token::Leave,
+                "continue" => Token::Continue,
+                "comptime" => Token::Comptime,
+                "true" => Token::True,
+                "false" => Token::False,
+                "let" => Token::Let,
+                "move" => Token::Move,
+                "mut" => Token::Mut,
+                "pub" => Token::Pub,
+                _ => Token::Ident(Symbol::intern(text)),
+            };
+            out.push((tok, start, i));
+            continue;
+        }
+        if b.is_ascii_digit() {
+            if b == b'0' && bytes.get(i + 1) == Some(&b'x') {
+                i += 2;
+                let body = i;
+                while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if i == body {
+                    return None;
+                }
+                out.push((Token::HexLiteral(&src[start..i]), start, i));
+                continue;
+            }
+            if b == b'0' && bytes.get(i + 1) == Some(&b'b') {
+                i += 2;
+                let body = i;
+                while i < bytes.len() && (matches!(bytes[i], b'0' | b'1') || bytes[i] == b'_') {
+                    i += 1;
+                }
+                if i == body {
+                    return None;
+                }
+                out.push((Token::BinLiteral(&src[start..i]), start, i));
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let mut is_float = false;
+            if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                is_float = true;
+                i += 2;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            }
+            if matches!(bytes.get(i), Some(b'e') | Some(b'E')) {
+                let mut j = i + 1;
+                if matches!(bytes.get(j), Some(b'+') | Some(b'-')) {
+                    j += 1;
+                }
+                if bytes.get(j).is_some_and(u8::is_ascii_digit) {
+                    j += 1;
+                    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'_') {
+                        j += 1;
+                    }
+                    i = j;
+                    is_float = true;
+                }
+            }
+            let slice = &src[start..i];
+            let tok = if is_float {
+                Token::FloatLiteral(slice)
+            } else {
+                Token::IntLiteral(slice)
+            };
+            out.push((tok, start, i));
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if matches!(bytes[i], b'\n' | b'\\') {
+                    return None;
+                }
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            i += 1;
+            out.push((Token::StringLiteral(&src[start..i]), start, i));
+            continue;
+        }
+        if b == b'\'' {
+            if i + 2 < bytes.len()
+                && bytes[i + 2] == b'\''
+                && !matches!(bytes[i + 1], b'\'' | b'\\' | b'\n')
+            {
+                i += 3;
+                out.push((Token::CharLiteral(&src[start..i]), start, i));
+                continue;
+            }
+            return None;
+        }
+        let rest = &bytes[i..];
+        let matched: Option<(usize, Token<'a>)> = if rest.starts_with(b"...") {
+            Some((3, Token::Ellipsis))
+        } else if rest.starts_with(b"..=") {
+            Some((3, Token::DotDotEq))
+        } else if rest.starts_with(b"<<=") {
+            Some((3, Token::ShlEq))
+        } else if rest.starts_with(b">>=") {
+            Some((3, Token::ShrEq))
+        } else if rest.starts_with(b"->") {
+            Some((2, Token::Arrow))
+        } else if rest.starts_with(b"=>") {
+            Some((2, Token::FatArrow))
+        } else if rest.starts_with(b"::") {
+            Some((2, Token::ColonColon))
+        } else if rest.starts_with(b"..") {
+            Some((2, Token::DotDot))
+        } else if rest.starts_with(b"==") {
+            Some((2, Token::EqEq))
+        } else if rest.starts_with(b"!=") {
+            Some((2, Token::Neq))
+        } else if rest.starts_with(b"<=") {
+            Some((2, Token::Le))
+        } else if rest.starts_with(b">=") {
+            Some((2, Token::Ge))
+        } else if rest.starts_with(b"<<") {
+            Some((2, Token::Shl))
+        } else if rest.starts_with(b">>") {
+            Some((2, Token::Shr))
+        } else if rest.starts_with(b"+=") {
+            Some((2, Token::PlusEq))
+        } else if rest.starts_with(b"-=") {
+            Some((2, Token::MinusEq))
+        } else if rest.starts_with(b"*=") {
+            Some((2, Token::StarEq))
+        } else if rest.starts_with(b"/=") {
+            Some((2, Token::SlashEq))
+        } else {
+            match b {
+                b'(' => Some((1, Token::LParen)),
+                b')' => Some((1, Token::RParen)),
+                b'{' => Some((1, Token::LBrace)),
+                b'}' => Some((1, Token::RBrace)),
+                b'[' => Some((1, Token::LBracket)),
+                b']' => Some((1, Token::RBracket)),
+                b',' => Some((1, Token::Comma)),
+                b';' => Some((1, Token::Semicolon)),
+                b':' => Some((1, Token::Colon)),
+                b'.' => Some((1, Token::Dot)),
+                b'=' => Some((1, Token::Assign)),
+                b'+' => Some((1, Token::Plus)),
+                b'-' => Some((1, Token::Minus)),
+                b'*' => Some((1, Token::Star)),
+                b'/' => Some((1, Token::Slash)),
+                b'%' => Some((1, Token::Percent)),
+                b'&' => Some((1, Token::Ampersand)),
+                b'|' => Some((1, Token::Pipe)),
+                b'^' => Some((1, Token::Caret)),
+                b'~' => Some((1, Token::Tilde)),
+                b'<' => Some((1, Token::Lt)),
+                b'>' => Some((1, Token::Gt)),
+                b'!' => Some((1, Token::Bang)),
+                b'?' => Some((1, Token::Question)),
+                b'@' => Some((1, Token::At)),
+                _ => None,
+            }
+        };
+        let Some((len, tok)) = matched else {
+            return None;
+        };
+        i += len;
+        out.push((tok, start, i));
+    }
+    Some(out)
+}
+
+fn handrolled_tokens<'a>(src: &'a str) -> Vec<(Token<'a>, usize, usize)> {
+    let mut lexer = Token::lexer(src);
+    let mut out = Vec::new();
+    while let Some(tok) = lexer.next() {
+        let span = lexer.span();
+        out.push((tok.expect("oracle corpus is error-free"), span.start, span.end));
+    }
+    out
+}
+
+#[test]
+fn lexer_matches_independent_reference_scanner_on_subset() {
+    let fixed: &[&str] = &[
+        "def foo(x: Int<32>) -> Int<32> { return x + 42; }",
+        "/* outer /* inner */ end */ z",
+        "// line\nfoo 0xFF 0b101 3.14 1e10 \"hi\" 'a'",
+        "a == b != c <= d >= e << f >> g",
+        "x .. y ... z :: w -> q => r",
+        "set p = move x; if true { let y = 0; } else { y_1 = 1; }",
+    ];
+    for &src in fixed {
+        let expected = reference_lex(src).expect("fixed oracle input supported");
+        assert_eq!(handrolled_tokens(src), expected, "differential mismatch for {src:?}");
+    }
+
+    let alphabet: &[&str] = &[
+        "def", "set", "return", "if", "else", "while", "for", "let", "mut", "true", "false",
+        "x", "foo", "z_1", "42", "1_000", "0xFF", "0b101", "3.14", "1e10", "\"hi\"", "'a'",
+        "+", "-", "==", "::", "->", "..", "=", "(", ")", "{", "}", "[", "]", ",", ";", ":",
+        "// c\n", "/* c */", "/* a /* b */ c */", " ", "\t", "\r\n",
+    ];
+    let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize
+    };
+    for _ in 0..256 {
+        let n = 1 + next() % 20;
+        let mut src = String::new();
+        for idx in 0..n {
+            if idx > 0 {
+                src.push(' ');
+            }
+            src.push_str(alphabet[next() % alphabet.len()]);
+        }
+        let expected = reference_lex(&src)
+            .unwrap_or_else(|| panic!("generated oracle input outside reference subset: {src:?}"));
+        assert_eq!(
+            handrolled_tokens(&src),
+            expected,
+            "differential mismatch for generated input {src:?}"
+        );
+    }
+}
+
+#[test]
+fn unicode_comparison_glyphs_lex_as_le_and_ge() {
+    let src = "a ≤ b ≥ c";
+    let toks = handrolled_tokens(src);
+    assert_eq!(
+        toks.iter().map(|(t, _, _)| t.clone()).collect::<Vec<_>>(),
+        vec![
+            Token::Ident(Symbol::intern("a")),
+            Token::Le,
+            Token::Ident(Symbol::intern("b")),
+            Token::Ge,
+            Token::Ident(Symbol::intern("c")),
+        ]
+    );
+    assert_eq!((toks[1].1, toks[1].2), (2, 5), "≤ is three UTF-8 bytes");
+    assert_eq!((toks[3].1, toks[3].2), (8, 11), "≥ is three UTF-8 bytes");
+}
+
+#[test]
+fn trivia_run_layout_contract_is_compact() {
+    assert!(
+        std::mem::size_of::<TriviaRun>() <= 12,
+        "TriviaRun must stay packed (start+end+kind <= 12 bytes), got {}",
+        std::mem::size_of::<TriviaRun>()
+    );
+    assert!(
+        std::mem::size_of::<Token<'static>>() <= 24,
+        "Token size budget regressed to {}",
+        std::mem::size_of::<Token<'static>>()
+    );
+    let src = "/* comment */ x  \t\n  \"text\" 42";
+    let mut lexer = Token::lexer(src);
+    let mut count = 0usize;
+    while lexer.next().is_some() {
+        count += 1;
+    }
+    let trivia = lexer.take_trivia();
+    assert_eq!(count, 3, "ident + string + int");
+    assert!(
+        trivia.len() >= 3,
+        "whitespace/comments must stay on the packed trivia channel"
+    );
 }
 
 /// Determinism pin: two independently constructed lexers over the same

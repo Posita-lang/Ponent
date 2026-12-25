@@ -1416,6 +1416,61 @@ fn classify(
     ))
 }
 
+/// Humanize the diagnostics that reached the renderer without their derived
+/// fields.
+///
+/// The batch entry points take `&Diagnostic`, so a kind-built diagnostic that
+/// skipped `DiagCtxt::humanize_pending` cannot be humanized in place.  It
+/// *can* be humanized in a copy, and the copy rendered — which turns a silent
+/// data loss (no labels, no help, no suggestions) into correct output.
+///
+/// Returns the humanized copies in the order of the diagnostics they replace;
+/// an empty vector means "nothing was un-humanized", the ordinary path.
+fn humanize_unrendered<'src>(filtered: &[&Diagnostic<'src>]) -> Vec<Diagnostic<'src>> {
+    let mut owned = Vec::new();
+    for d in filtered.iter() {
+        // A kind-less diagnostic has no derived fields to lose: `humanize` is
+        // a no-op for it, so cloning it would be pure cost.
+        if d.kind().is_some() && !d.is_humanized() {
+            let mut copy = (*d).clone();
+            copy.humanize_contained();
+            owned.push(copy);
+        }
+    }
+    owned
+}
+
+/// Pair `filtered` with the humanized copies produced by
+/// [`humanize_unrendered`], replacing exactly those entries the copies stand
+/// for.
+///
+/// The two vectors are built from the same predicate in the same order, so
+/// the pairing is positional and total.  The result borrows from both, so its
+/// lifetime is the shorter of the two — the caller keeps the copies alive for
+/// as long as it renders from the selection.
+fn select_render_refs<'r, 'o, 'src>(
+    filtered: &[&'r Diagnostic<'src>],
+    owned: &'o [Diagnostic<'src>],
+) -> Vec<&'o Diagnostic<'src>>
+where
+    'r: 'o,
+{
+    let mut selected = Vec::with_capacity(filtered.len());
+    let mut owned_iter = owned.iter();
+    for d in filtered.iter() {
+        if d.kind().is_some() && !d.is_humanized() {
+            selected.push(
+                owned_iter
+                    .next()
+                    .expect("one humanized copy per un-humanized kind-built diagnostic"),
+            );
+        } else {
+            selected.push(*d);
+        }
+    }
+    selected
+}
+
 /// Result of Phase 1: the admitted diagnostics in emission order, plus every tallied value.
 struct Phase1Outcome<'r, 'src> {
     filtered: Vec<&'r Diagnostic<'src>>,
@@ -2694,6 +2749,43 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
         );
         let num_renderable = filtered.len();
 
+        // ── The humanize contract, enforced at the render boundary ──
+        //
+        // A kind-built diagnostic that reaches the renderer un-humanized has
+        // **no labels, no help and no suggestions**: `labels()` returns an
+        // empty slice (the debug assert fires, release degrades), so the
+        // diagnostic renders with a message and *no annotations* — and the
+        // JSON renderer serializes empty `labels`/`children` arrays, so a tool
+        // silently loses data.  The message survives because
+        // `display_message` has a total fallback; the annotations had none.
+        //
+        // The batch entry points take `&Diagnostic`, so the emitter cannot
+        // humanize in place.  It *can* prepare a humanized copy: clone the
+        // offending diagnostic, humanize the copy, and render that.  The clone
+        // is paid only on the contract-violating path (a correctly driven
+        // batch has nothing to clone), and it makes release behave like the
+        // debug tripwire above instead of degrading.
+        //
+        // Kind-less diagnostics are excluded: they carry their message
+        // literally and `humanize` is a no-op for them, so cloning them would
+        // be pure cost on the ordinary path.
+        //
+        // The repair happens *after* the debug tripwire above, which fires on
+        // the caller's mistake: in a debug build the developer gets the
+        // "humanize first" panic, in release the user gets correct output.
+        let owned = humanize_unrendered(&filtered);
+        // `None` on the ordinary path: no clone, no second vector, no change
+        // to the render inputs.
+        let selected = if owned.is_empty() {
+            None
+        } else {
+            Some(select_render_refs(&filtered, &owned))
+        };
+        let render_slice: &[&Diagnostic<'src>] = match &selected {
+            Some(selected) => selected.as_slice(),
+            None => filtered.as_slice(),
+        };
+
         // ── Phase 2: render.  Parallel when the batch is large enough that
         //    thread-spawn overhead (~50 µs/thread) is amortised by the render
         //    work itself.  Small batches and single-core hosts stay serial.
@@ -2726,13 +2818,13 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 && total_weight >= WEIGHT_THRESHOLD
                 && num_threads > 1
             {
-                self.render_streaming(filtered.as_slice(), batch, sink, num_threads)
+                self.render_streaming(render_slice, batch, sink, num_threads)
             } else if pool_usable
                 && num_renderable >= PARALLEL_THRESHOLD
                 && total_weight >= WEIGHT_THRESHOLD
                 && num_threads > 1
             {
-                self.render_dynamic(filtered.as_slice(), batch, sink, num_threads)
+                self.render_dynamic(render_slice, batch, sink, num_threads)
             } else {
                 // Opportunistic content-keyed reuse, on the serial path too.
                 //
@@ -2746,7 +2838,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 // Entries only: this path never shares them across threads, so the
                 // `SharedSources` wrapper (one `Arc` allocation + a refcount per entry)
                 // was pure waste on the most common branch.
-                let mut prebuilt = self.prebuild_entries(&filtered[..], &batch.weights);
+                let mut prebuilt = self.prebuild_entries(render_slice, &batch.weights);
                 // Sorted for the tier-0 `binary_search` in `RenderCtx::line_index`.
                 // The single path always has exactly one entry (`prebuilt_for_single`), so this
                 // is a one-element no-op there; it is load-bearing for the batch path, whose
@@ -2754,7 +2846,7 @@ impl<R: Renderer, M: MakeSink> Emitter<R, M> {
                 prebuilt.sort_unstable_by_key(|e| (e.ptr, e.tables.len()));
                 let cx =
                     RenderCtx::hoisted_with_prebuilt(&self.opts, None, &self.shared, &prebuilt);
-                self.render_sequential(filtered.as_slice(), sink, &cx)
+                self.render_sequential(render_slice, sink, &cx)
             }
         }));
         let render_result = match render_window {
@@ -3697,6 +3789,84 @@ mod tests {
         Diagnostic::warning("boom")
             .with_span(Span::new(FileId::DUMMY, 0, 1))
             .with_source("x")
+    }
+
+    /// The render-boundary repair: a kind-built diagnostic that reached the
+    /// renderer un-humanized is humanized in a copy, so its labels survive.
+    ///
+    /// Without the repair the diagnostic rendered with its message (the
+    /// `display_message` fallback) and **no** annotations — the silent data
+    /// loss this path exists to prevent.
+    ///
+    /// The check is at the repair's own boundary, not at `emit_all`: the debug
+    /// tripwire in `emit_batch_iter_inner` fires on the *caller's* mistake
+    /// before the repair runs, so a debug-build end-to-end test would panic on
+    /// the tripwire instead of exercising the repair.
+    #[test]
+    fn unrendered_kind_built_diagnostics_are_humanized_before_rendering() {
+        use crate::diagnostics::kind::DiagnosticKind;
+        let kind = DiagnosticKind::NameNotFound {
+            name: "missing".into(),
+            span: Span::new(FileId::DUMMY, 0, 1),
+            suggestions: smallvec::SmallVec::new(),
+        };
+        // The reference: what the diagnostic looks like when the caller did
+        // its job (humanize first).
+        let mut expected = Diagnostic::error_kind(kind.clone());
+        expected.humanize();
+        assert!(
+            !expected.labels().is_empty(),
+            "the kind must derive at least one label, or the test proves nothing"
+        );
+
+        // The actual: the same diagnostic, never humanized.
+        let actual = Diagnostic::error_kind(kind);
+        let filtered: Vec<&Diagnostic<'_>> = vec![&actual];
+
+        let owned = humanize_unrendered(&filtered);
+        assert_eq!(
+            owned.len(),
+            1,
+            "the un-humanized diagnostic must get exactly one humanized copy"
+        );
+        assert!(
+            !owned[0].labels().is_empty(),
+            "the copy must carry the derived labels the original lost"
+        );
+
+        // And the repaired copy renders byte-identically to the humanized one.
+        let selected = select_render_refs(&filtered, &owned);
+        assert_eq!(selected.len(), 1);
+        let opts = DiagOpts::default();
+        let cx = crate::diagnostics::render::RenderCtx::new(&opts, None);
+        let actual_out = JsonRenderer::new(false).render(selected[0], &cx);
+        let expected_out = JsonRenderer::new(false).render(&expected, &cx);
+        assert_eq!(
+            actual_out, expected_out,
+            "an un-humanized kind-built diagnostic must render exactly like a humanized one"
+        );
+        assert!(
+            actual_out.contains("\"labels\""),
+            "the rendered diagnostic must carry its labels: {actual_out}"
+        );
+    }
+
+    /// The repair is **not** paid on the ordinary path: a correctly driven
+    /// batch humanizes nothing extra and allocates no copies.
+    #[test]
+    fn the_repair_does_not_touch_humanized_diagnostics() {
+        use crate::diagnostics::kind::DiagnosticKind;
+        let mut diag = Diagnostic::error_kind(DiagnosticKind::NameNotFound {
+            name: "missing".into(),
+            span: Span::new(FileId::DUMMY, 0, 1),
+            suggestions: smallvec::SmallVec::new(),
+        });
+        diag.humanize();
+        let filtered: Vec<&Diagnostic<'_>> = vec![&diag];
+        assert!(
+            humanize_unrendered(&filtered).is_empty(),
+            "an already-humanized diagnostic must not be cloned"
+        );
     }
 
     /// The verdict-free entry point must be byte-identical to the prefiltered one on a batch an

@@ -219,7 +219,7 @@ fn canonicalize_type<'input>(
         },
 
         // ── Composites: recurse into children ──
-        TypeData::Adt { kind, def_id, args } => CanonTy::Adt {
+        TypeData::Adt { kind, def_id, args, .. } => CanonTy::Adt {
             kind: *kind,
             def_id: *def_id,
             args: args

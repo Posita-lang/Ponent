@@ -263,6 +263,12 @@ pub enum TypeData {
         kind: AdtKind,
         def_id: DefId,
         args: SmallVec<[TypeId; 4]>,
+        /// Lifetime generic arguments in declaration order (for lifetime
+        /// parameters of structs/enums, e.g. `Invariant<'a>`).  Preserved by
+        /// the frontend instead of being erased during resolution so BC can
+        /// reason about flow-sensitive lifetime invariance; the public Lean
+        /// mechanization lives at https://github.com/AeneasVerif/borrow-calculus.
+        lifetimes: SmallVec<[Option<Symbol>; 2]>,
     },
     /// (Mac Lane §III.4): the product a × b is the universal
     /// object with projections p: a×b → a, q: a×b → b, satisfying
@@ -503,7 +509,7 @@ impl fmt::Display for TypeData {
             TypeData::Char => write!(f, "Char"),
             TypeData::Byte => write!(f, "Byte"),
             TypeData::USize => write!(f, "USize"),
-            TypeData::Adt { kind, def_id, args } => {
+            TypeData::Adt { kind, def_id, args, .. } => {
                 if def_id == &DefId::SENTINEL_RANGE {
                     match args.first() {
                         Some(elem) => write!(f, "Range<{}>", elem.tag()),
@@ -662,7 +668,7 @@ impl TypeData {
                     ))
                 }
             }
-            TypeData::Adt { kind, def_id, args } => {
+            TypeData::Adt { kind, def_id, args, .. } => {
                 if def_id == &DefId::SENTINEL_RANGE {
                     match args.first() {
                         Some(elem) => Cow::Owned(format!(

@@ -198,8 +198,26 @@ impl StableHash for SignatureFacts {
              above depends on the Vec order"
         );
         let mut h = FxHasher::default();
+        self.def_key.hash(&mut h);
         self.universal_region.hash(&mut h);
         self.input_borrow_mutable.hash(&mut h);
+        for path in &self.input_paths {
+            path.hash(&mut h);
+        }
+        self.receiver_partial_paths.hash(&mut h);
+        for path in &self.input_partial_paths {
+            path.hash(&mut h);
+        }
+        self.output_partial_paths.hash(&mut h);
+        self.origin_variance.hash(&mut h);
+        self.param_count.hash(&mut h);
+        match self.return_type {
+            Some(ty) => {
+                h.write_u8(1);
+                h.write_usize(ty.index());
+            }
+            None => h.write_u8(0),
+        }
         for &(a, b) in &self.known_placeholder_subset {
             a.hash(&mut h);
             b.hash(&mut h);
@@ -287,7 +305,8 @@ fn signature_facts_of(
     let param_names: SmallVec<[Symbol; 8]> = params.iter().map(|p| p.name).collect();
     let deriving =
         crate::hir::checker::derive_output_origins_ast(body.unwrap_or(&[]), &param_names);
-    let facts = signature_facts(&sig, &deriving);
+    let mut facts = signature_facts(&sig, &deriving);
+    facts.param_count = params.len();
     let input_positions: Vec<usize> = params
         .iter()
         .enumerate()
@@ -710,6 +729,12 @@ fn hash_generic_arg(h: &mut FxHasher, ga: &crate::ast::GenericArg<'_>) {
             // `ast::Expr` leaf: span-free on covered shapes.
             hash_ast_expr_leaf(h, value);
         }
+        G::NamedConst(name, ac) => {
+            h.write_u8(3);
+            name.hash(h);
+            let crate::ast::AnonConst { value, span: _ } = ac;
+            hash_ast_expr_leaf(h, value);
+        }
     }
 }
 
@@ -871,6 +896,10 @@ fn hash_type_param(h: &mut FxHasher, tp: &crate::ast::TypeParam<'_>) {
             hash_ast_type(h, ty);
             hash_opt(h, default, |h, e| hash_ast_expr_leaf(h, e));
         }
+        crate::ast::TypeParamKind::Ghost { ty } => {
+            h.write_u8(3);
+            hash_ast_type(h, ty);
+        }
     }
 }
 
@@ -895,15 +924,19 @@ fn hash_trait_method(h: &mut FxHasher, m: &crate::ast::TraitMethod<'_>) {
     // queries.  The destructuring pattern below makes such an addition a compile error.
     let crate::ast::TraitMethod {
         name,
+        type_params,
         params,
         return_type,
+        attributes,
         body,
         contracts,
         span: _,
     } = m;
     name.hash(h);
+    hash_seq(h, type_params, |h, tp| hash_type_param(h, tp));
     hash_seq(h, params, hash_ast_param);
     hash_ast_type(h, return_type);
+    hash_seq(h, attributes, hash_attribute);
     // A trait's declared contract is an obligation on every implementation and every caller.
     hash_seq(h, contracts, hash_contract);
     // A default body is inherited by any implementation that omits the method, so editing it is a semantic
@@ -919,11 +952,15 @@ fn hash_associated_type(h: &mut FxHasher, a: &crate::ast::AssociatedType<'_>) {
     let crate::ast::AssociatedType {
         name,
         lifetime_params,
+        const_params,
+        where_clause,
         default,
         span: _,
     } = a;
     name.hash(h);
     hash_seq(h, lifetime_params, |h, s| s.hash(h));
+    hash_seq(h, const_params, |h, tp| hash_type_param(h, tp));
+    hash_where_clause(h, where_clause);
     hash_opt(h, default, hash_ast_type);
 }
 
@@ -1691,6 +1728,7 @@ fn hash_impl_method(h: &mut FxHasher, m: &crate::ast::ImplMethod<'_>) {
     // is no where-clause / type-param set on an impl method today.
     let crate::ast::ImplMethod {
         name,
+        type_params,
         attributes,
         params,
         return_type,
@@ -1699,6 +1737,7 @@ fn hash_impl_method(h: &mut FxHasher, m: &crate::ast::ImplMethod<'_>) {
         span: _,
     } = m;
     name.hash(h);
+    hash_seq(h, type_params, |h, tp| hash_type_param(h, tp));
     hash_seq(h, attributes, hash_attribute);
     hash_seq(h, params, hash_ast_param);
     hash_ast_type(h, return_type);
@@ -2029,6 +2068,7 @@ fn hash_expr(h: &mut FxHasher, e: &crate::hir::hir::HirExpr<'_>) {
             callee,
             args,
             comptime,
+            call_kind,
             ty,
             span: _,
         } => {
@@ -2036,6 +2076,7 @@ fn hash_expr(h: &mut FxHasher, e: &crate::hir::hir::HirExpr<'_>) {
             hash_expr(&mut *h, callee);
             hash_seq(&mut *h, args, hash_expr);
             h.write_u8(*comptime as u8);
+            h.write_u8(*call_kind as u8);
             ty.hash(&mut *h);
         }
         E::Index {
@@ -3590,6 +3631,7 @@ mod stable_hash_tests {
                             callee: Box::new(HirExpr::Ident(Symbol::intern("f"), ty, sp(8))),
                             args: vec![HirExpr::Ident(x, ty, sp(9))],
                             comptime: false,
+                            call_kind: crate::hir::hir::CallKind::Direct,
                             ty,
                             span: sp(10),
                         })),
@@ -3836,16 +3878,20 @@ mod trait_method_fingerprint {
         let span = Span::new(FileId::DUMMY, 0, 0);
         let without_body = TraitMethod {
             name: crate::symbol::Symbol::intern("greet"),
+            type_params: vec![],
             params: &[],
             return_type: Type::Never(span),
+            attributes: Vec::new(),
             body: None,
             contracts: &[],
             span,
         };
         let with_body = TraitMethod {
             name: crate::symbol::Symbol::intern("greet"),
+            type_params: vec![],
             params: &[],
             return_type: Type::Never(span),
+            attributes: Vec::new(),
             body: Some(&[]),
             contracts: &[],
             span,

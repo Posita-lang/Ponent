@@ -1869,6 +1869,7 @@ dependencies = [
  "reqwest",
  "rustc-hash 2.1.3",
  "rustsat",
+ "self_cell",
  "serde",
  "serde_json",
  "sexp",

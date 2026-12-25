@@ -30,7 +30,7 @@ mod source_file;
 
 pub use source_file::{Fingerprint, MAX_FILE_LEN, SourceFile, SourceFileError};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
@@ -42,7 +42,7 @@ use crate::ast::FileId;
 use crate::hir::types::Edition;
 use crate::sync::RwLock;
 
-use content::ContentStore;
+use content::{Content, ContentStore};
 
 /// A language-level module path (e.g. `std::collections`) in its
 /// canonical `::`-joined string form — the shape `import` paths parse
@@ -200,26 +200,90 @@ impl SourceMap {
         default_edition: Edition,
         mtime: Option<SystemTime>,
     ) -> Result<FileId, SourceMapError> {
-        // (1) Read-lock duplicate pre-check — cheap, skips the O(n)
-        //     intern on the common error path.
-        {
-            let r = self.registry.read();
-            if r.by_path.contains_key(&physical_path) {
-                return Err(SourceMapError::DuplicatePath(physical_path));
-            }
-            if r.by_module.contains_key(&module_path) {
-                return Err(SourceMapError::DuplicateModule(module_path));
-            }
-        }
-
-        // (2) Intern content FIRST, outside every registry lock.  On the
-        //     hot path (content seen before) this is one xxh3 (inherent)
-        //     + one shard read-lock hit.  A failure here returns before
-        //     any id is allocated — no hole, no dummy filler.
+        self.precheck_new_identity(&physical_path, &module_path)?;
+        // Intern content FIRST, outside every registry lock.  On the hot
+        // path (content seen before) this is one xxh3 (inherent) + one shard
+        // read-lock hit.  A failure here returns before any id is allocated —
+        // no hole, no dummy filler.
         let (content, had_bom) = self.contents.intern(raw)?;
+        self.publish_new_file(
+            physical_path,
+            module_path,
+            content,
+            had_bom,
+            default_edition,
+            mtime,
+        )
+    }
 
-        // (3) Single write critical section: recheck duplicates, allocate
-        //     the id, build the file (infallible), publish atomically.
+    /// Register a file from text that is already valid UTF-8.
+    ///
+    /// This is the validated-input counterpart of [`Self::insert`]: callers
+    /// that already decoded the bytes with `String::from_utf8` /
+    /// `std::str::from_utf8` skip the second SIMD UTF-8 validation pass inside
+    /// [`ContentStore::intern`]. The fingerprint is still computed once for
+    /// content-addressed deduplication.
+    ///
+    /// A leading `U+FEFF` has the same meaning as a raw UTF-8 BOM in
+    /// [`Self::insert`]: it is stripped from canonical text and recorded in
+    /// [`SourceFile::had_bom`].
+    pub fn insert_text(
+        &self,
+        physical_path: PathBuf,
+        module_path: ModulePath,
+        text: &str,
+        default_edition: Edition,
+        mtime: Option<SystemTime>,
+    ) -> Result<FileId, SourceMapError> {
+        if text.len() > MAX_FILE_LEN {
+            return Err(SourceMapError::File(SourceFileError::TooLarge {
+                len: text.len(),
+            }));
+        }
+        self.precheck_new_identity(&physical_path, &module_path)?;
+        let (canonical, had_bom) = match text.strip_prefix('\u{feff}') {
+            Some(rest) => (rest, true),
+            None => (text, false),
+        };
+        let content = self.contents.intern_canonical(canonical);
+        self.publish_new_file(
+            physical_path,
+            module_path,
+            content,
+            had_bom,
+            default_edition,
+            mtime,
+        )
+    }
+
+    /// Read-lock duplicate pre-check — cheap, skips the O(n) intern on the
+    /// common error path.
+    fn precheck_new_identity(
+        &self,
+        physical_path: &Path,
+        module_path: &ModulePath,
+    ) -> Result<(), SourceMapError> {
+        let r = self.registry.read();
+        if r.by_path.contains_key(physical_path) {
+            return Err(SourceMapError::DuplicatePath(physical_path.to_path_buf()));
+        }
+        if r.by_module.contains_key(module_path) {
+            return Err(SourceMapError::DuplicateModule(module_path.clone()));
+        }
+        Ok(())
+    }
+
+    /// Single write critical section: recheck duplicates, allocate an id,
+    /// build the file, and publish atomically.
+    fn publish_new_file(
+        &self,
+        physical_path: PathBuf,
+        module_path: ModulePath,
+        content: Arc<Content>,
+        had_bom: bool,
+        default_edition: Edition,
+        mtime: Option<SystemTime>,
+    ) -> Result<FileId, SourceMapError> {
         let mut w = self.registry.write();
         if w.by_path.contains_key(&physical_path) {
             return Err(SourceMapError::DuplicatePath(physical_path));
@@ -361,6 +425,45 @@ impl SourceMap {
         }
     }
 
+    /// Validated-text counterpart of [`Self::insert_or_get`].
+    ///
+    /// Existing paths return their already-allocated id (callers that need to
+    /// refresh content call [`Self::set_file_contents_text`]); new paths use
+    /// [`Self::insert_text`] without revalidating UTF-8.
+    pub fn insert_or_get_text(
+        &self,
+        physical_path: PathBuf,
+        module_path: ModulePath,
+        text: &str,
+        default_edition: Edition,
+        mtime: Option<SystemTime>,
+    ) -> Result<FileId, SourceMapError> {
+        {
+            let r = self.registry.read();
+            if let Some(&id) = r.by_path.get(&physical_path) {
+                return Ok(id);
+            }
+        }
+        match self.insert_text(
+            physical_path.clone(),
+            module_path,
+            text,
+            default_edition,
+            mtime,
+        ) {
+            Ok(id) => Ok(id),
+            // A concurrent insert won the race — read back its id.
+            Err(SourceMapError::DuplicatePath(_)) => {
+                let r = self.registry.read();
+                r.by_path
+                    .get(&physical_path)
+                    .copied()
+                    .ok_or(SourceMapError::DuplicatePath(physical_path))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     // ── Reload ──────────────────────────────────────────────────
 
     /// Replace the content of a registered file, returning whether the
@@ -384,10 +487,45 @@ impl SourceMap {
         if id == FileId::DUMMY {
             return Err(SourceMapError::UnknownFileId(id));
         }
-
         // (1) Intern **outside** every registry lock.
         let (new_content, new_had_bom) = self.contents.intern(new_raw)?;
+        self.replace_file_contents(id, new_content, new_had_bom, new_mtime)
+    }
 
+    /// Validated-text counterpart of [`Self::set_file_contents`].
+    ///
+    /// Skips the second SIMD UTF-8 validation pass for reload paths that
+    /// already decoded the bytes successfully. A leading `U+FEFF` is treated
+    /// as the encoding BOM exactly as in [`Self::insert_text`].
+    pub fn set_file_contents_text(
+        &self,
+        id: FileId,
+        new_text: &str,
+        new_mtime: Option<SystemTime>,
+    ) -> Result<bool, SourceMapError> {
+        if id == FileId::DUMMY {
+            return Err(SourceMapError::UnknownFileId(id));
+        }
+        if new_text.len() > MAX_FILE_LEN {
+            return Err(SourceMapError::File(SourceFileError::TooLarge {
+                len: new_text.len(),
+            }));
+        }
+        let (canonical, new_had_bom) = match new_text.strip_prefix('\u{feff}') {
+            Some(rest) => (rest, true),
+            None => (new_text, false),
+        };
+        let new_content = self.contents.intern_canonical(canonical);
+        self.replace_file_contents(id, new_content, new_had_bom, new_mtime)
+    }
+
+    fn replace_file_contents(
+        &self,
+        id: FileId,
+        new_content: Arc<Content>,
+        new_had_bom: bool,
+        new_mtime: Option<SystemTime>,
+    ) -> Result<bool, SourceMapError> {
         // (2) Snapshot the old file under a read lock.
         let old_file = {
             let r = self.registry.read();
@@ -493,6 +631,92 @@ mod tests {
         assert_eq!(f.default_edition, EDITION);
         assert_eq!(f.module_path, ModulePath::new("main"));
         assert_eq!(f.physical_path, PathBuf::from("/a/main.pos"));
+    }
+
+    #[test]
+    fn insert_text_matches_raw_insert_and_preserves_bom() {
+        let raw_map = SourceMap::new();
+        let raw_id = insert_ok(
+            &raw_map,
+            "/a/bom.pos",
+            "bom",
+            b"\xEF\xBB\xBFdef f() {}",
+        );
+        let text_map = SourceMap::new();
+        let text_id = text_map
+            .insert_text(
+                PathBuf::from("/a/bom.pos"),
+                ModulePath::new("bom"),
+                "\u{feff}def f() {}",
+                EDITION,
+                None,
+            )
+            .expect("insert_text");
+        let raw_file = raw_map.file(raw_id).expect("raw file");
+        let text_file = text_map.file(text_id).expect("text file");
+        assert_eq!(text_file.text(), "def f() {}", "BOM must be stripped");
+        assert!(text_file.had_bom);
+        assert_eq!(text_file.text(), raw_file.text());
+        assert_eq!(text_file.fingerprint(), raw_file.fingerprint());
+        assert_eq!(text_file.edition, raw_file.edition);
+        // Duplicate path/module rejection must match the raw entry point.
+        let dup_path = text_map
+            .insert_text(
+                PathBuf::from("/a/bom.pos"),
+                ModulePath::new("other"),
+                "x",
+                EDITION,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(dup_path, SourceMapError::DuplicatePath(_)));
+        let dup_mod = text_map
+            .insert_text(
+                PathBuf::from("/a/other.pos"),
+                ModulePath::new("bom"),
+                "x",
+                EDITION,
+                None,
+            )
+            .unwrap_err();
+        assert!(matches!(dup_mod, SourceMapError::DuplicateModule(_)));
+    }
+
+    #[test]
+    fn insert_or_get_text_is_idempotent_and_set_file_contents_text_reloads() {
+        let map = SourceMap::new();
+        let id = map
+            .insert_or_get_text(
+                PathBuf::from("/a/main.pos"),
+                ModulePath::new("main"),
+                "def main() {}",
+                EDITION,
+                None,
+            )
+            .expect("insert_or_get_text");
+        let again = map
+            .insert_or_get_text(
+                PathBuf::from("/a/main.pos"),
+                ModulePath::new("main"),
+                "def ignored() {}",
+                EDITION,
+                None,
+            )
+            .expect("idempotent hit");
+        assert_eq!(id, again);
+        assert_eq!(map.file(id).unwrap().text(), "def main() {}");
+
+        assert!(
+            map.set_file_contents_text(id, "\u{feff}def main() { 1 }", None)
+                .unwrap()
+        );
+        let file = map.file(id).unwrap();
+        assert_eq!(file.text(), "def main() { 1 }");
+        assert!(file.had_bom);
+        assert!(
+            map.set_file_contents_text(id, "\u{feff}def main() { 1 }", None).is_ok(),
+            "reload via validated text must be total"
+        );
     }
 
     #[test]

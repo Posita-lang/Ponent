@@ -7,7 +7,7 @@ use crate::diagnostics::ErrCode;
 use crate::lexer::Token;
 use crate::symbol::Symbol;
 
-impl<'src, 'input> Parser<'src, 'input> {
+impl<'src, 'input, A: ParseArenaSource<'input>> Parser<'src, 'input, A> {
     // -------------------------------------------------------------------------
     // Attribute parser
     // -------------------------------------------------------------------------
@@ -16,7 +16,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Attribute<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
@@ -35,14 +35,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_suggestion(
                             "use an identifier or a keyword that may serve as a name",
                         )
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                 }
             },
             None => return Err(Diagnostic::error("unexpected end of file in attribute")
                 .with_code_str(ErrCode::E002)
                 .with_help("attributes must have a name — e.g. `@deprecated` or `@cfg(...)`")
                 .with_suggestion("add an attribute name after `@`, or remove the `@` if this is not an attribute")
-                .with_span(self.span())),
+                .with_span(self.current_span())),
         };
         let mut args = Vec::new();
         let mut named_args = Vec::new();
@@ -78,7 +78,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             self.advance();
             args.push(self.parse_expr(bump)?);
         }
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Attribute {
             name,
             args,

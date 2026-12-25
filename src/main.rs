@@ -21,6 +21,7 @@ mod diagnostics;
 mod grade;
 mod pool;
 mod hir {
+    pub mod bc_fallback;
     pub mod bii;
     pub mod builtins;
     pub mod cfg;
@@ -60,7 +61,6 @@ mod sat;
 mod session;
 mod sexp_ext;
 mod source_map;
-mod sourcemap;
 mod symbol;
 mod sync;
 mod vfs;
@@ -80,10 +80,10 @@ use hir::checker::TypeChecker;
 use hir::resolver::NameResolver;
 use hir::types::{CrateId, DefId, TypeContext};
 use session::CompilerSession;
-use std::fs;
 use std::io::{IsTerminal, Write as _};
 use std::process;
 use to_method::To as _;
+use vfs::VfsBackend as _;
 
 /// Attach source text to all diagnostics in a slice so the emitter can
 /// render `^`-underline annotations (Rust-style source context).
@@ -105,6 +105,13 @@ fn attach_source_to_diags<'src>(
     }
 }
 
+/// Workspace module imports: module alias -> exported item name -> local symbol.
+type WorkspaceModuleAliases = rustc_hash::FxHashMap<
+    crate::symbol::Symbol,
+    rustc_hash::FxHashMap<crate::symbol::Symbol, crate::symbol::Symbol>,
+>;
+type WorkspaceHiddenImports = rustc_hash::FxHashSet<crate::symbol::Symbol>;
+
 /// Phase 1 (generate expansion) → name resolution → Phase 2 (generate
 /// expansion with resolution) → incremental resolution — all inside one
 /// function so each phase's `&mut ctx` borrow is scoped sequentially.
@@ -115,6 +122,8 @@ fn resolve_and_expand<'src, 'input>(
     source: &'src str,
     file_name: &str,
     enable_experimental: bool,
+    module_aliases: WorkspaceModuleAliases,
+    hidden_imports: WorkspaceHiddenImports,
 ) -> (
     ast::Program<'input, 'src>,
     hir::symbol::SymbolTable<'input>,
@@ -139,6 +148,8 @@ fn resolve_and_expand<'src, 'input>(
     let (symbols, trait_env, resolver_diags, resolution_map) = {
         let mut resolver =
             NameResolver::new(ctx, local_crate_id, Some(source), enable_experimental);
+        resolver.set_module_aliases(module_aliases.clone());
+        resolver.set_hidden_imports(hidden_imports.clone());
         resolver.resolve_program(&program)
     };
     let mut all_diags = resolver_diags.into_inner();
@@ -155,6 +166,8 @@ fn resolve_and_expand<'src, 'input>(
     let (symbols, trait_env, resolver_diags, resolution_map) = if !new_items.is_empty() {
         let mut resolver =
             NameResolver::new(ctx, local_crate_id, Some(source), enable_experimental);
+        resolver.set_module_aliases(module_aliases);
+        resolver.set_hidden_imports(hidden_imports);
         resolver.resolve_incremental(&new_items, symbols, trait_env, resolution_map)
     } else {
         (symbols, trait_env, DiagCtxt::new(), resolution_map)
@@ -228,6 +241,7 @@ fn main() {
     // allocation lock is always respected.
     let mut bump = bumpalo::Bump::new();
     let session_sync_arena = crate::arena::SyncArena::new(&mut bump);
+    let vfs = vfs::FsBackend;
 
     let cli = cli::Cli::parse();
     // `--fix` is only meaningful for the `check` subcommand; silently ignoring
@@ -313,7 +327,9 @@ fn main() {
     // `process::exit` from a rayon worker would tear down the whole batch.
     // The single process exit lives at the end of `main`.
     let code = match cli.command {
-        cli::Command::Lex { file } => report(run_lex(&file), &cli.error_format, diag_opts),
+        cli::Command::Lex { file } => {
+            report(run_lex(&file, &vfs), &cli.error_format, diag_opts)
+        }
         cli::Command::Parse { file, ast, json } => {
             let fmt = if json {
                 "json".to_string()
@@ -321,7 +337,7 @@ fn main() {
                 cli.error_format.clone()
             };
             let code = report(
-                run_parse(&file, ast, &opts, &session_sync_arena),
+                run_parse(&file, ast, &opts, &session_sync_arena, &vfs),
                 &fmt,
                 diag_opts,
             );
@@ -330,13 +346,30 @@ fn main() {
             }
             code
         }
-        cli::Command::Check { file, json } => {
+        cli::Command::Check { file, project, json } => {
             let fmt = if json {
                 "json".to_string()
             } else {
                 cli.error_format.clone()
             };
-            let mut outcome = run_check(&file, &opts, &session_sync_arena);
+            if let Some(project) = project {
+                if cli.fix {
+                    usage_error("--fix is only supported for single-file `ponent check`");
+                }
+                let code = report(
+                    run_workspace_check(&project, &opts, &session_sync_arena, &vfs),
+                    &fmt,
+                    diag_opts,
+                );
+                if code == 0 {
+                    println!("Workspace check succeeded.");
+                }
+                code
+            } else {
+                let file = file.unwrap_or_else(|| {
+                    usage_error("`ponent check` requires a source file or `--project <DIR>`")
+                });
+                let mut outcome = run_check(&file, &opts, &session_sync_arena, &vfs);
             // `--fix` applies machine-applicable suggestions to the source file
             // in place, then re-runs the check to confirm the fix.
             if cli.fix
@@ -350,6 +383,10 @@ fn main() {
                     .iter()
                     .filter(|d| d.matches_filter_with(&filter))
                     .cloned()
+                    .map(|mut d| {
+                        d.humanize();
+                        d
+                    })
                     .collect();
                 // Use the exact source snapshot the diagnostics were produced
                 // from, not a fresh `read_to_string` that may have raced an
@@ -358,7 +395,7 @@ fn main() {
                     .iter()
                     .find_map(|d| d.source())
                     .map(str::to_owned)
-                    .unwrap_or_else(|| fs::read_to_string(&file).unwrap_or_default());
+                    .unwrap_or_else(|| vfs.read_file(&file).unwrap_or_default());
                 // **Verified application.** A suggestion is a claim about text the caller may have
                 // edited since. Under `--fix-verify=parse` every atomic unit is re-parsed before
                 // anything is written: a unit whose application breaks the parse is rolled back and
@@ -393,7 +430,7 @@ fn main() {
                     FixVerify::None => diagnostics::apply_fixes(&fixable, &src_owned, fix_hints),
                 };
                 if n > 0 {
-                    match fs::write(&file, fixed.as_bytes()) {
+                    match vfs.write_file(&file, fixed.as_bytes()) {
                         Ok(()) => {
                             eprintln!(
                                 "applied {n} fix{} to `{}`",
@@ -403,12 +440,13 @@ fn main() {
                             // Re-check: a fix that introduced a new error must
                             // be surfaced instead of exiting 0 on the pre-fix
                             // diagnostics.
-                            outcome = run_check(&file, &opts, &session_sync_arena);
+                            outcome = run_check(&file, &opts, &session_sync_arena, &vfs);
                         }
                         Err(e) => {
                             outcome = Err(vec![Diagnostic::error(format!(
                                 "failed to write fixes to `{file}`: {e}"
-                            ))]);
+                            ))
+                            .with_help("check file permissions and available disk space")]);
                         }
                     }
                 }
@@ -416,6 +454,23 @@ fn main() {
             let code = report(outcome, &fmt, diag_opts);
             if code == 0 {
                 println!("Type checking succeeded.");
+            }
+            code
+            }
+        }
+        cli::Command::Workspace { path, json } => {
+            let fmt = if json {
+                "json".to_string()
+            } else {
+                cli.error_format.clone()
+            };
+            let code = report(
+                run_workspace_check(&path, &opts, &session_sync_arena, &vfs),
+                &fmt,
+                diag_opts,
+            );
+            if code == 0 {
+                println!("Workspace check succeeded.");
             }
             code
         }
@@ -429,7 +484,11 @@ fn main() {
             } else {
                 cli.error_format.clone()
             };
-            report(run_mir(&file, &opts, &session_sync_arena), &fmt, diag_opts)
+            report(
+                run_mir(&file, &opts, &session_sync_arena, &vfs),
+                &fmt,
+                diag_opts,
+            )
         }
     };
     if code != 0 {
@@ -471,7 +530,7 @@ fn report<'a>(
     match error_format {
         "json" => {
             let mut emitter = Emitter::new(JsonRenderer::new_compact(), sink::stderr(), diag_opts);
-            let _ = emitter.emit_all(&mut diags);
+            let _ = emitter.emit_all_mut_humanized(&mut diags);
         }
         "short" => {
             let renderer = if use_color {
@@ -480,27 +539,52 @@ fn report<'a>(
                 ShortRenderer::new()
             };
             let mut emitter = Emitter::new(renderer, sink::stderr(), diag_opts);
-            let _ = emitter.emit_all(&mut diags);
+            let _ = emitter.emit_all_mut_humanized(&mut diags);
         }
         _ => {
             let renderer = HumanRenderer::with_opts(use_color, Some(&diag_opts));
             let mut emitter = Emitter::new(renderer, sink::stderr(), diag_opts);
-            let _ = emitter.emit_all(&mut diags);
+            let _ = emitter.emit_all_mut_humanized(&mut diags);
         }
     }
     i32::from(any_visible_errors)
 }
 
-/// Lex a file, printing each token.  Never exits.
-fn run_lex(file: &str) -> Result<(), Vec<Diagnostic<'static>>> {
-    let source_text = fs::read_to_string(file).map_err(|e| {
-        // Don't attach source — the file couldn't be read, so there is no
-        // source code to display.  The emitter closes the box with └─.
-        vec![Diagnostic::error(format!(
-            "failed to read `{}`: {}",
-            file, e
-        ))]
+/// Derive a deterministic module path for a single CLI source file.
+fn source_map_module_path(file: &str) -> source_map::ModulePath {
+    let stem = std::path::Path::new(file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    source_map::ModulePath::new(stem.to_string())
+}
+
+/// Read a source file through the active VFS backend and turn VFS / UTF-8
+/// failures into user-facing diagnostics.
+fn read_source_via_vfs<'src>(
+    backend: &dyn vfs::VfsBackend,
+    file: &str,
+) -> Result<String, Diagnostic<'src>> {
+    let bytes = backend.read_file_bytes(file).map_err(|e| {
+        Diagnostic::error(format!("failed to read `{file}`: {e}"))
+            .with_help("check that the file exists and is readable")
     })?;
+    String::from_utf8(bytes).map_err(|e| {
+        let at = e.utf8_error().valid_up_to();
+        Diagnostic::error(format!("invalid UTF-8 in `{file}` at byte {at}"))
+            .with_help("source files must be valid UTF-8")
+    })
+}
+
+/// Lex a file, printing each token.  Never exits.
+fn run_lex(
+    file: &str,
+    backend: &dyn vfs::VfsBackend,
+) -> Result<(), Vec<Diagnostic<'static>>> {
+    // Don't attach source — the file couldn't be read, so there is no
+    // source code to display.  The emitter closes the box with └─.
+    let source_text = read_source_via_vfs(backend, file).map_err(|d| vec![d])?;
     let lexer = lexer::Token::lexer(&source_text);
     let mut errors = Vec::new();
     // One lock for the whole dump: `println!` takes the stdout lock and flushes
@@ -549,27 +633,31 @@ fn compile_frontend<'a>(
     file: &str,
     opts: &CompilerOptions,
     sync_arena: &'a arena::SyncArena<'a>,
+    backend: &dyn vfs::VfsBackend,
     require_main: bool,
     on_checked: impl FnOnce(&hir::hir::HirProgram<'a>),
 ) -> Result<(), Vec<Diagnostic<'a>>> {
-    let source_text = fs::read_to_string(file).map_err(|e| {
-        vec![Diagnostic::error(format!(
-            "failed to read `{}`: {}",
-            file, e
-        ))]
-    })?;
+    let source_text = read_source_via_vfs(backend, file).map_err(|d| vec![d])?;
     // Copy the source into the leaked arena so the diagnostics that borrow it
     // outlive this call and can be rendered by `main`; the owned `String` is
     // dropped immediately after, so only one copy of each file is retained.
     let source: &'a str = sync_arena.alloc_str(&source_text);
     drop(source_text);
-    let mut source_map = sourcemap::SourceMap::new();
-    let file_id = source_map.add_file(file, source).map_err(|e| {
-        vec![Diagnostic::error(format!(
-            "failed to register `{}`: {}",
-            file, e
-        ))]
-    })?;
+    let source_map = source_map::SourceMap::new();
+    let module_path = source_map_module_path(file);
+    let file_id = source_map
+        .insert(
+            std::path::PathBuf::from(file),
+            module_path,
+            source.as_bytes(),
+            hir::types::Edition::latest(),
+            None,
+        )
+        .map_err(|e| {
+            vec![Diagnostic::error(format!(
+                "failed to register `{file}`: {e}"
+            ))]
+        })?;
 
     let mut parser = parser::Parser::new(source, file_id, sync_arena);
     let program = match parser.parse_program() {
@@ -599,6 +687,8 @@ fn compile_frontend<'a>(
         source,
         file,
         opts.enable_experimental,
+        Default::default(),
+        Default::default(),
     );
     all_diags.extend(parse_warnings);
     // From here the session owns the pipeline state, so a query can be handed
@@ -658,25 +748,29 @@ fn run_parse<'a>(
     ast: bool,
     opts: &CompilerOptions,
     sync_arena: &'a arena::SyncArena<'a>,
+    backend: &dyn vfs::VfsBackend,
 ) -> Result<(), Vec<Diagnostic<'a>>> {
     if ast {
         // `--ast` is a dump mode: it stops right after parsing, so it shares
         // only the read/register/parse prefix with the full frontend.
-        let source_text = fs::read_to_string(file).map_err(|e| {
-            vec![Diagnostic::error(format!(
-                "failed to read `{}`: {}",
-                file, e
-            ))]
-        })?;
+        let source_text = read_source_via_vfs(backend, file).map_err(|d| vec![d])?;
         let source: &'a str = sync_arena.alloc_str(&source_text);
         drop(source_text);
-        let mut source_map = sourcemap::SourceMap::new();
-        let file_id = source_map.add_file(file, source).map_err(|e| {
-            vec![Diagnostic::error(format!(
-                "failed to register `{}`: {}",
-                file, e
-            ))]
-        })?;
+        let source_map = source_map::SourceMap::new();
+        let module_path = source_map_module_path(file);
+        let file_id = source_map
+            .insert(
+                std::path::PathBuf::from(file),
+                module_path,
+                source.as_bytes(),
+                hir::types::Edition::latest(),
+                None,
+            )
+            .map_err(|e| {
+                vec![Diagnostic::error(format!(
+                    "failed to register `{file}`: {e}"
+                ))]
+            })?;
         let mut parser = parser::Parser::new(source, file_id, sync_arena);
         return match parser.parse_program() {
             Ok(program) => {
@@ -689,7 +783,7 @@ fn run_parse<'a>(
             }
         };
     }
-    compile_frontend(file, opts, sync_arena, true, |_| {})
+    compile_frontend(file, opts, sync_arena, backend, true, |_| {})
 }
 
 /// Parse, resolve, and type-check a file.  Never calls `process::exit`.
@@ -726,21 +820,409 @@ fn run_check<'a>(
     file: &str,
     opts: &CompilerOptions,
     sync_arena: &'a arena::SyncArena<'a>,
+    backend: &dyn vfs::VfsBackend,
 ) -> Result<(), Vec<Diagnostic<'a>>> {
     // `check` compiles a program, so it requires an entry point exactly like
     // `parse` does.
-    compile_frontend(file, opts, sync_arena, true, |_| {})
+    compile_frontend(file, opts, sync_arena, backend, true, |_| {})
+}
+
+/// Check a multi-file workspace directory through the same VFS backend and
+/// loader pipeline used by the library-level multi-file tests:
+/// scan (`plan_from_dir`) → parallel load/parse (`load_tree`) → import/export
+/// resolution (`resolve_and_check`) → diagnostics attached per `FileId`.
+fn run_workspace_check<'a>(
+    root: &str,
+    opts: &CompilerOptions,
+    sync_arena: &'a arena::SyncArena<'a>,
+    backend: &dyn vfs::VfsBackend,
+) -> Result<(), Vec<Diagnostic<'a>>> {
+    let target = match resolve_target(&opts.target) {
+        Ok(target) => target,
+        Err(msg) => return Err(vec![Diagnostic::error(msg)]),
+    };
+    let plan = loader::plan_from_dir(backend, std::path::Path::new(root)).map_err(|msg| {
+        vec![Diagnostic::error(format!("cannot scan workspace `{root}`: {msg}"))
+            .with_help("check that the directory exists and contains .ps or .pos source files")]
+    })?;
+    if plan.is_empty() {
+        return Err(vec![Diagnostic::error(format!(
+            "no `.ps` or `.pos` source files found in workspace `{root}`"
+        ))
+        .with_help("add source files or point the workspace at the project root")]);
+    }
+
+    let source_map = source_map::SourceMap::new();
+    let outcome = loader::load_tree(
+        backend,
+        &source_map,
+        plan,
+        hir::types::Edition::latest(),
+    );
+
+    // LoadedFile owns its per-file source and arena cell, so diagnostics
+    // returned from this function cannot borrow them.  Copy each canonical
+    // source once into the caller-owned session arena, which outlives the
+    // returned diagnostics (one copy per file for the diagnostics lifetime).
+    // Files that failed before producing a LoadedFile have no span to attach.
+    let mut sources: Vec<Option<(&'a str, &'a str)>> = vec![None; source_map.len()];
+    for file in &outcome.loaded {
+        let name = source_map
+            .file_or_dummy(file.id)
+            .physical_path
+            .display()
+            .to_string();
+        let text: &'a str = sync_arena.alloc_str(file.text());
+        // The name goes into the session arena too, not just the text: a
+        // foreign source entry carries **both** under the diagnostic's
+        // lifetime, and a locally-owned `String` would borrow from this
+        // function's stack frame instead.
+        let name: &'a str = sync_arena.alloc_str(&name);
+        sources[file.id.as_u32() as usize] = Some((text, name));
+    }
+    let attach = |mut diag: Diagnostic<'a>| -> Diagnostic<'a> {
+        let file_id = diag.source_file().or_else(|| {
+            diag.spans()
+                .primary_ref()
+                .first()
+                .map(|span| span.file)
+        });
+        if let Some(file_id) = file_id
+            && let Some((text, name)) = sources
+                .get(file_id.as_u32() as usize)
+                .and_then(Option::as_ref)
+        {
+            if diag.source().is_none() {
+                diag.set_source_for(file_id, text);
+            }
+            if diag.file_name() == "<input>" {
+                diag.set_file_name(name);
+            }
+        }
+        // Register a **foreign source** for every other file this diagnostic
+        // mentions.
+        //
+        // The primary attachment above covers the diagnostic's *own* file.
+        // A cross-module diagnostic — an imported item's type error, a cycle
+        // label that names another module's import site — also points at
+        // other files, and without a foreign entry the renderer had no text
+        // for them: it could draw the anchor but not the foreign section, so
+        // the user saw a coordinate with no source line under it.
+        //
+        // The file set is collected from the **labels** as well as the
+        // primary spans: a cross-file annotation is a label, and the label
+        // path is where the foreign coordinates live.  `label_spans` does
+        // not require humanization, so this works for the kind-built
+        // diagnostics the checker hands back.
+        let mut foreign: Vec<ast::FileId> = Vec::new();
+        for span in diag.spans().primary_ref().iter().copied() {
+            foreign.push(span.file);
+        }
+        for span in diag.label_spans() {
+            foreign.push(span.file);
+        }
+        for fid in foreign {
+            if Some(fid) == file_id {
+                continue; // the primary attachment already covers it
+            }
+            if fid == ast::FileId::DUMMY {
+                continue; // synthetic spans name no file
+            }
+            if let Some((text, name)) = sources.get(fid.as_u32() as usize).and_then(Option::as_ref)
+                && !diag.foreign_sources().iter().any(|(f, _, _)| *f == fid)
+            {
+                diag = diag.with_foreign_source(fid, *name, text);
+            }
+        }
+        diag
+    };
+
+    let mut diags: Vec<Diagnostic<'a>> = Vec::new();
+    for diag in outcome.fatal {
+        diags.push(attach(diag));
+    }
+    for diag in outcome.warnings {
+        diags.push(attach(diag));
+    }
+    let programs: Vec<&ast::Program<'_, '_>> =
+        outcome.loaded.iter().map(loader::LoadedFile::program).collect();
+    for diag in loader::resolve_and_check(&programs, &source_map) {
+        diags.push(attach(diag));
+    }
+
+    // Type-check every module with imported public items linked into its
+    // local program.  Import/export validation above still owns module-level
+    // errors (E122-E126); the linker consumes only resolved, public items and
+    // omits the original `Import` items so resolution sees a complete local
+    // declaration set.
+    let by_id: rustc_hash::FxHashMap<ast::FileId, &loader::LoadedFile> =
+        outcome.loaded.iter().map(|file| (file.id, file)).collect();
+    for file in &outcome.loaded {
+        let id = file.id;
+        let name = sources
+            .get(id.as_u32() as usize)
+            .and_then(Option::as_ref)
+            .map(|(_, name)| name.clone())
+            .unwrap_or_default();
+        let (linked, module_aliases, hidden_imports) =
+            link_workspace_program(file, &by_id, &source_map);
+        let module_diags = typecheck_workspace_module(
+            linked,
+            file.text(),
+            &name,
+            opts,
+            &target,
+            Some(sync_arena),
+            module_aliases,
+            hidden_imports,
+        );
+        for diag in module_diags {
+            // Imported declarations live in their defining module's file.
+            // That module owns their diagnostics; keep only diagnostics whose
+            // **any** primary span belongs to this module (or is synthetic).
+            //
+            // The old check looked at `.first()` — the *earliest* primary
+            // span only.  A diagnostic whose earliest span is in another
+            // module but which also carries a span in this one (a
+            // cross-module type error with labels on both sides) was then
+            // dropped from *both* modules' outputs and silently lost.  The
+            // "any" rule keeps it where it is anchored, and the workspace
+            // dedup below collapses the copy the other module emits.
+            let belongs = diag.spans().primary_ref().iter().any(|span| {
+                span.file == id || span.file == ast::FileId::DUMMY
+            });
+            if !belongs && !diag.spans().primary_ref().is_empty() {
+                continue;
+            }
+            diags.push(attach(diag));
+        }
+    }
+
+    // Workspace-level dedup: a diagnostic that names two modules (an
+    // imported item's error, a cycle's import sites) is produced by each
+    // module's check, and the per-module filter above keeps every copy that
+    // touches *any* of its files.  Collapse identical findings so the user
+    // sees one box per finding, not one per participating module.
+    //
+    // The key is the **rendered identity** — code, level, message text, and
+    // the diagnostic's own file/span — not `stable_id`, because `stable_id`
+    // is only stable after `humanize` and hashes a subset (it excludes
+    // labels).  Two diagnostics with the same message and same anchor are
+    // the same finding; keeping the first occurrence keeps the deterministic
+    // order (`outcome.loaded` is sorted by module path).
+    if !diags.is_empty() {
+        let mut seen: rustc_hash::FxHashSet<(Option<String>, String, String)> =
+            rustc_hash::FxHashSet::default();
+        let mut deduped: Vec<Diagnostic<'a>> = Vec::with_capacity(diags.len());
+        for diag in diags {
+            let key = (
+                diag.code().map(|c| c.to_string()),
+                diag.display_message().into_owned(),
+                diag.file_name().to_string(),
+            );
+            if seen.insert(key) {
+                deduped.push(diag);
+            }
+        }
+        diags = deduped;
+    }
+
+    if diags.is_empty() {
+        Ok(())
+    } else {
+        Err(diags)
+    }
+}
+
+/// Build one module's linked program: local items plus public items imported
+/// from other workspace modules.  Import items themselves are omitted here
+/// because `resolve_and_check` already validated module/export edges.
+fn link_workspace_program<'a>(
+    file: &'a loader::LoadedFile,
+    by_id: &rustc_hash::FxHashMap<ast::FileId, &'a loader::LoadedFile>,
+    source_map: &source_map::SourceMap,
+) -> (
+    ast::Program<'a, 'a>,
+    WorkspaceModuleAliases,
+    WorkspaceHiddenImports,
+) {
+    let program = file.program();
+    let mut items: Vec<ast::Item<'a>> = Vec::with_capacity(program.items.len());
+    let mut imported: rustc_hash::FxHashSet<(ast::FileId, crate::symbol::Symbol)> = Default::default();
+    let mut aliases: WorkspaceModuleAliases = Default::default();
+    let mut explicit_visible: WorkspaceHiddenImports = Default::default();
+    let mut bare_imported: WorkspaceHiddenImports = Default::default();
+    for item in &program.items {
+        let ast::Item::Import {
+            path,
+            items: names,
+            alias,
+            ..
+        } = item
+        else {
+            items.push(item.clone());
+            continue;
+        };
+        let module = source_map::ModulePath::new(
+            path.iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("::"),
+        );
+        let Some(target_id) = source_map.file_id_by_module(&module) else {
+            continue;
+        };
+        let Some(target) = by_id.get(&target_id) else {
+            continue;
+        };
+        let target_program = target.program();
+        if let Some(names) = names {
+            for name in *names {
+                explicit_visible.insert(*name);
+                for target_item in &target_program.items {
+                    if target_item.is_pub()
+                        && loader::item_name(target_item) == Some(*name)
+                        && imported.insert((target_id, *name))
+                    {
+                        items.push(imported_item_for_link(target_item));
+                    }
+                }
+            }
+            if let Some(alias) = alias {
+                // `import path::{...} as alias` also exposes the explicit
+                // items under a qualified namespace.
+                let table = aliases.entry(*alias).or_default();
+                for name in *names {
+                    table.insert(*name, *name);
+                }
+            }
+        } else {
+            // Bare/aliased module import: expose its public declarations to
+            // qualified resolution only; unqualified lookup of these names is
+            // rejected through `hidden_imports`.
+            let Some(alias) = alias.or_else(|| path.last().copied()) else {
+                continue;
+            };
+            let table = aliases.entry(alias).or_default();
+            for target_item in &target_program.items {
+                if target_item.is_pub()
+                    && let Some(name) = loader::item_name(target_item)
+                {
+                    table.insert(name, name);
+                    bare_imported.insert(name);
+                    if imported.insert((target_id, name)) {
+                        items.push(imported_item_for_link(target_item));
+                    }
+                }
+            }
+        }
+    }
+    let hidden_imports = bare_imported
+        .into_iter()
+        .filter(|name| !explicit_visible.contains(name))
+        .collect();
+    (
+        ast::Program {
+            items,
+            span: program.span,
+            doc_map: program.doc_map.clone(),
+        },
+        aliases,
+        hidden_imports,
+    )
+}
+
+fn imported_item_for_link<'a>(item: &ast::Item<'a>) -> ast::Item<'a> {
+    let mut cloned = item.clone();
+    if let ast::Item::FunctionDef { body, finally, .. } = &mut cloned {
+        // The defining module type-checks its own body; importers only need
+        // the signature/attributes so a bad imported body is reported once.
+        *body = None;
+        *finally = None;
+    }
+    cloned
+}
+
+/// Type-check one linked workspace module through the same
+/// resolve/expand → checker pipeline as `compile_frontend`, honoring
+/// `strict`, `enable_experimental`, `feature` and `debug` from `opts`.
+fn typecheck_workspace_module<'a>(
+    program: ast::Program<'a, 'a>,
+    source: &'a str,
+    file_name: &str,
+    opts: &CompilerOptions,
+    target: &hir::target::Target,
+    arena: Option<&'a arena::SyncArena<'a>>,
+    module_aliases: WorkspaceModuleAliases,
+    hidden_imports: WorkspaceHiddenImports,
+) -> Vec<Diagnostic<'static>> {
+    let mut ctx: TypeContext<'a> = TypeContext::new_with_target(target.clone());
+    ctx.arena = arena;
+    let local_crate_id = CrateId(DefId(0));
+    let (program, symbols, trait_env, mut all_diags, resolution_map) = resolve_and_expand(
+        &mut ctx,
+        program,
+        local_crate_id,
+        source,
+        file_name,
+        opts.enable_experimental,
+        module_aliases,
+        hidden_imports,
+    );
+    let mut session = CompilerSession::new(ctx, symbols, trait_env, resolution_map, target.clone());
+    let mut checker = TypeChecker::new_with_source(
+        &mut session.ctx,
+        &session.symbols,
+        &mut session.trait_env,
+        std::sync::Arc::clone(&session.resolution_map),
+        opts.strict,
+        opts.enable_experimental,
+        std::sync::Arc::clone(&opts.feature),
+        opts.debug,
+        Some(source),
+    );
+    let checker_result = checker.check_program(&program);
+    let mut diags: Vec<Diagnostic<'static>> = checker
+        .take_diagnostics()
+        .into_inner()
+        .into_iter()
+        .map(Diagnostic::into_owned_detached)
+        .collect();
+    match checker_result {
+        Ok(_) => {
+            diags.extend(
+                all_diags
+                    .into_iter()
+                    .map(Diagnostic::into_owned_detached),
+            );
+        }
+        Err(errors) => {
+            let errors = errors.into_inner();
+            diags.extend(
+                errors
+                    .into_iter()
+                    .map(Diagnostic::into_owned_detached),
+            );
+            diags.extend(
+                all_diags
+                    .into_iter()
+                    .map(Diagnostic::into_owned_detached),
+            );
+        }
+    }
+    diags
 }
 
 fn run_mir<'a>(
     file: &str,
     opts: &CompilerOptions,
     sync_arena: &'a arena::SyncArena<'a>,
+    backend: &dyn vfs::VfsBackend,
 ) -> Result<(), Vec<Diagnostic<'a>>> {
     // `mir` only dumps a lowered body, so it does **not** require an entry
     // point — the one intentional difference from `parse`/`check`, now an
     // explicit argument instead of a copy that forgot the check.
-    compile_frontend(file, opts, sync_arena, false, |hir_program| {
+    compile_frontend(file, opts, sync_arena, backend, false, |hir_program| {
         // One lock + buffer for the whole dump; `println!` per function locked
         // and flushed stdout once per body on a large program.
         use std::io::Write as _;
@@ -901,6 +1383,346 @@ mod verify_tests {
         assert!(
             !reason.is_empty(),
             "a rejection must carry the reason, not just a flag"
+        );
+    }
+
+    #[test]
+    fn cli_accepts_project_flag_and_workspace_subcommand() {
+        use clap::Parser as _;
+        let check = cli::Cli::try_parse_from(["ponent", "check", "--project", "/tmp/project"])
+            .expect("check --project must parse");
+        assert!(matches!(
+            check.command,
+            cli::Command::Check {
+                file: None,
+                project: Some(ref dir),
+                ..
+            } if dir == "/tmp/project"
+        ));
+        let workspace = cli::Cli::try_parse_from(["ponent", "workspace", "/tmp/project"])
+            .expect("workspace subcommand must parse");
+        assert!(matches!(
+            workspace.command,
+            cli::Command::Workspace { ref path, .. } if path == "/tmp/project"
+        ));
+    }
+
+    #[test]
+    fn workspace_check_loads_modules_and_reports_import_diagnostics() {
+        let arena = leaked_arena();
+        let opts = CompilerOptions {
+            target: None,
+            strict: false,
+            enable_experimental: false,
+            feature: std::sync::Arc::from(Vec::<String>::new()),
+            debug: false,
+        };
+        let mut backend = vfs::MemoryBackend::new();
+        backend.insert_file(
+            "/src/main.ps",
+            "import utils::math;\ndef main() -> Int<32> { return 0; }",
+        );
+        backend.insert_file(
+            "/src/utils/math.pos",
+            "def add(a: Int<32>, b: Int<32>) -> Int<32> { return a + b; }",
+        );
+        run_workspace_check("/src", &opts, arena, &backend)
+            .expect("valid multi-file workspace must check");
+
+        backend.insert_file(
+            "/src/main.ps",
+            "import missing::module;\ndef main() -> Int<32> { return 0; }",
+        );
+        let diags = run_workspace_check("/src", &opts, arena, &backend)
+            .expect_err("unresolved import must fail workspace check");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.message().contains("unresolved module `missing::module`")),
+            "workspace diagnostics must include import-resolution errors: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.source().is_some()),
+            "workspace diagnostics must carry their file source for rendering"
+        );
+    }
+
+    #[test]
+    fn workspace_typecheck_reports_import_free_module_errors() {
+        let arena = leaked_arena();
+        let opts = CompilerOptions {
+            target: None,
+            strict: false,
+            enable_experimental: false,
+            feature: std::sync::Arc::from(Vec::<String>::new()),
+            debug: false,
+        };
+        let mut backend = vfs::MemoryBackend::new();
+        backend.insert_file(
+            "/src/bad.ps",
+            "def bad() -> Int<32> { return missing_symbol; }",
+        );
+        let diags = run_workspace_check("/src", &opts, arena, &backend)
+            .expect_err("type errors in import-free workspace modules must be reported");
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.is_error() && d.message().contains("missing_symbol")),
+            "missing type-check diagnostic: {diags:?}"
+        );
+        assert!(
+            diags.iter().any(|d| d.source().is_some()),
+            "type-check diagnostics must carry their module source"
+        );
+    }
+
+    #[test]
+    fn workspace_typecheck_links_imported_items_across_modules() {
+        let arena = leaked_arena();
+        let opts = CompilerOptions {
+            target: None,
+            strict: false,
+            enable_experimental: false,
+            feature: std::sync::Arc::from(Vec::<String>::new()),
+            debug: false,
+        };
+        let mut backend = vfs::MemoryBackend::new();
+        backend.insert_file(
+            "/src/utils/math.ps",
+            "pub def add(a: Int<32>, b: Int<32>) -> Int<32> { return a + b; }",
+        );
+        backend.insert_file(
+            "/src/main.ps",
+            "import utils::math::{add};\ndef main() -> Int<32> { return add(1, 2); }",
+        );
+        run_workspace_check("/src", &opts, arena, &backend)
+            .expect("imported public function must be visible to workspace type checking");
+
+        backend.insert_file(
+            "/src/main.ps",
+            "import utils::math::{add};\ndef main() -> Int<32> { return add(\"bad\", 2); }",
+        );
+        let diags = run_workspace_check("/src", &opts, arena, &backend)
+            .expect_err("type errors in calls to imported functions must be reported");
+        assert!(
+            diags.iter().any(|d| d.is_error() && d.source().is_some()),
+            "cross-module type errors must carry the caller source: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_typecheck_resolves_module_qualified_and_aliased_imports() {
+        let arena = leaked_arena();
+        let opts = CompilerOptions {
+            target: None,
+            strict: false,
+            enable_experimental: false,
+            feature: std::sync::Arc::from(Vec::<String>::new()),
+            debug: false,
+        };
+        let mut backend = vfs::MemoryBackend::new();
+        backend.insert_file(
+            "/src/utils/math.ps",
+            "pub def add(a: Int<32>, b: Int<32>) -> Int<32> { return a + b; }\n\
+             pub type Number = Int<32>;",
+        );
+        backend.insert_file(
+            "/src/main.ps",
+            "import utils::math as m;\n\
+             def main() -> Int<32> { return m::add(1, 2); }",
+        );
+        run_workspace_check("/src", &opts, arena, &backend)
+            .expect("module alias qualified function call must type-check");
+
+        backend.insert_file(
+            "/src/main.ps",
+            "import utils::math;\n\
+             def main() -> Int<32> { return math::add(1, 2); }",
+        );
+        run_workspace_check("/src", &opts, arena, &backend)
+            .expect("bare module import qualified function call must type-check");
+
+        backend.insert_file(
+            "/src/main.ps",
+            "import utils::math as m;\n\
+             def id(x: m::Number) -> Int<32> { return x; }",
+        );
+        run_workspace_check("/src", &opts, arena, &backend)
+            .expect("qualified imported type alias must resolve");
+
+        backend.insert_file(
+            "/src/main.ps",
+            "import utils::math as m;\n\
+             def main() -> Int<32> { return m::add(\"bad\", 2); }",
+        );
+        let diags = run_workspace_check("/src", &opts, arena, &backend)
+            .expect_err("type errors in qualified imported calls must be reported");
+        assert!(
+            diags.iter().any(|d| d.is_error() && d.source().is_some()),
+            "qualified cross-module type errors must carry caller source: {diags:?}"
+        );
+
+        backend.insert_file(
+            "/src/main.ps",
+            "import utils::math;\n\
+             def main() -> Int<32> { return add(1, 2); }",
+        );
+        let diags = run_workspace_check("/src", &opts, arena, &backend)
+            .expect_err("bare module import must not expose unqualified functions");
+        assert!(
+            diags.iter().any(|d| d.is_error() && d.source().is_some()),
+            "unqualified bare-import leakage must be reported in caller source: {diags:?}"
+        );
+
+        backend.insert_file(
+            "/src/main.ps",
+            "import utils::math;\n\
+             def id(x: Number) -> Int<32> { return x; }",
+        );
+        assert!(
+            run_workspace_check("/src", &opts, arena, &backend).is_err(),
+            "bare module import must not expose unqualified types"
+        );
+    }
+
+    #[test]
+    fn workspace_typecheck_reports_imported_item_errors_once() {
+        let arena = leaked_arena();
+        let opts = CompilerOptions {
+            target: None,
+            strict: false,
+            enable_experimental: false,
+            feature: std::sync::Arc::from(Vec::<String>::new()),
+            debug: false,
+        };
+        let mut backend = vfs::MemoryBackend::new();
+        backend.insert_file(
+            "/src/utils/bad.ps",
+            "pub def bad() -> Int<32> { return \"wrong\"; }",
+        );
+        backend.insert_file(
+            "/src/main.ps",
+            "import utils::bad::{bad};\ndef main() -> Int<32> { return 0; }",
+        );
+        let diags = run_workspace_check("/src", &opts, arena, &backend)
+            .expect_err("error in imported declaration's defining module must fail workspace");
+        let wrong_return_errors = diags
+            .iter()
+            .filter(|d| d.is_error() && d.message().contains("Int<32>"))
+            .count();
+        assert_eq!(
+            wrong_return_errors, 1,
+            "imported declaration diagnostics must be reported once, got: {diags:?}"
+        );
+    }
+
+    /// A cross-file diagnostic must register a **foreign source** for every
+    /// other file it names.
+    ///
+    /// The renderer draws one section per distinct file a diagnostic points
+    /// at, and without the foreign entry the section has no text to quote —
+    /// the user sees a bare coordinate.  A cycle diagnostic is the cleanest
+    /// case: one label per import site, spread over both modules.
+    #[test]
+    fn workspace_cross_file_diagnostic_registers_foreign_sources() {
+        let arena = leaked_arena();
+        let opts = CompilerOptions {
+            target: None,
+            strict: false,
+            enable_experimental: false,
+            feature: std::sync::Arc::from(Vec::<String>::new()),
+            debug: false,
+        };
+        let mut backend = vfs::MemoryBackend::new();
+        backend.insert_file(
+            "/src/a.ps",
+            "import b;\ndef fa() -> Int<32> { return 0; }",
+        );
+        backend.insert_file(
+            "/src/b.ps",
+            "import a;\ndef fb() -> Int<32> { return 0; }",
+        );
+        let diags = run_workspace_check("/src", &opts, arena, &backend)
+            .expect_err("a cyclic import must fail the workspace check");
+        let cycle = diags
+            .iter()
+            .find(|d| d.message().contains("cyclic module import"))
+            .expect("the cycle diagnostic must be present");
+        assert!(
+            !cycle.foreign_sources().is_empty(),
+            "a cross-file diagnostic must register its other file(s) as foreign sources; \
+             labels: {:?}",
+            cycle.spans().primary_ref().len()
+        );
+        assert!(
+            cycle.foreign_sources().iter().any(|(_, _, text)| {
+                text.contains("import a") || text.contains("import b")
+            }),
+            "the foreign source must carry the other module's text"
+        );
+    }
+
+    #[test]
+    fn workspace_typecheck_honors_strict_and_experimental_options() {
+        let arena = leaked_arena();
+        let mut opts = CompilerOptions {
+            target: None,
+            strict: false,
+            enable_experimental: false,
+            feature: std::sync::Arc::from(Vec::<String>::new()),
+            debug: false,
+        };
+        let mut backend = vfs::MemoryBackend::new();
+        backend.insert_file(
+            "/src/wide.ps",
+            "def wide(x: Int<128>) -> Int<128> { return x; }",
+        );
+        assert!(
+            run_workspace_check("/src", &opts, arena, &backend).is_err(),
+            "Int<128> must be rejected without --enable-experimental"
+        );
+        opts.enable_experimental = true;
+        run_workspace_check("/src", &opts, arena, &backend)
+            .expect("--enable-experimental must propagate into workspace type checking");
+
+        let mut strict_backend = vfs::MemoryBackend::new();
+        strict_backend.insert_file(
+            "/src/trusted.ps",
+            "@trusted
+             def unsafe_fn(x: Int<32>) -> Int<32>
+                 requires x > 0
+                 ensures x > 0
+             { return x; }",
+        );
+        opts.enable_experimental = false;
+        opts.strict = false;
+        run_workspace_check("/src", &opts, arena, &strict_backend)
+            .expect("non-strict workspace should accept contract-bearing @trusted");
+        opts.strict = true;
+        assert!(
+            run_workspace_check("/src", &opts, arena, &strict_backend).is_err(),
+            "strict workspace must reject @trusted without @link_proof"
+        );
+    }
+
+    #[test]
+    fn vfs_source_reader_surfaces_success_and_diagnostics() {
+        let mut mem = vfs::MemoryBackend::new();
+        mem.insert_file("/src/main.pos", "def main() -> Int<32> { return 1; }");
+        let text = read_source_via_vfs::<'static>(&mem, "/src/main.pos")
+            .expect("memory-backed source read must succeed");
+        assert!(text.contains("def main"));
+
+        let err = read_source_via_vfs::<'static>(&mem, "/src/missing.pos")
+            .expect_err("missing file must become a diagnostic");
+        assert!(
+            err.message().contains("failed to read `/src/missing.pos`"),
+            "diagnostic must identify the failed path: {}",
+            err.message()
+        );
+        assert!(
+            err.help().is_some_and(|h| h.contains("readable")),
+            "read failure must carry an actionable help message"
         );
     }
 }

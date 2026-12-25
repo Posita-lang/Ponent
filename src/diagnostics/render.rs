@@ -878,7 +878,6 @@ impl<'a> RenderCtx<'a> {
                 // `lru_tables` tripwire on the entry was equally vacuous.  A mismatch is a
                 // producer bug (the batch-liveness invariant was violated); it must degrade
                 // to a fresh scan, never to wrong line numbers.
-                let _ = fp;
                 debug_assert_eq!(
                     e.fingerprint(),
                     fp,
@@ -994,7 +993,7 @@ impl<'a> RenderCtx<'a> {
             // that entry would then pass the release guard and render the wrong lines.  Replace
             // it.  A matching entry is kept so a losing racer still adopts the winner's `Arc`s
             // (the memory argument in the comment above).
-            let fresh = || SharedSourceTables::of(&idx);
+            let fresh = || SharedSourceTables::of_with_fp(&idx, rebuilt_fp);
             // One probe: an occupied entry with a matching fingerprint is adopted (a losing racer
             // still uses the winner's `Arc`s), a mismatched one is replaced, and a vacant one is
             // inserted.  The old get → insert → entry shape probed up to three times and kept two

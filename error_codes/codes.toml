@@ -474,6 +474,31 @@ title = "top-level binding initializer is not a compile-time constant"
 category = "generic"
 explain = "E121.md"
 
+[codes.E122]
+title = "duplicate module in the source tree"
+category = "resolution"
+explain = "E122.md"
+
+[codes.E123]
+title = "import of a private item"
+category = "resolution"
+explain = "E123.md"
+
+[codes.E124]
+title = "import of a missing item"
+category = "resolution"
+explain = "E124.md"
+
+[codes.E125]
+title = "unresolved module import"
+category = "resolution"
+explain = "E125.md"
+
+[codes.E126]
+title = "cyclic module import"
+category = "resolution"
+explain = "E126.md"
+
 [codes.E601]
 title = "invalid safe cast"
 category = "type"

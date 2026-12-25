@@ -120,9 +120,14 @@ struct SpannedToken<'src> {
 struct Checkpoint<'src> {
     cursor: TokenIndex,
     peeked: Option<Token<'src>>,
-    pending: Vec<Token<'src>>,
+    peeked_span: Option<Span>,
+    last_consumed_span: Span,
+    pending: Vec<SpannedToken<'src>>,
+    generic_depth: usize,
     progress: u64,
     sync_stall: Option<u64>,
+    diagnostics_len: usize,
+    warnings_len: usize,
 }
 
 // -----------------------------------------------------------------------------
@@ -132,13 +137,20 @@ struct Checkpoint<'src> {
 /// Restores the parser's [`ParseRestrictions`] to the value captured at
 /// [`Parser::push_restrictions`] time when dropped.  Derefs to the parser so
 /// the guarded scope can keep parsing through the guard itself.
-struct RestrictionsGuard<'p, 'src, 'input> {
+struct RestrictionsGuard<
+    'p,
+    'src,
+    'input,
+    A: ParseArenaSource<'input> = SyncParseArena<'input>,
+> {
     saved: ParseRestrictions,
-    parser: &'p mut Parser<'src, 'input>,
+    parser: &'p mut Parser<'src, 'input, A>,
 }
 
-impl<'src, 'input> std::ops::Deref for RestrictionsGuard<'_, 'src, 'input> {
-    type Target = Parser<'src, 'input>;
+impl<'src, 'input, A: ParseArenaSource<'input>> std::ops::Deref
+    for RestrictionsGuard<'_, 'src, 'input, A>
+{
+    type Target = Parser<'src, 'input, A>;
 
     #[inline]
     fn deref(&self) -> &Self::Target {
@@ -146,14 +158,18 @@ impl<'src, 'input> std::ops::Deref for RestrictionsGuard<'_, 'src, 'input> {
     }
 }
 
-impl<'src, 'input> std::ops::DerefMut for RestrictionsGuard<'_, 'src, 'input> {
+impl<'src, 'input, A: ParseArenaSource<'input>> std::ops::DerefMut
+    for RestrictionsGuard<'_, 'src, 'input, A>
+{
     #[inline]
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.parser
     }
 }
 
-impl Drop for RestrictionsGuard<'_, '_, '_> {
+impl<'src, 'input, A: ParseArenaSource<'input>> Drop
+    for RestrictionsGuard<'_, 'src, 'input, A>
+{
     fn drop(&mut self) {
         self.parser.restrictions = self.saved;
     }
@@ -163,12 +179,42 @@ impl Drop for RestrictionsGuard<'_, '_, '_> {
 // Parser struct
 // -----------------------------------------------------------------------------
 
-pub struct Parser<'src, 'input> {
-    /// The parser allocates AST nodes through a `SyncArena`, not a bare
-    /// `&Bump`: a bare `&Bump` is `!Send`, and allocating through the raw
-    /// borrow would bypass `SyncArena`'s allocation lock.  See
-    /// `crate::arena`.
-    arena: &'input crate::arena::SyncArena<'input>,
+/// Arena source for a parser.
+///
+/// `SyncParseArena` is the shared session arena (`SyncArena`); `LocalParseArena`
+/// is an owned per-file `Bump` used inside the loader's self-referential
+/// `LoadedFile` cell.  Keeping the mode as a type parameter preserves the
+/// public `Parser<'src, 'input>` default as `Send + Sync` (the local variant is
+/// not, and never leaves the owner thread).
+pub trait ParseArenaSource<'input>: Copy {
+    fn with_bump<R, F: FnOnce(&'input bumpalo::Bump) -> R>(self, f: F) -> R;
+}
+
+#[derive(Clone, Copy)]
+pub struct SyncParseArena<'input>(&'input crate::arena::SyncArena<'input>);
+
+impl<'input> ParseArenaSource<'input> for SyncParseArena<'input> {
+    fn with_bump<R, F: FnOnce(&'input bumpalo::Bump) -> R>(self, f: F) -> R {
+        let scope = self.0.scope();
+        // SAFETY: the scope holds `alloc_lock` for the closure; the raw
+        // reference is only threaded through the grammar and never escapes.
+        let bump = unsafe { scope.bump_unchecked() };
+        f(bump)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct LocalParseArena<'input>(&'input bumpalo::Bump);
+
+impl<'input> ParseArenaSource<'input> for LocalParseArena<'input> {
+    fn with_bump<R, F: FnOnce(&'input bumpalo::Bump) -> R>(self, f: F) -> R {
+        f(self.0)
+    }
+}
+
+pub struct Parser<'src, 'input, A: ParseArenaSource<'input> = SyncParseArena<'input>> {
+    arena: A,
+    _arena_lifetime: std::marker::PhantomData<&'input ()>,
     /// The source text being parsed — attached to diagnostics so the emitter
     /// can render `^`-underline context without a later copy.
     ///
@@ -180,7 +226,13 @@ pub struct Parser<'src, 'input> {
     tokens: Vec<SpannedToken<'src>>,
     cursor: TokenIndex,
     peeked: Option<Token<'src>>,
-    pending: Vec<Token<'src>>,
+    /// Span of the cached `peeked` token (parallel to `peeked`).
+    peeked_span: Option<Span>,
+    /// Span of the most recently consumed token (explicit last-consumed
+    /// span, independent of whether a lookahead is currently peeked).
+    last_consumed_span: Span,
+    /// Synthetic split tokens (e.g. `Gt` from `Shr`) retain their own span.
+    pending: Vec<SpannedToken<'src>>,
     pub diagnostics: Vec<Diagnostic<'src>>,
     /// Non-fatal diagnostics (e.g. deprecated syntax warnings).  Kept apart
     /// from `diagnostics` so a warning does not turn a successful parse into
@@ -189,6 +241,10 @@ pub struct Parser<'src, 'input> {
     pub warnings: Vec<Diagnostic<'src>>,
     recursion_depth: usize,
     max_recursion_depth: usize,
+    /// Number of currently-open generic argument lists (`<...>`). Used by the
+    /// `>>` disambiguator: at nesting depth >= 2 a `>>` can close both open
+    /// lists (e.g. `identity<Int<32>>(7)`) instead of being a shift operator.
+    generic_depth: usize,
     restrictions: ParseRestrictions,
     /// Once set after a top-level parse error, suppresses subsequent
     /// "unexpected token at top level" diagnostics until one item
@@ -215,19 +271,43 @@ pub struct Parser<'src, 'input> {
     pub doc_map: DocMap<'src>,
 }
 
-impl<'src, 'input> Parser<'src, 'input> {
-    // -------------------------------------------------------------------------
-    // Construction and token pipeline
-    // -------------------------------------------------------------------------
-
+impl<'src, 'input> Parser<'src, 'input, SyncParseArena<'input>> {
     pub fn new(
         source: &'src str,
         file_id: FileId,
         arena: &'input crate::arena::SyncArena<'input>,
     ) -> Self {
-        // Heuristic: on average, each token is ≈ 4 source bytes (identifier/keyword + delimiter).
-        // Guessing wrong only means one extra allocation (freed along with the parser); guessing right saves log(n) reallocation copies.
-        let token_cap = source.len() / 4 + 1;
+        Self::with_arena(source, file_id, SyncParseArena(arena))
+    }
+}
+
+impl<'src, 'input> Parser<'src, 'input, LocalParseArena<'input>> {
+    /// Parse into a directly borrowed, exclusively-owned bump.
+    ///
+    /// Used by the loader's self-referential per-file cell: the bump lives
+    /// in the cell owner, and `Parser` only needs a shared `&Bump` because
+    /// bumpalo's allocation methods take `&self`.  This type is deliberate
+    /// not `Send`/`Sync`, so it cannot leave the owner thread.
+    pub fn new_with_bump(
+        source: &'src str,
+        file_id: FileId,
+        bump: &'input bumpalo::Bump,
+    ) -> Self {
+        Self::with_arena(source, file_id, LocalParseArena(bump))
+    }
+}
+
+impl<'src, 'input, A: ParseArenaSource<'input>> Parser<'src, 'input, A> {
+    // -------------------------------------------------------------------------
+    // Construction and token pipeline
+    // -------------------------------------------------------------------------
+
+    fn with_arena(source: &'src str, file_id: FileId, arena: A) -> Self {
+        // Token density varies widely (comment/string-heavy files have far fewer
+        // tokens than source bytes).  A `len / 4` estimate implied ~10× the
+        // source size reserved up front (SpannedToken is ~40 bytes); cap the
+        // speculative reservation and let growth handle denser inputs.
+        let token_cap = (source.len() / 16).clamp(16, 1 << 20);
         let mut tokens = Vec::with_capacity(token_cap);
         let mut doc_map = DocMap::default();
         doc_map.file = file_id;
@@ -321,10 +401,10 @@ impl<'src, 'input> Parser<'src, 'input> {
         // to the doc channel instead.  The parser therefore never re-classifies gap substrings
         // (`gap.contains("//")`).  The runs arrive in source order (the lexer's `pos` advances
         // monotonically), which keeps the channel sorted for span queries.
-        for (start, end, kind) in lexer.take_trivia() {
+        for run in lexer.take_trivia() {
             doc_map.trivia.push(TriviaEntry {
-                span: mk_span(start, end),
-                kind,
+                span: mk_span(run.start as usize, run.end as usize),
+                kind: run.kind,
             });
         }
         // Loud at the definition site: every doc query binary-searches these channels, and a
@@ -333,16 +413,20 @@ impl<'src, 'input> Parser<'src, 'input> {
         doc_map.validate();
         Parser {
             arena,
+            _arena_lifetime: std::marker::PhantomData,
             source,
             file_id,
             tokens,
-            cursor: TokenIndex::ZERO,
+            cursor: TokenIndex::new(0),
             peeked: None,
+            peeked_span: None,
+            last_consumed_span: Span::new(file_id, 0, 0),
             pending: Vec::new(),
             diagnostics,
             warnings: Vec::new(),
             recursion_depth: 0,
             max_recursion_depth: 256,
+            generic_depth: 0,
             restrictions: ParseRestrictions::STMT_EXPR,
             cascade_suppressed: false,
             recovery: Recovery::Allowed,
@@ -402,15 +486,15 @@ impl<'src, 'input> Parser<'src, 'input> {
         Some(s)
     }
 
-    fn next_token(&mut self) -> Option<Token<'src>> {
+    fn next_token(&mut self) -> Option<(Token<'src>, Span)> {
         // Check the pending stack first (e.g. Shr-split Gt).
-        if let Some(tok) = self.pending.pop() {
-            return Some(tok);
+        if let Some(st) = self.pending.pop() {
+            return Some((st.token, st.span));
         }
         if self.cursor.as_usize() < self.tokens.len() {
             let st = &self.tokens[self.cursor.as_usize()];
             self.cursor = TokenIndex::new(self.cursor.as_usize() + 1);
-            Some(st.token.clone())
+            Some((st.token.clone(), st.span))
         } else {
             None
         }
@@ -418,20 +502,32 @@ impl<'src, 'input> Parser<'src, 'input> {
 
     fn peek(&mut self) -> &Option<Token<'src>> {
         if self.peeked.is_none() {
-            self.peeked = self.next_token();
+            if let Some((tok, span)) = self.next_token() {
+                self.peeked = Some(tok);
+                self.peeked_span = Some(span);
+            }
         }
         &self.peeked
     }
 
     fn advance(&mut self) -> Option<Token<'src>> {
-        let tok = match self.peeked.take() {
-            Some(tok) => Some(tok),
+        let consumed = match self.peeked.take() {
+            Some(tok) => Some((
+                tok,
+                self.peeked_span
+                    .take()
+                    .unwrap_or(self.last_consumed_span),
+            )),
             None => self.next_token(),
         };
-        if tok.is_some() {
-            self.progress += 1;
+        match consumed {
+            Some((tok, span)) => {
+                self.progress += 1;
+                self.last_consumed_span = span;
+                Some(tok)
+            }
+            None => None,
         }
-        tok
     }
 
     /// Return the token AFTER the one `peek()` would return
@@ -459,7 +555,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         );
         if !self.pending.is_empty() {
             if self.pending.len() > 1 {
-                return Some(&self.pending[self.pending.len() - 2]);
+                return Some(&self.pending[self.pending.len() - 2].token);
             }
             return self.tokens.get(self.cursor.as_usize()).map(|st| &st.token);
         }
@@ -467,17 +563,34 @@ impl<'src, 'input> Parser<'src, 'input> {
         self.tokens.get(self.cursor.as_usize()).map(|st| &st.token)
     }
 
-    fn span(&self) -> Span {
-        let c = self.cursor.as_usize();
-        if c > 0 && c - 1 < self.tokens.len() {
-            self.tokens[c - 1].span
-        } else if c < self.tokens.len() {
-            self.tokens[c].span
-        } else if !self.tokens.is_empty() {
-            self.tokens[self.tokens.len() - 1].span
-        } else {
-            Span::new(self.file_id, 0, 0)
+    /// Span of the next token that `peek()`/`advance()` would return.
+    /// Independent of whether a lookahead has been materialized: if a token
+    /// is already peeked its recorded span is used; otherwise the next
+    /// stream token (or a pending synthetic token) supplies it. At EOF this
+    /// falls back to the last token's span (or a zero span for empty input).
+    fn current_span(&self) -> Span {
+        if self.peeked.is_some() {
+            if let Some(span) = self.peeked_span {
+                return span;
+            }
         }
+        if let Some(st) = self.pending.last() {
+            return st.span;
+        }
+        if let Some(st) = self.tokens.get(self.cursor.as_usize()) {
+            return st.span;
+        }
+        self.tokens
+            .last()
+            .map(|st| st.span)
+            .unwrap_or_else(|| Span::new(self.file_id, 0, 0))
+    }
+
+    /// Span of the most recently consumed token. This is what construct-end
+    /// positions must use: peeking an operator or delimiter must never widen
+    /// an expression/item span to include the lookahead.
+    fn last_span(&self) -> Span {
+        self.last_consumed_span
     }
 
     // -------------------------------------------------------------------------
@@ -504,7 +617,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         "expected {want} but saw {found} — check for missing or extra tokens"
                     ))
                     .with_suggestion(format!("try adding {want} before the {found}"))
-                    .with_span(self.span()),
+                    .with_span(self.current_span()),
             )
         }
     }
@@ -521,13 +634,24 @@ impl<'src, 'input> Parser<'src, 'input> {
                 Ok(())
             }
             Some(Token::Shr) => {
+                let shr_span = self.current_span();
                 self.advance();
-                self.pending.push(Token::Gt);
+                // `>>` is two bytes: the first `>` closes the inner generic
+                // and the pending `>` closes the outer one. Give each half
+                // its exact byte range instead of both sharing the whole Shr.
+                let first_end = shr_span.start.saturating_add(1).min(shr_span.end);
+                let second_start = first_end;
+                self.last_consumed_span =
+                    Span::new(self.file_id, shr_span.start, first_end);
+                self.pending.push(SpannedToken {
+                    token: Token::Gt,
+                    span: Span::new(self.file_id, second_start, shr_span.end),
+                });
                 Ok(())
             }
             _ => Err(Diagnostic::error("expected '>'")
                 .with_code_str(ErrCode::E004)
-                .with_span(self.span())),
+                .with_span(self.current_span())),
         }
     }
 
@@ -569,17 +693,30 @@ impl<'src, 'input> Parser<'src, 'input> {
             // every live checkpoint site peeks first.)
             peeked: self.peeked.clone(),
             pending: self.pending.clone(),
+            peeked_span: self.peeked_span,
+            last_consumed_span: self.last_consumed_span,
+            generic_depth: self.generic_depth,
             progress: self.progress,
             sync_stall: self.sync_stall,
+            diagnostics_len: self.diagnostics.len(),
+            warnings_len: self.warnings.len(),
         }
     }
 
     fn restore(&mut self, cp: Checkpoint<'src>) {
         self.cursor = cp.cursor;
         self.peeked = cp.peeked;
+        self.peeked_span = cp.peeked_span;
+        self.last_consumed_span = cp.last_consumed_span;
         self.pending = cp.pending;
+        self.generic_depth = cp.generic_depth;
         self.progress = cp.progress;
         self.sync_stall = cp.sync_stall;
+        // Speculative parses must not leave ghost diagnostics/warnings:
+        // a branch that is rolled back may have pushed literal/lex errors
+        // before returning Err or a recovered error expression.
+        self.diagnostics.truncate(cp.diagnostics_len);
+        self.warnings.truncate(cp.warnings_len);
     }
 
     /// Try parsing with `f`. If `f` succeeds, keep the result and the
@@ -653,7 +790,7 @@ impl<'src, 'input> Parser<'src, 'input> {
     /// already thread `&mut self` through several levels — take the guard,
     /// call through it (it derefs to [`Parser`]), and the scope end undoes
     /// the push even on `?` early-return.
-    fn push_restrictions(&mut self, add: ParseRestrictions) -> RestrictionsGuard<'_, 'src, 'input> {
+    fn push_restrictions(&mut self, add: ParseRestrictions) -> RestrictionsGuard<'_, 'src, 'input, A> {
         // Save **before** the OR.  Saving after it stored `old | add` and `Drop` restored that,
         // so the guard never removed the restriction: after any `while let`, `NO_STRUCT_LITERAL`
         // leaked for the rest of the function and every later struct literal misparsed as a
@@ -708,25 +845,21 @@ impl<'src, 'input> Parser<'src, 'input> {
     /// continue after each error, so multiple diagnostics may be returned.
     #[must_use]
     pub fn parse_program(&mut self) -> Result<Program<'input, 'src>, Vec<Diagnostic<'src>>> {
-        // Take exclusive access to the backing bump for the whole parse: the
-        // raw `&Bump` threaded through the grammar is sound only while this
-        // scope holds `alloc_lock` (see `crate::arena`).  The scope drops at
-        // return, before any post-parse allocation, so it cannot deadlock the
-        // checker.
-        let scope = self.arena.scope();
-        // SAFETY: `parse_program_inner` only ever threads `bump` through the
-        // grammar as a parameter; it never stores the reference in the AST or
-        // anywhere else that outlives this call.  Values *allocated* through
-        // it are owned by the arena for `'input` and may safely escape.
-        let bump = unsafe { scope.bump_unchecked() };
-        self.parse_program_inner(bump)
+        // Sync mode takes exclusive access to the backing bump for the whole
+        // parse: the raw `&Bump` threaded through the grammar is sound only
+        // while this scope holds `alloc_lock` (see `crate::arena`).  The
+        // scope drops at return, before any post-parse allocation, so it
+        // cannot deadlock the checker.  Local mode has an exclusive owner and
+        // needs no lock.
+        let arena = self.arena;
+        arena.with_bump(|bump| self.parse_program_inner(bump))
     }
 
     fn parse_program_inner(
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Program<'input, 'src>, Vec<Diagnostic<'src>>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         let mut items: Vec<Item<'input>> = Vec::new();
         loop {
             match self.peek() {
@@ -751,7 +884,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 },
             }
         }
-        let end = self.span().end;
+        let end = self.last_span().end;
         let span = Span::new(self.file_id, start, end);
         for d in &mut self.warnings {
             if d.source().is_none() {

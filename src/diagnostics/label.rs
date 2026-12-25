@@ -93,13 +93,22 @@ impl<'a> From<String> for LabelText<'a> {
 
 /// Render a label slug into an owned `Cow` in the current language.
 fn resolve_slug(slug: &'static str, pairs: &[(&'static str, Cow<'_, str>)]) -> Cow<'static, str> {
+    let lang_idx = crate::diagnostics::i18n::Lang::current().index();
+    // A zero-argument slug's rendering is a cached `&'static str` per language.
+    // The general path *copied* that text into a fresh `String` to manufacture an
+    // `Owned` cow around text the cache already lends out borrowed — one
+    // allocation and a full copy per zero-arg label render, on the exact path
+    // the majority of kind-derived labels take (`label-not-in-scope`,
+    // `label-expected-bool`, `label-field-not-found`, …).  Borrowing it is
+    // byte-identical: the general path pushes exactly the cached text.
+    if pairs.is_empty()
+        && let Some(cached) =
+            crate::diagnostics::i18n::fluent::zero_arg_slug_at(slug, lang_idx)
+    {
+        return Cow::Borrowed(cached);
+    }
     let mut out = String::new();
-    crate::diagnostics::i18n::render_slug_ref_with(
-        crate::diagnostics::i18n::Lang::current().index(),
-        slug,
-        pairs,
-        &mut out,
-    );
+    crate::diagnostics::i18n::render_slug_ref_with(lang_idx, slug, pairs, &mut out);
     Cow::Owned(out)
 }
 

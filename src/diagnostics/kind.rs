@@ -450,6 +450,30 @@ impl ComptimeReason {
         self.slot() as u8
     }
 
+    /// The Fluent slug naming this reason — the **lazy** form of [`Self::as_str`].
+    ///
+    /// `as_str` resolves the slug through the per-language label cache and
+    /// returns the *text*; this returns the slug itself, so a label built from
+    /// it resolves at the render boundary and re-localizes when the language
+    /// changes.  The Comptime frame labels used to carry `as_str`'s frozen
+    /// text, which inverted the freeze windows the rest of the system follows
+    /// (messages freeze at humanize, labels resolve at render).
+    ///
+    /// The mapping is the same one `as_str`'s slug table encodes; the pin
+    /// `comptime_reason_slots_match_the_label_table` compares the two for
+    /// every variant, so a reorder here cannot desync from the table.
+    pub const fn slug(self) -> &'static str {
+        match self {
+            ComptimeReason::ComptimeBlock => "comptime-reason-block",
+            ComptimeReason::ComptimeFnDef => "comptime-reason-fndef",
+            ComptimeReason::ComptimeFnCall => "comptime-reason-fncall",
+            ComptimeReason::ComptimeTest => "comptime-reason-test",
+            ComptimeReason::Assertion => "comptime-reason-assert",
+            ComptimeReason::TypeInfo => "comptime-reason-typeinfo",
+            ComptimeReason::LayoutOf => "comptime-reason-layoutof",
+        }
+    }
+
     /// Human-readable description of this comptime context frame, resolved
     /// through Fluent so it follows the active
     /// [`Lang`](super::i18n::Lang).
@@ -994,7 +1018,7 @@ fn comptime_traceback_labels<'src>(
             labels.reserve(wanted.saturating_sub(1));
             reserved = true;
         }
-        labels.push(Label::secondary(tb, reason.as_str()));
+        labels.push(Label::secondary(tb, crate::diagnostics::LabelText::slug(reason.slug())));
     }
     // The marker is decided at push time: `dropped_new` is true iff the window elided a frame
     // whose content it does not show.  There is deliberately no separate cap belt: the window
@@ -1008,12 +1032,14 @@ fn comptime_traceback_labels<'src>(
     if traceback.dropped_new()
         && let Some(&last) = emitted_spans.last()
     {
+        // A **slug**, not the frozen bullet text: the marker is a locale-owned
+        // punctuation mark, and freezing it at humanize time inverted the
+        // freeze windows (messages freeze at humanize, labels resolve at
+        // render).  `comptime-frames-omitted` resolves to the same "· …" text
+        // through the zero-argument cache the other label slugs use.
         labels.push(Label::secondary(
             last,
-            format!(
-                "{} …",
-                crate::diagnostics::i18n::fluent::comptime_frame_bullet()
-            ),
+            crate::diagnostics::LabelText::slug("comptime-frames-omitted"),
         ));
     }
     labels
@@ -1055,22 +1081,59 @@ fn comptime_message_with_traceback<'src>(
         slug: "comptime-frame-bullet",
         pairs: smallvec::smallvec![],
     };
-    // Four layout parts up front, five per frame (`"\n"`, indent, bullet, gap, slug) and
-    // up to four for the truncation marker.  The old `4 + frames` under-provisioned by
-    // ~3x, so a 16-frame traceback regrew this ~130-byte-element vector twice and then
-    // shrank it again in `into_boxed_slice`.
-    let frames_cap = traceback.len().min(MAX_TRACEBACK_FRAMES);
+    // **Exact capacity.**  The emitted-frame count is not `traceback.len()`: the
+    // adjacent-run dedup below can skip frames, and the cap can stop the walk
+    // early, so the old `4 + 5 * frames_cap + 4` reserve over-booked by the
+    // skipped frames' worth of parts (and the marker term was booked even when
+    // no marker was emitted).
+    //
+    // The window holds at most `Traceback::WINDOW` frames and
+    // `MAX_TRACEBACK_FRAMES` equals it, so the *chosen* frames fit a fixed
+    // stack array — the exact part count is known before the vector is
+    // allocated, and the dedup rule exists in **one** place instead of two
+    // copies that could disagree.
+    let mut chosen: [Option<(ComptimeReason, Option<Span>)>; Traceback::WINDOW] =
+        [None; Traceback::WINDOW];
+    let mut count = 0usize;
+    let mut prev: Option<(ComptimeReason, Option<Span>)> = None;
+    // "Was anything **new** omitted?" — answered by the marker `dropped_new`, which the window sets
+    // at push time.  There used to be a `shown: SmallVec<..>` here collecting every printed frame so
+    // the marker could scan the tail; the window's `dropped_new` replaced that question, and the
+    // buffer became a dead 192-byte stack residue that still pushed once per printed frame.  Deleted
+    // rather than left as a misleading vestige.
+    let mut truncated = traceback.dropped_new();
+    for (reason, span) in traceback.iter() {
+        // Dedup **before** the cap: a frame identical to the last emitted one would be
+        // skipped anyway, so counting it against the budget both wasted a slot and —
+        // when it was the only remaining frame — printed a truncation marker for
+        // output that omitted nothing.
+        if prev == Some((*reason, *span)) {
+            continue;
+        }
+        if count == MAX_TRACEBACK_FRAMES {
+            // Unreachable with `WINDOW == MAX_TRACEBACK_FRAMES` (the window cannot hold more than
+            // the cap); the belt stays for a future divergence, and it must mark, because having
+            // stopped before the window's end genuinely omits retained frames.
+            truncated = true;
+            break;
+        }
+        prev = Some((*reason, *span));
+        chosen[count] = Some((*reason, *span));
+        count += 1;
+    }
     // Derived, not hand-summed.  Four parts before the frames (`msg`, blank line, header, leading
     // newline); the **first** frame contributes four (indent, bullet, gap, slug — it has no
     // separator), each later frame five (`"\n"` + those four), and the truncation marker four.
-    // At the cap that is 4 + 4 + 5 * (16 - 1) + 4 = 87 parts, while the reserve below is
-    // 4 + 5 * 16 + 4 = 88 — exactly one slot of slack.  (The old `8 + 5*frames` parenthetical
-    // claimed 87 vs 88, but 8 + 5*16 evaluates to 88; the formula, not the constant, was wrong.)
     const PARTS_BEFORE_FRAMES: usize = 4; // msg, blank line, header, leading newline
     const PARTS_PER_FRAME: usize = 5; // newline, indent, bullet, gap, slug
     const PARTS_FOR_MARKER: usize = 4;
-    let mut parts: Vec<DiagMessage<'src>> =
-        Vec::with_capacity(PARTS_BEFORE_FRAMES + PARTS_PER_FRAME * frames_cap + PARTS_FOR_MARKER);
+    // `5 * count - 1`: the first frame has no separator, so it contributes one
+    // fewer part than the rest.
+    let frame_parts = count.saturating_mul(PARTS_PER_FRAME).saturating_sub(1);
+    let marker_parts = if truncated { PARTS_FOR_MARKER } else { 0 };
+    let mut parts: Vec<DiagMessage<'src>> = Vec::with_capacity(
+        PARTS_BEFORE_FRAMES.saturating_add(frame_parts).saturating_add(marker_parts),
+    );
     parts.push(msg);
     parts.push(DiagMessage::Static(Cow::Borrowed("\n\n")));
     parts.push(DiagMessage::Slug {
@@ -1088,34 +1151,11 @@ fn comptime_message_with_traceback<'src>(
     // `None` frames are emitted as a visible line here, so they legitimately
     // interrupt a run; the labels path skips them *before* the run check, making
     // them transparent there.  Each behaviour matches what its surface shows.
-    let mut emitted = 0usize;
-    let mut prev: Option<(ComptimeReason, Option<Span>)> = None;
-    // "Was anything **new** omitted?" — answered by the marker `dropped_new`, which the window sets
-    // at push time.  There used to be a `shown: SmallVec<..>` here collecting every printed frame so
-    // the marker could scan the tail; the window's `dropped_new` replaced that question, and the
-    // buffer became a dead 192-byte stack residue that still pushed once per printed frame.  Deleted
-    // rather than left as a misleading vestige.
-    let mut truncated = traceback.dropped_new();
-    for (reason, span) in traceback.iter() {
-        // Dedup **before** the cap: a frame identical to the last emitted one would be
-        // skipped anyway, so counting it against the budget both wasted a slot and —
-        // when it was the only remaining frame — printed a truncation marker for
-        // output that omitted nothing.
-        if prev == Some((*reason, *span)) {
-            continue;
-        }
-        if emitted == MAX_TRACEBACK_FRAMES {
-            // Unreachable with `WINDOW == MAX_TRACEBACK_FRAMES` (the window cannot hold more than
-            // the cap); the belt stays for a future divergence, and it must mark, because having
-            // stopped before the window's end genuinely omits retained frames.
-            truncated = true;
-            break;
-        }
-        prev = Some((*reason, *span));
-        if emitted > 0 {
+    for (reason, span) in chosen[..count].iter().copied().flatten() {
+        // The separator goes before every frame but the first.
+        if parts.len() > PARTS_BEFORE_FRAMES {
             parts.push(DiagMessage::Static(Cow::Borrowed("\n")));
         }
-        emitted += 1;
         // Indent is layout; the bullet itself is a zero-arg slug resolved at render, so it
         // cannot freeze the construction-time locale the way a `Static` would.
         parts.push(DiagMessage::Static(Cow::Borrowed("  ")));

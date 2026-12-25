@@ -91,6 +91,23 @@ struct Prefetch<'a> {
     anchor_name: Option<&'a str>,
     /// Escaped length of the anchor's display name (`20` = the `fileId` fallback literal).
     anchor_esc: usize,
+    /// The diagnostic's **own** display name and its escaped length, resolved once.
+    ///
+    /// The estimator booked `esc(diag.file_name())` while the writer emitted
+    /// `diag.file_name()` and re-escaped it — two independent resolutions of
+    /// the same string, so the two passes could disagree about a name that
+    /// changed between them, and the escape scan ran twice per render.  One
+    /// resolved value closes both.
+    ///
+    /// This is **not** `anchor_esc`: the anchor's name comes from
+    /// `file_name_for(anchor_file)` (a *foreign* source's name, or no name at
+    /// all), while this is the diagnostic's own name.  The two coincide only
+    /// in the common case — a diagnostic with the constructor's default
+    /// `<input>` name has `anchor_esc == 20` (the `fileId` fallback) and a
+    /// top-level name of 7 bytes — so booking one for the other would
+    /// under-reserve.
+    file_name: &'a str,
+    file_name_esc: usize,
     /// Every **foreign** file this diagnostic names, resolved once: `(file, name, escaped_len)`.
     ///
     /// The writer and the estimator both resolved `file_name_for(sp.file)` per span-shaped object
@@ -129,16 +146,13 @@ impl<'a> Prefetch<'a> {
         let anchor_file = primary.first().map(|s| s.file);
         let anchor_name = anchor_file.and_then(|f| diag.file_name_for(f));
         let anchor_esc = anchor_name.map_or(20, esc);
+        let file_name = diag.file_name();
+        let file_name_esc = esc(file_name);
         let foreign_names: smallvec::SmallVec<[(crate::ast::FileId, &'a str, usize); 2]> = diag
-            .foreign_sources
-            .as_deref()
-            .map(|sources| {
-                sources
-                    .iter()
-                    .map(|(file, name, _)| (*file, name.as_ref(), esc(name.as_ref())))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .foreign_sources()
+            .iter()
+            .map(|(file, name, _)| (*file, name.as_ref(), esc(name.as_ref())))
+            .collect();
         let labels: smallvec::SmallVec<
             [(crate::ast::FileId, std::borrow::Cow<'a, str>, usize); 4],
         > = diag
@@ -158,6 +172,8 @@ impl<'a> Prefetch<'a> {
             anchor_file,
             anchor_name,
             anchor_esc,
+            file_name,
+            file_name_esc,
             foreign_names,
             labels,
         }
@@ -512,7 +528,7 @@ impl JsonRenderer {
         // and offsets are `u32`, so the first failing input is a ≥1.25 TB single-line source.
         // Escaped length of the file name: the writer emits it once at top level and once per
         // span-shaped object, so it is escaped once here and reused.
-        let fname = esc(diag.file_name());
+        let fname = pf.file_name_esc;
         // The writer resolves every span-shaped object's name through `Prefetch::name_for`, and
         // this mirrors it through `Prefetch::esc_for` — one resolved table shared by both passes,
         // so a foreign-span name can never be booked from one resolution and written from another.
@@ -888,9 +904,13 @@ impl JsonRenderer {
         // file (stable machine-readable id; the human header shows it too).  Bound once and
         // reused by the `callChain` block below: every other flat-field renderer here pins the
         // "one accessor call per field" contract, and this one called `file_name()` twice.
-        let file_name = diag.file_name();
+        //
+        // The name and its escape delta come from the shared `Prefetch` table, so the writer
+        // does not re-scan the string the estimator already scanned — and the two passes
+        // cannot disagree about which name is being written.
+        let file_name = pf.file_name;
         obj.key("file");
-        obj.string(file_name);
+        obj.string_with_extra(file_name, pf.file_name_esc.saturating_sub(file_name.len()));
 
         // span (+ 1-based line/column when the source is attached)
         if let Some(span) = diag.spans.first() {
@@ -1629,12 +1649,35 @@ impl<'a> JsonContainer<'a> {
     /// `close()` (which sets `closed = true` and so silences the tripwire) was the
     /// one exit path where a dangling key shipped as `"x": }`.
     fn repair_pending(&mut self) {
-        if self
-            .pending_value_at
-            .is_some_and(|mark| self.out.len() == mark)
-        {
+        if self.has_dangling_key() {
             self.out.push_str("null");
             self.pending_value_at = None;
+        }
+    }
+
+    /// Whether a key was written **without a value**.
+    ///
+    /// A key's value mark is the buffer length right after the key, and every
+    /// value write appends bytes — so "the buffer is still at the mark" *is*
+    /// "the value never arrived".  One predicate for the three sites that ask:
+    /// the byte booking in [`Self::key`], the repair in [`Self::element`] and
+    /// the repair in [`Self::repair_pending`].  They used to each re-derive
+    /// the comparison from the mark, so a change to the mark's meaning would
+    /// have to land in three places.
+    #[inline]
+    fn has_dangling_key(&self) -> bool {
+        self.pending_value_at.is_some_and(|mark| self.out.len() == mark)
+    }
+
+    /// Consume the value mark, reporting whether it was **dangling**.
+    ///
+    /// The mark is consumed either way: a value that arrived leaves the mark
+    /// stale-but-false, and clearing it is what keeps the next [`Self::key`]
+    /// from booking a repair it does not need.
+    fn take_dangling(&mut self) -> bool {
+        match self.pending_value_at.take() {
+            Some(mark) => self.out.len() == mark,
+            None => false,
         }
     }
 
@@ -1650,13 +1693,11 @@ impl<'a> JsonContainer<'a> {
         // otherwise write the separator and make `out.len() > mark`, after which no
         // repair path can fire and the stream is invalid.  One well-predicted
         // branch on a path that already does several `push_str`s.
-        if let Some(mark) = self.pending_value_at.take() {
+        if self.take_dangling() {
             // Only a *dangling* key is repaired: the flat helpers write their
             // value straight into `out` without clearing the marker, so any bytes
             // after the mark mean the value did arrive.
-            if self.out.len() == mark {
-                self.out.push_str("null");
-            }
+            self.out.push_str("null");
         }
         let truncate_to = self.out.len();
         let was_first = self.first;
@@ -1676,6 +1717,15 @@ impl<'a> JsonContainer<'a> {
 
     /// Begin an object field: [`element`](Self::element) plus `"key": `.
     fn key(&mut self, key: &str) {
+        // A key is an **object** field by construction: the array containers
+        // (`JsonContainer::array`) never call this, so a `key` on an array
+        // would emit `"k": ` inside a `[…]` — invalid JSON.  The check is
+        // structural (the container's own close bracket), so it cannot drift
+        // from the container's shape.
+        debug_assert_eq!(
+            self.close, '}',
+            "JsonContainer::key was called on an array container — a key is an object field"
+        );
         // One reserve covering **everything this call pushes**: `element()`'s separator, newline and
         // element indent plus this field's `"key": `.  The old shape reserved only the field's bytes
         // *after* `element()` had already pushed its own, so those pushes each re-checked capacity —
@@ -1692,14 +1742,7 @@ impl<'a> JsonContainer<'a> {
         // the exact byte count, not an over-booking.  Without it that repair was the one push on
         // this path outside the reserve, i.e. the one way `key()` could still reallocate after its
         // own "everything this call pushes" rule.
-        let repair = if self
-            .pending_value_at
-            .is_some_and(|mark| self.out.len() == mark)
-        {
-            4
-        } else {
-            0
-        };
+        let repair = if self.has_dangling_key() { 4 } else { 0 };
         self.out.reserve(prefix + key.len() + 4 + repair);
         self.element();
         self.out.push('"');

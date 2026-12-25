@@ -19,6 +19,10 @@ comptime-frame-offset = { $reason } (offset { $offset })
 # differ (a locale may prefer a bullet, a dash, or nothing); a leading space
 # cannot live in the frame templates themselves — Fluent trims pattern edges.
 comptime-frame-bullet = ·
+# Truncation marker for a comptime traceback whose window elided frames.  A
+# message reference, so the bullet stays locale-owned and the label resolves at
+# render time (a frozen copy would invert the freeze windows).
+comptime-frames-omitted = { comptime-frame-bullet } …
 trait-solver-error = trait solver error: { $msg }
 type-mismatch = type mismatch: expected `{ $expected }`, found `{ $found }`
 type-mismatch-reason = { type-mismatch } — { $reason }

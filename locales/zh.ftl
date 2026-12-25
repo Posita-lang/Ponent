@@ -16,6 +16,7 @@ comptime-call-stack-header = 编译期调用栈（最近调用在前）：
 comptime-frame = { $reason }
 comptime-frame-offset = { $reason }（偏移 { $offset }）
 comptime-frame-bullet = ·
+comptime-frames-omitted = { comptime-frame-bullet } …
 trait-solver-error = trait 求解器错误：{ $msg }
 type-mismatch = 类型不匹配：期望 `{ $expected }`，得到 `{ $found }`
 type-mismatch-reason = { type-mismatch } — { $reason }

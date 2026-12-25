@@ -124,7 +124,10 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
                 match arg {
                     crate::ast::GenericArg::Positional(ty)
                     | crate::ast::GenericArg::Named(_, ty) => visitor.visit_ty(ty),
-                    crate::ast::GenericArg::Const(ac) => visitor.visit_expr(ac.value),
+                    crate::ast::GenericArg::Const(ac)
+                    | crate::ast::GenericArg::NamedConst(_, ac) => {
+                        visitor.visit_expr(ac.value)
+                    }
                 }
             }
             for (name, e) in *fields {
@@ -182,7 +185,10 @@ pub fn walk_expr<'ast, 'input, V: Visitor<'ast, 'input>>(
                 match arg {
                     crate::ast::GenericArg::Positional(ty)
                     | crate::ast::GenericArg::Named(_, ty) => visitor.visit_ty(ty),
-                    crate::ast::GenericArg::Const(ac) => visitor.visit_expr(ac.value),
+                    crate::ast::GenericArg::Const(ac)
+                    | crate::ast::GenericArg::NamedConst(_, ac) => {
+                        visitor.visit_expr(ac.value)
+                    }
                 }
             }
             ()
@@ -355,6 +361,9 @@ pub fn walk_stmt<'ast, 'input, V: Visitor<'ast, 'input>>(
                         if let Some(d) = default {
                             visitor.visit_expr(d);
                         }
+                    }
+                    TypeParamKind::Ghost { ref ty } => {
+                        visitor.visit_ty(&ty);
                     }
                     TypeParamKind::Type | TypeParamKind::Lifetime => {}
                 }
@@ -591,6 +600,9 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
                             visitor.visit_expr(d);
                         }
                     }
+                    TypeParamKind::Ghost { ref ty } => {
+                        visitor.visit_ty(&ty);
+                    }
                     TypeParamKind::Type | TypeParamKind::Lifetime => {}
                 }
             }
@@ -633,6 +645,9 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
                             visitor.visit_expr(d);
                         }
                     }
+                    TypeParamKind::Ghost { ref ty } => {
+                        visitor.visit_ty(&ty);
+                    }
                     TypeParamKind::Type | TypeParamKind::Lifetime => {}
                 }
             }
@@ -668,6 +683,9 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
                         if let Some(d) = default {
                             visitor.visit_expr(d);
                         }
+                    }
+                    TypeParamKind::Ghost { ref ty } => {
+                        visitor.visit_ty(&ty);
                     }
                     TypeParamKind::Type | TypeParamKind::Lifetime => {}
                 }
@@ -767,6 +785,9 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
                             visitor.visit_expr(d);
                         }
                     }
+                    TypeParamKind::Ghost { ref ty } => {
+                        visitor.visit_ty(&ty);
+                    }
                     TypeParamKind::Type | TypeParamKind::Lifetime => {}
                 }
             }
@@ -839,6 +860,9 @@ pub fn walk_item<'ast, 'input, V: Visitor<'ast, 'input>>(
                         if let Some(d) = default {
                             visitor.visit_expr(d);
                         }
+                    }
+                    TypeParamKind::Ghost { ref ty } => {
+                        visitor.visit_ty(&ty);
                     }
                     TypeParamKind::Type | TypeParamKind::Lifetime => {}
                 }
@@ -951,6 +975,10 @@ pub fn walk_ty<'ast, 'input, V: Visitor<'ast, 'input>>(
                     GenericArg::Named(name, t) => {
                         visitor.visit_field_name(*name, span);
                         visitor.visit_ty(t);
+                    }
+                    GenericArg::NamedConst(name, ac) => {
+                        visitor.visit_field_name(*name, span);
+                        visitor.visit_expr(ac.value);
                     }
                     GenericArg::Positional(t) => {
                         visitor.visit_ty(t);
@@ -2497,6 +2525,7 @@ pub fn replace_ident_in_item<'input>(
                             &*arena.alloc(replace_ident_in_expr(arena, e, old, new).clone())
                         }),
                     },
+                    TypeParamKind::Ghost { ty } => TypeParamKind::Ghost { ty: ty.clone() },
                     TypeParamKind::Type => TypeParamKind::Type,
                     TypeParamKind::Lifetime => TypeParamKind::Lifetime,
                 },
@@ -2568,6 +2597,8 @@ pub fn replace_ident_in_item<'input>(
             .iter()
             .map(|m| TraitMethod {
                 name: m.name,
+                type_params: m.type_params.clone(),
+                attributes: m.attributes.clone(),
                 params: go_params(arena, m.params, old, new),
                 return_type: m.return_type.clone(),
                 body: m.body.map(|b| rewrite_block(arena, b, old, new)),
@@ -2587,6 +2618,7 @@ pub fn replace_ident_in_item<'input>(
             .iter()
             .map(|m| ImplMethod {
                 name: m.name,
+                type_params: m.type_params.clone(),
                 attributes: m.attributes.clone(),
                 params: go_params(arena, m.params, old, new),
                 return_type: m.return_type.clone(),

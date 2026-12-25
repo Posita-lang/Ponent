@@ -4,10 +4,10 @@ use super::*;
 use crate::lexer::Token;
 use smallvec::SmallVec;
 
-impl<'src, 'input> Parser<'src, 'input> {
+impl<'src, 'input, A: ParseArenaSource<'input>> Parser<'src, 'input, A> {
     /// Generate a diagnostic for an unexpected token, optionally with recovery.
     pub(super) fn unexpected_err(&mut self, expected: &Option<Token>) -> Option<Recovered> {
-        let span = self.span();
+        let span = self.current_span();
         let found = self.peek().clone();
         let found_str = match &found {
             // Source spelling, matching `Parser::expect` and `parse_item`'s fallback.

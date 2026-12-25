@@ -274,6 +274,7 @@ fn binder_free_in(name: Symbol, ty: &crate::ast::Type) -> bool {
                         binder_free_in(name, t)
                     }
                     crate::ast::GenericArg::Const(_) => false,
+                    crate::ast::GenericArg::NamedConst(_, ac) => expr_free_in(name, ac.value),
                 })
         }
         crate::ast::Type::Reference { inner, .. } => binder_free_in(name, inner),
@@ -336,18 +337,22 @@ fn generic_args_eq_ignoring_spans_renamed<'input>(
             (crate::ast::GenericArg::Const(ac1), crate::ast::GenericArg::Const(ac2)) => {
                 const_expr_eq_ignoring_spans(&ac1.value, &ac2.value)
             }
+            (
+                crate::ast::GenericArg::NamedConst(n1, ac1),
+                crate::ast::GenericArg::NamedConst(n2, ac2),
+            ) => n1 == n2 && const_expr_eq_ignoring_spans(&ac1.value, &ac2.value),
             _ => false,
         }
     }
+    fn is_named(x: &&crate::ast::GenericArg) -> bool {
+        matches!(
+            x,
+            crate::ast::GenericArg::Named(..) | crate::ast::GenericArg::NamedConst(..)
+        )
+    }
     // Purely positional (or const) arguments: compare by index — the order
     // is semantically meaningful for positional arguments.
-    if !a
-        .iter()
-        .any(|x| matches!(x, crate::ast::GenericArg::Named(..)))
-        && !b
-            .iter()
-            .any(|x| matches!(x, crate::ast::GenericArg::Named(..)))
-    {
+    if !a.iter().any(|x| is_named(&x)) && !b.iter().any(|x| is_named(&x)) {
         return a.len() == b.len()
             && a.iter()
                 .zip(b)
@@ -355,14 +360,8 @@ fn generic_args_eq_ignoring_spans_renamed<'input>(
     }
     // The non-named (positional/const) args keep their order; the named
     // args compare pairwise by name.
-    let a_pos: Vec<&crate::ast::GenericArg> = a
-        .iter()
-        .filter(|x| !matches!(x, crate::ast::GenericArg::Named(..)))
-        .collect();
-    let b_pos: Vec<&crate::ast::GenericArg> = b
-        .iter()
-        .filter(|x| !matches!(x, crate::ast::GenericArg::Named(..)))
-        .collect();
+    let a_pos: Vec<&crate::ast::GenericArg> = a.iter().filter(|x| !is_named(x)).collect();
+    let b_pos: Vec<&crate::ast::GenericArg> = b.iter().filter(|x| !is_named(x)).collect();
     if a_pos.len() != b_pos.len()
         || !a_pos
             .iter()
@@ -379,7 +378,16 @@ fn generic_args_eq_ignoring_spans_renamed<'input>(
         .iter()
         .filter_map(as_variant!(crate::ast::GenericArg::Named(n, t) => (n, t)))
         .collect();
+    let a_named_const: Vec<(&Symbol, &crate::ast::AnonConst)> = a
+        .iter()
+        .filter_map(as_variant!(crate::ast::GenericArg::NamedConst(n, ac) => (n, ac)))
+        .collect();
+    let b_named_const: Vec<(&Symbol, &crate::ast::AnonConst)> = b
+        .iter()
+        .filter_map(as_variant!(crate::ast::GenericArg::NamedConst(n, ac) => (n, ac)))
+        .collect();
     a_named.len() == b_named.len()
+        && a_named_const.len() == b_named_const.len()
         && a_named.iter().all(|(n1, t1)| {
             b_named
                 .iter()
@@ -387,6 +395,12 @@ fn generic_args_eq_ignoring_spans_renamed<'input>(
                 .is_some_and(|(_, t2)| {
                     type_eq_ignoring_spans_renamed(t1, t2, exists_params, symbols, rename)
                 })
+        })
+        && a_named_const.iter().all(|(n1, ac1)| {
+            b_named_const
+                .iter()
+                .find(|(n2, _)| *n2 == *n1)
+                .is_some_and(|(_, ac2)| const_expr_eq_ignoring_spans(&ac1.value, &ac2.value))
         })
 }
 

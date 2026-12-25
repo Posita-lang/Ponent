@@ -59,6 +59,41 @@ impl std::fmt::Display for ComptimeError {
 }
 
 impl ComptimeError {
+    /// Structured diagnostic kind for this evaluation error (shared by the
+    /// evaluator and the checker so comptime diagnostics stay lazy/localized).
+    pub(crate) fn kind(&self) -> crate::diagnostics::kind::ComptimeErrorKind {
+        use crate::diagnostics::kind::ComptimeErrorKind as K;
+        match self {
+            ComptimeError::StepLimitExceeded => K::StepLimitExceeded,
+            ComptimeError::DivisionByZero => K::DivisionByZero,
+            ComptimeError::Overflow => K::Overflow,
+            ComptimeError::TypeError(s) => K::TypeError(std::sync::Arc::from(s.as_str())),
+            ComptimeError::AssertionFailed(s) => K::AssertionFailed(std::sync::Arc::from(s.as_str())),
+            ComptimeError::UnknownIdentifier(s) => K::UnknownIdentifier(std::sync::Arc::from(s.as_str())),
+            ComptimeError::NotComptimeAllowed(s) => K::NotComptimeAllowed(std::sync::Arc::from(s.as_str())),
+            ComptimeError::Deferred => K::Deferred,
+            ComptimeError::Internal(s) => K::Internal(std::sync::Arc::from(s.as_str())),
+            ComptimeError::SandboxViolation(s) => K::SandboxViolation(std::sync::Arc::from(s.as_str())),
+            ComptimeError::MemoryLimitExceeded(s) => K::MemoryLimitExceeded(std::sync::Arc::from(s.as_str())),
+        }
+    }
+
+    pub(crate) fn code(&self) -> &'static str {
+        if matches!(self, ComptimeError::SandboxViolation(_)) {
+            "E081"
+        } else {
+            "E080"
+        }
+    }
+
+    /// Fatal kinds keep their fatal severity when rendered as diagnostics.
+    pub(crate) fn is_fatal(&self) -> bool {
+        matches!(
+            self,
+            ComptimeError::SandboxViolation(_) | ComptimeError::MemoryLimitExceeded(_)
+        )
+    }
+
     /// Create a `NotComptimeAllowed` error from a span context.
     pub fn not_allowed(msg: impl Into<String>) -> Self {
         ComptimeError::NotComptimeAllowed(msg.into())

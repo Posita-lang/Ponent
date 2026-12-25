@@ -10,9 +10,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub target: Option<String>,
 
-    /// Enable strict mode: all @trusted functions must have @link_proof or
-    /// @comptime_test evidence.  Unsafe operations and dynamic dispatch are
-    /// also restricted.  Recommended for safety-critical builds.
+    /// Enable strict mode: all @trusted functions must have an @link_proof
+    /// or internal machine-checked proof (@comptime_test is supplementary
+    /// evidence only).  Unsafe operations and dynamic dispatch are also
+    /// restricted.  Recommended for safety-critical builds.
     #[arg(long, global = true)]
     pub strict: bool,
 
@@ -108,7 +109,21 @@ pub enum Command {
     /// Parse, resolve, and type-check a source file without generating code.
     /// Exits 0 on success, 1 if any errors were reported.
     Check {
-        file: String,
+        /// Source file to check (omit when using `--project`).
+        file: Option<String>,
+        /// Check a multi-file project directory (`.ps` primary, `.pos` compatible):
+        /// scans modules, loads them, and validates import/export resolution.
+        #[arg(long, value_name = "DIR", conflicts_with = "file")]
+        project: Option<String>,
+        #[arg(long, help = "Output diagnostics as JSON (instead of colored text)")]
+        json: bool,
+    },
+    /// Scan and check a multi-file workspace directory (`.ps` / `.pos`).
+    /// Performs load/parse and import/export resolution for the whole tree,
+    /// and full type-checking for modules without cross-module imports.
+    Workspace {
+        /// Workspace/project root directory.
+        path: String,
         #[arg(long, help = "Output diagnostics as JSON (instead of colored text)")]
         json: bool,
     },

@@ -17,13 +17,77 @@ use crate::diagnostics::Diagnostic;
 use crate::diagnostics::ErrCode;
 use crate::hir::hir::{HirExpr, HirStmt};
 use crate::hir::place::place_is_prefix_of;
-use crate::hir::types::{FrozenPlace, LoanKind};
+use crate::hir::types::{FrozenPlace, LoanKind, ViewStep};
 use crate::symbol::Symbol;
 use std::collections::{HashMap, HashSet};
 
 /// Index-based block identifier (ante-style: cheap, stable).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct BlockId(pub usize);
+
+/// Span-aware non-Copy binding set: falls back to name sets for callers
+/// without binding facts, and uses BindingId identity at identifier spans
+/// when available (shadowing-safe).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct NonCopySet {
+    names: HashSet<Symbol>,
+    bindings: HashSet<crate::hir::types::BindingId>,
+    uses_by_span: HashMap<(crate::ast::FileId, u32, u32), crate::hir::types::BindingId>,
+    defs_by_span: HashMap<(crate::ast::FileId, u32, u32), crate::hir::types::BindingId>,
+}
+impl NonCopySet {
+    fn span_key(span: crate::ast::Span) -> (crate::ast::FileId, u32, u32) {
+        (span.file, span.start, span.end)
+    }
+    fn from_names(names: &[Symbol]) -> Self {
+        Self {
+            names: names.iter().copied().collect(),
+            ..Self::default()
+        }
+    }
+    fn from_facts(names: &[Symbol], facts: &crate::hir::polonius::BindingFacts) -> Self {
+        Self {
+            names: names.iter().copied().collect(),
+            bindings: facts.non_copy_bindings.iter().copied().collect(),
+            uses_by_span: facts
+                .uses
+                .iter()
+                .map(|(span, _, id)| (Self::span_key(*span), *id))
+                .collect(),
+            defs_by_span: facts
+                .defs
+                .iter()
+                .map(|(span, _, id)| (Self::span_key(*span), *id))
+                .collect(),
+        }
+    }
+    fn contains(&self, name: &Symbol) -> bool {
+        self.names.contains(name)
+    }
+    fn contains_at(&self, name: &Symbol, span: crate::ast::Span) -> bool {
+        if !self.bindings.is_empty()
+            && let Some(id) = self.uses_by_span.get(&Self::span_key(span))
+        {
+            return self.bindings.contains(id);
+        }
+        self.names.contains(name)
+    }
+    fn insert(&mut self, name: Symbol) {
+        self.names.insert(name);
+    }
+    fn insert_def(&mut self, name: Symbol, span: crate::ast::Span) {
+        self.names.insert(name);
+        if let Some(id) = self.defs_by_span.get(&Self::span_key(span)) {
+            self.bindings.insert(*id);
+        }
+    }
+    fn merge(&mut self, other: &Self) {
+        self.names.extend(other.names.iter().copied());
+        self.bindings.extend(other.bindings.iter().copied());
+        self.uses_by_span.extend(other.uses_by_span.iter().map(|(k, v)| (*k, *v)));
+        self.defs_by_span.extend(other.defs_by_span.iter().map(|(k, v)| (*k, *v)));
+    }
+}
 
 /// Terminator<'input> of a basic block: decides the successors.
 #[derive(Clone, Debug)]
@@ -473,22 +537,18 @@ pub(crate) fn check_cfg_moves(
     // processed so far.  (The previous global `&mut non_copy` let a later
     // block's introduction leak into earlier predecessors — an over-
     // approximation that flagged false use-after-moves on those paths.)
-    let mut block_non_copy: Vec<HashSet<Symbol>> = vec![HashSet::new(); n];
-    block_non_copy[0].extend(non_copy_roots.iter().copied());
+    let initial_non_copy = NonCopySet::from_facts(non_copy_roots, facts);
+    let mut block_non_copy: Vec<NonCopySet> = vec![NonCopySet::default(); n];
+    block_non_copy[0].merge(&initial_non_copy);
     loop {
         let mut changed = false;
         for b in 0..n {
-            let mut entry: HashSet<Symbol> = HashSet::new();
+            let mut entry = NonCopySet::default();
             for &p in cfg.predecessors(BlockId(b)) {
-                entry.extend(block_non_copy[p.0].iter().cloned());
+                entry.merge(&block_non_copy[p.0]);
             }
-            let mut out = entry.clone();
-            // `non_copy_roots` is the STATIC, resolved §Copy verdict for the
-            // function's bindings — it holds in every block.  The
-            // flow-sensitive growth below only adds bindings the type pass
-            // could not see; without this line the fixpoint rebuilds block 0's
-            // set from its (empty) predecessor set and drops the seed.
-            out.extend(non_copy_roots.iter().copied());
+            let mut out = entry;
+            out.merge(&initial_non_copy);
             propagate_block_non_copy(&cfg.blocks[b].stmts, &mut out);
             if out != block_non_copy[b] {
                 block_non_copy[b] = out;
@@ -571,26 +631,27 @@ pub(crate) fn check_cfg_moves(
 /// explicit `move`) introduces a non-Copy binding.  Extracted from the
 /// moved-set pass so the fixpoint iteration does not conflate the global
 /// non-Copy set with the per-block entry snapshot.
-fn propagate_block_non_copy<'input>(stmts: &[HirStmt<'input>], non_copy: &mut HashSet<Symbol>) {
+fn propagate_block_non_copy<'input>(stmts: &[HirStmt<'input>], non_copy: &mut NonCopySet) {
     for stmt in stmts {
         if let HirStmt::VariableDef {
             name: Some(n),
             value: Some(v),
+            span,
             ..
         } = stmt
         {
             let src_is_non_copy = match v.as_ref() {
-                HirExpr::Ident(src, _, _) => non_copy.contains(src),
+                HirExpr::Ident(src, _, src_span) => non_copy.contains_at(src, *src_span),
                 // `move` of a Copy value is a copy — it does not make the
                 // binding non-Copy.  (This pass has no const environment;
                 // the root symbol is all the Copy test needs.)
                 HirExpr::Move(inner, _, _) => hir_expr_place(inner)
                     .and_then(|p| place_root_symbol(&p))
-                    .is_some_and(|r| non_copy.contains(&r)),
+                    .is_some_and(|r| non_copy.contains_at(&r, inner.span())),
                 _ => false,
             };
             if src_is_non_copy {
-                non_copy.insert(*n);
+                non_copy.insert_def(*n, *span);
             }
         }
     }
@@ -673,29 +734,208 @@ fn collect_const_index_env(cfg: &CfgGraph, facts: &crate::hir::polonius::Binding
 fn check_expr_moves<'input>(
     expr: &HirExpr<'input>,
     moved: &mut HashSet<FrozenPlace>,
-    non_copy: &mut HashSet<Symbol>,
+    non_copy: &mut NonCopySet,
     errs: &mut Vec<String>,
     consts: &ConstIndexEnv,
 ) {
-    let mut read_places = Vec::new();
-    collect_read_places_into(expr, &mut read_places, consts);
-    for read_place in &read_places {
+    // Consuming aggregates are checked left-to-right so a second move of
+    // the same place inside one expression (`f(a, a)`, `(a, a)`,
+    // `S { x: a, y: a }`, nested calls) sees the mark inserted by the
+    // earlier sibling.  Non-consuming reads in the callee/receiver are
+    // checked before the arguments, matching evaluation order.
+    match expr {
+        HirExpr::Call { callee, args, .. } => {
+            let mut callee_reads = Vec::new();
+            collect_read_places_into(callee, &mut callee_reads, consts);
+            check_read_places(&callee_reads, moved, errs, None);
+            for arg in args {
+                check_expr_moves(arg, moved, non_copy, errs, consts);
+            }
+        }
+        HirExpr::Tuple(elems, _, _) | HirExpr::Array(elems, _, _) => {
+            for elem in elems {
+                check_expr_moves(elem, moved, non_copy, errs, consts);
+            }
+        }
+        HirExpr::StructLit { fields, .. } => {
+            for (_, value) in fields {
+                check_expr_moves(value, moved, non_copy, errs, consts);
+            }
+        }
+        HirExpr::EnumLit { payload, .. } => {
+            if let Some(payload) = payload {
+                check_expr_moves(payload, moved, non_copy, errs, consts);
+            }
+        }
+        _ => {
+            let mut read_places = Vec::new();
+            collect_read_places_into(expr, &mut read_places, consts);
+            check_read_places(&read_places, moved, errs, None);
+            mark_value_consumed(expr, non_copy, moved, consts);
+        }
+    }
+}
+
+fn check_consuming_expr<'input>(
+    expr: &HirExpr<'input>,
+    non_copy: &NonCopySet,
+    moved: &mut HashSet<FrozenPlace>,
+    local_consumed: &mut HashSet<FrozenPlace>,
+    errs: &mut Vec<String>,
+    consts: &ConstIndexEnv,
+) {
+    match expr {
+        HirExpr::Call { args, .. } => {
+            for arg in args {
+                check_consuming_expr(arg, non_copy, moved, local_consumed, errs, consts);
+            }
+        }
+        HirExpr::Tuple(elems, _, _) | HirExpr::Array(elems, _, _) => {
+            for elem in elems {
+                check_consuming_expr(elem, non_copy, moved, local_consumed, errs, consts);
+            }
+        }
+        HirExpr::StructLit { fields, .. } => {
+            for (_, value) in fields {
+                check_consuming_expr(value, non_copy, moved, local_consumed, errs, consts);
+            }
+        }
+        HirExpr::EnumLit { payload, .. } => {
+            if let Some(payload) = payload {
+                check_consuming_expr(payload, non_copy, moved, local_consumed, errs, consts);
+            }
+        }
+        HirExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        }
+        | HirExpr::IfLet {
+            scrutinee: cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let mut cond_reads = Vec::new();
+            collect_read_places_into(cond, &mut cond_reads, consts);
+            check_read_places(&cond_reads, local_consumed, errs, None);
+            let pre: HashSet<FrozenPlace> = moved.clone();
+            let mut merged: HashSet<FrozenPlace> = HashSet::new();
+            for branch in std::iter::once(then_branch.as_slice()).chain(
+                else_branch
+                    .as_deref()
+                    .into_iter(),
+            ) {
+                let mut branch_moved = moved.clone();
+                let mut branch_non_copy: NonCopySet = non_copy.clone();
+                check_block_moves(
+                    branch,
+                    &mut branch_moved,
+                    &mut branch_non_copy,
+                    errs,
+                    consts,
+                );
+                for p in branch_moved {
+                    if !pre.contains(&p) {
+                        merged.insert(p);
+                    }
+                }
+            }
+            for p in merged {
+                local_consumed.insert(p.clone());
+                moved.insert(p);
+            }
+        }
+        HirExpr::Match {
+            scrutinee, arms, ..
+        } => {
+            let mut scrut_reads = Vec::new();
+            collect_read_places_into(scrutinee, &mut scrut_reads, consts);
+            check_read_places(&scrut_reads, local_consumed, errs, None);
+            let pre: HashSet<FrozenPlace> = moved.clone();
+            let mut merged: HashSet<FrozenPlace> = HashSet::new();
+            for arm in arms {
+                let mut arm_moved = moved.clone();
+                let mut arm_local = local_consumed.clone();
+                if let Some(guard) = &arm.guard {
+                    check_consuming_expr(
+                        guard,
+                        non_copy,
+                        &mut arm_moved,
+                        &mut arm_local,
+                        errs,
+                        consts,
+                    );
+                }
+                check_consuming_expr(
+                    &arm.body,
+                    non_copy,
+                    &mut arm_moved,
+                    &mut arm_local,
+                    errs,
+                    consts,
+                );
+                for p in arm_moved {
+                    if !pre.contains(&p) {
+                        merged.insert(p);
+                    }
+                }
+            }
+            for p in merged {
+                local_consumed.insert(p.clone());
+                moved.insert(p);
+            }
+        }
+        _ => {
+            let mut reads = Vec::new();
+            collect_read_places_into(expr, &mut reads, consts);
+            check_read_places(&reads, local_consumed, errs, None);
+            let before: HashSet<FrozenPlace> = moved.clone();
+            mark_value_consumed(expr, non_copy, moved, consts);
+            for p in moved.iter() {
+                if !before.contains(p) {
+                    local_consumed.insert(p.clone());
+                }
+            }
+        }
+    }
+}
+
+fn mark_consumed_checked<'input>(
+    expr: &HirExpr<'input>,
+    non_copy: &NonCopySet,
+    moved: &mut HashSet<FrozenPlace>,
+    errs: &mut Vec<String>,
+    consts: &ConstIndexEnv,
+) {
+    let mut local_consumed = HashSet::new();
+    check_consuming_expr(expr, non_copy, moved, &mut local_consumed, errs, consts);
+}
+
+fn check_read_places(
+    read_places: &[FrozenPlace],
+    moved: &HashSet<FrozenPlace>,
+    errs: &mut Vec<String>,
+    hole_travels_place: Option<&FrozenPlace>,
+) {
+    for read_place in read_places {
+        let hole_travels = hole_travels_place == Some(read_place);
         if moved
             .iter()
-            .any(|mp| move_conflicts(mp, read_place, false))
+            .any(|mp| move_conflicts(mp, read_place, hole_travels))
         {
             let mut place_str = String::new();
             format_frozen_place(read_place, &mut place_str);
             errs.push(format!("use of moved value: `{}`", place_str));
         }
     }
-    mark_value_consumed(expr, non_copy, moved, consts);
 }
 
 fn check_terminator_moves<'input>(
     terminator: Option<&Terminator<'input>>,
     moved: &mut HashSet<FrozenPlace>,
-    non_copy: &mut HashSet<Symbol>,
+    non_copy: &mut NonCopySet,
     errs: &mut Vec<String>,
     consts: &ConstIndexEnv,
 ) {
@@ -707,7 +947,7 @@ fn check_terminator_moves<'input>(
 fn check_block_moves<'input>(
     stmts: &[HirStmt<'input>],
     moved: &mut HashSet<FrozenPlace>,
-    non_copy: &mut HashSet<Symbol>,
+    non_copy: &mut NonCopySet,
     errs: &mut Vec<String>,
     consts: &ConstIndexEnv,
 ) {
@@ -724,13 +964,13 @@ fn check_block_moves<'input>(
 /// statements let a moved value be used again (a double move).
 fn mark_value_consumed<'input>(
     v: &HirExpr<'input>,
-    non_copy: &HashSet<Symbol>,
+    non_copy: &NonCopySet,
     moved: &mut HashSet<FrozenPlace>,
     consts: &ConstIndexEnv,
 ) {
     match v {
-        HirExpr::Ident(src, _, _) => {
-            if non_copy.contains(src) {
+        HirExpr::Ident(src, _, span) => {
+            if non_copy.contains_at(src, *span) {
                 moved.insert(FrozenPlace::Root(*src));
             }
         }
@@ -740,7 +980,8 @@ fn mark_value_consumed<'input>(
             // worker's binding map is merged into the driver context after
             // the solve), so a Copy value is not consumed.
             if let Some(p) = hir_expr_place_with(inner, consts)
-                && place_root_symbol(&p).is_some_and(|r| non_copy.contains(&r))
+                && place_root_symbol(&p)
+                    .is_some_and(|r| non_copy.contains_at(&r, inner.span()))
             {
                 moved.insert(p);
             }
@@ -805,7 +1046,10 @@ fn move_conflicts(
         // A KNOWN element: a different known element is a sibling.
         (ConstIndex(mb, i), ConstIndex(rb, j)) if mb == rb && i != j => return false,
         // The hole travels through a whole-value MOVE, not through a read.
-        (ConstIndex(..), Root(_)) if hole_travels => return false,
+        // Any projected hole (ConstIndex/Field/Deref/Index) is carried by a
+        // move of its root aggregate; `hole_travels_place` is already
+        // restricted to Root reads by the caller.
+        (_, Root(_)) if hole_travels => return false,
         _ => {}
     }
     place_is_prefix_of(moved_place, read_place) || place_is_prefix_of(read_place, moved_place)
@@ -814,7 +1058,7 @@ fn move_conflicts(
 fn check_stmt_moves<'input>(
     stmt: &HirStmt<'input>,
     moved: &mut HashSet<FrozenPlace>,
-    non_copy: &mut HashSet<Symbol>,
+    non_copy: &mut NonCopySet,
     errs: &mut Vec<String>,
     consts: &ConstIndexEnv,
 ) {
@@ -883,25 +1127,28 @@ fn check_stmt_moves<'input>(
             value: Some(v),
             ..
         } => {
-            mark_value_consumed(v.as_ref(), non_copy, moved, consts);
+            mark_consumed_checked(v.as_ref(), non_copy, moved, errs, consts);
         }
         HirStmt::VariableDef {
             name: Some(n),
             value: Some(v),
+            span,
             ..
         } => {
             let src_is_non_copy = match v.as_ref() {
-                HirExpr::Ident(src, _, _) => non_copy.contains(src),
+                HirExpr::Ident(src, _, src_span) => {
+                    non_copy.contains_at(src, *src_span)
+                }
                 // `move` of a Copy value is a copy — it does not make the
                 // binding non-Copy.
                 HirExpr::Move(inner, _, _) => hir_expr_place_with(inner, consts)
                     .and_then(|p| place_root_symbol(&p))
-                    .is_some_and(|r| non_copy.contains(&r)),
+                    .is_some_and(|r| non_copy.contains_at(&r, inner.span())),
                 _ => false,
             };
-            mark_value_consumed(v.as_ref(), non_copy, moved, consts);
+            mark_consumed_checked(v.as_ref(), non_copy, moved, errs, consts);
             if src_is_non_copy {
-                non_copy.insert(*n);
+                non_copy.insert_def(*n, *span);
             }
             // Collect the aggregate's element holes BEFORE the retain below:
             // `let arr = move arr` shadows and moves the SAME name, so the
@@ -956,7 +1203,7 @@ fn check_stmt_moves<'input>(
             // { ... }`) — it was previously ignored (use-after-move false
             // negative).
             let mut pre = moved.clone();
-            mark_value_consumed(scrutinee, non_copy, &mut pre, consts);
+            mark_consumed_checked(scrutinee, non_copy, &mut pre, errs, consts);
             let mut merged: HashSet<FrozenPlace> = pre.clone();
             for arm in arms {
                 let mut am = pre.clone();
@@ -994,15 +1241,9 @@ fn check_stmt_moves<'input>(
             // Consume BEFORE clearing the target: for a self-assignment
             // (`arr = move arr`) the target's reinitialization must clear
             // the mark that the RHS consumption just inserted.
-            mark_value_consumed(value, non_copy, moved, consts);
+            mark_consumed_checked(value, non_copy, moved, errs, consts);
             if let Some(target_place) = hir_expr_place_with(target, consts) {
-                moved.remove(&target_place);
-                // If target is a Root (whole-variable assignment), clear all
-                // sub-place hollow marks for that variable.
-                if matches!(target_place, FrozenPlace::Root(_)) {
-                    moved
-                        .retain(|mp| !place_is_prefix_of(&target_place, mp) && *mp != target_place);
-                }
+                pack_reinitialized_place(moved, &target_place);
             }
             // A whole-value move into an ASSIGNMENT target re-binds the
             // aggregate too (`t = move arr`, `t[0] = move arr`): carry arr's
@@ -1020,13 +1261,31 @@ fn check_stmt_moves<'input>(
         // A `return` / bare expression statement also CONSUMES its
         // value (previously `_ => {}` — double moves passed).
         HirStmt::Return { value: Some(v), .. } => {
-            mark_value_consumed(v, non_copy, moved, consts);
+            mark_consumed_checked(v, non_copy, moved, errs, consts);
         }
         HirStmt::Expression(e) if !matches!(e.as_ref(), HirExpr::Match { .. }) => {
-            mark_value_consumed(e, non_copy, moved, consts);
+            mark_consumed_checked(e, non_copy, moved, errs, consts);
         }
         _ => {}
     }
+}
+
+/// PCG `pack` capability operation for a reinitialized place: assigning a
+/// DEFINITE place (root, field, or constant index) restores the whole
+/// sub-aggregate's capability, clearing every hole at or below it.  A
+/// dynamic-index target may alias an unknown element, so only its exact
+/// dynamic mark is cleared and constant-slot holes remain conservative.
+fn pack_reinitialized_place(
+    moved: &mut HashSet<FrozenPlace>,
+    target_place: &FrozenPlace,
+) {
+    let dynamic_target = matches!(target_place, FrozenPlace::Index(_));
+    moved.retain(|mp| {
+        if mp == target_place {
+            return false;
+        }
+        !(!dynamic_target && place_is_prefix_of(target_place, mp))
+    });
 }
 
 fn is_control_flow_expr(expr: &HirExpr<'_>) -> bool {
@@ -1099,7 +1358,7 @@ fn rewrite_branch_tail<'input>(
     out
 }
 
-fn used_vars_in_stmt<'input>(stmt: &HirStmt<'input>) -> Vec<Symbol> {
+pub(crate) fn used_vars_in_stmt<'input>(stmt: &HirStmt<'input>) -> Vec<Symbol> {
     let mut out = Vec::new();
     match stmt {
         HirStmt::VariableDef { value, else_branch, .. } => {
@@ -1841,6 +2100,66 @@ pub(crate) fn collect_borrow_data<'input>(
         crate::hir::types::SignatureFacts,
     )],
     ctx: &crate::hir::types::TypeContext<'input>,
+    non_copy: &[Symbol],
+) -> (
+    Vec<(
+        FrozenPlace,
+        Option<Symbol>,
+        LoanKind,
+        Point,
+        crate::ast::Span,
+        bool,
+        bool,
+    )>,
+    Vec<(FrozenPlace, Point, bool, crate::ast::Span)>,
+    Vec<(FrozenPlace, Option<Symbol>, Point)>,
+    HashMap<(usize, usize), usize>,
+) {
+    let set = NonCopySet::from_names(non_copy);
+    collect_borrow_data_with_set(cfg, registry, ctx, &set)
+}
+
+pub(crate) fn collect_borrow_data_with_facts<'input>(
+    cfg: &CfgGraph<'input>,
+    registry: &[(
+        Symbol,
+        bool,
+        Option<crate::hir::types::TypeId>,
+        Vec<usize>,
+        crate::hir::types::SignatureFacts,
+    )],
+    ctx: &crate::hir::types::TypeContext<'input>,
+    non_copy: &[Symbol],
+    facts: &crate::hir::polonius::BindingFacts,
+) -> (
+    Vec<(
+        FrozenPlace,
+        Option<Symbol>,
+        LoanKind,
+        Point,
+        crate::ast::Span,
+        bool,
+        bool,
+    )>,
+    Vec<(FrozenPlace, Point, bool, crate::ast::Span)>,
+    Vec<(FrozenPlace, Option<Symbol>, Point)>,
+    HashMap<(usize, usize), usize>,
+) {
+    let set = NonCopySet::from_facts(non_copy, facts);
+    collect_borrow_data_with_set(cfg, registry, ctx, &set)
+}
+
+fn collect_borrow_data_with_set<'input>(
+    cfg: &CfgGraph<'input>,
+    registry: &[(
+        Symbol,
+        bool,
+        Option<crate::hir::types::TypeId>,
+        Vec<usize>,
+        crate::hir::types::SignatureFacts,
+    )],
+    ctx: &crate::hir::types::TypeContext<'input>,
+    non_copy: &NonCopySet,
 ) -> (
     Vec<(
         FrozenPlace,
@@ -1898,6 +2217,7 @@ pub(crate) fn collect_borrow_data<'input>(
                 &mut kills,
                 registry,
                 ctx,
+                non_copy,
             );
             counts.insert((bi, si), next);
         }
@@ -1919,11 +2239,443 @@ pub(crate) fn collect_borrow_data<'input>(
                 &mut kills,
                 registry,
                 ctx,
+                non_copy,
             );
             counts.insert((bi, blk.stmts.len()), next);
         }
     }
+    // PCG-style composite argument projections: record the borrow source
+    // stored in each field of a composite local, then bind a callee's
+    // projected output borrow to the real caller source place.
+    let mut field_borrows: HashMap<(Symbol, Vec<Symbol>), (FrozenPlace, LoanKind)> =
+        HashMap::new();
+    for blk in cfg.blocks() {
+        for stmt in &blk.stmts {
+            match stmt {
+                HirStmt::VariableDef {
+                    name: Some(n),
+                    value: Some(v),
+                    ..
+                } => {
+                    record_composite_field_borrows(*n, &[], v, &mut field_borrows);
+                }
+                HirStmt::Assign {
+                    target, value, ..
+                } => {
+                    if let Some(FrozenPlace::Root(n)) = hir_expr_place(target) {
+                        record_composite_field_borrows(n, &[], value, &mut field_borrows);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (bi, blk) in cfg.blocks().iter().enumerate() {
+        for (si, stmt) in blk.stmts.iter().enumerate() {
+            let (bind, expr) = match stmt {
+                HirStmt::VariableDef {
+                    name: Some(n),
+                    value: Some(v),
+                    ..
+                } => (Some(*n), v.as_ref()),
+                HirStmt::Assign {
+                    target, value, ..
+                } => match hir_expr_place(target) {
+                    Some(FrozenPlace::Root(n)) => (Some(n), value.as_ref()),
+                    _ => (None, value.as_ref()),
+                },
+                _ => continue,
+            };
+            if let Some(bind) = bind {
+                let end_expr = counts
+                    .get(&(bi, si))
+                    .copied()
+                    .unwrap_or(2)
+                    .saturating_sub(1);
+                let pt = Point {
+                    block: BlockId(bi),
+                    stmt: si,
+                    expr: end_expr,
+                };
+                collect_projected_call_borrows(
+                    expr,
+                    bind,
+                    pt,
+                    &field_borrows,
+                    registry,
+                    ctx,
+                    &mut loans,
+                );
+            }
+        }
+    }
     (loans, events, kills, counts)
+}
+
+/// Partial Borrows / view-types call-site projection: when the callee method's
+/// summary names the receiver fields it accesses, issue the receiver loan on
+/// those field places instead of the whole referent. A reference-typed
+/// receiver is reborrowed through its deref, matching the method autoref.
+fn apply_view_steps(mut place: FrozenPlace, path: &[ViewStep]) -> FrozenPlace {
+    for step in path {
+        place = match step {
+            ViewStep::Field(field) => FrozenPlace::Field(Box::new(place), *field),
+            ViewStep::Deref => FrozenPlace::Deref(Box::new(place)),
+        };
+    }
+    place
+}
+
+fn perm_loan_kind(perm: crate::hir::types::ViewPerm) -> LoanKind {
+    if perm.is_mut() {
+        LoanKind::Exclusive
+    } else {
+        LoanKind::ReadOnly
+    }
+}
+
+fn merge_loan_entries(
+    dst: &mut Vec<(FrozenPlace, LoanKind)>,
+    src: Vec<(FrozenPlace, LoanKind)>,
+) {
+    for (place, kind) in src {
+        if let Some((_, existing)) = dst.iter_mut().find(|(p, _)| *p == place) {
+            if kind == LoanKind::Exclusive {
+                *existing = LoanKind::Exclusive;
+            }
+        } else {
+            dst.push((place, kind));
+        }
+    }
+}
+
+fn receiver_loan_places(
+    rcv: &HirExpr,
+    base: FrozenPlace,
+    sig: &crate::hir::types::SignatureFacts,
+    ctx: &crate::hir::types::TypeContext,
+) -> Vec<(FrozenPlace, LoanKind)> {
+    let fallback = if sig.input_borrow_mutable.first().copied().unwrap_or(false) {
+        LoanKind::Exclusive
+    } else {
+        LoanKind::ReadOnly
+    };
+    let Some(view) = sig.receiver_partial_paths.as_ref() else {
+        return vec![(base, fallback)];
+    };
+    if view.is_empty() {
+        return vec![(base, fallback)];
+    }
+    let fallback_base = base.clone();
+    let resolved = ctx.get(ctx.resolve_binding(rcv.ty()));
+    let bases: Vec<FrozenPlace> = match resolved {
+        crate::hir::types::TypeData::Ref { .. } => vec![FrozenPlace::Deref(Box::new(base))],
+        crate::hir::types::TypeData::InferVar { .. } => {
+            vec![base.clone(), FrozenPlace::Deref(Box::new(base))]
+        }
+        _ => vec![base],
+    };
+    let mut out = Vec::new();
+    for base in bases {
+        for (path, perm) in view.entries() {
+            let place = apply_view_steps(base.clone(), &path);
+            merge_loan_entries(&mut out, vec![(place, perm_loan_kind(perm))]);
+        }
+    }
+    if out.is_empty() {
+        vec![(fallback_base, fallback)]
+    } else {
+        out
+    }
+}
+
+/// Partial Borrows call-site projection for ordinary reference arguments:
+/// when a callee's accessible field paths are known, replace the whole-place
+/// argument borrow with per-field loans for an explicit `&mut expr`/`&expr`
+/// argument.  Method receivers are handled separately; their `positions`
+/// include the self slot at index 0, so explicit arguments shift by one.
+fn call_input_index(
+    sig: &crate::hir::types::SignatureFacts,
+    input_origin: u32,
+) -> usize {
+    let n = sig.input_borrow_mutable.len();
+    sig.universal_region
+        .iter()
+        .take(n)
+        .position(|&o| o == input_origin)
+        .unwrap_or(input_origin as usize)
+}
+
+pub(crate) fn refine_pb_places(
+    base: FrozenPlace,
+    view: Option<&crate::hir::types::ViewType>,
+    fallback_kind: LoanKind,
+) -> Vec<(FrozenPlace, LoanKind)> {
+    if let Some(view) = view {
+        if !view.is_empty() {
+            let mut out = Vec::new();
+            for (path, perm) in view.entries() {
+                let place = apply_view_steps(base.clone(), &path);
+                merge_loan_entries(&mut out, vec![(place, perm_loan_kind(perm))]);
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    vec![(base, fallback_kind)]
+}
+
+fn partial_arg_loans(
+    args: &[HirExpr],
+    positions: &[usize],
+    sig: &crate::hir::types::SignatureFacts,
+    ctx: &crate::hir::types::TypeContext,
+    is_method: bool,
+) -> HashMap<usize, Vec<(FrozenPlace, LoanKind)>> {
+    let mut out: HashMap<usize, Vec<(FrozenPlace, LoanKind)>> = HashMap::new();
+    for (input_idx, entry) in sig.input_partial_paths.iter().enumerate() {
+        let Some(view) = entry else { continue };
+        if view.is_empty() {
+            continue;
+        }
+        let Some(&param_pos) = positions.get(input_idx) else {
+            continue;
+        };
+        let arg_idx = if is_method {
+            let Some(idx) = param_pos.checked_sub(1) else {
+                continue;
+            };
+            idx
+        } else {
+            param_pos
+        };
+        let Some(arg) = args.get(arg_idx) else {
+            continue;
+        };
+        let HirExpr::UnaryOp { op, expr, .. } = arg else {
+            continue;
+        };
+        if !matches!(op, UnaryOp::RefMut | UnaryOp::Ro | UnaryOp::Ref) {
+            continue;
+        }
+        let Some(base) = hir_expr_place(expr) else {
+            continue;
+        };
+        let base = match (op, expr.as_ref()) {
+            (UnaryOp::Ro, HirExpr::Ident(name, _, _)) => {
+                FrozenPlace::Deref(Box::new(FrozenPlace::Root(*name)))
+            }
+            (UnaryOp::Ro, _) => FrozenPlace::Deref(Box::new(base)),
+            _ => base,
+        };
+        let mut places = Vec::new();
+        for (path, perm) in view.entries() {
+            let place = apply_view_steps(base.clone(), &path);
+            merge_loan_entries(&mut places, vec![(place, perm_loan_kind(perm))]);
+        }
+        if !places.is_empty() {
+            out.insert(arg_idx, places);
+        }
+    }
+    let _ = ctx;
+    out
+}
+
+fn record_composite_field_borrows(
+    name: Symbol,
+    path: &[Symbol],
+    value: &HirExpr,
+    out: &mut HashMap<(Symbol, Vec<Symbol>), (FrozenPlace, LoanKind)>,
+) {
+    match value {
+        HirExpr::StructLit { fields, .. } => {
+            for (field, val) in fields {
+                let mut next = path.to_vec();
+                next.push(*field);
+                record_composite_field_borrows(name, &next, val, out);
+            }
+        }
+        HirExpr::UnaryOp { op, expr, .. }
+            if matches!(op, UnaryOp::RefMut | UnaryOp::Ref | UnaryOp::Ro) =>
+        {
+            if let Some(place) = hir_expr_place(expr) {
+                let place = match (op, expr.as_ref()) {
+                    (UnaryOp::Ro, HirExpr::Ident(v, _, _)) => {
+                        FrozenPlace::Deref(Box::new(FrozenPlace::Root(*v)))
+                    }
+                    (UnaryOp::Ro, _) => FrozenPlace::Deref(Box::new(place)),
+                    _ => place,
+                };
+                out.insert((name, path.to_vec()), (place, borrow_kind(op)));
+            }
+        }
+        HirExpr::TypeAnnotated { expr, .. }
+        | HirExpr::Move(expr, _, _)
+        | HirExpr::Cast { expr, .. } => {
+            record_composite_field_borrows(name, path, expr, out)
+        }
+        _ => {}
+    }
+}
+
+fn collect_projected_call_borrows<'input>(
+    expr: &HirExpr<'input>,
+    bind: Symbol,
+    pt: Point,
+    field_borrows: &HashMap<(Symbol, Vec<Symbol>), (FrozenPlace, LoanKind)>,
+    registry: &[(
+        Symbol,
+        bool,
+        Option<crate::hir::types::TypeId>,
+        Vec<usize>,
+        crate::hir::types::SignatureFacts,
+    )],
+    ctx: &crate::hir::types::TypeContext<'input>,
+    loans: &mut Vec<(
+        FrozenPlace,
+        Option<Symbol>,
+        LoanKind,
+        Point,
+        crate::ast::Span,
+        bool,
+        bool,
+    )>,
+) {
+    match expr {
+        HirExpr::Call {
+            callee, args, ty, ..
+        } => {
+            if let Some((is_method, _receiver, positions, sig)) =
+                resolve_call(callee, args.len(), Some(*ty), registry, ctx)
+            {
+                let n_inputs = sig.input_borrow_mutable.len();
+                for &(input_origin, _out_origin) in &sig.known_placeholder_subset {
+                    let Some(input_idx) = sig
+                        .universal_region
+                        .iter()
+                        .take(n_inputs)
+                        .position(|&o| o == input_origin)
+                    else {
+                        continue;
+                    };
+                    let Some(path) = sig.input_paths.get(input_idx) else {
+                        continue;
+                    };
+                    if path.is_empty() {
+                        continue;
+                    }
+                    let Some(&pos) = positions.get(input_idx) else {
+                        continue;
+                    };
+                    let arg_idx = if is_method {
+                        let Some(idx) = pos.checked_sub(1) else {
+                            continue;
+                        };
+                        idx
+                    } else {
+                        pos
+                    };
+                    let Some(arg) = args.get(arg_idx) else {
+                        continue;
+                    };
+                    let inner = match arg {
+                        HirExpr::Move(inner, _, _) => inner.as_ref(),
+                        HirExpr::TypeAnnotated { expr, .. } => expr.as_ref(),
+                        other => other,
+                    };
+                    let Some(FrozenPlace::Root(var)) = hir_expr_place(inner) else {
+                        continue;
+                    };
+                    let Some((place, _map_kind)) =
+                        field_borrows.get(&(var, path.clone())).cloned()
+                    else {
+                        continue;
+                    };
+                    let kind = if sig
+                        .input_borrow_mutable
+                        .get(input_idx)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        LoanKind::Exclusive
+                    } else {
+                        LoanKind::ReadOnly
+                    };
+                    loans.push((
+                        place,
+                        Some(bind),
+                        kind,
+                        pt,
+                        arg.span(),
+                        true,
+                        false,
+                    ));
+                }
+            }
+            for arg in args {
+                collect_projected_call_borrows(
+                    arg,
+                    bind,
+                    pt,
+                    field_borrows,
+                    registry,
+                    ctx,
+                    loans,
+                );
+            }
+            collect_projected_call_borrows(
+                callee,
+                bind,
+                pt,
+                field_borrows,
+                registry,
+                ctx,
+                loans,
+            );
+        }
+        HirExpr::Move(inner, _, _)
+        | HirExpr::TypeAnnotated { expr: inner, .. }
+        | HirExpr::Cast { expr: inner, .. }
+        | HirExpr::UnaryOp { expr: inner, .. } => {
+            collect_projected_call_borrows(
+                inner,
+                bind,
+                pt,
+                field_borrows,
+                registry,
+                ctx,
+                loans,
+            );
+        }
+        HirExpr::Tuple(elems, _, _) | HirExpr::Array(elems, _, _) => {
+            for e in elems {
+                collect_projected_call_borrows(
+                    e,
+                    bind,
+                    pt,
+                    field_borrows,
+                    registry,
+                    ctx,
+                    loans,
+                );
+            }
+        }
+        HirExpr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_projected_call_borrows(
+                    v,
+                    bind,
+                    pt,
+                    field_borrows,
+                    registry,
+                    ctx,
+                    loans,
+                );
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Extract the PLACE from a HIR expression (the storage path being read,
@@ -2057,6 +2809,7 @@ fn collect_stmt<'input>(
         crate::hir::types::SignatureFacts,
     )],
     ctx: &crate::hir::types::TypeContext<'input>,
+    non_copy: &NonCopySet,
 ) {
     match stmt {
         HirStmt::VariableDef {
@@ -2184,19 +2937,21 @@ fn collect_stmt<'input>(
                     kills,
                     registry,
                     ctx,
+                    non_copy,
                 );
             } else if let Some(n) = name
                 && let HirExpr::Call {
                     callee,
                     args,
+                    ty,
                     // The comptime calls (`compute_size!()`) are
                     // compile-time — they never produce a runtime loan,
                     // so the cross-function A(ρ) freeze does not apply.
                     comptime: false,
                     ..
                 } = v.as_ref()
-                && let Some((_is_method, receiver, positions, sig)) =
-                    resolve_call(callee, registry, ctx)
+                && let Some((is_method, receiver, positions, sig)) =
+                    resolve_call(callee, args.len(), Some(*ty), registry, ctx)
             {
                 // The METHOD-CALL RECEIVER borrow (`v.push(...)` — the
                 // implicit `&mut v` / `&v`, rustc's receiver autoref):
@@ -2215,21 +2970,17 @@ fn collect_stmt<'input>(
                         // signature (`&mut self` → Exclusive, `&self` →
                         // ReadOnly) — its mutability is
                         // `input_borrow_mutable[0]`.
-                        let self_mut = sig.input_borrow_mutable.first().copied().unwrap_or(false);
-                        let kind = if self_mut {
-                            LoanKind::Exclusive
-                        } else {
-                            LoanKind::ReadOnly
-                        };
-                        // The receiver autoref is a TEMPORARY in rustc
-                        // (NLL): it dies at the end of the call's
-                        // statement, regardless of later uses of the
-                        // receiver variable — a later `obj.v = 2` is
-                        // legal.  Binding it to the receiver variable
-                        // would keep it live until the variable's last
-                        // use (the `b.put(b.get()); b.v = 2;` E110
-                        // over-rejection — rustc accepts).
-                        loans.push((p, None, kind, vpt, callee.span(), false, false));
+                        for (place, kind) in receiver_loan_places(rcv, p, &sig, ctx) {
+                            loans.push((
+                                place,
+                                None,
+                                kind,
+                                vpt,
+                                callee.span(),
+                                false,
+                                false,
+                            ));
+                        }
                     }
                 }
                 // The cross-function returned borrow — the callee's
@@ -2254,68 +3005,74 @@ fn collect_stmt<'input>(
                 // trailing mutation).  Their sub-expressions (index
                 // expressions, deref operands) are still reads and are
                 // traversed below.
-                let mut pb_loans: HashMap<usize, (FrozenPlace, LoanKind)> = HashMap::new();
-                for &(input_origin, _out_origin) in &sig.known_placeholder_subset {
-                    if let Some(&pos) = positions.get(input_origin as usize)
-                        && let Some(arg) = args.get(pos)
-                        && let Some(place) = hir_expr_place(arg)
-                    {
-                        // The input borrow's MUTABILITY decides the loan
-                        // kind: `&mut` inputs freeze the source exclusively;
-                        // read-only inputs (`&T`/`&ro`) only get a
-                        // `ReadOnly` loan (previously every
-                        // return-borrow was `Exclusive`, over-freezing
-                        // read-only functions).
-                        let kind = if sig
-                            .input_borrow_mutable
-                            .get(input_origin as usize)
-                            .copied()
-                            .unwrap_or(false)
-                        {
-                            LoanKind::Exclusive
+                let mut pb_loans: HashMap<Option<usize>, Vec<(FrozenPlace, LoanKind)>> =
+                    HashMap::new();
+                for &(input_origin, out_origin) in &sig.known_placeholder_subset {
+                    let input_idx = call_input_index(&sig, input_origin);
+                    if let Some(&pos) = positions.get(input_idx) {
+                        let is_self_recv = is_method && pos == 0;
+                        let arg_idx = if is_method { pos.checked_sub(1) } else { Some(pos) };
+                        let arg = if is_self_recv {
+                            receiver
                         } else {
-                            LoanKind::ReadOnly
+                            arg_idx.and_then(|idx| args.get(idx))
                         };
-                        // A BARE-REFERENCE argument (`set r3 = get2(r)` —
-                        // the callee's output derives from the input's
-                        // REFERENT, reborrowed inside the callee, not from
-                        // the reference CELL): wrap the place in a deref so
-                        // the referent resolution (polonius.rs) lands the
-                        // loan on the ultimate object (`a` for `r: &mut a`)
-                        // — the `a = 5` mutation-freeze parity (rustc
-                        // E0506).  Without the wrap the returned-borrow loan stays on
-                        // `Root(r)` and the write to the referent is never
-                        // seen (the cross-function reborrow hole).
-                        let place = match arg {
-                            HirExpr::Ident(name, _, _) => {
-                                FrozenPlace::Deref(Box::new(FrozenPlace::Root(*name)))
-                            }
-                            // An explicit `&ro r` ARGUMENT (`set s =
-                            // takes_shared(&ro r)` — the `&ro` itself is
-                            // the borrow, `r` a reference variable):
-                            // same referent-resolution wrap, so the
-                            // temporary returned-borrow loan lands on `a` and the
-                            // `a = 5` mutation-freeze is seen (E0506) —
-                            // mirroring the VariableDef/expression-level
-                            // borrow wraps above.
-                            HirExpr::UnaryOp {
-                                op: crate::ast::UnaryOp::Ro,
-                                expr,
-                                ..
-                            } => match expr.as_ref() {
+                        let Some(arg) = arg else { continue };
+                        let Some(base_place) = hir_expr_place(arg) else { continue };
+                        let places = if is_self_recv {
+                            receiver_loan_places(arg, base_place, &sig, ctx)
+                        } else {
+                            let fallback_kind = if sig
+                                .input_borrow_mutable
+                                .get(input_idx)
+                                .copied()
+                                .unwrap_or(false)
+                            {
+                                LoanKind::Exclusive
+                            } else {
+                                LoanKind::ReadOnly
+                            };
+                            let place = match arg {
                                 HirExpr::Ident(name, _, _) => {
                                     FrozenPlace::Deref(Box::new(FrozenPlace::Root(*name)))
                                 }
-                                // A non-Ident `&ro` ARGUMENT operand
-                                // (still reference-typed per E111) must
-                                // also land on the referent.
-                                _ => FrozenPlace::Deref(Box::new(place)),
-                            },
-                            _ => place,
+                                HirExpr::UnaryOp {
+                                    op: crate::ast::UnaryOp::Ro,
+                                    expr,
+                                    ..
+                                } => match expr.as_ref() {
+                                    HirExpr::Ident(name, _, _) => {
+                                        FrozenPlace::Deref(Box::new(FrozenPlace::Root(*name)))
+                                    }
+                                    _ => FrozenPlace::Deref(Box::new(base_place)),
+                                },
+                                _ => base_place,
+                            };
+                            let output_view = sig
+                                .output_partial_paths
+                                .iter()
+                                .find(|(origin, _)| *origin == out_origin)
+                                .and_then(|(_, view)| view.as_ref());
+                            refine_pb_places(
+                                place,
+                                output_view.or_else(|| {
+                                    sig.input_partial_paths
+                                        .get(input_idx)
+                                        .and_then(|v| v.as_ref())
+                                }),
+                                fallback_kind,
+                            )
                         };
-                        pb_loans.insert(pos, (place, kind));
+                        let key = if is_self_recv { None } else { arg_idx };
+                        match pb_loans.get_mut(&key) {
+                            Some(existing) => merge_loan_entries(existing, places),
+                            None => {
+                                pb_loans.insert(key, places);
+                            }
+                        }
                     }
                 }
+                let partial_args = partial_arg_loans(args, &positions, &sig, ctx, is_method);
                 // Traverse the call's sub-expressions (callee + args) so
                 // reads and temporary loans in arguments are observed —
                 // the top-level borrow registration above is not a
@@ -2324,32 +3081,35 @@ fn collect_stmt<'input>(
                 // same underlying borrow); only its operand's
                 // sub-expressions (reads) are traversed.
                 collect_expr(
-                    callee, pt, next, false, None, loans, events, kills, registry, ctx,
+                    callee, pt, next, false, None, loans, events, kills, registry, ctx, non_copy,
                 );
+                if let Some(places) = pb_loans.get(&None) {
+                    let apt = Point { expr: *next, ..pt };
+                    *next += 1;
+                    let span = callee.span();
+                    for (place, kind) in places {
+                        loans.push((place.clone(), Some(*n), *kind, apt, span, true, false));
+                    }
+                }
                 for (idx, arg) in args.iter().enumerate() {
-                    if let Some((place, kind)) = pb_loans.get(&idx) {
+                    if let Some(places) = pb_loans.get(&Some(idx)) {
                         // The returned-borrow loan is issued at the ARGUMENT's
                         // expression point (its root index, consumed
                         // here); the operand's sub-expressions are still
                         // walked (reads).
-                        loans.push((
-                            place.clone(),
-                            Some(*n),
-                            *kind,
-                            Point { expr: *next, ..pt },
-                            // Use the ARGUMENT's span — the
-                            // whole-call `v.span()` gave every returned-borrow loan
-                            // in one call the SAME span, so the E112
-                            // same-span exemption (polonius.rs:1804)
-                            // skipped the exclusivity conflict between
-                            // two DISTINCT `&mut a` arguments
-                            // (`set r = f(&mut a, &mut a)` — rustc
-                            // E0499).  Mirrors the expression arm below.
-                            arg.span(),
-                            true,
-                            false,
-                        ));
+                        let apt = Point { expr: *next, ..pt };
                         *next += 1;
+                        for (place, kind) in places {
+                            loans.push((
+                                place.clone(),
+                                Some(*n),
+                                *kind,
+                                apt,
+                                arg.span(),
+                                true,
+                                false,
+                            ));
+                        }
                         if let HirExpr::UnaryOp {
                             op: UnaryOp::RefMut | UnaryOp::Ro | UnaryOp::Ref,
                             expr,
@@ -2357,16 +3117,43 @@ fn collect_stmt<'input>(
                         } = arg
                         {
                             collect_target_reads(
-                                expr, pt, next, None, loans, events, kills, registry, ctx,
+                                expr, pt, next, None, loans, events, kills, registry, ctx, non_copy,
                             );
                         } else {
                             collect_expr(
-                                arg, pt, next, false, None, loans, events, kills, registry, ctx,
+                                arg, pt, next, false, None, loans, events, kills, registry, ctx, non_copy,
                             );
                         }
+                    } else if let Some(places) = partial_args.get(&idx)
+                        && let HirExpr::UnaryOp { op, expr, .. } = arg
+                    {
+                        let is_ro = matches!(op, UnaryOp::Ro);
+                        let apt = Point { expr: *next, ..pt };
+                        *next += 1;
+                        for (place, perm_kind) in places {
+                            let kind = if matches!(op, UnaryOp::RefMut)
+                                || *perm_kind == LoanKind::Exclusive
+                            {
+                                LoanKind::Exclusive
+                            } else {
+                                LoanKind::ReadOnly
+                            };
+                            loans.push((
+                                place.clone(),
+                                None,
+                                kind,
+                                apt,
+                                arg.span(),
+                                false,
+                                is_ro,
+                            ));
+                        }
+                        collect_target_reads(
+                            expr, pt, next, None, loans, events, kills, registry, ctx, non_copy,
+                        );
                     } else {
                         collect_expr(
-                            arg, pt, next, false, None, loans, events, kills, registry, ctx,
+                            arg, pt, next, false, None, loans, events, kills, registry, ctx, non_copy,
                         );
                     }
                 }
@@ -2382,10 +3169,11 @@ fn collect_stmt<'input>(
                     kills,
                     registry,
                     ctx,
+                    non_copy,
                 );
             } else {
                 collect_expr(
-                    v, pt, next, false, None, loans, events, kills, registry, ctx,
+                    v, pt, next, false, None, loans, events, kills, registry, ctx, non_copy,
                 );
             }
         }
@@ -2399,7 +3187,7 @@ fn collect_stmt<'input>(
             // reads `idx`) — reading a frozen index must be rejected.
             // They evaluate BEFORE the value (rustc's order), so the
             // target reads come first.
-            collect_target_reads(target, pt, next, None, loans, events, kills, registry, ctx);
+            collect_target_reads(target, pt, next, None, loans, events, kills, registry, ctx, non_copy);
             // If the value is a NEW borrow — bind it to the target.
             let mut bound_borrow = false;
             if let HirExpr::UnaryOp {
@@ -2428,12 +3216,12 @@ fn collect_stmt<'input>(
                 ));
                 // The borrow operand itself is not an ordinary read; still
                 // walk its place sub-expressions (e.g. an index read).
-                collect_target_reads(expr, pt, next, None, loans, events, kills, registry, ctx);
+                collect_target_reads(expr, pt, next, None, loans, events, kills, registry, ctx, non_copy);
                 bound_borrow = true;
             }
             if !bound_borrow {
                 collect_expr(
-                    value, pt, next, false, None, loans, events, kills, registry, ctx,
+                    value, pt, next, false, None, loans, events, kills, registry, ctx, non_copy,
                 );
             }
             // The WRITE event + the kills at the statement's FINAL
@@ -2472,14 +3260,14 @@ fn collect_stmt<'input>(
         }
         HirStmt::Return { value: Some(v), .. } => {
             collect_expr(
-                v, pt, next, false, None, loans, events, kills, registry, ctx,
+                v, pt, next, false, None, loans, events, kills, registry, ctx, non_copy,
             );
         }
         // Expression statements (bare `expr;` — including `leave with e;`)
         // READ their expression — the borrow-check must see the value's
         // reads/loans.
         HirStmt::Expression(expr) => collect_expr(
-            expr, pt, next, false, None, loans, events, kills, registry, ctx,
+            expr, pt, next, false, None, loans, events, kills, registry, ctx, non_copy,
         ),
         // Nested statement containers: recurse into their bodies so that
         // loans/events INSIDE comptime/isolate/unsafe blocks and nested
@@ -2491,7 +3279,7 @@ fn collect_stmt<'input>(
         | HirStmt::Isolate { body, .. }
         | HirStmt::Unsafe { body, .. } => {
             for stmt in body {
-                collect_stmt(stmt, pt, next, loans, events, kills, registry, ctx);
+                collect_stmt(stmt, pt, next, loans, events, kills, registry, ctx, non_copy);
             }
         }
         HirStmt::ScopeCleanup {
@@ -2501,15 +3289,15 @@ fn collect_stmt<'input>(
         } => {
             if let Some(cond) = when_condition {
                 collect_expr(
-                    cond, pt, next, false, None, loans, events, kills, registry, ctx,
+                    cond, pt, next, false, None, loans, events, kills, registry, ctx, non_copy,
                 );
             }
             for stmt in body {
-                collect_stmt(stmt, pt, next, loans, events, kills, registry, ctx);
+                collect_stmt(stmt, pt, next, loans, events, kills, registry, ctx, non_copy);
             }
         }
         HirStmt::GhostVariableDef { inner, .. } => {
-            collect_stmt(inner, pt, next, loans, events, kills, registry, ctx);
+            collect_stmt(inner, pt, next, loans, events, kills, registry, ctx, non_copy);
         }
         _ => {}
     }
@@ -2540,6 +3328,7 @@ fn collect_expr<'input>(
         crate::hir::types::SignatureFacts,
     )],
     ctx: &crate::hir::types::TypeContext<'input>,
+    non_copy: &NonCopySet,
 ) {
     // Every expression node consumes its own point (the pre-order
     // evaluation order — rustc's CFG points).
@@ -2553,12 +3342,12 @@ fn collect_expr<'input>(
         // them via check_stmt).
         HirExpr::Closure { body, .. } => {
             for stmt in body {
-                collect_stmt(stmt, pt, next, loans, events, kills, registry, ctx);
+                collect_stmt(stmt, pt, next, loans, events, kills, registry, ctx, non_copy);
             }
         }
         HirExpr::Task { block, .. } => {
             for stmt in block {
-                collect_stmt(stmt, pt, next, loans, events, kills, registry, ctx);
+                collect_stmt(stmt, pt, next, loans, events, kills, registry, ctx, non_copy);
             }
         }
         HirExpr::Ident(name, _, span) => {
@@ -2567,7 +3356,8 @@ fn collect_expr<'input>(
             // the top node (so `&mut a.b` frozen does not over-reject
             // reading a sibling `a.c`).
             if !in_place_base {
-                events.push((FrozenPlace::Root(*name), ept, true, *span));
+                let is_move = non_copy.contains_at(name, *span);
+                events.push((FrozenPlace::Root(*name), ept, !is_move, *span));
             }
         }
         HirExpr::UnaryOp { op, expr, span, .. }
@@ -2608,7 +3398,7 @@ fn collect_expr<'input>(
                 }
             }
             collect_expr(
-                expr, pt, next, true, bind, loans, events, kills, registry, ctx,
+                expr, pt, next, true, bind, loans, events, kills, registry, ctx, non_copy,
             );
         }
         HirExpr::FieldAccess { base, span, .. } => {
@@ -2618,7 +3408,7 @@ fn collect_expr<'input>(
                 }
             }
             collect_expr(
-                base, pt, next, true, bind, loans, events, kills, registry, ctx,
+                base, pt, next, true, bind, loans, events, kills, registry, ctx, non_copy,
             );
         }
         HirExpr::Index {
@@ -2630,24 +3420,26 @@ fn collect_expr<'input>(
                 }
             }
             collect_expr(
-                base, pt, next, true, bind, loans, events, kills, registry, ctx,
+                base, pt, next, true, bind, loans, events, kills, registry, ctx, non_copy,
             );
             collect_expr(
-                index, pt, next, false, bind, loans, events, kills, registry, ctx,
+                index, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
             );
         }
         HirExpr::UnaryOp { expr, .. } => collect_expr(
-            expr, pt, next, false, bind, loans, events, kills, registry, ctx,
+            expr, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
         ),
         HirExpr::BinaryOp { left, right, .. } => {
             collect_expr(
-                left, pt, next, false, bind, loans, events, kills, registry, ctx,
+                left, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
             );
             collect_expr(
-                right, pt, next, false, bind, loans, events, kills, registry, ctx,
+                right, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
             );
         }
-        HirExpr::Call { callee, args, .. } => {
+        HirExpr::Call {
+            callee, args, ty, ..
+        } => {
             // The METHOD-CALL RECEIVER loan (`obj.put(x)` — the implicit
             // `&mut obj` / `&obj` receiver autoref): issued at the
             // CALLEE's expression point (the FieldAccess node) — the
@@ -2657,22 +3449,16 @@ fn collect_expr<'input>(
             // ordered by the expression index).  The VariableDef arm
             // handles the CALL-AS-VALUE case itself (it does not recurse
             // here), so there is no duplicate registration.
-            if let Some((is_method, receiver, positions, sig)) = resolve_call(callee, registry, ctx)
+            if let Some((is_method, receiver, positions, sig)) =
+                resolve_call(callee, args.len(), Some(*ty), registry, ctx)
             {
                 if is_method
                     && let Some(rcv) = receiver
                     && let Some(p) = hir_expr_place(rcv)
                 {
-                    let self_mut = sig.input_borrow_mutable.first().copied().unwrap_or(false);
-                    let kind = if self_mut {
-                        LoanKind::Exclusive
-                    } else {
-                        LoanKind::ReadOnly
-                    };
-                    // The receiver autoref is a TEMPORARY in rustc (NLL):
-                    // it dies at the end of the call's statement (see the
-                    // collect_stmt Call branch for the rationale).
-                    loans.push((p, None, kind, ept, callee.span(), false, false));
+                    for (place, kind) in receiver_loan_places(rcv, p, &sig, ctx) {
+                        loans.push((place, None, kind, ept, callee.span(), false, false));
+                    }
                 }
                 // The returned-borrow-covered argument positions (a call NESTED inside
                 // an aggregate/argument — `set t = (get(&mut a), 1)`): the
@@ -2684,67 +3470,100 @@ fn collect_expr<'input>(
                 // would degrade to a temporary loan that dies at the
                 // statement's end — a mutation in the NEXT statement would
                 // be silently accepted (the temporary-borrow collapse).
-                let mut pb_loans: HashMap<usize, (FrozenPlace, LoanKind)> = HashMap::new();
-                for &(input_origin, _out_origin) in &sig.known_placeholder_subset {
-                    if let Some(&pos) = positions.get(input_origin as usize)
-                        && let Some(arg) = args.get(pos)
-                        && let Some(place) = hir_expr_place(arg)
-                    {
-                        let kind = if sig
-                            .input_borrow_mutable
-                            .get(input_origin as usize)
-                            .copied()
-                            .unwrap_or(false)
-                        {
-                            LoanKind::Exclusive
+                let mut pb_loans: HashMap<Option<usize>, Vec<(FrozenPlace, LoanKind)>> =
+                    HashMap::new();
+                for &(input_origin, out_origin) in &sig.known_placeholder_subset {
+                    let input_idx = call_input_index(&sig, input_origin);
+                    if let Some(&pos) = positions.get(input_idx) {
+                        let is_self_recv = is_method && pos == 0;
+                        let arg_idx = if is_method { pos.checked_sub(1) } else { Some(pos) };
+                        let arg = if is_self_recv {
+                            receiver
                         } else {
-                            LoanKind::ReadOnly
+                            arg_idx.and_then(|idx| args.get(idx))
                         };
-                        let place = match arg {
-                            HirExpr::Ident(name, _, _) => {
-                                FrozenPlace::Deref(Box::new(FrozenPlace::Root(*name)))
-                            }
-                            // An explicit `&ro r` ARGUMENT (`set s =
-                            // takes_shared(&ro r)` — the `&ro` itself is
-                            // the borrow, `r` a reference variable):
-                            // same referent-resolution wrap, so the
-                            // temporary returned-borrow loan lands on `a` and the
-                            // `a = 5` mutation-freeze is seen (E0506) —
-                            // mirroring the VariableDef/expression-level
-                            // borrow wraps above.
-                            HirExpr::UnaryOp {
-                                op: crate::ast::UnaryOp::Ro,
-                                expr,
-                                ..
-                            } => match expr.as_ref() {
+                        let Some(arg) = arg else { continue };
+                        let Some(base_place) = hir_expr_place(arg) else { continue };
+                        let places = if is_self_recv {
+                            receiver_loan_places(arg, base_place, &sig, ctx)
+                        } else {
+                            let fallback_kind = if sig
+                                .input_borrow_mutable
+                                .get(input_idx)
+                                .copied()
+                                .unwrap_or(false)
+                            {
+                                LoanKind::Exclusive
+                            } else {
+                                LoanKind::ReadOnly
+                            };
+                            let place = match arg {
                                 HirExpr::Ident(name, _, _) => {
                                     FrozenPlace::Deref(Box::new(FrozenPlace::Root(*name)))
                                 }
-                                // A non-Ident `&ro` ARGUMENT operand
-                                // (still reference-typed per E111) must
-                                // also land on the referent.
-                                _ => FrozenPlace::Deref(Box::new(place)),
-                            },
-                            _ => place,
+                                HirExpr::UnaryOp {
+                                    op: crate::ast::UnaryOp::Ro,
+                                    expr,
+                                    ..
+                                } => match expr.as_ref() {
+                                    HirExpr::Ident(name, _, _) => {
+                                        FrozenPlace::Deref(Box::new(FrozenPlace::Root(*name)))
+                                    }
+                                    _ => FrozenPlace::Deref(Box::new(base_place)),
+                                },
+                                _ => base_place,
+                            };
+                            let output_view = sig
+                                .output_partial_paths
+                                .iter()
+                                .find(|(origin, _)| *origin == out_origin)
+                                .and_then(|(_, view)| view.as_ref());
+                            refine_pb_places(
+                                place,
+                                output_view.or_else(|| {
+                                    sig.input_partial_paths
+                                        .get(input_idx)
+                                        .and_then(|v| v.as_ref())
+                                }),
+                                fallback_kind,
+                            )
                         };
-                        pb_loans.insert(pos, (place, kind));
+                        let key = if is_self_recv { None } else { arg_idx };
+                        match pb_loans.get_mut(&key) {
+                            Some(existing) => merge_loan_entries(existing, places),
+                            None => {
+                                pb_loans.insert(key, places);
+                            }
+                        }
                     }
                 }
+                let partial_args = partial_arg_loans(args, &positions, &sig, ctx, is_method);
                 collect_expr(
-                    callee, pt, next, false, bind, loans, events, kills, registry, ctx,
+                    callee, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
                 );
+                if let Some(places) = pb_loans.get(&None) {
+                    let apt = Point { expr: *next, ..pt };
+                    *next += 1;
+                    let span = callee.span();
+                    for (place, kind) in places {
+                        loans.push((place.clone(), bind, *kind, apt, span, true, false));
+                    }
+                }
                 for (idx, arg) in args.iter().enumerate() {
-                    if let Some((place, kind)) = pb_loans.get(&idx) {
-                        loans.push((
-                            place.clone(),
-                            bind,
-                            *kind,
-                            Point { expr: *next, ..pt },
-                            arg.span(),
-                            true,
-                            false,
-                        ));
+                    if let Some(places) = pb_loans.get(&Some(idx)) {
+                        let apt = Point { expr: *next, ..pt };
                         *next += 1;
+                        for (place, kind) in places {
+                            loans.push((
+                                place.clone(),
+                                bind,
+                                *kind,
+                                apt,
+                                arg.span(),
+                                true,
+                                false,
+                            ));
+                        }
                         if let HirExpr::UnaryOp {
                             op: UnaryOp::RefMut | UnaryOp::Ro | UnaryOp::Ref,
                             expr,
@@ -2752,26 +3571,53 @@ fn collect_expr<'input>(
                         } = arg
                         {
                             collect_target_reads(
-                                expr, pt, next, bind, loans, events, kills, registry, ctx,
+                                expr, pt, next, bind, loans, events, kills, registry, ctx, non_copy,
                             );
                         } else {
                             collect_expr(
-                                arg, pt, next, false, bind, loans, events, kills, registry, ctx,
+                                arg, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
                             );
                         }
+                    } else if let Some(places) = partial_args.get(&idx)
+                        && let HirExpr::UnaryOp { op, expr, .. } = arg
+                    {
+                        let is_ro = matches!(op, UnaryOp::Ro);
+                        let apt = Point { expr: *next, ..pt };
+                        *next += 1;
+                        for (place, perm_kind) in places {
+                            let kind = if matches!(op, UnaryOp::RefMut)
+                                || *perm_kind == LoanKind::Exclusive
+                            {
+                                LoanKind::Exclusive
+                            } else {
+                                LoanKind::ReadOnly
+                            };
+                            loans.push((
+                                place.clone(),
+                                None,
+                                kind,
+                                apt,
+                                arg.span(),
+                                false,
+                                is_ro,
+                            ));
+                        }
+                        collect_target_reads(
+                            expr, pt, next, bind, loans, events, kills, registry, ctx, non_copy,
+                        );
                     } else {
                         collect_expr(
-                            arg, pt, next, false, bind, loans, events, kills, registry, ctx,
+                            arg, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
                         );
                     }
                 }
             } else {
                 collect_expr(
-                    callee, pt, next, false, bind, loans, events, kills, registry, ctx,
+                    callee, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
                 );
                 for a in args {
                     collect_expr(
-                        a, pt, next, false, bind, loans, events, kills, registry, ctx,
+                        a, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
                     );
                 }
             }
@@ -2780,18 +3626,18 @@ fn collect_expr<'input>(
             scrutinee, arms, ..
         } => {
             collect_expr(
-                scrutinee, pt, next, false, bind, loans, events, kills, registry, ctx,
+                scrutinee, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
             );
             // The match arms' guards and bodies READ their expressions —
             // the borrow-check must see the arms' reads/loans  .
             for a in arms {
                 if let Some(g) = &a.guard {
                     collect_expr(
-                        g, pt, next, false, bind, loans, events, kills, registry, ctx,
+                        g, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
                     );
                 }
                 collect_expr(
-                    &a.body, pt, next, false, bind, loans, events, kills, registry, ctx,
+                    &a.body, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
                 );
             }
         }
@@ -2804,14 +3650,14 @@ fn collect_expr<'input>(
             ..
         } => {
             collect_expr(
-                cond, pt, next, false, bind, loans, events, kills, registry, ctx,
+                cond, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
             );
             for s in then_branch {
-                collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
+                collect_stmt(s, pt, next, loans, events, kills, registry, ctx, non_copy);
             }
             if let Some(e) = else_branch {
                 for s in e {
-                    collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
+                    collect_stmt(s, pt, next, loans, events, kills, registry, ctx, non_copy);
                 }
             }
         }
@@ -2822,37 +3668,37 @@ fn collect_expr<'input>(
             ..
         } => {
             collect_expr(
-                scrutinee, pt, next, false, bind, loans, events, kills, registry, ctx,
+                scrutinee, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
             );
             for s in then_branch {
-                collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
+                collect_stmt(s, pt, next, loans, events, kills, registry, ctx, non_copy);
             }
             if let Some(e) = else_branch {
                 for s in e {
-                    collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
+                    collect_stmt(s, pt, next, loans, events, kills, registry, ctx, non_copy);
                 }
             }
         }
         // The error-exit value (`leave with e`) is a READ of its expression
         // — the borrow-check must see the value's reads/loans.
         HirExpr::LeaveWith { expr, .. } => collect_expr(
-            expr, pt, next, false, bind, loans, events, kills, registry, ctx,
+            expr, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
         ),
         // The `catch` branches (the error handlers) READ their bodies —
         // the borrow-check must see the branch bodies' reads/loans.
         HirExpr::Catch { expr, branches, .. } => {
             collect_expr(
-                expr, pt, next, false, bind, loans, events, kills, registry, ctx,
+                expr, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
             );
             for b in branches {
                 for s in &b.body {
-                    collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
+                    collect_stmt(s, pt, next, loans, events, kills, registry, ctx, non_copy);
                 }
             }
         }
         HirExpr::Block(stmts, _, _) => {
             for s in stmts {
-                collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
+                collect_stmt(s, pt, next, loans, events, kills, registry, ctx, non_copy);
             }
         }
         // Aggregates and other expression forms: recurse so loans/events
@@ -2862,27 +3708,55 @@ fn collect_expr<'input>(
         HirExpr::Tuple(elems, _, _) | HirExpr::Array(elems, _, _) => {
             for el in elems {
                 collect_expr(
-                    el, pt, next, false, bind, loans, events, kills, registry, ctx,
+                    el, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
                 );
             }
         }
         HirExpr::StructLit { fields, .. } => {
             for (_, val) in fields {
                 collect_expr(
-                    val, pt, next, false, bind, loans, events, kills, registry, ctx,
+                    val, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
                 );
             }
         }
         HirExpr::EnumLit { payload, .. } => {
             if let Some(p) = payload {
                 collect_expr(
-                    p, pt, next, false, bind, loans, events, kills, registry, ctx,
+                    p, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
                 );
             }
         }
-        HirExpr::Move(inner, _, _) => collect_expr(
-            inner, pt, next, false, bind, loans, events, kills, registry, ctx,
-        ),
+        HirExpr::Move(inner, ty, span) => {
+            // Phase B's TypeContext has already undone the body's inference
+            // variables, so `ty` can still be an InferVar here. The checker
+            // captured the resolved Copy verdict as `non_copy_roots` instead.
+            let non_copy_move = hir_expr_place(e)
+                .and_then(|p| place_root_symbol(&p))
+                .is_some_and(|root| non_copy.contains_at(&root, *span));
+            let _ = ty;
+            if !non_copy_move {
+                // `move` of a Copy value is a copy (SYNTAX.md §Copy): no
+                // destructive access, so it must not invalidate loans.
+                collect_expr(
+                    inner, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
+                );
+            } else {
+                // A `move` of a non-Copy place is a destructive access: it
+                // invalidates every overlapping loan (shared or exclusive),
+                // matching Polonius loan semantics (read/write/move all
+                // conflict while a loan is live) and Rust's E0505. Treating
+                // it as an ordinary read only checked exclusive loans,
+                // letting `let r = &a; let b = move a;` through.
+                if !in_place_base
+                    && let Some(p) = hir_expr_place(e)
+                {
+                    events.push((p, ept, false, *span));
+                }
+                collect_expr(
+                    inner, pt, next, true, bind, loans, events, kills, registry, ctx, non_copy,
+                );
+            }
+        }
         HirExpr::Cast { expr, .. }
         | HirExpr::TypeAnnotated { expr, .. }
         | HirExpr::Try { expr, .. }
@@ -2891,34 +3765,34 @@ fn collect_expr<'input>(
         | HirExpr::PolyBox { expr, .. }
         | HirExpr::PolyUnbox { expr, .. }
         | HirExpr::Return { value: expr, .. } => collect_expr(
-            expr, pt, next, false, bind, loans, events, kills, registry, ctx,
+            expr, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
         ),
         HirExpr::Range { start, end, .. } => {
             if let Some(s) = start {
                 collect_expr(
-                    s, pt, next, false, bind, loans, events, kills, registry, ctx,
+                    s, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
                 );
             }
             if let Some(e) = end {
                 collect_expr(
-                    e, pt, next, false, bind, loans, events, kills, registry, ctx,
+                    e, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
                 );
             }
         }
         HirExpr::AttrAccess { base, .. } => collect_expr(
-            base, pt, next, false, bind, loans, events, kills, registry, ctx,
+            base, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
         ),
         HirExpr::Quantified { range, body, .. } => {
             collect_expr(
-                range, pt, next, false, bind, loans, events, kills, registry, ctx,
+                range, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
             );
             collect_expr(
-                body, pt, next, false, bind, loans, events, kills, registry, ctx,
+                body, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
             );
         }
         HirExpr::UnsafeBlock { body, .. } => {
             for s in body {
-                collect_stmt(s, pt, next, loans, events, kills, registry, ctx);
+                collect_stmt(s, pt, next, loans, events, kills, registry, ctx, non_copy);
             }
         }
         _ => {}
@@ -2952,22 +3826,23 @@ fn collect_target_reads<'input>(
         crate::hir::types::SignatureFacts,
     )],
     ctx: &crate::hir::types::TypeContext<'input>,
+    non_copy: &NonCopySet,
 ) {
     match e {
         HirExpr::Index { base, index, .. } => {
-            collect_target_reads(base, pt, next, bind, loans, events, kills, registry, ctx);
+            collect_target_reads(base, pt, next, bind, loans, events, kills, registry, ctx, non_copy);
             collect_expr(
-                index, pt, next, false, bind, loans, events, kills, registry, ctx,
+                index, pt, next, false, bind, loans, events, kills, registry, ctx, non_copy,
             );
         }
         HirExpr::FieldAccess { base, .. } => {
-            collect_target_reads(base, pt, next, bind, loans, events, kills, registry, ctx)
+            collect_target_reads(base, pt, next, bind, loans, events, kills, registry, ctx, non_copy)
         }
         HirExpr::UnaryOp {
             op: UnaryOp::Deref,
             expr,
             ..
-        } => collect_target_reads(expr, pt, next, bind, loans, events, kills, registry, ctx),
+        } => collect_target_reads(expr, pt, next, bind, loans, events, kills, registry, ctx, non_copy),
         _ => {}
     }
 }
@@ -2980,8 +3855,121 @@ fn collect_target_reads<'input>(
 /// structural because `TypeId` is an arena index (not hash-consed) —
 /// two separately-resolved copies of the same nominal type have
 /// different ids, so they must be compared via the resolved `TypeData`.
+fn structural_deref_type(
+    ctx: &crate::hir::types::TypeContext,
+    mut ty: crate::hir::types::TypeId,
+) -> crate::hir::types::TypeId {
+    ty = ctx.resolve_binding(ty);
+    loop {
+        match ctx.get(ty) {
+            crate::hir::types::TypeData::Ref { ty: inner, .. } => {
+                ty = ctx.resolve_binding(*inner)
+            }
+            _ => return ty,
+        }
+    }
+}
+
+fn call_arity_matches(
+    sig: &crate::hir::types::SignatureFacts,
+    is_method: bool,
+    args_len: usize,
+) -> bool {
+    if sig.param_count == 0 {
+        return true; // AST/manual facts may not carry the count
+    }
+    let expected = if is_method {
+        sig.param_count.saturating_sub(1)
+    } else {
+        sig.param_count
+    };
+    expected == args_len
+}
+
+fn call_return_matches(
+    ctx: &crate::hir::types::TypeContext,
+    call_ty: Option<crate::hir::types::TypeId>,
+    sig: &crate::hir::types::SignatureFacts,
+) -> bool {
+    let Some(call_ty) = call_ty else { return true };
+    let Some(ret) = sig.return_type else {
+        return true;
+    };
+    let call_resolved = ctx.resolve_binding(call_ty);
+    if matches!(
+        ctx.get(call_resolved),
+        crate::hir::types::TypeData::InferVar { .. } | crate::hir::types::TypeData::Error
+    ) {
+        return true;
+    }
+    let ret_resolved = ctx.resolve_binding(ret);
+    ctx.get(call_resolved) == ctx.get(ret_resolved)
+}
+
+fn merge_call_candidates(
+    candidates: &[&(
+        Symbol,
+        bool,
+        Option<crate::hir::types::TypeId>,
+        Vec<usize>,
+        crate::hir::types::SignatureFacts,
+    )],
+) -> Option<(Vec<usize>, crate::hir::types::SignatureFacts)> {
+    let first = candidates.first()?;
+    let positions = first.3.clone();
+    let mut merged = first.4.clone();
+    for entry in candidates.iter().skip(1) {
+        if entry.3 != positions {
+            return None;
+        }
+        if entry.4.param_count != merged.param_count
+            || entry.4.return_type != merged.return_type
+            || entry.4.universal_region != merged.universal_region
+            || entry.4.known_placeholder_subset != merged.known_placeholder_subset
+            || entry.4.input_paths != merged.input_paths
+            || entry.4.input_borrow_mutable != merged.input_borrow_mutable
+            || entry.4.input_partial_paths.len() != merged.input_partial_paths.len()
+        {
+            return None;
+        }
+        let merge_opt_view = |slot: &mut Option<crate::hir::types::ViewType>,
+                              other: &Option<crate::hir::types::ViewType>| {
+            match (slot.as_mut(), other) {
+                (Some(cur), Some(other_view)) => {
+                    cur.merge_from(other_view);
+                }
+                (_, None) => *slot = None,
+                (None, Some(_)) => {}
+            }
+        };
+        merge_opt_view(
+            &mut merged.receiver_partial_paths,
+            &entry.4.receiver_partial_paths,
+        );
+        for (slot, other) in merged
+            .input_partial_paths
+            .iter_mut()
+            .zip(entry.4.input_partial_paths.iter())
+        {
+            merge_opt_view(slot, other);
+        }
+        if entry.4.output_partial_paths.len() == merged.output_partial_paths.len() {
+            for ((_, a), (_, b)) in merged
+                .output_partial_paths
+                .iter_mut()
+                .zip(entry.4.output_partial_paths.iter())
+            {
+                merge_opt_view(a, b);
+            }
+        }
+    }
+    Some((positions, merged))
+}
+
 fn resolve_call<'a, 'input>(
     callee: &'a HirExpr<'input>,
+    args_len: usize,
+    call_ty: Option<crate::hir::types::TypeId>,
     registry: &'a [(
         Symbol,
         bool,
@@ -2993,32 +3981,102 @@ fn resolve_call<'a, 'input>(
 ) -> Option<(
     bool,
     Option<&'a HirExpr<'input>>,
-    &'a Vec<usize>,
-    &'a crate::hir::types::SignatureFacts,
+    Vec<usize>,
+    crate::hir::types::SignatureFacts,
 )> {
     let (fname, is_method, receiver) = match callee {
         HirExpr::Ident(fn_name, _, _) => (fn_name, false, None),
-        // The method calls: `obj.method(args)` — the callee is a field
-        // access; the method name is the field, the BASE is the receiver
-        // (its implicit borrow — rustc's autoref).
         HirExpr::FieldAccess { base, field, .. } => (field, true, Some(base.as_ref())),
         _ => return None,
     };
-    registry
-        .iter()
-        .find(|(nm, is_m, rcv, _, _)| {
-            nm == fname
-                && *is_m == is_method
-                && match (is_method, rcv) {
-                    (true, Some(rty)) => match receiver {
-                        Some(r) => ctx.get(*rty) == ctx.get(r.ty()),
-                        None => false,
-                    },
-                    (false, None) => true,
-                    _ => false,
+    let receiver_resolved = receiver.map(|r| structural_deref_type(ctx, r.ty()));
+    let receiver_unresolved = receiver_resolved.is_some_and(|ty| {
+        matches!(
+            ctx.get(ty),
+            crate::hir::types::TypeData::InferVar { .. } | crate::hir::types::TypeData::Error
+        )
+    });
+    let disambiguate = |entry: &'a (
+        Symbol,
+        bool,
+        Option<crate::hir::types::TypeId>,
+        Vec<usize>,
+        crate::hir::types::SignatureFacts,
+    )| {
+        call_arity_matches(&entry.4, is_method, args_len)
+            && call_return_matches(ctx, call_ty, &entry.4)
+    };
+    let by_receiver = |entry: &(
+        Symbol,
+        bool,
+        Option<crate::hir::types::TypeId>,
+        Vec<usize>,
+        crate::hir::types::SignatureFacts,
+    )| {
+        entry.0 == *fname
+            && entry.1 == is_method
+            && match (is_method, entry.2) {
+                (true, Some(rty)) => receiver_resolved.is_some_and(|rty2| {
+                    ctx.get(structural_deref_type(ctx, rty))
+                        == ctx.get(rty2)
+                }),
+                (false, None) => true,
+                _ => false,
+            }
+    };
+    // 1. Exact receiver-type match, disambiguated by arity/return.
+    // Single-pass counting avoids allocating candidate vectors on every
+    // call resolution (this runs once per call expression in Phase B).
+    let mut exact_found = None;
+    let mut exact_count = 0usize;
+    let mut any_receiver_found = None;
+    let mut any_receiver_count = 0usize;
+    for entry in registry {
+        if by_receiver(entry) {
+            any_receiver_count += 1;
+            if any_receiver_count == 1 {
+                any_receiver_found = Some(entry);
+            }
+            if disambiguate(entry) {
+                exact_count += 1;
+                if exact_count == 1 {
+                    exact_found = Some(entry);
                 }
-        })
-        .map(|(_, _, _, positions, sig)| (is_method, receiver, positions, sig))
+            }
+        }
+    }
+    if exact_count == 1
+        && let Some((_, _, _, positions, sig)) = exact_found
+    {
+        return Some((is_method, receiver, positions.clone(), sig.clone()));
+    }
+    if exact_count == 0
+        && any_receiver_count == 1
+        && let Some(entry) = any_receiver_found
+        && disambiguate(entry)
+    {
+        let (_, _, _, positions, sig) = entry;
+        return Some((is_method, receiver, positions.clone(), sig.clone()));
+    }
+    // 2. Unresolved receiver: consider all same-name same-kind candidates,
+    // filtering by explicit arity and return type, and merge their partial
+    // views when the receiver type is still unknown.
+    if is_method && receiver_unresolved {
+        let candidates: Vec<_> = registry
+            .iter()
+            .filter(|entry| entry.0 == *fname && entry.1 && disambiguate(entry))
+            .collect();
+        if candidates.len() == 1 {
+            let (_, _, _, positions, sig) = candidates[0];
+            return Some((is_method, receiver, positions.clone(), sig.clone()));
+        }
+        if candidates.len() > 1
+            && let Some((positions, sig)) = merge_call_candidates(&candidates)
+        {
+            return Some((is_method, receiver, positions, sig));
+        }
+    }
+    None
 }
 
 struct CfgBuilder<'input> {
@@ -3575,31 +4633,27 @@ impl<'input> CfgBuilder<'input> {
         {
             let mut visited = vec![false; n];
             let mut on_stack = vec![false; n];
-            fn dfs(
-                u: BlockId,
-                graph: &[Vec<BlockId>],
-                visited: &mut [bool],
-                on_stack: &mut [bool],
-                back_edges: &mut Vec<(BlockId, BlockId)>,
-            ) {
-                visited[u.0] = true;
-                on_stack[u.0] = true;
-                for &v in &graph[u.0] {
+            let mut stack: Vec<(BlockId, usize)> = Vec::new();
+            visited[entry.0] = true;
+            on_stack[entry.0] = true;
+            stack.push((entry, 0));
+            while let Some(&mut (u, ref mut next_index)) = stack.last_mut() {
+                let succs = &successors[u.0];
+                if *next_index < succs.len() {
+                    let v = succs[*next_index];
+                    *next_index += 1;
                     if !visited[v.0] {
-                        dfs(v, graph, visited, on_stack, back_edges);
+                        visited[v.0] = true;
+                        on_stack[v.0] = true;
+                        stack.push((v, 0));
                     } else if on_stack[v.0] {
                         back_edges.push((u, v));
                     }
+                } else {
+                    on_stack[u.0] = false;
+                    stack.pop();
                 }
-                on_stack[u.0] = false;
             }
-            dfs(
-                entry,
-                &successors,
-                &mut visited,
-                &mut on_stack,
-                &mut back_edges,
-            );
         }
         let graph = CfgGraph {
             blocks: self.blocks,
@@ -4396,12 +5450,12 @@ mod tests {
 /// operators (`&mut`/`&`/`&ro`) do NOT consume the operand.
 fn mark_consumed_places<'input>(
     e: &HirExpr<'input>,
-    non_copy: &HashSet<Symbol>,
+    non_copy: &NonCopySet,
     moved: &mut HashSet<FrozenPlace>,
 ) {
     match e {
-        HirExpr::Ident(name, _, _) => {
-            if non_copy.contains(name) {
+        HirExpr::Ident(name, _, span) => {
+            if non_copy.contains_at(name, *span) {
                 moved.insert(FrozenPlace::Root(*name));
             }
         }
@@ -4421,6 +5475,10 @@ fn mark_consumed_places<'input>(
         }
 
         // Aggregate values: each child is consumed.
+        HirExpr::BinaryOp { left, right, .. } => {
+            mark_consumed_places(left, non_copy, moved);
+            mark_consumed_places(right, non_copy, moved);
+        }
         HirExpr::Tuple(elems, _, _) => mark_all(elems, non_copy, moved),
         HirExpr::Call { args, .. } => mark_all(args, non_copy, moved),
         HirExpr::Array(elems, _, _) => mark_all(elems, non_copy, moved),
@@ -4546,7 +5604,7 @@ fn mark_consumed_places<'input>(
         HirExpr::Index { index, .. } => {
             if let Some(place) = hir_expr_place(e) {
                 if let Some(root) = place_root_symbol(&place) {
-                    if non_copy.contains(&root) {
+                    if non_copy.contains_at(&root, e.span()) {
                         moved.insert(place);
                     }
                 }
@@ -4560,7 +5618,7 @@ fn mark_consumed_places<'input>(
         HirExpr::FieldAccess { base, .. } => {
             if let Some(place) = hir_expr_place(e) {
                 if let Some(root) = place_root_symbol(&place) {
-                    if non_copy.contains(&root) {
+                    if non_copy.contains_at(&root, e.span()) {
                         moved.insert(place);
                     }
                 }
@@ -4579,7 +5637,7 @@ fn mark_consumed_places<'input>(
 /// `move` a non-Copy variable.
 fn mark_consumed_stmt<'a>(
     s: &HirStmt<'a>,
-    non_copy: &HashSet<Symbol>,
+    non_copy: &NonCopySet,
     moved: &mut HashSet<FrozenPlace>,
 ) {
     match s {
@@ -4676,7 +5734,7 @@ fn mark_consumed_stmt<'a>(
 
 fn mark_all<'a, 'b: 'a>(
     exprs: impl IntoIterator<Item = &'a HirExpr<'b>>,
-    non_copy: &HashSet<Symbol>,
+    non_copy: &NonCopySet,
     moved: &mut HashSet<FrozenPlace>,
 ) {
     for e in exprs {

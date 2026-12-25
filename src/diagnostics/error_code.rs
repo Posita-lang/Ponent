@@ -879,7 +879,7 @@ static_assertions::assert_eq_size!(Option<ErrCode>, ErrCode);
 ///   match, so it never reaches `other_repr` at all.  Hence `Other ∧ slot.is_some()` leaves
 ///   `canonical == None` with the raw spelling itself canonical, and either route implies
 ///   the spelling is canonical — which is what omitting the guard needs.
-///   `unknown_slotful_code_url_uses_the_canonical_doc_url` pins the conclusion directly.
+///   `doc_url_is_identical_across_representations` pins the conclusion directly.
 #[derive(Clone)]
 pub struct ErrCode(ErrCodeRepr);
 

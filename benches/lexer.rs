@@ -445,6 +445,30 @@ fn bench_lexer_e2e(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_lexer_trivia_and_slices(c: &mut Criterion) {
+    let mut src = String::new();
+    for i in 0..4000 {
+        src.push_str("/* comment block */  ");
+        src.push_str("/// doc line for item\n");
+        src.push_str(&format!("foo_{i} + 0xDEAD_{i:04X} + \"text_{i}\" ;\n"));
+    }
+    let mut group = c.benchmark_group("lexer_trivia_slices");
+    group.throughput(Throughput::Bytes(src.len() as u64));
+    group.bench_function("tokens_and_trivia_drain", |b| {
+        b.iter(|| {
+            let mut lexer = Token::lexer(black_box(src.as_str()));
+            let mut tokens = 0usize;
+            while let Some(tok) = lexer.next() {
+                if tok.is_ok() {
+                    tokens += 1;
+                }
+            }
+            tokens + lexer.take_trivia().len()
+        })
+    });
+    group.finish();
+}
+
 fn bench_symbol_intern(c: &mut Criterion) {
     // Warm both spellings so the probe (not the first insert) is measured.
     let _ = symbol::Symbol::intern_prefixed('\'', "lifetime");
@@ -467,6 +491,7 @@ criterion_group!(
     bench_suffixed_int_parse,
     bench_string_parse,
     bench_lexer_e2e,
+    bench_lexer_trivia_and_slices,
     bench_symbol_intern
 );
 criterion_main!(benches);

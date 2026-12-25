@@ -35,14 +35,17 @@ pub enum ArithSem {
     Trap,
 }
 
-/// Scalar expression (linear subset for now; Mul/bit ops left as extension
-/// points).
+/// Scalar expression (affine + constant-multiplication subset; bit ops left
+/// as extension points). `Mul` is general at the IR level: transition and
+/// guard lowering produces the constant-operand form, while the SMT encoder
+/// also supports the general form (NIA/BV).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ScalarExpr {
     Var(usize),
     Const(BigInt),
     Add(Box<ScalarExpr>, Box<ScalarExpr>, ArithSem),
     Sub(Box<ScalarExpr>, Box<ScalarExpr>, ArithSem),
+    Mul(Box<ScalarExpr>, Box<ScalarExpr>, ArithSem),
     /// Conditional choice (for the if-merge route).
     Ite(Box<Cond>, Box<ScalarExpr>, Box<ScalarExpr>),
 }
@@ -234,6 +237,9 @@ pub(crate) fn loop_instrs_to_loop_problem(
                 signed: signed.get(*i).copied().unwrap_or(false)
                     || signed.get(*j).copied().unwrap_or(false),
             }),
+            LoopInstr::TestCond(cond) => {
+                guard_parts.push(fix_signed(cond, signed, vars.len()));
+            }
             LoopInstr::AddVar(i, c) => {
                 // Capture the SSA value BEFORE this AddVar — the def
                 // condition uses the PRE-update value (for a chained
@@ -272,6 +278,38 @@ pub(crate) fn loop_instrs_to_loop_problem(
                 let bw = bit_widths.get(*i).copied().unwrap_or(64);
                 let is_signed = signed.get(*i).copied().unwrap_or(false);
                 values[*i] = expand_sat_to_ite(values[*i].clone(), *c, bw, is_signed);
+            }
+            LoopInstr::MulVar(i, c) => {
+                // `x_i := x_i * c` — total under BV; under trap semantics the
+                // stay-in-range condition is emitted below (c ∈ {0, 1} cannot
+                // overflow). The multiplication node preserves the pre-update
+                // SSA value for chained assignments.
+                let pre = values[*i].clone();
+                values[*i] = ScalarExpr::Mul(
+                    Box::new(pre.clone()),
+                    Box::new(ScalarExpr::Const(BigInt::from(*c))),
+                    ArithSem::Wrap,
+                );
+                if trap && *c != 0 && *c != 1 {
+                    push_no_trap_mul_def(pre, *i, *c, bit_widths, signed, &mut def_parts);
+                }
+            }
+            LoopInstr::MulWrap(i, c) => {
+                // Same successor expression, no trap definedness (`*%` is total).
+                values[*i] = ScalarExpr::Mul(
+                    Box::new(values[*i].clone()),
+                    Box::new(ScalarExpr::Const(BigInt::from(*c))),
+                    ArithSem::Wrap,
+                );
+            }
+            LoopInstr::MulSat(i, c) => {
+                // Saturating multiplication is total; expand to a piecewise
+                // Ite so subsequent SSA reads see the clamped value. There is
+                // no Clamp template row form for multiplicative saturation, so
+                // no row is registered (sound interval synthesis still applies).
+                let bw = bit_widths.get(*i).copied().unwrap_or(64);
+                let is_signed = signed.get(*i).copied().unwrap_or(false);
+                values[*i] = expand_sat_mul_to_ite(values[*i].clone(), *c, bw, is_signed);
             }
             LoopInstr::ConstVar(i, c) => {
                 values[*i] = ScalarExpr::Const(BigInt::from(*c));
@@ -318,6 +356,40 @@ pub(crate) fn loop_instrs_to_loop_problem(
                 let bw = bit_widths.get(*i).copied().unwrap_or(64);
                 let is_signed = signed.get(*i).copied().unwrap_or(false);
                 values[*i] = expand_sat_to_ite(src, *c, bw, is_signed);
+            }
+            LoopInstr::CopyMulVar(i, j, c) => {
+                // `x_i := x_j * c` (source may be a separated param). Same trap
+                // definedness policy as AddVar/CopyAddVar.
+                let src = if *j < vars.len() {
+                    values[*j].clone()
+                } else {
+                    ScalarExpr::Var(*j)
+                };
+                if trap && *c != 0 && *c != 1 {
+                    push_no_trap_mul_def(src.clone(), *i, *c, bit_widths, signed, &mut def_parts);
+                }
+                values[*i] = ScalarExpr::Mul(
+                    Box::new(src),
+                    Box::new(ScalarExpr::Const(BigInt::from(*c))),
+                    ArithSem::Wrap,
+                );
+            }
+            LoopInstr::CopyMulSatVar(i, j, c) => {
+                let src = if *j < vars.len() {
+                    values[*j].clone()
+                } else {
+                    ScalarExpr::Var(*j)
+                };
+                let bw = bit_widths.get(*i).copied().unwrap_or(64);
+                let is_signed = signed.get(*i).copied().unwrap_or(false);
+                values[*i] = expand_sat_mul_to_ite(src, *c, bw, is_signed);
+            }
+            LoopInstr::AssignExpr(i, expr) => {
+                let eval = subst_scalar_expr(expr, &values);
+                if trap {
+                    push_expr_def(&eval, *i, bit_widths, signed, &mut def_parts);
+                }
+                values[*i] = eval;
             }
             LoopInstr::If(cond, then, else_) => {
                 let cond = fix_signed(cond, signed, vars.len());
@@ -457,10 +529,16 @@ pub(crate) fn separate_loop_params(
             LoopInstr::AddVar(i, _)
             | LoopInstr::AddWrap(i, _)
             | LoopInstr::AddSat(i, _)
+            | LoopInstr::MulVar(i, _)
+            | LoopInstr::MulWrap(i, _)
+            | LoopInstr::MulSat(i, _)
             | LoopInstr::ConstVar(i, _)
             | LoopInstr::CopyVar(i, _)
             | LoopInstr::CopyAddVar(i, _, _)
-            | LoopInstr::CopyAddSatVar(i, _, _) => {
+            | LoopInstr::CopyAddSatVar(i, _, _)
+            | LoopInstr::CopyMulVar(i, _, _)
+            | LoopInstr::CopyMulSatVar(i, _, _)
+            | LoopInstr::AssignExpr(i, _) => {
                 if *i < assigned.len() {
                     assigned[*i] = true;
                 }
@@ -470,7 +548,10 @@ pub(crate) fn separate_loop_params(
                     mark_assigned(t, assigned);
                 }
             }
-            LoopInstr::TestLe(..) | LoopInstr::TestGe(..) | LoopInstr::TestDiffLe(..) => {}
+            LoopInstr::TestLe(..)
+            | LoopInstr::TestGe(..)
+            | LoopInstr::TestDiffLe(..)
+            | LoopInstr::TestCond(..) => {}
         }
     }
     for ins in body {
@@ -516,28 +597,91 @@ pub(crate) fn separate_loop_params(
     }
 
     // 3. Rewrite instruction indices to the template-domain order.
+    fn remap_scalar(e: &ScalarExpr, remap: &[usize]) -> ScalarExpr {
+        match e {
+            ScalarExpr::Var(i) => ScalarExpr::Var(remap[*i]),
+            ScalarExpr::Const(c) => ScalarExpr::Const(c.clone()),
+            ScalarExpr::Add(l, r, s) => ScalarExpr::Add(
+                Box::new(remap_scalar(l, remap)),
+                Box::new(remap_scalar(r, remap)),
+                *s,
+            ),
+            ScalarExpr::Sub(l, r, s) => ScalarExpr::Sub(
+                Box::new(remap_scalar(l, remap)),
+                Box::new(remap_scalar(r, remap)),
+                *s,
+            ),
+            ScalarExpr::Mul(l, r, s) => ScalarExpr::Mul(
+                Box::new(remap_scalar(l, remap)),
+                Box::new(remap_scalar(r, remap)),
+                *s,
+            ),
+            ScalarExpr::Ite(c, t, f) => ScalarExpr::Ite(
+                Box::new(remap_cond(c, remap)),
+                Box::new(remap_scalar(t, remap)),
+                Box::new(remap_scalar(f, remap)),
+            ),
+        }
+    }
+    fn remap_cond(c: &Cond, remap: &[usize]) -> Cond {
+        match c {
+            Cond::True => Cond::True,
+            Cond::False => Cond::False,
+            Cond::Cmp {
+                op,
+                lhs,
+                rhs,
+                signed,
+            } => Cond::Cmp {
+                op: *op,
+                lhs: Box::new(remap_scalar(lhs, remap)),
+                rhs: Box::new(remap_scalar(rhs, remap)),
+                signed: *signed,
+            },
+            Cond::And(a, b) => Cond::And(
+                Box::new(remap_cond(a, remap)),
+                Box::new(remap_cond(b, remap)),
+            ),
+            Cond::Or(a, b) => Cond::Or(
+                Box::new(remap_cond(a, remap)),
+                Box::new(remap_cond(b, remap)),
+            ),
+            Cond::Not(a) => Cond::Not(Box::new(remap_cond(a, remap))),
+        }
+    }
     fn remap_ins(ins: &LoopInstr, remap: &[usize]) -> LoopInstr {
         match ins {
             LoopInstr::TestLe(i, c) => LoopInstr::TestLe(remap[*i], *c),
             LoopInstr::TestGe(i, c) => LoopInstr::TestGe(remap[*i], *c),
             LoopInstr::TestDiffLe(i, j, c) => LoopInstr::TestDiffLe(remap[*i], remap[*j], *c),
+            LoopInstr::TestCond(c) => LoopInstr::TestCond(Box::new(remap_cond(c, remap))),
             LoopInstr::AddVar(i, c) => LoopInstr::AddVar(remap[*i], *c),
             LoopInstr::AddWrap(i, c) => LoopInstr::AddWrap(remap[*i], *c),
             LoopInstr::AddSat(i, c) => LoopInstr::AddSat(remap[*i], *c),
+            LoopInstr::MulVar(i, c) => LoopInstr::MulVar(remap[*i], *c),
+            LoopInstr::MulWrap(i, c) => LoopInstr::MulWrap(remap[*i], *c),
+            LoopInstr::MulSat(i, c) => LoopInstr::MulSat(remap[*i], *c),
             LoopInstr::ConstVar(i, c) => LoopInstr::ConstVar(remap[*i], *c),
             LoopInstr::CopyVar(i, j) => LoopInstr::CopyVar(remap[*i], remap[*j]),
             LoopInstr::CopyAddVar(i, j, c) => LoopInstr::CopyAddVar(remap[*i], remap[*j], *c),
             LoopInstr::CopyAddSatVar(i, j, c) => {
                 LoopInstr::CopyAddSatVar(remap[*i], remap[*j], *c)
             }
-            // `if` blocks are remapped recursively (both arms).
+            LoopInstr::CopyMulVar(i, j, c) => LoopInstr::CopyMulVar(remap[*i], remap[*j], *c),
+            LoopInstr::CopyMulSatVar(i, j, c) => {
+                LoopInstr::CopyMulSatVar(remap[*i], remap[*j], *c)
+            }
+            LoopInstr::AssignExpr(i, e) => {
+                LoopInstr::AssignExpr(remap[*i], Box::new(remap_scalar(e, remap)))
+            }
+            // `if` blocks are remapped recursively (condition and both arms).
             LoopInstr::If(c, then, else_) => LoopInstr::If(
-                c.clone(),
+                Box::new(remap_cond(c, remap)),
                 then.iter().map(|i| remap_ins(i, remap)).collect(),
                 else_.iter().map(|i| remap_ins(i, remap)).collect(),
             ),
         }
-    };
+    }
     // Init for a separated param is dropped: params have no initial
     // constraint (they are provided by the caller's state). Without this,
     // a `ConstVar` whose index was remapped into the params region would
@@ -667,6 +811,60 @@ fn apply_block_with_defs(
                 let is_signed = signed.get(*i).copied().unwrap_or(false);
                 v[*i] = expand_sat_to_ite(src, *c, bw, is_signed);
             }
+            LoopInstr::MulVar(i, c) => {
+                if trap && *c != 0 && *c != 1 {
+                    push_no_trap_mul_def(v[*i].clone(), *i, *c, bit_widths, signed, def_parts);
+                }
+                v[*i] = ScalarExpr::Mul(
+                    Box::new(v[*i].clone()),
+                    Box::new(ScalarExpr::Const(BigInt::from(*c))),
+                    ArithSem::Wrap,
+                );
+            }
+            LoopInstr::MulWrap(i, c) => {
+                v[*i] = ScalarExpr::Mul(
+                    Box::new(v[*i].clone()),
+                    Box::new(ScalarExpr::Const(BigInt::from(*c))),
+                    ArithSem::Wrap,
+                );
+            }
+            LoopInstr::MulSat(i, c) => {
+                let bw = bit_widths.get(*i).copied().unwrap_or(64);
+                let is_signed = signed.get(*i).copied().unwrap_or(false);
+                v[*i] = expand_sat_mul_to_ite(v[*i].clone(), *c, bw, is_signed);
+            }
+            LoopInstr::CopyMulVar(i, j, c) => {
+                let src = if *j < vars_len {
+                    v[*j].clone()
+                } else {
+                    ScalarExpr::Var(*j)
+                };
+                if trap && *c != 0 && *c != 1 {
+                    push_no_trap_mul_def(src.clone(), *i, *c, bit_widths, signed, def_parts);
+                }
+                v[*i] = ScalarExpr::Mul(
+                    Box::new(src),
+                    Box::new(ScalarExpr::Const(BigInt::from(*c))),
+                    ArithSem::Wrap,
+                );
+            }
+            LoopInstr::CopyMulSatVar(i, j, c) => {
+                let src = if *j < vars_len {
+                    v[*j].clone()
+                } else {
+                    ScalarExpr::Var(*j)
+                };
+                let bw = bit_widths.get(*i).copied().unwrap_or(64);
+                let is_signed = signed.get(*i).copied().unwrap_or(false);
+                v[*i] = expand_sat_mul_to_ite(src, *c, bw, is_signed);
+            }
+            LoopInstr::AssignExpr(i, expr) => {
+                let eval = subst_scalar_expr(expr, &v);
+                if trap {
+                    push_expr_def(&eval, *i, bit_widths, signed, def_parts);
+                }
+                v[*i] = eval;
+            }
             LoopInstr::ConstVar(i, c) => {
                 v[*i] = ScalarExpr::Const(BigInt::from(*c));
             }
@@ -697,7 +895,10 @@ fn apply_block_with_defs(
                     }
                 }
             }
-            LoopInstr::TestLe(..) | LoopInstr::TestGe(..) | LoopInstr::TestDiffLe(..) => {}
+            LoopInstr::TestLe(..)
+            | LoopInstr::TestGe(..)
+            | LoopInstr::TestDiffLe(..)
+            | LoopInstr::TestCond(..) => {}
         }
     }
     Some(v)
@@ -785,11 +986,227 @@ fn expand_sat_to_ite(pre: ScalarExpr, c: i128, bw: u8, signed: bool) -> ScalarEx
     )
 }
 
+/// Mathematical floor division `⌊a / b⌋` for `b != 0` (BigInt `/` truncates
+/// toward zero, so adjust when the remainder and divisor have opposite signs).
+fn floor_div_big(a: &BigInt, b: &BigInt) -> BigInt {
+    let q = a / b;
+    let r = a % b;
+    if !r.is_zero() && ((r.is_negative()) != (b.is_negative())) {
+        q - BigInt::one()
+    } else {
+        q
+    }
+}
+
+/// Mathematical ceiling division `⌈a / b⌉` for `b != 0`.
+fn ceil_div_big(a: &BigInt, b: &BigInt) -> BigInt {
+    -floor_div_big(&(-a.clone()), b)
+}
+
+/// Substitute loop-variable reads with their current SSA expressions;
+/// parameter indices (`>= values.len()`) stay as read-only `Var`.
+fn subst_scalar_expr(e: &ScalarExpr, values: &[ScalarExpr]) -> ScalarExpr {
+    match e {
+        ScalarExpr::Var(i) if *i < values.len() => values[*i].clone(),
+        ScalarExpr::Var(i) => ScalarExpr::Var(*i),
+        ScalarExpr::Const(c) => ScalarExpr::Const(c.clone()),
+        ScalarExpr::Add(l, r, s) => ScalarExpr::Add(
+            Box::new(subst_scalar_expr(l, values)),
+            Box::new(subst_scalar_expr(r, values)),
+            *s,
+        ),
+        ScalarExpr::Sub(l, r, s) => ScalarExpr::Sub(
+            Box::new(subst_scalar_expr(l, values)),
+            Box::new(subst_scalar_expr(r, values)),
+            *s,
+        ),
+        ScalarExpr::Mul(l, r, s) => ScalarExpr::Mul(
+            Box::new(subst_scalar_expr(l, values)),
+            Box::new(subst_scalar_expr(r, values)),
+            *s,
+        ),
+        ScalarExpr::Ite(c, t, f) => ScalarExpr::Ite(
+            Box::new(subst_cond_expr(c, values)),
+            Box::new(subst_scalar_expr(t, values)),
+            Box::new(subst_scalar_expr(f, values)),
+        ),
+    }
+}
+
+fn subst_cond_expr(c: &Cond, values: &[ScalarExpr]) -> Cond {
+    match c {
+        Cond::True => Cond::True,
+        Cond::False => Cond::False,
+        Cond::Cmp {
+            op,
+            lhs,
+            rhs,
+            signed,
+        } => Cond::Cmp {
+            op: *op,
+            lhs: Box::new(subst_scalar_expr(lhs, values)),
+            rhs: Box::new(subst_scalar_expr(rhs, values)),
+            signed: *signed,
+        },
+        Cond::And(a, b) => Cond::And(
+            Box::new(subst_cond_expr(a, values)),
+            Box::new(subst_cond_expr(b, values)),
+        ),
+        Cond::Or(a, b) => Cond::Or(
+            Box::new(subst_cond_expr(a, values)),
+            Box::new(subst_cond_expr(b, values)),
+        ),
+        Cond::Not(a) => Cond::Not(Box::new(subst_cond_expr(a, values))),
+    }
+}
+
+/// Emit the stay-in-range trap conditions for every `ArithSem::Trap`
+/// arithmetic node in an assignment expression. Each node is checked
+/// against the destination variable's type bounds (all arithmetic in the
+/// lowered expression shares that type).
+fn push_expr_def(
+    e: &ScalarExpr,
+    i: usize,
+    bit_widths: &[u8],
+    signed: &[bool],
+    def_parts: &mut Vec<Cond>,
+) {
+    match e {
+        ScalarExpr::Var(_) | ScalarExpr::Const(_) => {}
+        ScalarExpr::Add(l, r, sem)
+        | ScalarExpr::Sub(l, r, sem)
+        | ScalarExpr::Mul(l, r, sem) => {
+            push_expr_def(l, i, bit_widths, signed, def_parts);
+            push_expr_def(r, i, bit_widths, signed, def_parts);
+            if *sem == ArithSem::Trap {
+                let bw = bit_widths.get(i).copied().unwrap_or(64) as u32;
+                let is_signed = signed.get(i).copied().unwrap_or(false);
+                let (min, max) = if is_signed {
+                    let half = BigInt::one() << (bw as usize - 1);
+                    (-half.clone(), half - 1)
+                } else {
+                    (BigInt::zero(), (BigInt::one() << bw as usize) - 1)
+                };
+                def_parts.push(Cond::And(
+                    Box::new(Cond::Cmp {
+                        op: CmpOp::Ge,
+                        lhs: Box::new(e.clone()),
+                        rhs: Box::new(ScalarExpr::Const(min)),
+                        signed: is_signed,
+                    }),
+                    Box::new(Cond::Cmp {
+                        op: CmpOp::Le,
+                        lhs: Box::new(e.clone()),
+                        rhs: Box::new(ScalarExpr::Const(max)),
+                        signed: is_signed,
+                    }),
+                ));
+            }
+        }
+        ScalarExpr::Ite(c, t, f) => {
+            push_cond_expr_def(c, i, bit_widths, signed, def_parts);
+            push_expr_def(t, i, bit_widths, signed, def_parts);
+            push_expr_def(f, i, bit_widths, signed, def_parts);
+        }
+    }
+}
+
+fn push_cond_expr_def(
+    c: &Cond,
+    i: usize,
+    bit_widths: &[u8],
+    signed: &[bool],
+    def_parts: &mut Vec<Cond>,
+) {
+    match c {
+        Cond::True | Cond::False => {}
+        Cond::Cmp { lhs, rhs, .. } => {
+            push_expr_def(lhs, i, bit_widths, signed, def_parts);
+            push_expr_def(rhs, i, bit_widths, signed, def_parts);
+        }
+        Cond::And(a, b) | Cond::Or(a, b) => {
+            push_cond_expr_def(a, i, bit_widths, signed, def_parts);
+            push_cond_expr_def(b, i, bit_widths, signed, def_parts);
+        }
+        Cond::Not(a) => push_cond_expr_def(a, i, bit_widths, signed, def_parts),
+    }
+}
+
+/// Expand `x := clamp(x * c)` into a piecewise `Ite` whose overflow /
+/// underflow comparisons happen on the READ value `pre` before multiplying
+/// (the `expand_sat_to_ite` rationale): under BV a wrapped `bvmul` would make
+/// the clamp compare the wrong value. In the in-range branch `pre * c` is
+/// provably inside `[min, max]`, so the Wrap-multiplication is exact.
+fn expand_sat_mul_to_ite(pre: ScalarExpr, c: i128, bw: u8, signed: bool) -> ScalarExpr {
+    if c == 0 {
+        return ScalarExpr::Const(BigInt::zero());
+    }
+    let (min, max) = if signed {
+        let half = BigInt::one() << (bw as usize - 1);
+        (-half.clone(), half - 1)
+    } else {
+        (BigInt::zero(), (BigInt::one() << bw as usize) - 1)
+    };
+    let c_big = BigInt::from(c);
+    let product = ScalarExpr::Mul(
+        Box::new(pre.clone()),
+        Box::new(ScalarExpr::Const(c_big.clone())),
+        ArithSem::Wrap,
+    );
+    // Overflow / underflow thresholds derived from the mathematical product:
+    //   c > 0: overflow iff pre > ⌊max/c⌋; underflow iff pre < ⌈min/c⌉
+    //   c < 0: overflow iff pre < ⌈max/c⌉; underflow iff pre > ⌊min/c⌋
+    // (strict comparisons match the integer lattice; the multiplication branch
+    // is reached only when the product is inside [min, max]).
+    let (overflow, underflow) = if c > 0 {
+        (
+            Cond::Cmp {
+                op: CmpOp::Gt,
+                lhs: Box::new(pre.clone()),
+                rhs: Box::new(ScalarExpr::Const(floor_div_big(&max, &c_big))),
+                signed,
+            },
+            Cond::Cmp {
+                op: CmpOp::Lt,
+                lhs: Box::new(pre),
+                rhs: Box::new(ScalarExpr::Const(ceil_div_big(&min, &c_big))),
+                signed,
+            },
+        )
+    } else {
+        (
+            Cond::Cmp {
+                op: CmpOp::Lt,
+                lhs: Box::new(pre.clone()),
+                rhs: Box::new(ScalarExpr::Const(ceil_div_big(&max, &c_big))),
+                signed,
+            },
+            Cond::Cmp {
+                op: CmpOp::Gt,
+                lhs: Box::new(pre),
+                rhs: Box::new(ScalarExpr::Const(floor_div_big(&min, &c_big))),
+                signed,
+            },
+        )
+    };
+    ScalarExpr::Ite(
+        Box::new(overflow),
+        Box::new(ScalarExpr::Const(max)),
+        Box::new(ScalarExpr::Ite(
+            Box::new(underflow),
+            Box::new(ScalarExpr::Const(min)),
+            Box::new(product),
+        )),
+    )
+}
+
 /// Whether the expression contains `ArithSem::Saturate` (defensive check).
 fn contains_saturate(e: &ScalarExpr) -> bool {
     match e {
         ScalarExpr::Var(_) | ScalarExpr::Const(_) => false,
-        ScalarExpr::Add(l, r, sem) | ScalarExpr::Sub(l, r, sem) => {
+        ScalarExpr::Add(l, r, sem)
+        | ScalarExpr::Sub(l, r, sem)
+        | ScalarExpr::Mul(l, r, sem) => {
             *sem == ArithSem::Saturate || contains_saturate(l) || contains_saturate(r)
         }
         ScalarExpr::Ite(_, t, f) => contains_saturate(t) || contains_saturate(f),
@@ -910,9 +1327,71 @@ fn fix_signed(c: &Cond, signed: &[bool], vars_len: usize) -> Cond {
     }
 }
 
+/// Emit the stay-in-range trap definedness for one multiplicative
+/// instruction (`i := i * c` or `i := j * c`), evaluated on the pre-state
+/// expression. Mirrors `push_no_trap_def`'s fail-closed behavior.
+fn push_no_trap_mul_def(
+    pre: ScalarExpr,
+    i: usize,
+    c: i128,
+    bit_widths: &[u8],
+    signed: &[bool],
+    def_parts: &mut Vec<Cond>,
+) {
+    if contains_saturate(&pre) {
+        def_parts.push(Cond::False);
+        return;
+    }
+    let bw = bit_widths.get(i).copied().unwrap_or(64) as u32;
+    let is_signed = signed.get(i).copied().unwrap_or(false);
+    let (min, max) = if is_signed {
+        let half = BigInt::one() << (bw as usize - 1);
+        (-half.clone(), half - 1)
+    } else {
+        (BigInt::zero(), (BigInt::one() << bw as usize) - 1)
+    };
+    let product = ScalarExpr::Mul(
+        Box::new(pre),
+        Box::new(ScalarExpr::Const(BigInt::from(c))),
+        ArithSem::Wrap,
+    );
+    def_parts.push(Cond::And(
+        Box::new(Cond::Cmp {
+            op: CmpOp::Ge,
+            lhs: Box::new(product.clone()),
+            rhs: Box::new(ScalarExpr::Const(min)),
+            signed: is_signed,
+        }),
+        Box::new(Cond::Cmp {
+            op: CmpOp::Le,
+            lhs: Box::new(product),
+            rhs: Box::new(ScalarExpr::Const(max)),
+            signed: is_signed,
+        }),
+    ));
+}
+
 fn var_signed(e: &ScalarExpr, signed: &[bool], vars_len: usize) -> Option<bool> {
     match e {
         ScalarExpr::Var(i) if *i < vars_len => signed.get(*i).copied(),
+        ScalarExpr::Var(_) | ScalarExpr::Const(_) => None,
+        ScalarExpr::Add(l, r, _) | ScalarExpr::Sub(l, r, _) | ScalarExpr::Mul(l, r, _) => {
+            combine_signed(
+                var_signed(l, signed, vars_len),
+                var_signed(r, signed, vars_len),
+            )
+        }
+        ScalarExpr::Ite(_, t, f) => combine_signed(
+            var_signed(t, signed, vars_len),
+            var_signed(f, signed, vars_len),
+        ),
+    }
+}
+
+fn combine_signed(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
         _ => None,
     }
 }
@@ -920,6 +1399,7 @@ fn var_signed(e: &ScalarExpr, signed: &[bool], vars_len: usize) -> Option<bool> 
 #[cfg(all(test, not(feature = "shuttle")))]
 mod tests {
     use super::*;
+    use crate::hir::bii::OptionBiiOutcomeExt as _;
 
     /// Separate the unmodified variable (`n` in
     /// `while i < n { i := i + 1 }`) out of vars into params.
@@ -1184,7 +1664,7 @@ mod tests {
         if solver.check_version() {
             for use_bv in [false, true] {
                 let tpl = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, use_bv)
-                    .expect("synthesis with params must not fail closed");
+                    .expect_proven("synthesis with params must not fail closed");
                 // Loop variable i's BII is [0, 6] in both modes.
                 assert_eq!(tpl.rows[0].ub, BigInt::from(6));
             }
@@ -1409,7 +1889,7 @@ mod tests {
             .expect("must lower");
         for use_bv in [false, true] {
             let tpl = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, use_bv)
-                .expect("must synthesize");
+                .expect_proven("must synthesize");
             assert!(
                 matches!(
                     crate::hir::bii::verify_template_against_problem(
@@ -1442,7 +1922,7 @@ mod tests {
             .expect("must lower");
         for use_bv in [false, true] {
             let tpl = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, use_bv)
-                .expect("must synthesize");
+                .expect_proven("must synthesize");
             assert!(
                 matches!(
                     crate::hir::bii::verify_template_against_problem(
@@ -1553,6 +2033,131 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_mul_lowering_guard_and_transition() {
+        let vars = vec![Symbol::intern("x")];
+        let cond = Cond::Cmp {
+            op: CmpOp::Le,
+            lhs: Box::new(ScalarExpr::Mul(
+                Box::new(ScalarExpr::Var(0)),
+                Box::new(ScalarExpr::Const(BigInt::from(2))),
+                ArithSem::Wrap,
+            )),
+            rhs: Box::new(ScalarExpr::Const(BigInt::from(10))),
+            signed: false,
+        };
+        let body = vec![
+            LoopInstr::TestCond(Box::new(cond.clone())),
+            LoopInstr::MulVar(0, 2),
+        ];
+        let problem = loop_instrs_to_loop_problem(
+            &vars,
+            &[LoopInstr::ConstVar(0, 1)],
+            &body,
+            &[8],
+            &[false],
+            &[],
+            true,
+        )
+        .expect("mul loop must lower");
+        assert_eq!(problem.loop_guard, cond);
+        assert_eq!(
+            problem.back_edges[0].next_values[0],
+            ScalarExpr::Mul(
+                Box::new(ScalarExpr::Var(0)),
+                Box::new(ScalarExpr::Const(BigInt::from(2))),
+                ArithSem::Wrap,
+            )
+        );
+        assert!(
+            problem.back_edges[0].definedness.is_some(),
+            "trap semantics must emit the multiplicative stay-in-range condition"
+        );
+    }
+
+    #[test]
+    fn test_mul_sat_expands_to_clamped_ite() {
+        let vars = vec![Symbol::intern("x")];
+        let body = vec![LoopInstr::TestLe(0, 200), LoopInstr::MulSat(0, 2)];
+        let problem = loop_instrs_to_loop_problem(
+            &vars,
+            &[LoopInstr::ConstVar(0, 100)],
+            &body,
+            &[8],
+            &[false],
+            &[],
+            true,
+        )
+        .expect("must lower");
+        let next = &problem.back_edges[0].next_values[0];
+        assert!(matches!(next, ScalarExpr::Ite(..)));
+        assert_eq!(eval_expr(next, &[100]), Some(200));
+        assert_eq!(eval_expr(next, &[200]), Some(255));
+    }
+
+    #[test]
+    fn test_assign_expr_mul_lowering_and_param_remap() {
+        let vars = vec![Symbol::intern("x"), Symbol::intern("y")];
+        let expr = ScalarExpr::Mul(
+            Box::new(ScalarExpr::Var(0)),
+            Box::new(ScalarExpr::Var(1)),
+            ArithSem::Trap,
+        );
+        // Trap lowering emits the stay-in-range definedness obligation for
+        // the multiplication node.
+        let body = vec![LoopInstr::TestLe(0, 100), LoopInstr::AssignExpr(0, Box::new(expr.clone()))];
+        let problem = loop_instrs_to_loop_problem(
+            &vars,
+            &[LoopInstr::ConstVar(0, 2)],
+            &body,
+            &[8, 8],
+            &[false, false],
+            &[],
+            true,
+        )
+        .expect("general Mul assign must lower");
+        assert_eq!(problem.back_edges[0].next_values[0], expr);
+        assert!(
+            problem.back_edges[0].definedness.is_some(),
+            "Trap arithmetic in AssignExpr must emit definedness"
+        );
+        // Wrap semantics carries no trap obligation.
+        let wrap_problem = loop_instrs_to_loop_problem(
+            &vars,
+            &[LoopInstr::ConstVar(0, 2)],
+            &body,
+            &[8, 8],
+            &[false, false],
+            &[],
+            false,
+        )
+        .expect("wrap lowering must succeed");
+        assert!(wrap_problem.back_edges[0].definedness.is_none());
+
+        // `y` is unmodified without an init → separated into a parameter,
+        // and both `Var` occurrences in AssignExpr must be remapped.
+        let sep = separate_loop_params(
+            &vars,
+            &[LoopInstr::ConstVar(0, 2)],
+            &body,
+            &[8, 8],
+            &[false, false],
+        )
+        .expect("y must separate into params");
+        assert_eq!(sep.vars, vec![Symbol::intern("x")]);
+        assert_eq!(sep.params.len(), 1);
+        assert!(matches!(
+            &sep.body[1],
+            LoopInstr::AssignExpr(0, e)
+                if *e.as_ref()
+                    == ScalarExpr::Mul(
+                        Box::new(ScalarExpr::Var(0)),
+                        Box::new(ScalarExpr::Var(1)),
+                        ArithSem::Trap
+                    )
+        ));
+    }
+
     /// Precision value of the Ite expansion: for `i := i +? 5; i := i + 1` the def is
     /// `clamp(i + 5) ≤ 254` (a Cmp whose lhs is a nested Ite). With the
     /// `Cond::False` fallback, check 3 would always be SAT → the whole loop degrades to
@@ -1596,7 +2201,7 @@ mod tests {
             return;
         }
         let tpl = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, false)
-            .expect("must synthesize");
+            .expect_proven("must synthesize");
         // BII: interval A must contain the reachable successor 251 (from 245, i′=251), hence
         // contains 249; from 249, i′=255 must belong to A — i's row ub is 255 (within G
         // def is always provable, the obligation is not further tightened; the key is that it did not degrade to TrapUnproven).
@@ -1743,7 +2348,7 @@ mod tests {
             return;
         }
         let tpl = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, false)
-            .expect("must synthesize");
+            .expect_proven("must synthesize");
         let has_clamp = tpl
             .rows
             .iter()
@@ -1795,7 +2400,7 @@ mod tests {
             .expect("must lower");
         for use_bv in [false, true] {
             let tpl = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, use_bv)
-                .expect("must synthesize");
+                .expect_proven("must synthesize");
             assert!(
                 matches!(
                     crate::hir::bii::verify_template_against_problem(
@@ -1828,7 +2433,7 @@ mod tests {
             .expect("must lower");
         for use_bv in [false, true] {
             let tpl = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, use_bv)
-                .expect("must synthesize");
+                .expect_proven("must synthesize");
             assert!(
                 matches!(
                     crate::hir::bii::verify_template_against_problem(
@@ -1863,7 +2468,7 @@ mod tests {
         let problem = loop_instrs_to_loop_problem(&vars, &init, &body, &bw, &[false], &[], true)
             .expect("must lower");
         let tpl = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, false)
-            .expect("must synthesize");
+            .expect_proven("must synthesize");
         assert!(
             enumerate_verify(&problem, &tpl),
             "saturating-loop template must pass enumeration"
@@ -1897,12 +2502,12 @@ mod tests {
                 512,
                 use_bv,
             )
-            .expect("old path must synthesize");
+            .expect_proven("old path must synthesize");
             let problem =
                 loop_instrs_to_loop_problem(&vars, &init, &body, &bw, &[false], &[], true)
                     .expect("must lower");
             let tpl_new = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, use_bv)
-                .expect("problem path must synthesize");
+                .expect_proven("problem path must synthesize");
             assert_eq!(
                 tpl_old, tpl_new,
                 "old and problem paths must agree (use_bv={use_bv})"
@@ -1933,12 +2538,12 @@ mod tests {
             512,
             true,
         )
-        .expect("old path must synthesize");
+        .expect_proven("old path must synthesize");
         // Wrap loop: arithmetic is total (`+%`) — no trap definedness.
         let problem = loop_instrs_to_loop_problem(&vars, &init, &body, &bw, &[false], &[], false)
             .expect("must lower");
         let tpl_new = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, true)
-            .expect("problem path must synthesize");
+            .expect_proven("problem path must synthesize");
         assert_eq!(tpl_old, tpl_new, "wrap BV paths must agree");
     }
 
@@ -1960,7 +2565,7 @@ mod tests {
         for use_bv in [false, true] {
             // Good template: the synthesis result (BII [0, 6]) must verify.
             let tpl_good = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, use_bv)
-                .expect("must synthesize");
+                .expect_proven("must synthesize");
             assert!(
                 matches!(
                     crate::hir::bii::verify_template_against_problem(
@@ -2014,6 +2619,14 @@ mod tests {
                 Some(match sem {
                     crate::hir::loop_ir::ArithSem::Saturate => lv.saturating_sub(rv),
                     _ => lv - rv,
+                })
+            }
+            ScalarExpr::Mul(l, r, sem) => {
+                let lv = eval_expr(l, state)?;
+                let rv = eval_expr(r, state)?;
+                Some(match sem {
+                    crate::hir::loop_ir::ArithSem::Saturate => lv.saturating_mul(rv),
+                    _ => lv * rv,
                 })
             }
             ScalarExpr::Ite(c, t, f) => {
@@ -2197,7 +2810,7 @@ mod tests {
             .expect("must lower");
         for use_bv in [false, true] {
             let tpl_good = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, use_bv)
-                .expect("must synthesize");
+                .expect_proven("must synthesize");
             assert!(
                 enumerate_verify(&problem, &tpl_good),
                 "synthesized template must pass enumeration (use_bv={use_bv})"
@@ -2230,7 +2843,7 @@ mod tests {
         let problem = loop_instrs_to_loop_problem(&vars, &init, &body, &bw, &[false], &[], true)
             .expect("must lower");
         let tpl = crate::hir::bii::synthesize_problem_bii(&solver, &problem, 512, false)
-            .expect("must synthesize");
+            .expect_proven("must synthesize");
         assert!(
             enumerate_verify(&problem, &tpl),
             "descending-loop template must pass enumeration"

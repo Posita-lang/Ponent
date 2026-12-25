@@ -30,8 +30,8 @@ impl FileId {
         self.0.get()
     }
 
-    /// Construct from a raw registry index. Only [`SourceMap`](crate::sourcemap::SourceMap)
-    /// should do this — everyone else gets ids from `SourceMap::add_file`.
+    /// Construct from a raw registry index. Only [`SourceMap`](crate::source_map::SourceMap)
+    /// should do this — everyone else gets ids from `SourceMap::insert`.
     pub(crate) const fn from_raw(raw: u32) -> Self {
         // `u32::MAX` *is* `DUMMY`'s representation: accepting it here would make a real file
         // indistinguishable from the synthetic id, so the value is reserved and rejected loudly
@@ -1045,6 +1045,11 @@ pub enum TypeParamKind<'input> {
         ty: Type<'input>,
         default: Option<&'input Expr<'input>>,
     },
+    /// `ghost n: usize` — proof-layer value index: never stored, never
+    /// monomorphizes, exists in types/contracts only.
+    Ghost {
+        ty: Type<'input>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1197,8 +1202,13 @@ impl<'input> EnumVariant<'input> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitMethod<'input> {
     pub name: Symbol,
+    /// Method-scoped generic parameters (`def next<'a, T>(...)`).
+    pub type_params: Vec<TypeParam<'input>>,
     pub params: &'input [Param<'input>],
     pub return_type: Type<'input>,
+    /// Attributes attached to the declaration. Graded parameters (`@consume(...)`) are
+    /// encoded here as synthetic attributes, exactly like free functions and impl methods.
+    pub attributes: Vec<Attribute<'input>>,
     /// A default implementation (`def f(self) -> T { … }` inside the trait body).
     ///
     /// The declaration alone binds callers; the body is what an implementation that omits the method
@@ -1218,6 +1228,10 @@ pub struct AssociatedType<'input> {
     /// lifetimes; no new TYPE parameters are permitted).  Empty for a
     /// plain associated type.
     pub lifetime_params: Vec<Symbol>,
+    /// GAT compile-time value parameters (`type Map<'a, const N: usize>`).
+    pub const_params: Vec<TypeParam<'input>>,
+    /// Optional GAT `where` constraints (e.g. `where Self: 'a`).
+    pub where_clause: Option<WhereClause<'input>>,
     pub default: Option<Type<'input>>,
     pub span: Span,
 }
@@ -1225,6 +1239,8 @@ pub struct AssociatedType<'input> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplMethod<'input> {
     pub name: Symbol,
+    /// Method-scoped generic parameters (`def map<'a, T>(...)`).
+    pub type_params: Vec<TypeParam<'input>>,
     pub attributes: Vec<Attribute<'input>>,
     pub params: &'input [Param<'input>],
     pub return_type: Type<'input>,
@@ -1243,13 +1259,16 @@ pub enum GenericArg<'input> {
     Positional(Type<'input>),
     Named(Symbol, Type<'input>),
     Const(AnonConst<'input>),
+    NamedConst(Symbol, AnonConst<'input>),
 }
 
 impl<'input> GenericArg<'input> {
     pub fn ty(&self) -> Cow<'_, Type<'input>> {
         match self {
             GenericArg::Positional(ty) | GenericArg::Named(_, ty) => Cow::Borrowed(ty),
-            GenericArg::Const(ac) => Cow::Owned(Type::Expr(ac.value, ac.span)),
+            GenericArg::Const(ac) | GenericArg::NamedConst(_, ac) => {
+                Cow::Owned(Type::Expr(ac.value, ac.span))
+            }
         }
     }
 }
@@ -1847,7 +1866,7 @@ fn ast_unary_op_str(op: UnaryOp) -> &'static str {
 /// Source-level rendering of the expression subset reachable from type and
 /// const-arg positions.  Anything outside that subset prints `<expr>` rather
 /// than a `Debug` dump (which leaked spans and internal node names).
-fn ast_expr_display(e: &Expr<'_>) -> String {
+pub fn ast_expr_display(e: &Expr<'_>) -> String {
     match e {
         Expr::Literal(l, _) => ast_literal_display(l),
         Expr::Ident(s, _) => s.to_string(),
@@ -1911,6 +1930,9 @@ pub(crate) fn ast_type_display(ty: &Type) -> String {
                 .map(|a| match a {
                     GenericArg::Positional(t) => ast_type_display(t),
                     GenericArg::Named(n, t) => format!("{}: {}", n, ast_type_display(t)),
+                    GenericArg::NamedConst(n, ac) => {
+                        format!("{}: {}", n, ast_expr_display(ac.value))
+                    }
                     GenericArg::Const(ac) => ast_expr_display(ac.value),
                 })
                 .join_exact(", ");

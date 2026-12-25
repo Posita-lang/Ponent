@@ -1038,7 +1038,8 @@ impl GlyphRenderer {
             // setup, and the flat storage is cache-friendlier for the F
             // foreign-file loop that reads every key once.
             let mut foreign_rendered_files: litemap::LiteMap<FileId, ()> = litemap::LiteMap::new();
-            if let Some(foreign) = diag.foreign_sources.as_deref() {
+            let foreign = diag.foreign_sources();
+            if !foreign.is_empty() {
                 let mut suggestion_lines_buf =
                     std::mem::take(&mut section_scratch.suggestion_lines_buf);
                 let mut foreign_spans_by_file: litemap::LiteMap<FileId, SmallVec<[Span; 2]>> =

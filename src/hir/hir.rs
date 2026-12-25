@@ -235,6 +235,13 @@ pub enum HirStmt<'input> {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallKind {
+    Direct,
+    Method,
+    Field,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum HirExpr<'input> {
     Literal(Literal<'input>, TypeId, Span),
@@ -261,6 +268,7 @@ pub enum HirExpr<'input> {
         callee: Box<HirExpr<'input>>,
         args: Vec<HirExpr<'input>>,
         comptime: bool,
+        call_kind: CallKind,
         ty: TypeId,
         span: Span,
     },

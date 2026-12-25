@@ -1951,7 +1951,7 @@ impl Dbm {
     ///
     /// (The internal `close()` is `Strong`: exits the Harvey–Stuckey
     /// rounded normal form — see `close`'s docs.)
-    fn forget_var(&self, i: usize) -> Dbm {
+    pub(crate) fn forget_var(&self, i: usize) -> Dbm {
         if self.bottom {
             return Dbm::bottom();
         }

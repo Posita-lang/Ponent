@@ -493,6 +493,7 @@ impl MirBody {
     }
 }
 
+pub mod bc;
 pub mod build;
 pub mod pretty;
 pub mod validate;

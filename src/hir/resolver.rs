@@ -30,6 +30,7 @@ fn find_param_ref_in_type<'input>(
                 GenericArg::Positional(t) | GenericArg::Named(_, t) => {
                     find_param_ref_in_type(t, params)
                 }
+                GenericArg::NamedConst(_, ac) => find_param_ref_in_expr(ac.value, params),
                 GenericArg::Const(_) => None,
             })
         }),
@@ -116,6 +117,9 @@ fn rhs_is_provably_concrete<'input>(
                         rhs_is_provably_concrete(t, exists_params, symbols)
                     }
                     crate::ast::GenericArg::Const(ac) => {
+                        crate::hir::type_eq::const_expr_is_ground(&ac.value)
+                    }
+                    crate::ast::GenericArg::NamedConst(_, ac) => {
                         crate::hir::type_eq::const_expr_is_ground(&ac.value)
                     }
                 })
@@ -222,6 +226,14 @@ pub enum Res {
     Primitive,
 }
 
+/// Workspace module imports: module alias -> exported item name -> local symbol.
+///
+/// The workspace linker injects imported declarations into the module program
+/// and records qualified names here; resolver/checker map `alias::item` to the
+/// injected declaration.  Non-workspace compilation leaves this empty.
+pub(crate) type ModuleAliases = FxHashMap<Symbol, FxHashMap<Symbol, Symbol>>;
+pub(crate) type HiddenImports = rustc_hash::FxHashSet<Symbol>;
+
 /// Pre-resolved name resolution results, populated by NameResolver and consumed by TypeChecker.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ResolutionMap<'input> {
@@ -231,6 +243,11 @@ pub(crate) struct ResolutionMap<'input> {
     pub value_resolutions: FxHashMap<Symbol, PartialRes>,
     /// Partial resolution of type paths (multi-segment), keyed by the first segment.
     pub type_resolutions: FxHashMap<Symbol, PartialRes>,
+    /// Qualified module imports linked by the workspace driver.
+    pub module_aliases: ModuleAliases,
+    /// Names imported only through a bare/aliased module import; they are
+    /// reachable through the qualified alias but not in the unqualified scope.
+    pub hidden_imports: rustc_hash::FxHashSet<Symbol>,
     /// Whether a top-level `main` function was found during resolution.
     pub has_main: bool,
 }
@@ -325,6 +342,31 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
             enable_experimental,
             builtin_drop_def_id: None,
         }
+    }
+
+    pub fn set_module_aliases(&mut self, aliases: ModuleAliases) {
+        self.resolution_map.module_aliases = aliases;
+    }
+
+    pub fn set_hidden_imports(&mut self, hidden: HiddenImports) {
+        self.resolution_map.hidden_imports = hidden;
+    }
+
+    /// Rewrite `alias::item` (and any trailing path segments) to the injected
+    /// local declaration symbol.  Empty map means no workspace linkage.
+    fn mapped_module_path(&self, path: &[Symbol]) -> Option<Vec<Symbol>> {
+        if path.len() < 2 {
+            return None;
+        }
+        let local = *self
+            .resolution_map
+            .module_aliases
+            .get(&path[0])?
+            .get(&path[1])?;
+        let mut mapped = Vec::with_capacity(path.len() - 1);
+        mapped.push(local);
+        mapped.extend_from_slice(&path[2..]);
+        Some(mapped)
     }
 
     pub fn resolve_program(
@@ -960,6 +1002,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                         def_id,
                         crate::hir::types::AdtDef {
                             fields: fields.iter().map(|f| f.ty).collect(),
+                            field_names: fields.iter().map(|f| f.name).collect(),
                             has_drop: false,
                         },
                     );
@@ -1039,14 +1082,26 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     let ty_id = self.ctx.generic_param(i + 1, tp.name);
                     param_map.insert(tp.name, ty_id);
                 }
-                self.current_impl_type_params = Some(param_map);
+                self.current_impl_type_params = Some(param_map.clone());
 
                 let mut method_bindings = Vec::new();
                 for method in methods.iter() {
+                    // Method-scoped generic parameters occupy indices after
+                    // Self + the trait's own parameters.
+                    let mut method_map = param_map.clone();
+                    let base = type_params.len() + 1;
+                    for (i, tp) in method.type_params.iter().enumerate() {
+                        method_map.insert(
+                            tp.name,
+                            self.ctx.generic_param(base + i, tp.name),
+                        );
+                    }
+                    self.current_impl_type_params = Some(method_map);
                     // Own the signature so the `&mut self` borrow from
                     // `collect_trait_method_signature` ends before the next
                     // loop iteration.
                     let sig = self.collect_trait_method_signature(method).clone();
+                    self.current_impl_type_params = Some(param_map.clone());
                     method_bindings.push((method.name, sig));
                 }
 
@@ -1092,6 +1147,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     .filter_map(|method| {
                         method.body.map(|body| crate::hir::symbol::DefaultMethod {
                             name: method.name,
+                            type_params: method.type_params.clone(),
                             params: method.params,
                             return_type: method.return_type.clone(),
                             contracts: method.contracts.to_vec(),
@@ -1212,12 +1268,24 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 // method's identity even before the impl is registered.
                 let receiver_def = self.ctx.get_def_id_for_type(resolved_for);
                 let mut resolved_methods = Vec::new();
+                let impl_base = type_params.len();
                 for method in *methods {
                     let method_def = self.allocate_def_id();
                     if let Some(receiver_def) = receiver_def {
                         self.symbols
                             .insert_method_def_id(receiver_def, method.name, method_def);
                     }
+                    // Register method-scoped generics for signature resolution,
+                    // then restore the impl-level map for the next method.
+                    let saved_map = self.current_impl_type_params.clone();
+                    let mut method_map = saved_map.clone().unwrap_or_default();
+                    for (i, tp) in method.type_params.iter().enumerate() {
+                        method_map.insert(
+                            tp.name,
+                            self.ctx.generic_param(impl_base + i, tp.name),
+                        );
+                    }
+                    self.current_impl_type_params = Some(method_map);
                     let mut param_tys: SmallVec<[TypeId; 4]> =
                         SmallVec::with_capacity(method.params.len());
                     for p in method.params {
@@ -1230,9 +1298,12 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                     }
                     let resolved_ret = self.resolve_self_in_type(&method.return_type, for_type);
                     let ret_ty = self.resolve_type_expr(&resolved_ret);
+                    self.current_impl_type_params = saved_map;
                     resolved_methods.push(crate::hir::traits::MethodInfo {
                         def_id: method_def,
                         name: method.name,
+                        type_params: method.type_params.clone(),
+                        method_param_base: impl_base,
                         param_names: method.params.iter().map(|param| param.name).collect(),
                         param_tys,
                         ret_ty,
@@ -1749,14 +1820,18 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
             Expr::Ident(name, span) => {
                 if let Some(binding) = self.symbols.lookup_variable(*name, *span) {
                     Some(binding.ty)
-                } else if let Some(func) = self.symbols.lookup_function(*name) {
+                } else if !self.resolution_map.hidden_imports.contains(name)
+                    && let Some(func) = self.symbols.lookup_function(*name)
+                {
                     let sig = func.signature.clone();
                     let ty = self.ctx.function(
                         sig.params.iter().map(|p| p.ty).collect(),
                         sig.return_type.get(),
                     );
                     Some(ty)
-                } else if let Some(_ty_binding) = self.symbols.lookup_type(*name) {
+                } else if !self.resolution_map.hidden_imports.contains(name)
+                    && let Some(_ty_binding) = self.symbols.lookup_type(*name)
+                {
                     None
                 } else if name.eq_str("result") {
                     // `result` in `ensures` clauses is resolved by the checker.
@@ -1822,6 +1897,9 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                             self.resolve_type_expr(ty);
                         }
                         GenericArg::Const(ac) => {
+                            self.resolve_expr(ac.value);
+                        }
+                        GenericArg::NamedConst(_, ac) => {
                             self.resolve_expr(ac.value);
                         }
                     }
@@ -2068,6 +2146,9 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 None
             }
             Expr::Path(path, _) => {
+                if self.mapped_module_path(path).is_some() {
+                    return Some(self.ctx.error());
+                }
                 self.diagnostics.push(
                     Diagnostic::error(format!(
                         "unresolved path: {}",
@@ -2087,6 +2168,9 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                             self.resolve_type_expr(ty);
                         }
                         GenericArg::Const(ac) => {
+                            self.resolve_expr(ac.value);
+                        }
+                        GenericArg::NamedConst(_, ac) => {
                             self.resolve_expr(ac.value);
                         }
                     }
@@ -2383,6 +2467,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                             kind: crate::hir::types::AdtKind::Struct,
                             def_id: crate::hir::types::DefId::SENTINEL_RANGE,
                             args: smallvec::smallvec![elem],
+                            lifetimes: Default::default(),
                         });
                     } else if path[0].eq_str("UInt") {
                         return match self.resolve_int_width(args.get(0)) {
@@ -2452,14 +2537,59 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 if let Some(def_id) = self.ctx.get_def_id_for_type(base_ty) {
                     let binding = self.symbols.lookup_type_by_def_id(def_id).cloned();
                     if let Some(binding) = binding {
-                        let arg_tys: SmallVec<[TypeId; 4]> = args
+                        let mut arg_tys: SmallVec<[TypeId; 4]> = SmallVec::new();
+                        let mut lifetime_args: SmallVec<[Option<Symbol>; 2]> = SmallVec::new();
+                        for arg in args.iter() {
+                            let is_lifetime = matches!(
+                                arg,
+                                crate::ast::GenericArg::Positional(Type::Path(parts, _))
+                                    if parts.len() == 1
+                                        && parts[0].as_str().starts_with('\'')
+                            );
+                            if is_lifetime {
+                                let crate::ast::GenericArg::Positional(Type::Path(parts, _)) =
+                                    arg
+                                else {
+                                    unreachable!()
+                                };
+                                let raw = parts[0].as_str();
+                                let name = raw.strip_prefix('\'').unwrap_or(raw);
+                                lifetime_args.push(Some(Symbol::intern(name)));
+                            } else {
+                                arg_tys.push(self.resolve_type_expr(arg.ty().as_ref()));
+                            }
+                        }
+                        let lifetime_param_count = binding
+                            .params
                             .iter()
-                            .map(|a| self.resolve_type_expr(a.ty().as_ref()))
-                            .collect();
+                            .filter(|p| {
+                                matches!(p.kind, crate::ast::TypeParamKind::Lifetime)
+                            })
+                            .count();
+                        let lifetimes: SmallVec<[Option<Symbol>; 2]> = if lifetime_args.is_empty()
+                        {
+                            if lifetime_param_count == 0 {
+                                Default::default()
+                            } else {
+                                let mut lifetimes: SmallVec<[Option<Symbol>; 2]> =
+                                    SmallVec::new();
+                                for _ in 0..lifetime_param_count {
+                                    lifetimes
+                                        .push(Some(self.ctx.fresh_lifetime_symbol()));
+                                }
+                                lifetimes
+                            }
+                        } else {
+                            lifetime_args
+                        };
                         match binding.kind {
-                            TypeKind::Struct => self.ctx.struct_ty(def_id, arg_tys),
+                            TypeKind::Struct => self
+                                .ctx
+                                .struct_ty_with_lifetimes(def_id, arg_tys, lifetimes),
                             TypeKind::Enum => {
-                                let ty = self.ctx.enum_ty(def_id, arg_tys.clone());
+                                let ty = self
+                                    .ctx
+                                    .enum_ty_with_lifetimes(def_id, arg_tys.clone(), lifetimes);
                                 self.register_adt_expansion(def_id, &arg_tys);
                                 ty
                             }
@@ -2622,11 +2752,23 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
         if path.is_empty() {
             return None;
         }
+        if let Some(mapped) = self.mapped_module_path(path) {
+            return self.symbols.lookup_type_by_path(&mapped);
+        }
+        if path.len() == 1 && self.resolution_map.hidden_imports.contains(&path[0]) {
+            return None;
+        }
         self.symbols.lookup_type_by_path(path)
     }
 
     fn resolve_trait_path(&mut self, path: &[Symbol]) -> Option<DefId> {
         if path.is_empty() {
+            return None;
+        }
+        if let Some(mapped) = self.mapped_module_path(path) {
+            return self.symbols.lookup_trait_by_path(&mapped);
+        }
+        if path.len() == 1 && self.resolution_map.hidden_imports.contains(&path[0]) {
             return None;
         }
         self.symbols.lookup_trait_by_path(path)
@@ -2654,7 +2796,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 }
                 // Named arguments are associated-type bindings, not trait
                 // generic parameters.
-                GenericArg::Named(..) => {}
+                GenericArg::Named(..) | GenericArg::NamedConst(..) => {}
             }
         }
         Some(ResolvedTraitRef {
@@ -2829,7 +2971,7 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                 })
                 .collect(),
             return_type: ReturnTypeSlot::new(self.resolve_type_expr(&method.return_type)),
-            type_params: Vec::new(),
+            type_params: method.type_params.clone(),
             where_clause: None,
             // The declaration's clauses are the obligation an implementation inherits, so they travel with
             // the trait's signature rather than being re-declared by every impl.
@@ -2892,6 +3034,15 @@ impl<'a, 'src, 'input: 'a> NameResolver<'a, 'src, 'input> {
                             value: ac.value,
                             span: ac.span,
                         }),
+                        GenericArg::NamedConst(n, ac) => {
+                            GenericArg::NamedConst(
+                                *n,
+                                crate::ast::AnonConst {
+                                    value: ac.value,
+                                    span: ac.span,
+                                },
+                            )
+                        }
                     })
                     .collect();
                 let arena = self

@@ -954,6 +954,7 @@ mod tests {
             DefId(8301),
             AdtDef {
                 fields: vec![p0],
+                field_names: vec![],
                 has_drop: false,
             },
         );
@@ -983,6 +984,7 @@ mod tests {
             DefId(8303),
             AdtDef {
                 fields: vec![fn_q0_i],
+                field_names: vec![],
                 has_drop: false,
             },
         );

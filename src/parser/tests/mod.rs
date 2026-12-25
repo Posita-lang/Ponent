@@ -18,7 +18,14 @@ fn check_parse(source: &'static str) -> Program<'static, 'static> {
             );
             prog
         }
-        Err(diags) => panic!("parse failed with diagnostics: {:?}", diags),
+        Err(diags) => panic!(
+            "parse failed with diagnostics: {:?} spans={:?}",
+            diags,
+            diags
+                .iter()
+                .map(|d| (d.message().to_string(), format!("{:?}", d.spans())))
+                .collect::<Vec<_>>()
+        ),
     }
 }
 
@@ -868,7 +875,10 @@ fn test_peek_next_pending_empty() {
 #[test]
 fn test_peek_next_pending_one() {
     let mut p = new_parser("a + b");
-    p.pending.push(Token::Gt);
+    p.pending.push(SpannedToken {
+        token: Token::Gt,
+        span: Span::new(p.file_id, 0, 1),
+    });
     assert_eq!(p.peek_next(), Some(&Token::Ident(Symbol::intern("a"))));
     // peek() returns the pending token, not the stream head.
     assert!(matches!(p.peek(), Some(Token::Gt)));
@@ -879,8 +889,14 @@ fn test_peek_next_pending_one() {
 #[test]
 fn test_peek_next_pending_two() {
     let mut p = new_parser("a + b");
-    p.pending.push(Token::Gt);
-    p.pending.push(Token::Lt);
+    p.pending.push(SpannedToken {
+        token: Token::Gt,
+        span: Span::new(p.file_id, 0, 1),
+    });
+    p.pending.push(SpannedToken {
+        token: Token::Lt,
+        span: Span::new(p.file_id, 1, 2),
+    });
     assert_eq!(p.peek_next(), Some(&Token::Gt));
     // peek() returns the pending stack top `Lt`.
     assert!(matches!(p.peek(), Some(Token::Lt)));
@@ -1102,6 +1118,158 @@ fn test_ieee_keyword_attribute_name() {
         }
         _ => panic!("expected function definition"),
     }
+}
+
+#[test]
+fn trait_method_graded_params_attach_consume_attributes() {
+    let program = check_parse(
+        "trait Sink { def put(@consume(1) value: Int<32>) -> Int<32>; }",
+    );
+    let Item::TraitDef { methods, .. } = &program.items[0] else {
+        panic!("expected trait definition");
+    };
+    let method = &methods[0];
+    assert!(
+        method.attributes.iter().any(|a| a.name.eq_str("consume")),
+        "graded trait parameter should synthesize @consume: {:?}",
+        method.attributes
+    );
+    let attr = method
+        .attributes
+        .iter()
+        .find(|a| a.name.eq_str("consume"))
+        .expect("consume attribute");
+    assert!(
+        attr.named_args.iter().any(|(name, _)| name.eq_str("value")),
+        "graded binder must be named in the attribute: {:?}",
+        attr.named_args
+    );
+}
+
+#[test]
+fn function_item_span_starts_at_def_keyword_for_doc_anchoring() {
+    let src = "/// docs for add\ndef add(x, y) { return x; }\ndef bare(x) { return x; }";
+    let program = check_parse(src);
+    let Item::FunctionDef { span, .. } = &program.items[0] else {
+        panic!("expected function definition");
+    };
+    let def_start = src.find("def add").expect("def keyword") as u32;
+    assert_eq!(
+        span.start, def_start,
+        "FunctionDef span must include the `def` keyword so doc anchors lie inside the item span"
+    );
+    let docs: Vec<&str> = program
+        .doc_map
+        .doc_lines_anchored_in(span.start, span.end)
+        .collect();
+    assert_eq!(docs, vec!["docs for add"]);
+}
+
+#[test]
+fn span_tracks_current_and_last_consumed_independently_of_peek() {
+    let mut p = new_parser("a + b");
+    let a = p.current_span();
+    assert_eq!((a.start, a.end), (0, 1), "current span before peek is the stream head");
+
+    assert!(matches!(p.peek(), Some(Token::Ident(_))));
+    assert_eq!(p.current_span(), a, "peek must not alter current span");
+    assert_eq!(
+        (p.last_span().start, p.last_span().end),
+        (0, 0),
+        "no token has been consumed yet"
+    );
+
+    p.advance();
+    assert_eq!(p.last_span(), a, "advance records the consumed token span");
+    let plus = p.current_span();
+    assert_eq!((plus.start, plus.end), (2, 3), "current span is now the '+' token");
+
+    assert!(matches!(p.peek(), Some(Token::Plus)));
+    assert_eq!(p.current_span(), plus, "peek caches the lookahead span");
+    assert_eq!(p.last_span(), a, "lookahead does not advance last-consumed span");
+
+    let cp = p.checkpoint();
+    p.advance();
+    assert_eq!((p.last_span().start, p.last_span().end), (2, 3));
+    p.restore(cp);
+    assert_eq!(p.current_span(), plus, "checkpoint restores pending lookahead span");
+    assert_eq!(p.last_span(), a, "checkpoint restores last-consumed span");
+}
+
+#[test]
+fn unary_and_compound_expression_spans_match_exact_source_ranges() {
+    let src = "def f() -> Int<32> { return -x + y * z; }";
+    let program = check_parse(src);
+    let Item::FunctionDef { body, .. } = &program.items[0] else {
+        panic!("expected function definition");
+    };
+    let Stmt::Return {
+        value: Some(expr), ..
+    } = &body.as_ref().expect("body")[0]
+    else {
+        panic!("expected return with value");
+    };
+
+    let expr_start = src.find("-x + y * z").expect("expression source") as u32;
+    let expr_end = expr_start + "-x + y * z".len() as u32;
+    let span = expr.span();
+    assert_eq!(
+        (span.start, span.end),
+        (expr_start, expr_end),
+        "compound expression span must exclude `return` and the trailing `;`: {span}"
+    );
+
+    let Expr::BinaryOp { left, right, .. } = expr else {
+        panic!("expected binary expression, got {expr:?}");
+    };
+    let left_span = left.span();
+    assert_eq!(
+        (left_span.start, left_span.end),
+        (expr_start, expr_start + 2),
+        "unary operand span must cover exactly `-x`: {left_span}"
+    );
+    assert!(matches!(&**left, Expr::UnaryOp { .. }));
+
+    let right_span = right.span();
+    assert_eq!(
+        (right_span.start, right_span.end),
+        (expr_end - 5, expr_end),
+        "nested compound span must cover exactly `y * z`: {right_span}"
+    );
+}
+
+#[test]
+fn checkpoint_restore_rolls_back_ghost_diagnostics() {
+    let mut parser = new_parser("def f() -> Int<32> { return 0; }");
+    let cp = parser.checkpoint();
+    parser.diagnostics.push(Diagnostic::error("ghost diagnostic"));
+    parser
+        .warnings
+        .push(Diagnostic::warning("ghost warning"));
+    parser.restore(cp);
+    assert!(parser.diagnostics.is_empty(), "diagnostics must roll back");
+    assert!(parser.warnings.is_empty(), "warnings must roll back");
+}
+
+#[test]
+fn unknown_type_modifier_is_diagnosed_not_swallowed() {
+    let mut parser = new_parser("type Foo = Int<32> with bogus = 1;");
+    let diags = match parser.parse_program() {
+        Err(diags) => diags,
+        Ok(_) => parser.diagnostics,
+    };
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.message().contains("unknown type modifier")),
+        "expected unknown modifier diagnostic, got: {diags:?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code() == Some(&crate::diagnostics::ErrCode::new("E004"))),
+        "unknown modifier should carry E004, got: {diags:?}"
+    );
 }
 
 #[test]
@@ -2517,6 +2685,57 @@ fn test_bare_pointer_is_deprecated_but_still_parses() {
 }
 
 #[test]
+fn generic_function_explicit_call_parses_as_generic_path_callee() {
+    let program = check_parse("def f() -> Int<32> { return identity<Int<32>>(7); }");
+    let Item::FunctionDef { body, .. } = &program.items[0] else {
+        panic!("expected function definition");
+    };
+    let Stmt::Return {
+        value: Some(value), ..
+    } = &body.as_ref().expect("body")[0]
+    else {
+        panic!("expected return");
+    };
+    let Expr::Call { callee, args, .. } = &**value else {
+        panic!("expected call, got {value:?}");
+    };
+    let Expr::GenericPath(path, gargs, _) = &**callee else {
+        panic!("expected GenericPath callee, got {callee:?}");
+    };
+    assert_eq!(path.len(), 1);
+    assert!(path[0].eq_str("identity"));
+    assert_eq!(gargs.len(), 1, "identity must carry its explicit type argument");
+    assert_eq!(args.len(), 1);
+}
+
+#[test]
+fn spaced_angle_expression_before_paren_stays_comparison() {
+    let program = check_parse(
+        "def f(a: Int<32>, b: Int<32>, c: Int<32>) -> Bool { return a < b > (c); }",
+    );
+    let Item::FunctionDef { body, .. } = &program.items[0] else {
+        panic!("expected function definition");
+    };
+    let Stmt::Return {
+        value: Some(value), ..
+    } = &body.as_ref().expect("body")[0]
+    else {
+        panic!("expected return");
+    };
+    assert!(
+        matches!(
+            &**value,
+            Expr::BinaryOp {
+                op: BinOp::Gt,
+                left,
+                ..
+            } if matches!(&**left, Expr::BinaryOp { op: BinOp::Lt, .. })
+        ),
+        "spaced `a < b > (c)` must remain a comparison expression, got {value:?}"
+    );
+}
+
+#[test]
 fn test_generic_path_call_expression() {
     let program = check_parse(
         "def f() -> Int<32> { set x = Channel<Int<32>>::new(16); return 0; }",
@@ -2622,4 +2841,162 @@ fn test_generic_struct_literal_records_type_arguments() {
     );
     assert_eq!(args.len(), 1, "struct literal must carry type arguments");
     assert_eq!(fields.len(), 1, "struct literal field must be preserved");
+}
+
+#[test]
+fn test_with_validate_keyword_parses_as_type_modifier() {
+    let program = check_parse(
+        "type C = struct { x: Int<32> } with validate = || { };",
+    );
+    let Item::TypeDef { definition, .. } = &program.items[0] else {
+        panic!("expected TypeDef");
+    };
+    let TypeDefinition::Struct(_, modifiers) = definition else {
+        panic!("expected struct definition, got {definition:?}");
+    };
+    assert!(
+        modifiers
+            .iter()
+            .any(|m| matches!(m, TypeModifier::Validate(_))),
+        "with validate must produce TypeModifier::Validate: {modifiers:?}"
+    );
+}
+
+#[test]
+fn test_struct_field_enum_variant_and_layout_attribute_spans_start_at_name() {
+    let source = "type S = struct {\n    x: Int<32>,\n    y: Int<32>,\n}\ntype E = enum {\n    A,\n    B,\n}\nlayout L {\n    packed;\n}";
+    let program = check_parse(source);
+    let x_start = source.find("x:").unwrap() as u32;
+    let y_start = source.find("y:").unwrap() as u32;
+    let a_start = source.find("A,").unwrap() as u32;
+    let b_start = source.find("B,").unwrap() as u32;
+    let packed_start = source.find("packed").unwrap() as u32;
+
+    let Item::TypeDef { definition: TypeDefinition::Struct(fields, _), .. } = &program.items[0] else {
+        panic!("expected struct");
+    };
+    assert_eq!(fields[0].span.start, x_start);
+    assert_eq!(fields[1].span.start, y_start);
+
+    let Item::TypeDef { definition: TypeDefinition::Enum(variants, _, _), .. } = &program.items[1] else {
+        panic!("expected enum");
+    };
+    assert_eq!(variants[0].span.start, a_start);
+    assert_eq!(variants[1].span.start, b_start);
+
+    let Item::LayoutDef { attributes, .. } = &program.items[2] else {
+        panic!("expected layout");
+    };
+    assert_eq!(attributes[0].span.start, packed_start);
+}
+
+#[test]
+fn test_type_alias_named_struct_or_enum_is_not_a_definition() {
+    for source in ["type X = struct;", "type X = enum;"] {
+        let program = check_parse(source);
+        let Item::TypeDef { definition: TypeDefinition::Alias(ty, _), .. } = &program.items[0] else {
+            panic!("expected alias for {source}, got {:?}", program.items[0]);
+        };
+        assert!(matches!(ty, Type::Path(path, _) if path.len() == 1));
+    }
+}
+
+#[test]
+fn test_struct_field_with_default_and_impl_def_enforcement() {
+    let program = check_parse(
+        "type Point = struct { x: Int<32>, y: Int<32> with default = 0 }
+         trait T { def f(&self); }
+         impl T for Point { def f(&self) { } }",
+    );
+    let Item::TypeDef {
+        definition: TypeDefinition::Struct(fields, _),
+        ..
+    } = &program.items[0]
+    else {
+        panic!("expected struct definition");
+    };
+    assert!(fields[1].default.is_some(), "with default must populate StructField.default");
+    check_parse_fails("trait T { def f(&self); } impl T for Int<32> { f(&self) { } }");
+}
+
+#[test]
+fn test_unicode_graded_param() {
+    let program = check_parse(
+        "def f(@consume(≤ 2) x: Int<32>) -> Int<32> { return x; }",
+    );
+    let Item::FunctionDef { attributes, .. } = &program.items[0] else {
+        panic!("expected function definition");
+    };
+    assert!(
+        attributes.iter().any(|a| a.name.eq_str("consume_le")),
+        "≤ grade must synthesize consume_le: {attributes:?}"
+    );
+}
+
+#[test]
+fn test_variadic_parameter_lowers_to_slice_reference() {
+    let program = check_parse(
+        "def sum(...xs: Int<32>) -> Int<32> { return 0; }",
+    );
+    let Item::FunctionDef { params, .. } = &program.items[0] else {
+        panic!("expected function definition");
+    };
+    assert_eq!(params.len(), 1);
+    assert_eq!(params[0].name.as_str(), "xs");
+    let Some(Type::Reference { inner, .. }) = &params[0].ty else {
+        panic!("variadic parameter must be &[T], got {:?}", params[0].ty);
+    };
+    assert!(
+        matches!(**inner, Type::Slice(..)),
+        "variadic parameter must lower to &[T], got {inner:?}"
+    );
+}
+
+#[test]
+fn test_gat_where_and_ghost_index_parse() {
+    let program = check_parse(
+        "trait StreamingIterator {
+             type Item<'a> where Self: 'a;
+             type Map<'a, const N: usize> where Self: 'a;
+             def next<'a>(&'a mut self) -> Option<Self::Item<'a>>;
+         }
+         impl StreamingIterator for BytesStream {
+             type Item<'a> = &'a Byte where Self: 'a;
+         }",
+    );
+    let Item::TraitDef { associated_types, .. } = &program.items[0] else {
+        panic!("expected trait definition");
+    };
+    assert_eq!(associated_types.len(), 2);
+    assert!(associated_types.iter().all(|a| a.where_clause.is_some()));
+    let Item::ImplBlock { associated_types, .. } = &program.items[1] else {
+        panic!("expected impl block");
+    };
+    assert!(associated_types[0].where_clause.is_some());
+
+    let program = check_parse("type Vector<T, ghost n: usize> = struct { value: T }");
+    let Item::TypeDef { params, .. } = &program.items[0] else {
+        panic!("expected type definition");
+    };
+    assert!(matches!(params[1].kind, TypeParamKind::Ghost { .. }));
+}
+
+#[test]
+fn test_for_multiple_lifetimes_parse_as_nested_forall() {
+    let program = check_parse("type X = for<'a, 'b> &'a &'b Int<32>;");
+    let Item::TypeDef {
+        definition: TypeDefinition::Alias(ty, _),
+        ..
+    } = &program.items[0]
+    else {
+        panic!("expected alias, got {:?}", program.items[0]);
+    };
+    let Type::Forall { lifetime: outer, body, .. } = ty else {
+        panic!("expected outer Forall, got {ty:?}");
+    };
+    assert_eq!(outer.as_str(), "a");
+    let Type::Forall { lifetime: inner, .. } = body else {
+        panic!("expected nested Forall, got {body:?}");
+    };
+    assert_eq!(inner.as_str(), "b");
 }

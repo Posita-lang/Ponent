@@ -393,6 +393,7 @@ fn test_eval_comptime_fn_call() {
         )),
         args: vec![make_int_val(21, int32)],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: int32,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -421,6 +422,7 @@ fn test_eval_comptime_fn_call_unknown() {
         )),
         args: vec![],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: TypeId::NONE,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -778,6 +780,7 @@ fn test_eval_fn_call_scope_isolation() {
         )),
         args: vec![make_int(10)],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: TypeId::NONE,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -1643,6 +1646,168 @@ fn test_eval_cast_int_to_float() {
     assert!(matches!(r, Ok(ComptimeValue::Float(v)) if (v - 42.0).abs() < 1e-10));
 }
 
+#[test]
+fn test_eval_cast_float_to_int_honors_rounding() {
+    let mut ctx = TypeContext::new();
+    let int32 = ctx.int(32, true);
+    let float64 = ctx.float(64);
+    let make = |rounding| HirExpr::Cast {
+        expr: Box::new(HirExpr::Literal(
+            Literal::Float(-2.5),
+            float64,
+            Span::new(FileId::DUMMY, 0, 0),
+        )),
+        ty: int32,
+        safe: true,
+        rounding,
+        span: Span::new(FileId::DUMMY, 0, 0),
+    };
+    assert!(matches!(
+        eval(&mut ctx, &make(Some(ast::Rounding::Floor))),
+        Ok(ComptimeValue::Int(-3))
+    ));
+    assert!(matches!(
+        eval(&mut ctx, &make(Some(ast::Rounding::Trunc))),
+        Ok(ComptimeValue::Int(-2))
+    ));
+    assert!(matches!(
+        eval(&mut ctx, &make(Some(ast::Rounding::Round))),
+        Ok(ComptimeValue::Int(-2))
+    ));
+    // Default is truncation.
+    assert!(matches!(
+        eval(&mut ctx, &make(None)),
+        Ok(ComptimeValue::Int(-2))
+    ));
+}
+
+#[test]
+fn test_eval_cast_numeric_bool_matrix_and_rejects_unknown() {
+    let mut ctx = TypeContext::new();
+    let int32 = ctx.int(32, true);
+    let uint32 = ctx.alloc(crate::hir::types::TypeData::UInt {
+        bits: 32,
+        overflow_policy: crate::ast::OverflowPolicy::Trap,
+    });
+    let float_expr = HirExpr::Literal(
+        Literal::Float(2.5),
+        ctx.float(64),
+        Span::new(FileId::DUMMY, 0, 0),
+    );
+    let bool_ty = ctx.builtin_bool;
+    let str_ty = ctx.builtin_str;
+    let cast = |expr: HirExpr<'static>, ty: TypeId| HirExpr::Cast {
+        expr: Box::new(expr),
+        ty,
+        safe: true,
+        rounding: None,
+        span: Span::new(FileId::DUMMY, 0, 0),
+    };
+    assert!(matches!(
+        eval(&mut ctx, &cast(float_expr, uint32)),
+        Ok(ComptimeValue::Int(2))
+    ));
+    assert!(matches!(
+        eval(&mut ctx, &cast(make_int_val(0, int32), bool_ty)),
+        Ok(ComptimeValue::Bool(false))
+    ));
+    assert!(matches!(
+        eval(
+            &mut ctx,
+            &cast(make_bool(true), int32),
+        ),
+        Ok(ComptimeValue::Int(1))
+    ));
+    let unsupported = eval(
+        &mut ctx,
+        &cast(make_int_val(1, int32), str_ty),
+    );
+    assert!(
+        matches!(unsupported, Err(ComptimeError::TypeError(_))),
+        "unsupported cast must not silently pass through: {unsupported:?}"
+    );
+}
+
+#[test]
+fn test_eval_float32_literal_and_arithmetic_round_to_f32() {
+    let mut ctx = TypeContext::new();
+    let float32 = ctx.float(32);
+    let literal = HirExpr::Literal(
+        Literal::Float(16_777_217.0),
+        float32,
+        Span::new(FileId::DUMMY, 0, 0),
+    );
+    let r = eval(&mut ctx, &literal);
+    assert!(
+        matches!(r, Ok(ComptimeValue::Float(v)) if v == 16_777_216.0),
+        "Float<32> literal must round to f32 precision: {r:?}"
+    );
+
+    let sum = HirExpr::BinaryOp {
+        left: Box::new(HirExpr::Literal(
+            Literal::Float(3.0e38),
+            float32,
+            Span::new(FileId::DUMMY, 0, 0),
+        )),
+        op: BinOp::Add,
+        right: Box::new(HirExpr::Literal(
+            Literal::Float(3.0e38),
+            float32,
+            Span::new(FileId::DUMMY, 0, 0),
+        )),
+        ty: float32,
+        span: Span::new(FileId::DUMMY, 0, 0),
+    };
+    assert!(
+        eval(&mut ctx, &sum).is_err(),
+        "f32 overflow must trap instead of surviving in f64"
+    );
+}
+
+#[test]
+fn test_eval_pattern_literal_error_is_propagated() {
+    let mut ctx = TypeContext::new();
+    let int32 = ctx.int(32, true);
+    let symbols = crate::hir::symbol::SymbolTable::new(crate::hir::types::CrateId(
+        crate::hir::types::DefId(0),
+    ));
+    let mut diag = crate::diagnostics::DiagCtxt::new();
+    let mut ec = ComptimeEvalContext::new(&mut ctx, &symbols, &mut diag);
+    let span = Span::new(FileId::DUMMY, 0, 0);
+
+    let bad_pattern = HirExpr::BinaryOp {
+        left: Box::new(make_int_val(1, int32)),
+        op: BinOp::Div,
+        right: Box::new(make_int_val(0, int32)),
+        ty: int32,
+        span,
+    };
+    let expr = HirExpr::Match {
+        scrutinee: Box::new(make_int_val(1, int32)),
+        arms: vec![
+            HirMatchArm {
+                pattern: HirPattern::Literal(Box::new(bad_pattern), span),
+                guard: None,
+                body: Box::new(make_int(1)),
+                span,
+            },
+            HirMatchArm {
+                pattern: HirPattern::Wildcard(span),
+                guard: None,
+                body: Box::new(make_int(2)),
+                span,
+            },
+        ],
+        ty: TypeId::NONE,
+        span,
+    };
+    let r = ec.eval_expr(&expr);
+    assert!(
+        matches!(r, Err(ComptimeError::DivisionByZero)),
+        "pattern literal evaluation error must propagate, got {r:?}"
+    );
+}
+
 // ── Phase 16: TypeAnnotated test ──────────────────────────────────
 
 #[test]
@@ -2048,6 +2213,7 @@ fn test_eval_assert_success() {
             Span::new(FileId::DUMMY, 0, 0),
         )],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: TypeId::NONE,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -2076,6 +2242,7 @@ fn test_eval_assert_failure() {
             Span::new(FileId::DUMMY, 0, 0),
         )],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: TypeId::NONE,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -2195,6 +2362,216 @@ fn test_eval_variable_shadowing() {
 }
 
 // ── Phase 33: Assign with op tests ─────────────────────────────
+
+#[test]
+fn test_eval_compound_assign_applies_operator() {
+    let mut ctx = TypeContext::new();
+    let int32 = ctx.int(32, true);
+    let symbols = crate::hir::symbol::SymbolTable::new(crate::hir::types::CrateId(
+        crate::hir::types::DefId(0),
+    ));
+    let mut diag = crate::diagnostics::DiagCtxt::new();
+    let mut ec = ComptimeEvalContext::new(&mut ctx, &symbols, &mut diag);
+    insert_var(&mut ec, "x", ComptimeValue::Int(10));
+    ec.memory_used = ComptimeValue::Int(10).memory_size();
+
+    let span = Span::new(FileId::DUMMY, 0, 0);
+    let assign = HirStmt::Assign {
+        target: Box::new(HirExpr::Ident("x".into(), int32, span)),
+        value: Box::new(make_int_val(5, int32)),
+        op: Some(BinOp::Add),
+        span,
+    };
+    let r = ec.eval_block(&[assign]);
+    assert!(matches!(r, Ok(ComptimeValue::Int(15))), "{r:?}");
+    assert!(matches!(get_var(&ec, "x"), Some(ComptimeValue::Int(15))));
+}
+
+#[test]
+fn test_eval_while_return_cleans_scope_state() {
+    let mut ctx = TypeContext::new();
+    let int32 = ctx.int(32, true);
+    let symbols = crate::hir::symbol::SymbolTable::new(crate::hir::types::CrateId(
+        crate::hir::types::DefId(0),
+    ));
+    let mut diag = crate::diagnostics::DiagCtxt::new();
+    let mut ec = ComptimeEvalContext::new(&mut ctx, &symbols, &mut diag);
+    insert_var(&mut ec, "outer", ComptimeValue::Int(1));
+    let baseline_memory = ComptimeValue::Int(1).memory_size();
+    ec.memory_used = baseline_memory;
+
+    let span = Span::new(FileId::DUMMY, 0, 0);
+    let while_stmt = HirStmt::While {
+        label: None,
+        cond: Box::new(make_bool(true)),
+        body: vec![
+            HirStmt::VariableDef {
+                kind: VariableKind::Set,
+                mutable: false,
+                name: Some(Symbol::intern("inner")),
+                pattern: None,
+                ty: int32,
+                value: Some(Box::new(make_int_val(42, int32))),
+                else_branch: None,
+                span,
+                type_captures: vec![],
+            },
+            HirStmt::Return {
+                value: Some(Box::new(make_int(7))),
+                labels: vec![],
+                span,
+            },
+        ],
+        invariant: None,
+        decreases: None,
+        span,
+    };
+    let r = ec.eval_block(&[while_stmt]);
+    assert!(matches!(r, Ok(ComptimeValue::Int(7))), "{r:?}");
+    assert!(
+        get_var(&ec, "inner").is_none(),
+        "return from loop body must clean cur_slot/variables"
+    );
+    assert!(
+        matches!(get_var(&ec, "outer"), Some(ComptimeValue::Int(1))),
+        "outer variable must survive"
+    );
+    assert_eq!(
+        ec.memory_used, baseline_memory,
+        "return from loop body must reclaim inner slot memory"
+    );
+}
+
+#[test]
+fn test_eval_zero_param_function_reference_isolates_state() {
+    let mut ctx = TypeContext::new();
+    let int32 = ctx.int(32, true);
+    let symbols = crate::hir::symbol::SymbolTable::new(crate::hir::types::CrateId(
+        crate::hir::types::DefId(0),
+    ));
+    let mut diag = crate::diagnostics::DiagCtxt::new();
+    let mut ec = ComptimeEvalContext::new(&mut ctx, &symbols, &mut diag);
+
+    let span = Span::new(FileId::DUMMY, 0, 0);
+    ec.register_fn(
+        Symbol::intern("zero"),
+        vec![],
+        vec![
+            HirStmt::VariableDef {
+                kind: VariableKind::Set,
+                mutable: false,
+                name: Some(Symbol::intern("tmp")),
+                pattern: None,
+                ty: int32,
+                value: Some(Box::new(make_int_val(42, int32))),
+                else_branch: None,
+                span,
+                type_captures: vec![],
+            },
+            HirStmt::Expression(Box::new(make_int_val(7, int32))),
+        ],
+    );
+    let expr = HirExpr::Ident(Symbol::intern("zero"), TypeId::NONE, span);
+    let r = ec.eval_expr(&expr);
+    assert!(matches!(r, Ok(ComptimeValue::Int(7))), "{r:?}");
+    assert!(get_var(&ec, "tmp").is_none());
+    assert_eq!(ec.memory_used, 0, "callee local memory must be restored");
+    assert!(
+        !ec.cur_slot.contains_key(&Symbol::intern("tmp")),
+        "callee local names must not leak into caller cur_slot"
+    );
+}
+
+#[test]
+fn test_eval_zero_param_closure_isolates_scope() {
+    let mut ctx = TypeContext::new();
+    let int32 = ctx.int(32, true);
+    let symbols = crate::hir::symbol::SymbolTable::new(crate::hir::types::CrateId(
+        crate::hir::types::DefId(0),
+    ));
+    let mut diag = crate::diagnostics::DiagCtxt::new();
+    let mut ec = ComptimeEvalContext::new(&mut ctx, &symbols, &mut diag);
+
+    let span = Span::new(FileId::DUMMY, 0, 0);
+    let expr = HirExpr::Closure {
+        params: vec![],
+        return_type: TypeId::NONE,
+        captures: vec![],
+        body: vec![
+            HirStmt::VariableDef {
+                kind: VariableKind::Set,
+                mutable: false,
+                name: Some(Symbol::intern("tmp")),
+                pattern: None,
+                ty: int32,
+                value: Some(Box::new(make_int_val(9, int32))),
+                else_branch: None,
+                span,
+                type_captures: vec![],
+            },
+            HirStmt::Expression(Box::new(make_int_val(9, int32))),
+        ],
+        ty: TypeId::NONE,
+        span,
+    };
+    let r = ec.eval_expr(&expr);
+    assert!(matches!(r, Ok(ComptimeValue::Int(9))), "{r:?}");
+    assert!(
+        get_var(&ec, "tmp").is_none(),
+        "zero-param closure body must not leak bindings"
+    );
+    assert_eq!(ec.memory_used, 0);
+}
+
+#[test]
+fn test_eval_struct_pattern_rest_requires_named_fields() {
+    let mut ctx = TypeContext::new();
+    let symbols = crate::hir::symbol::SymbolTable::new(crate::hir::types::CrateId(
+        crate::hir::types::DefId(0),
+    ));
+    let mut diag = crate::diagnostics::DiagCtxt::new();
+    let mut ec = ComptimeEvalContext::new(&mut ctx, &symbols, &mut diag);
+    let span = Span::new(FileId::DUMMY, 0, 0);
+
+    let scrutinee = HirExpr::StructLit {
+        path: vec![Symbol::intern("S")],
+        fields: vec![(Symbol::intern("a"), Box::new(make_int(1)))],
+        ty: TypeId::NONE,
+        span,
+    };
+    let arms = vec![
+        HirMatchArm {
+            pattern: HirPattern::Struct {
+                path: vec![Symbol::intern("S")],
+                fields: vec![(
+                    Symbol::intern("b"),
+                    Box::new(HirPattern::Wildcard(span)),
+                )],
+                rest: true,
+                span,
+            },
+            guard: None,
+            body: Box::new(make_int(1)),
+            span,
+        },
+        HirMatchArm {
+            pattern: HirPattern::Wildcard(span),
+            guard: None,
+            body: Box::new(make_int(2)),
+            span,
+        },
+    ];
+    let expr = HirExpr::Match {
+        scrutinee: Box::new(scrutinee),
+        arms,
+        ty: TypeId::NONE,
+        span,
+    };
+    assert!(
+        matches!(ec.eval_expr(&expr), Ok(ComptimeValue::Int(2))),
+        "a missing named field must fail even when the pattern has `..`"
+    );
+}
 
 // ── Phase 34: Arithmetic edge cases ────────────────────────────
 #[test]
@@ -2507,6 +2884,7 @@ fn test_eval_self_recursion() {
             int64,
         )],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: int64,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -2535,6 +2913,7 @@ fn test_eval_self_recursion() {
         )),
         args: vec![make_int_val(5, int64)],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: int64,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -2582,6 +2961,7 @@ fn test_eval_mutual_recursion() {
             int64,
         )],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: bool_ty,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -2614,6 +2994,7 @@ fn test_eval_mutual_recursion() {
             int64,
         )],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: bool_ty,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -2642,6 +3023,7 @@ fn test_eval_mutual_recursion() {
         )),
         args: vec![make_int_val(4, int64)],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: bool_ty,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -2661,6 +3043,7 @@ fn test_eval_mutual_recursion() {
         )),
         args: vec![make_int_val(3, int64)],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: bool_ty,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -2706,6 +3089,7 @@ fn test_comptime_recursive_step_limit() {
             span: Span::new(FileId::DUMMY, 0, 0),
         }],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: int32,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -2720,6 +3104,7 @@ fn test_comptime_recursive_step_limit() {
         )),
         args: vec![make_int_val(0, int32)],
         comptime: true,
+        call_kind: crate::hir::hir::CallKind::Direct,
         ty: int32,
         span: Span::new(FileId::DUMMY, 0, 0),
     };
@@ -2755,4 +3140,77 @@ fn a_comptime_match_binds_its_pattern_variables() {
         Ok(ComptimeValue::Int(7)) => {}
         other => panic!("a pattern binding must be visible in the arm body: {other:?}"),
     }
+}
+
+#[test]
+fn a_return_in_a_sibling_expression_stops_further_evaluation() {
+    let span = Span::new(FileId::DUMMY, 0, 0);
+    let tuple = HirExpr::Tuple(
+        vec![
+            HirExpr::Return {
+                value: Box::new(make_int(1)),
+                ty: TypeId::NONE,
+                span,
+            },
+            HirExpr::CompileError("must not be evaluated".into(), span),
+        ],
+        TypeId::NONE,
+        span,
+    );
+    let mut ctx = TypeContext::new();
+    match eval(&mut ctx, &tuple) {
+        Ok(ComptimeValue::Aggregate { .. }) => {}
+        other => panic!("sibling after return must be short-circuited: {other:?}"),
+    }
+}
+
+#[test]
+fn leaving_a_pattern_scope_restores_inner_variable_shadows() {
+    let mut ctx = TypeContext::new();
+    let span = Span::new(FileId::DUMMY, 0, 0);
+    let symbols = crate::hir::symbol::SymbolTable::new(crate::hir::types::CrateId(
+        crate::hir::types::DefId(0),
+    ));
+    let mut diag = crate::diagnostics::DiagCtxt::new();
+    let mut ec = ComptimeEvalContext::new(&mut ctx, &symbols, &mut diag);
+    insert_var(&mut ec, "x", ComptimeValue::Int(10));
+    let x = Symbol::intern("x");
+    let shadow = HirStmt::VariableDef {
+        kind: crate::ast::VariableKind::Set,
+        mutable: false,
+        name: Some(x),
+        pattern: None,
+        ty: TypeId::NONE,
+        value: Some(Box::new(make_int(20))),
+        else_branch: None,
+        span,
+        type_captures: vec![],
+    };
+    let body = HirExpr::Block(
+        vec![
+            shadow,
+            HirStmt::Expression(Box::new(HirExpr::Ident(x, TypeId::NONE, span))),
+        ],
+        TypeId::NONE,
+        span,
+    );
+    let expr = HirExpr::Match {
+        scrutinee: Box::new(make_int(7)),
+        arms: vec![HirMatchArm {
+            pattern: HirPattern::Ident(x, TypeId::NONE, span),
+            guard: None,
+            body: Box::new(body),
+            span,
+        }],
+        ty: TypeId::NONE,
+        span,
+    };
+    match ec.eval_expr(&expr) {
+        Ok(ComptimeValue::Int(20)) => {}
+        other => panic!("inner shadow must be visible in arm body: {other:?}"),
+    }
+    assert!(
+        matches!(get_var(&ec, "x"), Some(ComptimeValue::Int(10))),
+        "outer binding must be restored after leaving the arm scope"
+    );
 }

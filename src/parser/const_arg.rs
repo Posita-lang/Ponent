@@ -6,7 +6,7 @@ use crate::diagnostics::Diagnostic;
 use crate::diagnostics::ErrCode;
 use crate::lexer::Token;
 
-impl<'src, 'input> Parser<'src, 'input> {
+impl<'src, 'input, A: ParseArenaSource<'input>> Parser<'src, 'input, A> {
     /// Rustc-style pre-check: does the current token definitively start a
     /// const generic argument rather than a type? When true, the generic arg
     /// loop parses directly as an expression without any type-first attempt.
@@ -58,12 +58,12 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<AnonConst<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         let value = if matches!(self.peek(), Some(Token::LBrace)) {
             self.advance();
             let body = self.parse_block(bump)?;
             self.expect(Token::RBrace)?;
-            let end = self.span().end;
+            let end = self.last_span().end;
             Expr::Block(body, Span::new(self.file_id, start, end))
         } else {
             let expr = self.with_restrictions(ParseRestrictions::NO_COMPARISON, |this| {
@@ -71,7 +71,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             })?;
             if !Self::is_simple_const_expr(&expr) {
                 let span = expr.span();
-                let end = self.span().end;
+                let end = self.last_span().end;
                 return Err(Diagnostic::error(
                     "complex const generic argument must be wrapped in `{ }`",
                 )
@@ -84,7 +84,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
             expr
         };
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(AnonConst {
             value: Self::alloc_shared(bump, value),
             span: Span::new(self.file_id, start, end),

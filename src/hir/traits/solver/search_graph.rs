@@ -435,6 +435,7 @@ pub fn ty_to_canonical<'input>(
             kind: _,
             def_id,
             args,
+            ..
         } => CanonicalTy::Adt {
             def_id: *def_id,
             args: args

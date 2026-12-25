@@ -323,35 +323,65 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 }
                 let msg = match ctx {
                     TypingContext::ReturnValue => format!(
-                        "return value type mismatch: expected {:?}, found {:?}",
-                        self.checker.ctx.get(expected),
-                        self.checker.ctx.get(actual)
+                        "return value type mismatch: expected {}, found {}",
+                        self.checker
+                            .ctx
+                            .get(expected)
+                            .display_with(self.checker.ctx, Some(self.checker.symbols)),
+                        self.checker
+                            .ctx
+                            .get(actual)
+                            .display_with(self.checker.ctx, Some(self.checker.symbols))
                     ),
                     TypingContext::StructFieldInit => format!(
-                        "field initializer type mismatch: expected {:?}, found {:?}",
-                        self.checker.ctx.get(expected),
-                        self.checker.ctx.get(actual)
+                        "field initializer type mismatch: expected {}, found {}",
+                        self.checker
+                            .ctx
+                            .get(expected)
+                            .display_with(self.checker.ctx, Some(self.checker.symbols)),
+                        self.checker
+                            .ctx
+                            .get(actual)
+                            .display_with(self.checker.ctx, Some(self.checker.symbols))
                     ),
                     TypingContext::Condition => format!(
-                        "condition must be boolean, got {:?}",
-                        self.checker.ctx.get(actual)
+                        "condition must be boolean, got {}",
+                        self.checker
+                            .ctx
+                            .get(actual)
+                            .display_with(self.checker.ctx, Some(self.checker.symbols))
                     ),
                     TypingContext::Argument { index, total } => format!(
-                        "argument {} of {} has wrong type: expected {:?}, found {:?}",
+                        "argument {} of {} has wrong type: expected {}, found {}",
                         index + 1,
                         total,
-                        self.checker.ctx.get(expected),
-                        self.checker.ctx.get(actual)
+                        self.checker
+                            .ctx
+                            .get(expected)
+                            .display_with(self.checker.ctx, Some(self.checker.symbols)),
+                        self.checker
+                            .ctx
+                            .get(actual)
+                            .display_with(self.checker.ctx, Some(self.checker.symbols))
                     ),
                     TypingContext::ClosureBody => format!(
-                        "closure body type mismatch: expected {:?}, found {:?}",
-                        self.checker.ctx.get(expected),
-                        self.checker.ctx.get(actual)
+                        "closure body type mismatch: expected {}, found {}",
+                        self.checker
+                            .ctx
+                            .get(expected)
+                            .display_with(self.checker.ctx, Some(self.checker.symbols)),
+                        self.checker
+                            .ctx
+                            .get(actual)
+                            .display_with(self.checker.ctx, Some(self.checker.symbols))
                     ),
                     TypingContext::None => unreachable!(), // handled above
                     TypingContext::Index => format!(
-                        "index must be an integer, got {:?}",
-                        self.checker.ctx.get(actual)
+                        "index must be an integer, got {}",
+                        self.checker
+                            .ctx
+                            .get(actual)
+                            .display_with(self.checker.ctx, Some(self.checker.symbols))
                     ),
                 };
                 let mut diag = Diagnostic::error(msg)
@@ -969,6 +999,241 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         true
     }
 
+    /// Resolve an explicitly-instantiated generic function path `f<T, ...>`.
+    ///
+    /// The parser produces a single-segment `Expr::GenericPath` only for an
+    /// adjacency-disambiguated call (`f<T>(args)`). Resolving it to a
+    /// monomorphic `HirExpr::Ident` carrying the substituted `Fn` type lets
+    /// the normal call path enforce arity, argument unification, where-clause
+    /// obligations and contracts identically to inferred generic calls.
+    fn infer_explicit_generic_function(
+        &mut self,
+        name: Symbol,
+        gargs: &[GenericArg<'input>],
+        span: Span,
+    ) -> Result<(HirExpr<'input>, TypeId), Diagnostic<'src>> {
+        if self.checker.local_variable_types.get(name).is_some() {
+            let diag = Diagnostic::error(format!(
+                "cannot supply generic arguments to non-function `{name}`"
+            ))
+            .with_code_str(ErrCode::E004)
+            .with_help("explicit generic arguments are only valid on generic function declarations")
+            .with_span(span);
+            self.checker.diagnostics.push(diag);
+            return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+        }
+        let Some(func) = self.checker.symbols.lookup_function(name) else {
+            let diag = Diagnostic::error(format!("unresolved generic function: {name}"))
+                .with_span(span)
+                .with_help("no function with this name is in scope")
+                .with_suggestion(format!("declare `def {name}(...)` or check the spelling"));
+            self.checker.diagnostics.push(diag);
+            return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+        };
+        let attributes = func.attributes.clone();
+        let sig = func.signature.clone();
+        self.check_deprecated_experimental(&name, &attributes, span);
+
+        // Lifetimes are not supplied as ordinary type arguments here; the
+        // remaining (type/const) parameters map positionally in declaration order.
+        let param_indices: Vec<usize> = sig
+            .type_params
+            .iter()
+            .enumerate()
+            .filter(|(_, tp)| !matches!(tp.kind, crate::ast::TypeParamKind::Lifetime))
+            .map(|(i, _)| i)
+            .collect();
+        if gargs.len() != param_indices.len() {
+            let diag = Diagnostic::error(format!(
+                "wrong number of type arguments for `{name}`: expected {}, found {}",
+                param_indices.len(),
+                gargs.len()
+            ))
+            .with_code_str(ErrCode::E004)
+            .with_span(span)
+            .with_help("supply one type argument per non-lifetime generic parameter, in declaration order");
+            self.checker.diagnostics.push(diag);
+            return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+        }
+
+        let mut resolved: Vec<Option<TypeId>> = vec![None; param_indices.len()];
+        let mut next_positional = 0usize;
+        for arg in gargs {
+            match arg {
+                GenericArg::Named(arg_name, ty) => {
+                    let Some(slot) = param_indices.iter().position(|&i| {
+                        sig.type_params.get(i).is_some_and(|tp| tp.name == *arg_name)
+                    }) else {
+                        let diag = Diagnostic::error(format!(
+                            "unknown generic parameter `{arg_name}` for `{name}`"
+                        ))
+                        .with_code_str(ErrCode::E004)
+                        .with_span(span);
+                        self.checker.diagnostics.push(diag);
+                        return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+                    };
+                    if resolved[slot].is_some() {
+                        let diag = Diagnostic::error(format!(
+                            "generic parameter `{arg_name}` is specified more than once"
+                        ))
+                        .with_code_str(ErrCode::E004)
+                        .with_span(span);
+                        self.checker.diagnostics.push(diag);
+                        return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+                    }
+                    let ty = match self.resolve_type(ty) {
+                        Ok(ty) => ty,
+                        Err(diag) => {
+                            self.checker.diagnostics.push(diag);
+                            return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+                        }
+                    };
+                    resolved[slot] = Some(ty);
+                }
+                GenericArg::NamedConst(arg_name, ac) => {
+                    let Some(slot) = param_indices.iter().position(|&i| {
+                        sig.type_params.get(i).is_some_and(|tp| tp.name == *arg_name)
+                    }) else {
+                        let diag = Diagnostic::error(format!(
+                            "unknown generic parameter `{arg_name}` for `{name}`"
+                        ))
+                        .with_code_str(ErrCode::E004)
+                        .with_span(span);
+                        self.checker.diagnostics.push(diag);
+                        return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+                    };
+                    if resolved[slot].is_some() {
+                        let diag = Diagnostic::error(format!(
+                            "generic parameter `{arg_name}` is specified more than once"
+                        ))
+                        .with_code_str(ErrCode::E004)
+                        .with_span(span);
+                        self.checker.diagnostics.push(diag);
+                        return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+                    }
+                    let expr_ty = crate::ast::Type::Expr(ac.value, ac.span);
+                    let ty = match self.resolve_type(&expr_ty) {
+                        Ok(ty) => ty,
+                        Err(diag) => {
+                            self.checker.diagnostics.push(diag);
+                            return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+                        }
+                    };
+                    resolved[slot] = Some(ty);
+                }
+                GenericArg::Positional(ty) => {
+                    while next_positional < resolved.len()
+                        && resolved[next_positional].is_some()
+                    {
+                        next_positional += 1;
+                    }
+                    if next_positional >= resolved.len() {
+                        let diag = Diagnostic::error(format!(
+                            "too many type arguments for `{name}`"
+                        ))
+                        .with_code_str(ErrCode::E004)
+                        .with_span(span);
+                        self.checker.diagnostics.push(diag);
+                        return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+                    }
+                    let ty = match self.resolve_type(ty) {
+                        Ok(ty) => ty,
+                        Err(diag) => {
+                            self.checker.diagnostics.push(diag);
+                            return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+                        }
+                    };
+                    resolved[next_positional] = Some(ty);
+                    next_positional += 1;
+                }
+                GenericArg::Const(ac) => {
+                    while next_positional < resolved.len()
+                        && resolved[next_positional].is_some()
+                    {
+                        next_positional += 1;
+                    }
+                    if next_positional >= resolved.len() {
+                        let diag = Diagnostic::error(format!(
+                            "too many type arguments for `{name}`"
+                        ))
+                        .with_code_str(ErrCode::E004)
+                        .with_span(span);
+                        self.checker.diagnostics.push(diag);
+                        return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+                    }
+                    let expr_ty = crate::ast::Type::Expr(ac.value, ac.span);
+                    let ty = match self.resolve_type(&expr_ty) {
+                        Ok(ty) => ty,
+                        Err(diag) => {
+                            self.checker.diagnostics.push(diag);
+                            return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+                        }
+                    };
+                    resolved[next_positional] = Some(ty);
+                    next_positional += 1;
+                }
+            }
+        }
+
+        let mut subst = Subst::new();
+        for (slot, &param_index) in param_indices.iter().enumerate() {
+            let Some(ty) = resolved[slot] else {
+                let param_name = sig
+                    .type_params
+                    .get(param_index)
+                    .map(|tp| tp.name.as_str())
+                    .unwrap_or("?");
+                let diag = Diagnostic::error(format!(
+                    "missing type argument for generic parameter `{param_name}` of `{name}`"
+                ))
+                .with_code_str(ErrCode::E004)
+                .with_span(span);
+                self.checker.diagnostics.push(diag);
+                return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+            };
+            subst.insert(param_index, ty);
+        }
+
+        let param_tys: Vec<TypeId> = sig
+            .params
+            .iter()
+            .map(|p| self.checker.ctx.subst(p.ty, &subst))
+            .collect();
+        let ret_ty = self.checker.ctx.subst(sig.return_type.get(), &subst);
+        let fn_ty = self
+            .checker
+            .ctx
+            .function(param_tys.into_iter().collect(), ret_ty);
+        Ok((HirExpr::Ident(name, fn_ty, span), fn_ty))
+    }
+
+    /// Resolve an explicitly-qualified module function reference without the
+    /// unqualified-name visibility check applied to bare module imports.
+    fn infer_module_function_reference(
+        &mut self,
+        name: Symbol,
+        span: Span,
+    ) -> Result<(HirExpr<'input>, TypeId), Diagnostic<'src>> {
+        let Some(func) = self.checker.symbols.lookup_function(name) else {
+            self.checker.diagnostics.push(
+                Diagnostic::error(format!("undefined name: {}", name)).with_span(span),
+            );
+            return Ok((HirExpr::Error(span), self.checker.ctx.error()));
+        };
+        self.check_deprecated_experimental(&name, &func.attributes, span);
+        let sig = &func.signature;
+        let mut fn_ty = self.checker.ctx.function(
+            sig.params.iter().map(|p| p.ty).collect(),
+            sig.return_type.get(),
+        );
+        if !sig.type_params.is_empty() {
+            for (i, tp) in sig.type_params.iter().enumerate().rev() {
+                fn_ty = self.checker.ctx.forall(i, tp.name, fn_ty);
+            }
+        }
+        Ok((HirExpr::Ident(name, fn_ty, span), fn_ty))
+    }
+
     fn infer_call_expr(
         &mut self,
         expr: &Expr<'input>,
@@ -983,6 +1248,12 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             unreachable!("infer_expr dispatch guarantees the expression variant");
         };
         // ── Extract callee name once for all checks ─────────────
+        let mapped_callee = match callee {
+            Expr::Path(path, _) | Expr::GenericPath(path, _, _) => {
+                self.checker.map_module_path(path)
+            }
+            _ => None,
+        };
         let callee_name: Option<Symbol> = match callee {
             Expr::Ident(name, _) => Some(*name),
             Expr::FieldAccess { field, .. } => Some(*field),
@@ -990,11 +1261,29 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             // where `path[1]` is the method name.  Without this arm, `@must_handle`
             // on a static method would silently bypass the strict error-accountability
             // check (SYNTAX.md — accountability covers ALL call sites).
-            Expr::Path(path, _) if path.len() >= 2 => Some(path[1]),
-            Expr::GenericPath(path, _, _) if path.len() >= 2 => Some(path[1]),
+            Expr::Path(path, _) if path.len() >= 2 => Some(match mapped_callee.as_deref() {
+                Some(m) if m.len() == 1 => m[0],
+                Some(m) if m.len() >= 2 => m[1],
+                _ => path[1],
+            }),
+            Expr::GenericPath(path, _, _) if path.len() >= 2 => {
+                Some(match mapped_callee.as_deref() {
+                    Some(m) if m.len() == 1 => m[0],
+                    Some(m) if m.len() >= 2 => m[1],
+                    _ => path[1],
+                })
+            }
+            Expr::GenericPath(path, _, _) if path.len() == 1 => Some(path[0]),
             _ => None,
         };
-        let name_str = callee_name
+        let display_name = match callee {
+            Expr::Path(path, _) | Expr::GenericPath(path, _, _) if path.len() >= 2 => {
+                path.last().copied()
+            }
+            Expr::GenericPath(path, _, _) if path.len() == 1 => Some(path[0]),
+            _ => callee_name,
+        };
+        let name_str = display_name
             .as_ref()
             .map(|s| s.as_str().to_string())
             .unwrap_or_else(|| "this function".to_string());
@@ -1537,12 +1826,97 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         callee: Box::new(callee_hir),
                         args: hir_args,
                         comptime: *comptime,
+                        call_kind: crate::hir::hir::CallKind::Method,
                         ty: ret_ty,
                         span: *span,
                     },
                     ret_ty,
                 ));
             } else {
+                // No method found — try a callable struct/enum field with
+                // function type: `receiver.field(args)`.
+                if let Ok(field_ty) = self.checker.lookup_field(base_ty, *field, *span) {
+                    let mut callable_ty = field_ty;
+                    let mut callable_lifetime_params: Vec<Symbol> = Vec::new();
+                    loop {
+                        let data = self.checker.ctx.get(callable_ty).clone();
+                        match data {
+                            TypeData::Forall {
+                                body, param_name, ..
+                            } => {
+                                let raw = param_name.as_str();
+                                callable_lifetime_params.push(Symbol::intern(
+                                    raw.strip_prefix('\'').unwrap_or(raw),
+                                ));
+                                callable_ty = body;
+                            }
+                            _ => {
+                                let resolved = self.checker.ctx.resolve_binding(callable_ty);
+                                if resolved != callable_ty {
+                                    callable_ty = resolved;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(params) = self.checker.ctx.params_of_fn(callable_ty).map(|p| p.to_vec()) {
+                        let ret_ty = self
+                            .checker
+                            .ctx
+                            .ret_of_fn(callable_ty)
+                            .unwrap_or_else(|| self.checker.ctx.error());
+                        let ret_ty = self
+                            .checker
+                            .ctx
+                            .elide_adt_lifetimes_for_params(
+                                ret_ty,
+                                &callable_lifetime_params,
+                            );
+                        if params.len() != args.len() {
+                            self.checker.diagnostics.push(
+                                Diagnostic::error(format!(
+                                    "wrong number of arguments: expected {}, found {}",
+                                    params.len(),
+                                    args.len()
+                                ))
+                                .with_span(*span),
+                            );
+                        }
+                        if self.checker.is_in_isolate() {
+                            for (arg, expected) in args.iter().zip(params.iter()) {
+                                if self.reject_isolate_mutable_arg(arg, *expected, *span) {
+                                    return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
+                                }
+                            }
+                        }
+                        let hir_args = self.check_call_args(args, &params, *span)?;
+                        let callee_hir = HirExpr::FieldAccess {
+                            base: Box::new(base_hir),
+                            field: *field,
+                            ty: field_ty,
+                            span: *span,
+                        };
+                        return Ok((
+                            HirExpr::Call {
+                                callee: Box::new(callee_hir),
+                                args: hir_args,
+                                comptime: *comptime,
+                                call_kind: crate::hir::hir::CallKind::Field,
+                                ty: ret_ty,
+                                span: *span,
+                            },
+                            ret_ty,
+                        ));
+                    }
+                    self.checker.diagnostics.push(
+                        Diagnostic::error(format!("field `{}` is not callable", field))
+                            .with_code_str(ErrCode::E004)
+                            .with_span(*span)
+                            .with_help("callable fields must have a function type `(A, B) -> R`"),
+                    );
+                    return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
+                }
                 // Method not found — collect available method names for a helpful error
                 let mut method_names: Vec<Symbol> = Vec::new();
                 for ty in self.checker.autoderef_chain(base_ty) {
@@ -1581,28 +1955,40 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         // the call's arguments and reject a perfectly good call. The receiver path below skips that slot.
         let static_target: Option<(TypeId, Symbol)> = match callee {
             Expr::Path(path, _) if path.len() >= 2 && !path[0].eq_str("self") => {
-                let type_name = path[0];
-                let type_path = Type::Path(
-                    self.checker
-                        .ctx
-                        .arena
-                        .expect("arena required for type construction")
-                        .alloc_slice_copy(&[type_name]),
-                    *span,
-                );
-                self.resolve_type(&type_path).ok().map(|ty| (ty, path[1]))
+                let mapped = self.checker.map_module_path(path);
+                let path = mapped.as_deref().unwrap_or(path);
+                if path.len() >= 2 {
+                    let type_name = path[0];
+                    let type_path = Type::Path(
+                        self.checker
+                            .ctx
+                            .arena
+                            .expect("arena required for type construction")
+                            .alloc_slice_copy(&[type_name]),
+                        *span,
+                    );
+                    self.resolve_type(&type_path).ok().map(|ty| (ty, path[1]))
+                } else {
+                    None
+                }
             }
             Expr::GenericPath(path, gargs, _)
                 if path.len() >= 2 && !path[0].eq_str("self") =>
             {
-                let arena = self
-                    .checker
-                    .ctx
-                    .arena
-                    .expect("arena required for type construction");
-                let base = arena.alloc(Type::Path(arena.alloc_slice_copy(&[path[0]]), *span));
-                let type_path = Type::Generic(base, *gargs, *span);
-                self.resolve_type(&type_path).ok().map(|ty| (ty, path[1]))
+                let mapped = self.checker.map_module_path(path);
+                let path = mapped.as_deref().unwrap_or(path);
+                if path.len() >= 2 {
+                    let arena = self
+                        .checker
+                        .ctx
+                        .arena
+                        .expect("arena required for type construction");
+                    let base = arena.alloc(Type::Path(arena.alloc_slice_copy(&[path[0]]), *span));
+                    let type_path = Type::Generic(base, *gargs, *span);
+                    self.resolve_type(&type_path).ok().map(|ty| (ty, path[1]))
+                } else {
+                    None
+                }
             }
             _ => None,
         };
@@ -1737,6 +2123,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                             callee: Box::new(callee_hir),
                             args: hir_args,
                             comptime: *comptime,
+                            call_kind: crate::hir::hir::CallKind::Direct,
                             ty: ret_ty,
                             span: *span,
                         },
@@ -1812,6 +2199,27 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 .ctx
                 .ret_of_fn(inner_call_ty)
                 .unwrap_or(self.checker.ctx.error());
+            let callee_lifetime_params: Vec<Symbol> = callee_name
+                .and_then(|name| self.checker.symbols.lookup_function(name))
+                .map(|binding| {
+                    binding
+                        .signature
+                        .type_params
+                        .iter()
+                        .filter(|p| {
+                            matches!(p.kind, crate::ast::TypeParamKind::Lifetime)
+                        })
+                        .map(|p| {
+                            let raw = p.name.as_str();
+                            Symbol::intern(raw.strip_prefix('\'').unwrap_or(raw))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let ret_ty = self
+                .checker
+                .ctx
+                .elide_adt_lifetimes_for_params(ret_ty, &callee_lifetime_params);
             if param_tys.len() != args.len() {
                 self.checker.diagnostics.push(
                     Diagnostic::error(format!(
@@ -1856,6 +2264,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                     callee: Box::new(callee_hir),
                     args: hir_args,
                     comptime: *comptime,
+                    call_kind: crate::hir::hir::CallKind::Direct,
                     ty: ret_ty,
                     span: *span,
                 },
@@ -1922,7 +2331,10 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         // No SCR (rigidity) gate: M-USE has no rigidity premise, so the
         // refinement lifecycle below runs for every scrutinee; ambiguity is
         // detected at the branch exit.
+        let base_lifetimes = self.checker.ctx.lifetime_snapshot();
+        let mut joined_lifetimes: Option<crate::hir::types::LifetimeConstraints> = None;
         for arm in *arms {
+            self.checker.ctx.lifetime_restore(base_lifetimes.clone());
             // GADT refinements are scoped to each arm via the
             // equality registry (see push_gadt_arm).
             // Each arm gets its own scope so that binding a type
@@ -2099,7 +2511,18 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                     self.unify_with(exp_resolved, arm_body_ty, arm.span, TypingContext::None)?;
                 }
             }
+            let arm_lifetimes = self.checker.ctx.lifetime_snapshot();
+            let arm_diverges = self.checker.ctx.is_never(arm_body_ty);
+            if !arm_diverges {
+                match &mut joined_lifetimes {
+                    Some(acc) => acc.join_paths(&arm_lifetimes),
+                    None => joined_lifetimes = Some(arm_lifetimes),
+                }
+            }
         }
+        self.checker.ctx.lifetime_restore(
+            joined_lifetimes.unwrap_or(base_lifetimes),
+        );
         let result_ty = if gadt_discharged {
             let exp = expected.expect("gadt_discharged implies an expected type");
             // Retroactively check any arms that accumulated BEFORE the
@@ -2343,6 +2766,14 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         let (def_id, mut args) = self
             .checker
             .resolve_type_to_struct_or_enum(resolved_ty, *span)?;
+        let mut enum_lifetimes: SmallVec<[Option<Symbol>; 2]> =
+            if let TypeData::Adt { lifetimes, .. } =
+                self.checker.ctx.get(self.checker.ctx.resolve_binding(resolved_ty))
+            {
+                lifetimes.clone()
+            } else {
+                Default::default()
+            };
         // The bare path (`Expr::Lit(...)`) carries no type arguments,
         // so `args` above is empty for a generic enum.  Recover the
         // arguments from the EXPECTED type (e.g. `Expr<T>` when the
@@ -2356,6 +2787,11 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
             && exp_def_id == def_id
         {
             args = exp_args;
+            if let TypeData::Adt { lifetimes, .. } =
+                self.checker.ctx.get(self.checker.ctx.resolve_binding(exp))
+            {
+                enum_lifetimes = lifetimes.clone();
+            }
         }
         let binding = self
             .checker
@@ -2395,6 +2831,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         callee: Box::new(callee_hir),
                         args: hir_args,
                         comptime: false,
+                        call_kind: crate::hir::hir::CallKind::Direct,
                         ty: ret_ty,
                         span: *span,
                     },
@@ -2406,7 +2843,10 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 return Err(Diagnostic::error("not an enum type").with_span(*span));
             }
         }
-        let enum_ty = self.checker.ctx.enum_ty(def_id, args.clone());
+        let enum_ty = self
+            .checker
+            .ctx
+            .enum_ty_with_lifetimes(def_id, args.clone(), enum_lifetimes);
         let mut subst = Subst::new();
         for (i, _param) in binding.params.iter().enumerate() {
             if let Some(&arg) = args.get(i) {
@@ -3174,6 +3614,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         let mut gadt_discharged = false;
         // Enter scope so the pattern binding is scoped to the then-branch
         // (lifecycle encapsulated in `with_gadt_arm`).
+        let entry_lifetimes = self.checker.ctx.lifetime_snapshot();
         let (pattern_hir, then_hir, then_ty, _gadt_reachable) = {
             let (p, (t, ty), _variant_reachable, gadt_reachable) =
                 self.with_gadt_arm(scrut_ty, pattern, *span, |fctx, gadt_reachable| {
@@ -3203,10 +3644,23 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 })?;
             (p, t, ty, gadt_reachable)
         }; // _scope dropped inside with_gadt_arm: pattern + then-branch bindings removed
+        let then_lifetimes = self.checker.ctx.lifetime_snapshot();
+        let then_diverges = self.block_diverges(&then_hir);
+        self.checker.ctx.lifetime_restore(entry_lifetimes);
         let else_hir = else_branch
             .as_ref()
             .map(|b| self.check_block(b))
             .transpose()?;
+        let else_lifetimes = self.checker.ctx.lifetime_snapshot();
+        let else_diverges = else_hir.as_ref().is_some_and(|h| self.block_diverges(h));
+        match (then_diverges, else_diverges) {
+            (false, false) | (true, true) => self
+                .checker
+                .ctx
+                .lifetime_join_branches(&then_lifetimes, &else_lifetimes),
+            (true, false) => self.checker.ctx.lifetime_restore(else_lifetimes),
+            (false, true) => self.checker.ctx.lifetime_restore(then_lifetimes),
+        }
         let ty = if *is_expression {
             // Expression position: unify branch types (else is required
             // and checked above).
@@ -3408,6 +3862,15 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                     Ok((HirExpr::Ident(*name, ty, *span), ty))
                 } else if let Some(binding) = self.checker.symbols.lookup_variable(*name, *span) {
                     Ok((HirExpr::Ident(*name, binding.ty, *span), binding.ty))
+                } else if self.checker.resolution_map.hidden_imports.contains(name) {
+                    self.checker.diagnostics.push(
+                        Diagnostic::error(format!("undefined name: {}", name))
+                            .with_span(*span)
+                            .with_help(
+                                "this item is imported as a module namespace; access it through `module::item`",
+                            ),
+                    );
+                    Ok((HirExpr::Error(*span), self.checker.ctx.error()))
                 } else if let Some(func) = self.checker.symbols.lookup_function(*name) {
                     // ── @deprecated / @experimental check ───────────────
                     self.check_deprecated_experimental(name, &func.attributes, *span);
@@ -3672,7 +4135,13 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                             .with_span(*span)
                             .with_label(
                                 index.span(),
-                                format!("got {:?}", self.checker.ctx.get(index_ty)),
+                                format!(
+                                    "got {}",
+                                    self.checker
+                                        .ctx
+                                        .get(index_ty)
+                                        .display_with(self.checker.ctx, Some(self.checker.symbols))
+                                ),
                             ),
                     );
                 }
@@ -3835,6 +4304,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                     kind: crate::hir::types::AdtKind::Struct,
                     def_id: crate::hir::types::DefId::SENTINEL_RANGE,
                     args: smallvec![elem_ty],
+                    lifetimes: Default::default(),
                 });
                 Ok((
                     HirExpr::Range {
@@ -3878,7 +4348,16 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 if !matches!(binding.kind, TypeKind::Struct) {
                     return Err(Diagnostic::error("not a struct type").with_span(*span));
                 }
-                let struct_ty = self.checker.ctx.struct_ty(def_id, args.clone());
+                let struct_lifetimes: SmallVec<[Option<Symbol>; 2]> =
+                    if let TypeData::Adt { lifetimes, .. } = self.checker.ctx.get(resolved_ty) {
+                        lifetimes.clone()
+                    } else {
+                        Default::default()
+                    };
+                let struct_ty = self
+                    .checker
+                    .ctx
+                    .struct_ty_with_lifetimes(def_id, args.clone(), struct_lifetimes);
                 let mut subst = Subst::new();
                 for (i, _param) in binding.params.iter().enumerate() {
                     if let Some(&arg) = args.get(i) {
@@ -3895,7 +4374,11 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                             .ok_or_else(|| {
                                 let field_names: Vec<&'static str> =
                                     binding.fields.iter().map(|f| f.name.as_str()).collect();
-                                let type_name = format!("{:?}", def_id).into();
+                                let type_name = self
+                                    .checker
+                                    .ctx
+                                    .get(struct_ty)
+                                    .display_with(self.checker.ctx, Some(self.checker.symbols));
                                 let mut diag =
                                     Diagnostic::error_kind(DiagnosticKind::NoSuchField {
                                         field_name: name.to_string().into(),
@@ -3932,6 +4415,41 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         },
                     )?;
                     hir_fields.push((*name, Box::new(hir)));
+                }
+                for field_def in &binding.fields {
+                    if hir_fields.iter().any(|(name, _)| *name == field_def.name) {
+                        continue;
+                    }
+                    let Some(default_expr) = &field_def.default else {
+                        return Err(Diagnostic::error(format!(
+                            "missing field `{}` in struct literal",
+                            field_def.name
+                        ))
+                        .with_code_str(ErrCode::E010)
+                        .with_span(*span)
+                        .with_help(format!(
+                            "provide `{}: <expr>` in the literal or declare a field default `with default = <expr>`",
+                            field_def.name
+                        )));
+                    };
+                    let field_ty = self.checker.ctx.subst(field_def.ty, &subst);
+                    let hir = self.with_structural_coercion(
+                        |this| -> Result<HirExpr<'input>, Diagnostic<'src>> {
+                            let hir = this.check_expr(
+                                default_expr,
+                                Expectation::HasType(field_ty),
+                                TypingContext::StructFieldInit,
+                            )?;
+                            this.unify_with(
+                                field_ty,
+                                hir.ty(),
+                                *span,
+                                TypingContext::StructFieldInit,
+                            )?;
+                            Ok(hir)
+                        },
+                    )?;
+                    hir_fields.push((field_def.name, Box::new(hir)));
                 }
                 Ok((
                     HirExpr::StructLit {
@@ -4222,37 +4740,50 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                             .with_span(*span)
                             .with_label(
                                 cond.span(),
-                                format!("got {:?}", self.checker.ctx.get(cond_ty)),
+                                format!(
+                                    "got {}",
+                                    self.checker
+                                        .ctx
+                                        .get(cond_ty)
+                                        .display_with(self.checker.ctx, Some(self.checker.symbols))
+                                ),
                             ),
                     );
                 }
                 // Each branch is checked under what the condition proves *on that path*; the join then
                 // keeps only what both paths prove. This is what makes `if i < len { a[i] }` justified.
+                let entry_lifetimes = self.checker.ctx.lifetime_snapshot();
                 let entry_facts = self.checker.facts_snapshot();
                 self.checker.refine_facts_from(cond, true);
                 let then_hir = self.check_block(then_branch)?;
                 let then_ty = self.block_type(&then_hir);
+                let then_lifetimes = self.checker.ctx.lifetime_snapshot();
                 let then_facts = self.checker.facts_snapshot();
                 self.checker.facts_restore(entry_facts);
+                self.checker.ctx.lifetime_restore(entry_lifetimes);
                 self.checker.refine_facts_from(cond, false);
                 let else_hir = else_branch
                     .as_ref()
                     .map(|b| self.check_block(b))
                     .transpose()?;
+                let else_lifetimes = self.checker.ctx.lifetime_snapshot();
                 let else_facts = self.checker.facts_snapshot();
+                let then_diverges = self.block_diverges(&then_hir);
+                let else_diverges = else_hir.as_ref().is_some_and(|h| self.block_diverges(h));
                 self.checker.facts_restore(then_facts);
                 self.checker.facts_join(&else_facts);
+                match (then_diverges, else_diverges) {
+                    (false, false) | (true, true) => self
+                        .checker
+                        .ctx
+                        .lifetime_join_branches(&then_lifetimes, &else_lifetimes),
+                    (true, false) => self.checker.ctx.lifetime_restore(else_lifetimes),
+                    (false, true) => self.checker.ctx.lifetime_restore(then_lifetimes),
+                }
                 let else_ty = else_hir
                     .as_ref()
                     .map(|h| self.block_type(h))
                     .unwrap_or(self.checker.ctx.unit());
-                // Divergence detection: a branch diverges if ANY statement
-                // in it diverges unconditionally — a `return`/`leave`/
-                // `continue` anywhere (later statements are unreachable),
-                // an `if` whose both branches diverge, or a `!`-typed call.
-                // If both branches diverge the result is never.
-                let then_diverges = self.block_diverges(&then_hir);
-                let else_diverges = else_hir.as_ref().is_some_and(|h| self.block_diverges(h));
                 let both_diverge = then_diverges && else_diverges;
                 let mut merge_label: Option<TypeId> = None;
                 if *is_expression && !then_diverges && !else_diverges {
@@ -4380,8 +4911,8 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         // Not polymorphic — try to box the entire Forall-like structure
                         // or emit an error if the type isn't quantifiable.
                         let msg = format!(
-                            "poly(...) requires a polymorphic expression, found non-polymorphic type {:?}",
-                            other
+                            "poly(...) requires a polymorphic expression, found non-polymorphic type {}",
+                            other.display_with(self.checker.ctx, Some(self.checker.symbols))
                         );
                         self.checker
                             .diagnostics
@@ -4469,7 +5000,10 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                         Ok((HirExpr::Error(*span), self.checker.ctx.error()))
                     }
                     other => {
-                        let msg = format!("unbox(expr) requires a polytype, found {:?}", other);
+                        let msg = format!(
+                            "unbox(expr) requires a polytype, found {}",
+                            other.display_with(self.checker.ctx, Some(self.checker.symbols))
+                        );
                         self.checker
                             .diagnostics
                             .push(Diagnostic::error(msg).with_span(*span));
@@ -4478,6 +5012,11 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 }
             }
             Expr::Path(path, span) => {
+                if let Some(mapped) = self.checker.map_module_path(path)
+                    && mapped.len() == 1
+                {
+                    return self.infer_module_function_reference(mapped[0], *span);
+                }
                 self.checker.diagnostics.push(
                     Diagnostic::error(format!(
                         "unresolved path: {}",
@@ -4490,7 +5029,28 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 );
                 Ok((HirExpr::Error(*span), self.checker.ctx.error()))
             }
-            Expr::GenericPath(path, _, span) => {
+            Expr::GenericPath(path, gargs, span) => {
+                if let Some(mapped) = self.checker.map_module_path(path)
+                    && mapped.len() == 1
+                {
+                    return self.infer_explicit_generic_function(mapped[0], gargs, *span);
+                }
+                if path.len() == 1 {
+                    if self.checker.resolution_map.hidden_imports.contains(&path[0]) {
+                        self.checker.diagnostics.push(
+                            Diagnostic::error(format!(
+                                "unresolved generic function: {}",
+                                path[0].as_str()
+                            ))
+                            .with_span(*span)
+                            .with_help(
+                                "this item is imported as a module namespace; access it through `module::item`",
+                            ),
+                        );
+                        return Ok((HirExpr::Error(*span), self.checker.ctx.error()));
+                    }
+                    return self.infer_explicit_generic_function(path[0], gargs, *span);
+                }
                 self.checker.diagnostics.push(
                     Diagnostic::error(format!(
                         "unresolved generic path: {}",
@@ -5674,8 +6234,14 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                             .symbols
                             .lookup_type_by_def_id(def_id)
                             .ok_or_else(|| {
-                                Diagnostic::error(format!("type not found: {:?}", path))
-                                    .with_span(*span)
+                                Diagnostic::error(format!(
+                                    "type not found: {}",
+                                    path.iter()
+                                        .map(|s| s.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join("::")
+                                ))
+                                .with_span(*span)
                             })?
                             .clone();
                     };
@@ -5723,34 +6289,56 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                             result
                         }
                         TypeKind::Struct => {
-                            if binding.params.is_empty() {
-                                Ok(self.checker.ctx.struct_ty(def_id, smallvec![]))
-                            } else {
-                                let args: SmallVec<[TypeId; 4]> = (0..binding.params.len())
-                                    .map(|_| {
-                                        self.new_infer_var(
-                                            TypeVariableKind::Unconstrained,
-                                            crate::hir::infer::VarOrigin::Synthetic,
-                                        )
-                                    })
-                                    .collect();
-                                Ok(self.checker.ctx.struct_ty(def_id, args))
+                            let lifetime_count = binding
+                                .params
+                                .iter()
+                                .filter(|p| {
+                                    matches!(p.kind, crate::ast::TypeParamKind::Lifetime)
+                                })
+                                .count();
+                            let type_count = binding.params.len() - lifetime_count;
+                            let args: SmallVec<[TypeId; 4]> = (0..type_count)
+                                .map(|_| {
+                                    self.new_infer_var(
+                                        TypeVariableKind::Unconstrained,
+                                        crate::hir::infer::VarOrigin::Synthetic,
+                                    )
+                                })
+                                .collect();
+                            let mut lifetimes: SmallVec<[Option<Symbol>; 2]> = SmallVec::new();
+                            for _ in 0..lifetime_count {
+                                lifetimes.push(Some(self.checker.ctx.fresh_lifetime_symbol()));
                             }
+                            Ok(self
+                                .checker
+                                .ctx
+                                .struct_ty_with_lifetimes(def_id, args, lifetimes))
                         }
                         TypeKind::Enum => {
-                            if binding.params.is_empty() {
-                                Ok(self.checker.ctx.enum_ty(def_id, smallvec![]))
-                            } else {
-                                let args: SmallVec<[TypeId; 4]> = (0..binding.params.len())
-                                    .map(|_| {
-                                        self.new_infer_var(
-                                            TypeVariableKind::Unconstrained,
-                                            crate::hir::infer::VarOrigin::Synthetic,
-                                        )
-                                    })
-                                    .collect();
-                                Ok(self.checker.ctx.enum_ty(def_id, args))
+                            let lifetime_count = binding
+                                .params
+                                .iter()
+                                .filter(|p| {
+                                    matches!(p.kind, crate::ast::TypeParamKind::Lifetime)
+                                })
+                                .count();
+                            let type_count = binding.params.len() - lifetime_count;
+                            let args: SmallVec<[TypeId; 4]> = (0..type_count)
+                                .map(|_| {
+                                    self.new_infer_var(
+                                        TypeVariableKind::Unconstrained,
+                                        crate::hir::infer::VarOrigin::Synthetic,
+                                    )
+                                })
+                                .collect();
+                            let mut lifetimes: SmallVec<[Option<Symbol>; 2]> = SmallVec::new();
+                            for _ in 0..lifetime_count {
+                                lifetimes.push(Some(self.checker.ctx.fresh_lifetime_symbol()));
                             }
+                            Ok(self
+                                .checker
+                                .ctx
+                                .enum_ty_with_lifetimes(def_id, args, lifetimes))
                         }
                         _ => Err(Diagnostic::error("expected type, found something else")
                             .with_span(*span)),
@@ -5818,6 +6406,7 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                                 kind: crate::hir::types::AdtKind::Struct,
                                 def_id: crate::hir::types::DefId::SENTINEL_RANGE,
                                 args: smallvec::smallvec![elem],
+                                lifetimes: Default::default(),
                             }));
                         } else if path[0].eq_str("Int") {
                             let width = self.int_width_or_default(args);
@@ -5887,39 +6476,96 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                 let base_ty = self.resolve_type(base)?;
                 let expanded = self.expand_base_type(base_ty, *span)?;
                 let mut arg_tys: SmallVec<[TypeId; 4]> = SmallVec::new();
+                let mut lifetime_args: SmallVec<[Option<Symbol>; 2]> = SmallVec::new();
                 for arg in args.iter() {
-                    arg_tys.push(self.resolve_type(&arg.ty())?);
+                    let is_lifetime = matches!(
+                        arg,
+                        GenericArg::Positional(Type::Path(parts, _))
+                            if parts.len() == 1
+                                && parts[0].as_str().starts_with('\'')
+                    );
+                    if is_lifetime {
+                        let GenericArg::Positional(Type::Path(parts, _)) = arg else {
+                            unreachable!()
+                        };
+                        let raw = parts[0].as_str();
+                        let name = raw.strip_prefix('\'').unwrap_or(raw);
+                        lifetime_args.push(Some(Symbol::intern(name)));
+                    } else {
+                        arg_tys.push(self.resolve_type(&arg.ty())?);
+                    }
                 }
-                match self.checker.ctx.get(expanded) {
-                    TypeData::Adt { def_id, .. } => {
-                        let binding = self
-                            .checker
-                            .symbols
-                            .lookup_type_by_def_id(*def_id)
-                            .ok_or_else(|| {
-                                Diagnostic::error("type definition not found").with_span(*span)
-                            })?;
-                        if arg_tys.len() != binding.params.len() {
+                let adt_def_id = match self.checker.ctx.get(expanded) {
+                    TypeData::Adt { def_id, .. } => Some(*def_id),
+                    _ => None,
+                };
+                if let Some(def_id) = adt_def_id {
+                    let binding = self
+                        .checker
+                        .symbols
+                        .lookup_type_by_def_id(def_id)
+                        .ok_or_else(|| {
+                            Diagnostic::error("type definition not found").with_span(*span)
+                        })?;
+                        let lifetime_param_count = binding
+                            .params
+                            .iter()
+                            .filter(|p| {
+                                matches!(p.kind, crate::ast::TypeParamKind::Lifetime)
+                            })
+                            .count();
+                        let type_param_count = binding.params.len() - lifetime_param_count;
+                        if arg_tys.len() != type_param_count {
                             return Err(Diagnostic::error(format!(
                                 "wrong number of type arguments: expected {}, got {}",
-                                binding.params.len(),
+                                type_param_count,
                                 arg_tys.len()
                             ))
                             .with_span(*span));
                         }
+                        if !lifetime_args.is_empty()
+                            && lifetime_args.len() != lifetime_param_count
+                        {
+                            return Err(Diagnostic::error(format!(
+                                "wrong number of lifetime arguments: expected {}, got {}",
+                                lifetime_param_count,
+                                lifetime_args.len()
+                            ))
+                            .with_span(*span));
+                        }
+                        let lifetimes: SmallVec<[Option<Symbol>; 2]> = if lifetime_args.is_empty()
+                        {
+                            if lifetime_param_count == 0 {
+                                Default::default()
+                            } else {
+                                let mut lifetimes: SmallVec<[Option<Symbol>; 2]> =
+                                    SmallVec::new();
+                                for _ in 0..lifetime_param_count {
+                                    lifetimes
+                                        .push(Some(self.checker.ctx.fresh_lifetime_symbol()));
+                                }
+                                lifetimes
+                            }
+                        } else {
+                            lifetime_args
+                        };
                         match binding.kind {
-                            TypeKind::Struct => Ok(self.checker.ctx.struct_ty(*def_id, arg_tys)),
-                            TypeKind::Enum => Ok(self.checker.ctx.enum_ty(*def_id, arg_tys)),
+                            TypeKind::Struct => Ok(self
+                                .checker
+                                .ctx
+                                .struct_ty_with_lifetimes(def_id, arg_tys, lifetimes)),
+                            TypeKind::Enum => Ok(self
+                                .checker
+                                .ctx
+                                .enum_ty_with_lifetimes(def_id, arg_tys, lifetimes)),
                             _ => Err(Diagnostic::error(
                                 "generic type arguments on non-generic type",
                             )
                             .with_span(*span)),
                         }
-                    }
-                    _ => Err(
-                        Diagnostic::error("generic type arguments on non-generic type")
-                            .with_span(*span),
-                    ),
+                } else {
+                    Err(Diagnostic::error("generic type arguments on non-generic type")
+                        .with_span(*span))
                 }
             }
             Type::Reference {
@@ -6411,8 +7057,11 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
         // elaboration when their type (or a field type) requires drop.
         let mut bindings = Vec::new();
         collect_pattern_bindings(&hir, &mut bindings);
-        for (_, ty, _) in bindings {
+        for (name, ty, span) in bindings {
             self.checker.record_drop_type(ty);
+            if let Some(ident) = self.checker.local_variable_types.binding_id(name) {
+                self.checker.binding_defs.push((span, name, ident));
+            }
         }
         Ok(hir)
     }
@@ -6578,7 +7227,11 @@ impl<'input: 'a, 'a: 'tcx, 'tcx, 'src> FnCtxt<'a, 'tcx, 'src, 'input> {
                             .iter()
                             .find(|f| f.name == *name)
                             .ok_or_else(|| {
-                                let type_name = format!("{:?}", def_id).into();
+                                let type_name = self
+                                    .checker
+                                    .ctx
+                                    .get(struct_ty)
+                                    .display_with(self.checker.ctx, Some(self.checker.symbols));
                                 Diagnostic::error_kind(DiagnosticKind::NoSuchField {
                                     field_name: name.to_string().into(),
                                     type_name,
@@ -7208,7 +7861,8 @@ fn type_mentions_param<'input>(ty: &crate::ast::Type<'input>, name: Symbol) -> b
                     crate::ast::GenericArg::Positional(t) | crate::ast::GenericArg::Named(_, t) => {
                         type_mentions_param(t, name)
                     }
-                    crate::ast::GenericArg::Const(_) => false,
+                    crate::ast::GenericArg::Const(_)
+                    | crate::ast::GenericArg::NamedConst(..) => false,
                 })
         }
         Type::Reference { inner, .. } => type_mentions_param(inner, name),

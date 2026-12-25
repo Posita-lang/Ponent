@@ -61,6 +61,10 @@ pub struct MethodInfo<'input> {
     /// pipeline (lookup, effect labels, diagnostics).
     pub def_id: DefId,
     pub name: Symbol,
+    /// Method-scoped generic parameters (`def map<T>(...)`).
+    pub type_params: Vec<crate::ast::TypeParam<'input>>,
+    /// First GenericParam index occupied by `type_params`.
+    pub method_param_base: usize,
     /// The parameter names, in declaration order.
     ///
     /// A contract is written in terms of these names (`requires i < 3`), so the call site needs them to
@@ -851,6 +855,8 @@ mod tests {
         let method = MethodInfo {
             def_id: DefId(43),
             name: "foo".into(),
+            type_params: vec![],
+            method_param_base: 0,
             param_names: smallvec![],
             param_tys: smallvec![],
             ret_ty: ctx.int(32, true),

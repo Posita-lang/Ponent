@@ -85,6 +85,8 @@ pub use transaction::*;
 mod canonical;
 mod coherence;
 pub mod polar_action;
+pub mod lifetime;
+pub use lifetime::{is_inference_lifetime, Lifetime, LifetimeConstraints};
 pub mod predicativity;
 mod rewrite;
 pub mod typed_witness;
@@ -194,14 +196,239 @@ pub(crate) fn ty_contains_foreign_universe<'input>(
     }
 }
 
+/// One projection step in a view-type path: a struct field or a reference
+/// dereference.  View paths are relative to a reference parameter's referent
+/// (or a method receiver's referent).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ViewStep {
+    Field(Symbol),
+    Deref,
+}
+
+/// Field permission in an inferred Partial Borrows view (arXiv:2611.20576
+/// §3): `Shared` permits reads, `Mut` permits reads and writes.  Conflict
+/// between two active views occurs only when they overlap on a field where
+/// at least one view grants `Mut`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ViewPerm {
+    Shared,
+    Mut,
+}
+
+impl ViewPerm {
+    pub fn join(self, other: ViewPerm) -> ViewPerm {
+        if matches!(self, ViewPerm::Mut) || matches!(other, ViewPerm::Mut) {
+            ViewPerm::Mut
+        } else {
+            ViewPerm::Shared
+        }
+    }
+
+    pub fn from_mutable(mutable: bool) -> ViewPerm {
+        if mutable { ViewPerm::Mut } else { ViewPerm::Shared }
+    }
+
+    pub fn is_mut(self) -> bool {
+        matches!(self, ViewPerm::Mut)
+    }
+}
+
+/// Polonius Alpha variance direction for an origin's CFG liveness edges
+/// (Rust Project Goals 2025h2/2026): covariant regions propagate forward,
+/// contravariant regions backward, invariant regions in both directions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum RegionVariance {
+    #[default]
+    Covariant,
+    Contravariant,
+    Invariant,
+}
+
+impl RegionVariance {
+    /// Join two observations for the same origin; conflicting directions
+    /// conservatively require bidirectional liveness.
+    pub fn join(self, other: RegionVariance) -> RegionVariance {
+        if self == other { self } else { RegionVariance::Invariant }
+    }
+}
+
+/// One node of the view trie.  `perm` is an exact view entry at this path
+/// (covering the whole suffix below it); `any_suffix` is the inferred
+/// wildcard — an unresolved suffix below this prefix with at least this
+/// permission.  Children may coexist with `perm`/`any_suffix`: entries with a
+/// strictly stronger descendant permission are kept, while entries with
+/// permission <= the ancestor's are absorbed.  This represents nested mixed
+/// permissions without over-promoting an ancestor to `Mut`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ViewNode {
+    pub perm: Option<ViewPerm>,
+    pub any_suffix: Option<ViewPerm>,
+    pub children: std::collections::BTreeMap<ViewStep, ViewNode>,
+}
+
+impl ViewNode {
+    fn subtree_max(&self) -> Option<ViewPerm> {
+        let mut max = None;
+        for p in [self.perm, self.any_suffix].into_iter().flatten() {
+            max = Some(max.map_or(p, |m: ViewPerm| m.join(p)));
+        }
+        for child in self.children.values() {
+            if let Some(p) = child.subtree_max() {
+                max = Some(max.map_or(p, |m: ViewPerm| m.join(p)));
+            }
+        }
+        max
+    }
+}
+
+/// A Partial Borrows view type: a trie of field/deref paths with per-field
+/// `ViewPerm`, plus wildcard `any_suffix` nodes for inferred unknown suffixes.
+/// Nested stronger permissions are preserved exactly.  `None` at the signature
+/// level still means the whole referent cannot be described precisely; an
+/// empty `ViewType` is the true bottom (no field accessed).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ViewType {
+    pub root: ViewNode,
+}
+
+impl ViewType {
+    /// Remove entries absorbed by a coarser/equal ancestor permission while
+    /// preserving nested entries with a strictly stronger permission.  This
+    /// is the exact nested-mixed-permission representation: an ancestor
+    /// `Shared` entry and a descendant `Mut` entry coexist instead of being
+    /// promoted to `Mut` over the whole subtree.
+    fn prune_absorbed(node: &mut ViewNode, inherited: Option<ViewPerm>) {
+        let mut cover = inherited;
+        if let Some(p) = node.perm {
+            if cover.is_some_and(|c| p <= c) {
+                node.perm = None;
+            } else {
+                cover = Some(cover.map_or(p, |c| c.join(p)));
+            }
+        }
+        if let Some(p) = node.any_suffix {
+            if cover.is_some_and(|c| p <= c) {
+                node.any_suffix = None;
+            } else {
+                cover = Some(cover.map_or(p, |c| c.join(p)));
+            }
+        }
+        let cover = cover;
+        node.children.retain(|_, child| {
+            Self::prune_absorbed(child, cover);
+            child.perm.is_some() || child.any_suffix.is_some() || !child.children.is_empty()
+        });
+    }
+
+    fn insert(node: &mut ViewNode, path: &[ViewStep], perm: ViewPerm, wildcard: bool) {
+        if path.is_empty() {
+            if wildcard {
+                node.any_suffix = Some(
+                    node.any_suffix
+                        .map_or(perm, |existing| existing.join(perm)),
+                );
+            } else {
+                node.perm = Some(node.perm.map_or(perm, |existing| existing.join(perm)));
+            }
+            Self::prune_absorbed(node, None);
+            return;
+        }
+        let child = node.children.entry(path[0]).or_default();
+        Self::insert(child, &path[1..], perm, wildcard);
+        Self::prune_absorbed(node, None);
+    }
+
+    /// Record an exact path with its permission.  Nested stronger
+    /// permissions are preserved; only entries with permission <= an
+    /// ancestor's permission are absorbed.
+    pub fn record(&mut self, path: Vec<ViewStep>, perm: ViewPerm) {
+        Self::insert(&mut self.root, &path, perm, false);
+    }
+
+    /// Record a wildcard over any unresolved suffix below `prefix`.
+    pub fn record_any_suffix(&mut self, prefix: Vec<ViewStep>, perm: ViewPerm) {
+        Self::insert(&mut self.root, &prefix, perm, true);
+    }
+
+    fn collect_entries(
+        node: &ViewNode,
+        path: &mut Vec<ViewStep>,
+        out: &mut Vec<(Vec<ViewStep>, ViewPerm, bool)>,
+    ) {
+        if let Some(perm) = node.perm {
+            out.push((path.clone(), perm, false));
+        }
+        if let Some(perm) = node.any_suffix {
+            out.push((path.clone(), perm, true));
+        }
+        for (step, child) in &node.children {
+            path.push(*step);
+            Self::collect_entries(child, path, out);
+            path.pop();
+        }
+    }
+
+    pub fn entries_with_wildcard(&self) -> Vec<(Vec<ViewStep>, ViewPerm, bool)> {
+        let mut out = Vec::new();
+        let mut path = Vec::new();
+        Self::collect_entries(&self.root, &mut path, &mut out);
+        out
+    }
+
+    pub fn entries(&self) -> Vec<(Vec<ViewStep>, ViewPerm)> {
+        self.entries_with_wildcard()
+            .into_iter()
+            .map(|(path, perm, _)| (path, perm))
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.root.perm.is_none()
+            && self.root.any_suffix.is_none()
+            && self.root.children.is_empty()
+    }
+
+    /// True when the root itself is wildcard/whole (no field precision).
+    pub fn is_whole(&self) -> bool {
+        self.root.perm.is_some() || self.root.any_suffix.is_some()
+    }
+
+    pub fn merge_from(&mut self, other: &ViewType) {
+        for (path, perm, wildcard) in other.entries_with_wildcard() {
+            if wildcard {
+                self.record_any_suffix(path, perm);
+            } else {
+                self.record(path, perm);
+            }
+        }
+    }
+
+    pub fn max_perm(&self) -> Option<ViewPerm> {
+        self.root.subtree_max()
+    }
+}
+
 /// The signature facts (the polonius_int.dl placeholder inputs).
 ///
 /// Lives at the `types` layer (not the borrow checker) because it is a
 /// pure data contract shared by `cfg_graph` (the CFG collector) and
 /// `polonius` (the rules engine) — hosting it in either would force a
 /// module-level cycle between them.
+impl SignatureFacts {
+    pub fn definition_key(span: crate::ast::Span) -> u64 {
+        let file = span.file.as_u32() as u64;
+        ((file & 0xffff_ffff) << 32)
+            ^ ((span.start as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                .wrapping_add(span.end as u64)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SignatureFacts {
+    /// Source-definition identity (span-derived).  Two overloads with the
+    /// same name, receiver, arity and return type still have distinct
+    /// definition identities in the registry/view-summary keys.
+    pub def_key: u64,
     /// `universal_region(origin)`: the input borrow origins are
     /// placeholders (the placeholder machinery is adopted — rejection
     /// of undeclared placeholder subsets via R9).
@@ -216,6 +443,30 @@ pub struct SignatureFacts {
     /// inputs (`&mut`); read-only inputs (`&T`/`&ro`) get `ReadOnly`
     /// (previously every return-borrow was `Exclusive`).
     pub input_borrow_mutable: Vec<bool>,
+    /// PCG-style lifetime projections: for each input borrow entry, the
+    /// field path inside its parameter type (empty for a direct `&T`/`&mut T`
+    /// parameter; `[a]` for the `a` reference field of a by-value composite
+    /// parameter).  Aligned with `input_borrow_mutable` / input entries.
+    pub input_paths: Vec<Vec<Symbol>>,
+    /// Partial Borrows / view-type summary for a method receiver.
+    pub receiver_partial_paths: Option<ViewType>,
+    /// Per-input-borrow Partial Borrows summary (aligned with input borrow
+    /// entries).  `None` falls back to a whole-place borrow.
+    pub input_partial_paths: Vec<Option<ViewType>>,
+    /// Per-output Partial Borrows summary keyed by the signature output
+    /// origin (aligned with `known_placeholder_subset` output origins).
+    pub output_partial_paths: Vec<(u32, Option<ViewType>)>,
+    /// Total declared parameter count (including a method receiver), used
+    /// to disambiguate same-named methods when the HIR receiver type is an
+    /// unresolved inference slot.
+    pub param_count: usize,
+    /// Resolved return type, used as a secondary same-name-method
+    /// disambiguator when the call's HIR type is concrete.
+    pub return_type: Option<TypeId>,
+    /// Variance direction for each placeholder origin (sorted by origin id),
+    /// derived from resolved parameter/return types in the checker.  The
+    /// call-site instantiation shifts these alongside `universal_region`.
+    pub origin_variance: Vec<(u32, RegionVariance)>,
 }
 
 fn is_type_volatile_inner(data: &TypeData, types: Option<&boxcar::Vec<Arc<TypeData>>>) -> bool {
@@ -408,6 +659,9 @@ impl LoanKind {
 #[derive(Debug, Clone)]
 pub(crate) struct AdtDef {
     pub fields: Vec<TypeId>,
+    /// Field names in the same order as `fields` (empty for synthetic/test
+    /// definitions that only exercise the field-type machinery).
+    pub field_names: Vec<Symbol>,
     pub has_drop: bool,
 }
 
@@ -434,6 +688,26 @@ pub(crate) static NEXT_SESSION_ID: std::sync::atomic::AtomicUsize =
 /// Note that `get()` reads `bindings` (via `resolve_binding`), so *all*
 /// type inspection depends on this half.  Parallelism therefore comes from
 /// one context per query, not from sharing one context between queries.
+/// Compatibility predicate for ADT lifetime arguments in the type layer.
+/// `None` is an elided/inferred placeholder; two explicit lifetime names must
+/// match exactly.  This keeps `Invariant<'a>` and `Invariant<'b>` distinct
+/// while allowing literal/struct-literal placeholders to be inferred.
+pub fn adt_lifetimes_compatible(
+    l1: &[Option<Symbol>],
+    l2: &[Option<Symbol>],
+) -> bool {
+    if l1.is_empty() || l2.is_empty() {
+        return true;
+    }
+    if l1.len() != l2.len() {
+        return false;
+    }
+    l1.iter().zip(l2.iter()).all(|(a, b)| match (a, b) {
+        (Some(x), Some(y)) => x == y,
+        _ => true,
+    })
+}
+
 pub struct TypeContext<'input> {
     /// The parser's arena — set in the compiler driver (main.rs) so the
     /// checker can allocate NEW AST nodes (e.g. the `type T = Base where
@@ -493,6 +767,13 @@ pub struct TypeContext<'input> {
     /// old strict rejection stands.
     pub(crate) region_subtype_collect: bool,
     pub(crate) region_subtype_outlives: Vec<(Symbol, Symbol)>,
+    /// Explicit path-sensitive lifetime obligations collected by the type
+    /// checker (same disjunctive-path model as BC).
+    pub(crate) lifetime_constraints: LifetimeConstraints,
+    /// Counter for fresh `$lt_N` inference-lifetime placeholders.
+    pub(crate) next_lifetime_infer: u32,
+    /// Transaction snapshots of `lifetime_constraints` for speculative unify.
+    pub(crate) lifetime_transaction_stack: Vec<LifetimeConstraints>,
     /// Compilation-unit parametricity state (roadmap Stage 4): set by the
     /// checker when a parametricity-breaking construct (`dyn Trait` type
     /// reification) is lowered.  Consulted by Yoneda-reduction-as-
@@ -642,6 +923,9 @@ impl<'input> TypeContext<'input> {
             builtin_layout_descriptor: TypeId::NONE,
             region_subtype_collect: false,
             region_subtype_outlives: Vec::new(),
+            lifetime_constraints: LifetimeConstraints::default(),
+            next_lifetime_infer: 0,
+            lifetime_transaction_stack: Vec::new(),
             parametricity: crate::hir::parametricity::ParametricityGate::new(),
             opaque_hidden: HashMap::default(),
             opaque_hidden_undo: Vec::new(),
@@ -677,6 +961,7 @@ impl<'input> TypeContext<'input> {
             kind: AdtKind::Struct,
             def_id: DefId::SENTINEL_STR,
             args: smallvec![],
+            lifetimes: Default::default(),
         });
         // &Str = Ref { ty: Str, mutable: false }
         ctx.builtin_str_ref = ctx.reference(ctx.builtin_str, false);
@@ -685,6 +970,7 @@ impl<'input> TypeContext<'input> {
             kind: AdtKind::Struct,
             def_id: DefId::SENTINEL_LAYOUT_DESC,
             args: smallvec![],
+            lifetimes: Default::default(),
         });
         ctx
     }
@@ -723,6 +1009,9 @@ impl<'input> TypeContext<'input> {
             builtin_layout_descriptor: other.builtin_layout_descriptor,
             region_subtype_collect: false,
             region_subtype_outlives: Vec::new(),
+            lifetime_constraints: LifetimeConstraints::default(),
+            next_lifetime_infer: 0,
+            lifetime_transaction_stack: Vec::new(),
             parametricity: other.parametricity,
             opaque_hidden: HashMap::default(),
             opaque_hidden_undo: Vec::new(),
@@ -779,6 +1068,9 @@ impl<'input> TypeContext<'input> {
         self.binder_stack.clear();
         self.region_subtype_outlives.clear();
         self.region_subtype_collect = false;
+        self.lifetime_constraints = LifetimeConstraints::default();
+        self.next_lifetime_infer = 0;
+        self.lifetime_transaction_stack.clear();
         self.current_unify_span = None;
         self.current_coercion_ctx =
             std::sync::atomic::AtomicU8::new(CoercionContext::Structural.to_u8());
@@ -2187,11 +2479,101 @@ impl<'input> TypeContext<'input> {
         self.builtin_error
     }
 
+    pub fn fresh_lifetime_symbol(&mut self) -> Symbol {
+        let n = self.next_lifetime_infer;
+        self.next_lifetime_infer = self.next_lifetime_infer.wrapping_add(1);
+        Symbol::intern(&format!("$lt_{n}"))
+    }
+
+    pub fn lifetime_snapshot(&self) -> LifetimeConstraints {
+        self.lifetime_constraints.clone()
+    }
+
+    pub fn lifetime_restore(&mut self, snapshot: LifetimeConstraints) {
+        self.lifetime_constraints = snapshot;
+    }
+
+    pub fn lifetime_join_branches(
+        &mut self,
+        then_c: &LifetimeConstraints,
+        else_c: &LifetimeConstraints,
+    ) {
+        let mut joined = then_c.clone();
+        joined.join_paths(else_c);
+        self.lifetime_constraints = joined;
+    }
+
+    /// Validate a loop's lifetime path fixpoint and restore the loop-exit
+    /// state to the entry paths only.  The body may run zero times, so no
+    /// body-only edge may leak to code after the loop; multi-iteration
+    /// conflicts are reported through the fixpoint instead.
+    pub fn lifetime_finish_loop(
+        &mut self,
+        entry: &LifetimeConstraints,
+        body: &LifetimeConstraints,
+    ) -> bool {
+        let head = LifetimeConstraints::loop_fixpoint(entry, body);
+        let ok = !head.has_path_conflict();
+        self.lifetime_constraints = entry.clone();
+        ok
+    }
+
+    /// Record explicit lifetime obligations for ADT type arguments.
+    /// Explicit mismatches are rejected; inference placeholders (`$lt_*`,
+    /// `$bc_fresh_*`, `elided`) are unified in the disjunctive path model,
+    /// and conflicting bindings on the same reachable path are rejected.
+    pub fn record_adt_lifetime_obligations(
+        &mut self,
+        l1: &[Option<Symbol>],
+        l2: &[Option<Symbol>],
+    ) -> bool {
+        if l1.is_empty() || l2.is_empty() {
+            return true;
+        }
+        if l1.len() != l2.len() {
+            return false;
+        }
+        for (&a, &b) in l1.iter().zip(l2.iter()) {
+            let (Some(a), Some(b)) = (a, b) else {
+                continue;
+            };
+            if a == b {
+                continue;
+            }
+            let x = Lifetime::Named(a);
+            let y = Lifetime::Named(b);
+            let x_inf = is_inference_lifetime(x);
+            let y_inf = is_inference_lifetime(y);
+            if !x_inf && !y_inf {
+                return false;
+            }
+            if x_inf && !y_inf && self.lifetime_constraints.has_conflicting_binding(x, y) {
+                return false;
+            }
+            if y_inf && !x_inf && self.lifetime_constraints.has_conflicting_binding(y, x) {
+                return false;
+            }
+            self.lifetime_constraints.add(x, y);
+            self.lifetime_constraints.add(y, x);
+        }
+        true
+    }
+
     pub fn struct_ty(&mut self, def_id: DefId, args: SmallVec<[TypeId; 4]>) -> TypeId {
+        self.struct_ty_with_lifetimes(def_id, args, Default::default())
+    }
+
+    pub fn struct_ty_with_lifetimes(
+        &mut self,
+        def_id: DefId,
+        args: SmallVec<[TypeId; 4]>,
+        lifetimes: SmallVec<[Option<Symbol>; 2]>,
+    ) -> TypeId {
         let id = self.alloc(TypeData::Adt {
             kind: AdtKind::Struct,
             def_id,
             args,
+            lifetimes,
         });
         // Register the prototype (first instantiation) only.
         // Generic instances (e.g. Vec<i32>, Vec<bool>) share the same DefId
@@ -2205,11 +2587,98 @@ impl<'input> TypeContext<'input> {
         id
     }
 
+    /// Instantiate a callee's declared generic lifetime parameters at a call
+    /// boundary: matching ADT lifetime arguments become the inferred/elided
+    /// placeholder (`None`), while concrete/non-parameter lifetimes are
+    /// preserved.  Recurses through tuples and ADT type arguments.
+    pub fn elide_adt_lifetimes_for_params(
+        &mut self,
+        ty: TypeId,
+        lifetime_params: &[Symbol],
+    ) -> TypeId {
+        let mut map: Vec<(Symbol, Symbol)> = Vec::new();
+        self.elide_adt_lifetimes_rec(ty, lifetime_params, &mut map)
+    }
+
+    fn elide_adt_lifetimes_rec(
+        &mut self,
+        ty: TypeId,
+        lifetime_params: &[Symbol],
+        fresh_map: &mut Vec<(Symbol, Symbol)>,
+    ) -> TypeId {
+        let resolved = self.resolve_binding(ty);
+        let data = self.get(resolved).clone();
+        match data {
+            TypeData::Adt {
+                kind,
+                def_id,
+                args,
+                lifetimes,
+            } => {
+                let new_args: SmallVec<[TypeId; 4]> = args
+                    .iter()
+                    .map(|a| self.elide_adt_lifetimes_rec(*a, lifetime_params, fresh_map))
+                    .collect();
+                let mut new_lifetimes: SmallVec<[Option<Symbol>; 2]> = SmallVec::new();
+                for lt in lifetimes.iter() {
+                    match lt {
+                        Some(s) if lifetime_params.iter().any(|p| p == s) => {
+                            let fresh = fresh_map
+                                .iter()
+                                .find_map(|(p, f)| (*p == *s).then_some(*f))
+                                .unwrap_or_else(|| {
+                                    let f = self.fresh_lifetime_symbol();
+                                    fresh_map.push((*s, f));
+                                    f
+                                });
+                            new_lifetimes.push(Some(fresh));
+                        }
+                        other => new_lifetimes.push(*other),
+                    }
+                }
+                if new_args == args && new_lifetimes == lifetimes {
+                    ty
+                } else {
+                    match kind {
+                        AdtKind::Struct => self.struct_ty_with_lifetimes(
+                            def_id, new_args, new_lifetimes,
+                        ),
+                        AdtKind::Enum => {
+                            self.enum_ty_with_lifetimes(def_id, new_args, new_lifetimes)
+                        }
+                    }
+                }
+            }
+            TypeData::Tuple { elems } => {
+                let new_elems: SmallVec<[TypeId; 4]> = elems
+                    .iter()
+                    .map(|e| self.elide_adt_lifetimes_rec(*e, lifetime_params, fresh_map))
+                    .collect();
+                if new_elems == elems {
+                    ty
+                } else {
+                    self.tuple(new_elems)
+                }
+            }
+            _ => ty,
+        }
+    }
+
     pub fn enum_ty(&mut self, def_id: DefId, args: SmallVec<[TypeId; 4]>) -> TypeId {
+        self.enum_ty_with_lifetimes(def_id, args, Default::default())
+    }
+
+    pub fn enum_ty_with_lifetimes(
+        &mut self,
+        def_id: DefId,
+        args: SmallVec<[TypeId; 4]>,
+        lifetimes: SmallVec<[Option<Symbol>; 2]>,
+    ) -> TypeId {
         let id = self.alloc(TypeData::Adt {
             kind: AdtKind::Enum,
             def_id,
             args,
+            lifetimes,
         });
         // Same as struct_ty — register prototype only, never overwrite.
         self.interner
@@ -2738,7 +3207,7 @@ impl<'input> TypeContext<'input> {
                     .collect();
                 self.tuple(new_elems)
             }
-            TypeData::Adt { kind, def_id, args } => {
+            TypeData::Adt { kind, def_id, args, lifetimes } => {
                 let new_args: SmallVec<[TypeId; 4]> = args
                     .iter()
                     .map(|&a| self.replace_generic(a, param_index, replacement))
@@ -2747,6 +3216,7 @@ impl<'input> TypeContext<'input> {
                     kind: *kind,
                     def_id: *def_id,
                     args: new_args,
+                    lifetimes: lifetimes.clone(),
                 })
             }
             TypeData::Coproduct { alternatives } => {
@@ -3112,13 +3582,14 @@ impl<'input> TypeContext<'input> {
             | TypeData::Never
             | TypeData::Unit
             | TypeData::Error => ty,
-            TypeData::Adt { kind, def_id, args } => {
+            TypeData::Adt { kind, def_id, args, lifetimes } => {
                 let new_args: SmallVec<[TypeId; 4]> =
                     args.iter().map(|&a| self.subst(a, subst)).collect();
                 let new_id = self.alloc(TypeData::Adt {
                     kind: *kind,
                     def_id: *def_id,
                     args: new_args,
+                    lifetimes: lifetimes.clone(),
                 });
                 new_id
             }
@@ -3507,7 +3978,7 @@ impl<'input> TypeContext<'input> {
             | TypeData::Error
             | TypeData::InferVar { .. }
             | TypeData::GenericParam { .. } => ty,
-            TypeData::Adt { kind, def_id, args } => {
+            TypeData::Adt { kind, def_id, args, lifetimes } => {
                 let new_args: SmallVec<[TypeId; 4]> = args
                     .iter()
                     .map(|&a| self.replace_type_ids(a, replacements))
@@ -3516,6 +3987,7 @@ impl<'input> TypeContext<'input> {
                     kind: *kind,
                     def_id: *def_id,
                     args: new_args,
+                    lifetimes: lifetimes.clone(),
                 })
             }
             TypeData::Tuple { elems } => {
@@ -3695,6 +4167,7 @@ impl<'input> TypeContext<'input> {
             kind: AdtKind::Struct,
             def_id,
             args,
+            lifetimes: Default::default(),
         })
     }
 
@@ -3703,6 +4176,7 @@ impl<'input> TypeContext<'input> {
             kind: AdtKind::Enum,
             def_id,
             args,
+            lifetimes: Default::default(),
         })
     }
 

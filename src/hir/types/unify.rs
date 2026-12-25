@@ -1161,13 +1161,26 @@ impl<'input> TypeContext<'input> {
                     kind: _,
                     def_id: d1,
                     args: a1,
+                    lifetimes: l1,
                 },
                 TypeData::Adt {
                     kind: _,
                     def_id: d2,
                     args: a2,
+                    lifetimes: l2,
                 },
             ) if d1 == d2 && a1.len() == a2.len() => {
+                if !self.record_adt_lifetime_obligations(l1, l2) {
+                    return Err(TypeError::Mismatch {
+                        expected: a,
+                        found: b,
+                        span: (*&self.current_unify_span).unwrap_or(crate::ast::Span::new(
+                            FileId::DUMMY,
+                            0,
+                            0,
+                        )),
+                    });
+                }
                 for (t1, t2) in a1.iter().zip(a2.iter()) {
                     self.unify_internal(
                         *t1,

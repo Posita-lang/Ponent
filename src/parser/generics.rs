@@ -7,7 +7,7 @@ use crate::diagnostics::ErrCode;
 use crate::lexer::Token;
 use crate::symbol::Symbol;
 
-impl<'src, 'input> Parser<'src, 'input> {
+impl<'src, 'input, A: ParseArenaSource<'input>> Parser<'src, 'input, A> {
     // -------------------------------------------------------------------------
     // Type parameter list (including const parameters)
     // -------------------------------------------------------------------------
@@ -27,6 +27,8 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
             if matches!(self.peek(), Some(Token::Const)) {
                 p.push(self.parse_const_param(bump)?);
+            } else if matches!(self.peek(), Some(Token::Ghost)) {
+                p.push(self.parse_ghost_param(bump)?);
             } else {
                 let (name, is_lifetime) = if matches!(self.peek(), Some(Token::Apostrophe)) {
                     self.advance();
@@ -43,7 +45,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 .with_suggestion(
                                     "add a lifetime name after `'`, e.g. `<'a>` or `<'a, T>`",
                                 )
-                                .with_span(self.span()));
+                                .with_span(self.current_span()));
                         }
                     }
                 } else {
@@ -55,7 +57,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             .with_suggestion(
                                 "use a valid identifier like `T` or `Item` for the type parameter",
                             )
-                            .with_span(self.span())),
+                            .with_span(self.current_span())),
                     }
                 };
                 let mut bounds = Vec::new();
@@ -74,7 +76,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 } else {
                     TypeParamKind::Type
                 };
-                let span = self.span();
+                let span = self.last_span();
                 p.push(TypeParam {
                     name,
                     bounds: bump.alloc_slice_clone(&bounds),
@@ -89,7 +91,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     .with_code_str(ErrCode::E004)
                     .with_help("type parameter lists use `<T, U>` syntax — separate parameters with `,` and close with `>`")
                     .with_suggestion("add `>` to close the type parameter list, or `,` to add another parameter")
-                    .with_span(self.span())),
+                    .with_span(self.current_span())),
             }
         }
         Ok(p)
@@ -103,7 +105,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<TypeParam<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance(); // consume `const`
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
@@ -115,14 +117,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E004)
                 .with_help("`const` generic parameters require a name — e.g. `const N: usize`")
                 .with_suggestion("add a parameter name after `const`, like `const N: usize`")
-                .with_span(self.span()));
+                .with_span(self.current_span()));
             }
             None => {
                 return Err(Diagnostic::error("expected parameter name after `const`")
                     .with_code_str(ErrCode::E002)
                     .with_help("`const` generic parameters require a name — e.g. `const N: usize`")
                     .with_suggestion("add a parameter name after `const`, like `const N: usize`")
-                    .with_span(self.span()));
+                    .with_span(self.current_span()));
             }
         };
         self.expect(Token::Colon)?;
@@ -145,7 +147,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         } else {
             None
         };
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(TypeParam {
             name,
             bounds: &[],
@@ -155,31 +157,80 @@ impl<'src, 'input> Parser<'src, 'input> {
     }
 
     // -------------------------------------------------------------------------
+    // Ghost value index parameter: `ghost n: usize`
+    // -------------------------------------------------------------------------
+
+    pub(super) fn parse_ghost_param(
+        &mut self,
+        bump: &'input bumpalo::Bump,
+    ) -> Result<TypeParam<'input>, Diagnostic<'src>> {
+        let start = self.current_span().start;
+        self.advance(); // consume `ghost`
+        let name = match self.advance() {
+            Some(Token::Ident(name)) => name,
+            Some(tok) => {
+                return Err(Diagnostic::error(format!(
+                    "expected parameter name after `ghost`, found {:?}",
+                    tok
+                ))
+                .with_code_str(ErrCode::E004)
+                .with_help("ghost value index parameters require a name — e.g. `ghost n: usize`")
+                .with_suggestion("add a parameter name after `ghost`, like `ghost n: usize`")
+                .with_span(self.current_span()));
+            }
+            None => {
+                return Err(Diagnostic::error("expected parameter name after `ghost`")
+                    .with_code_str(ErrCode::E002)
+                    .with_help("ghost value index parameters require a name — e.g. `ghost n: usize`")
+                    .with_suggestion("add a parameter name after `ghost`, like `ghost n: usize`")
+                    .with_span(self.current_span()));
+            }
+        };
+        self.expect(Token::Colon)?;
+        let ty = self.parse_type(bump)?;
+        let span = Span::new(self.file_id, start, self.last_span().end);
+        Ok(TypeParam {
+            name,
+            bounds: &[],
+            kind: TypeParamKind::Ghost { ty },
+            span,
+        })
+    }
+
+    // -------------------------------------------------------------------------
     // GAT lifetime parameters: `type Item<'a, 'b> = ...`
     // -------------------------------------------------------------------------
 
     pub(super) fn parse_associated_type_lifetime_params(
         &mut self,
-    ) -> Result<Vec<Symbol>, Diagnostic<'src>> {
+        bump: &'input bumpalo::Bump,
+    ) -> Result<(Vec<Symbol>, Vec<TypeParam<'input>>), Diagnostic<'src>> {
         if !matches!(self.peek(), Some(Token::Lt)) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         self.advance();
         let mut params = Vec::new();
+        let mut const_params = Vec::new();
         loop {
-            self.expect(Token::Apostrophe)?;
-            let name = match self.advance() {
-                Some(Token::Ident(n)) => n,
-                _ => {
-                    return Err(Diagnostic::error(
-                        "expected a lifetime name after `'` in GAT parameters",
-                    )
-                    .with_code_str(ErrCode::E004)
-                    .with_help("GAT lifetime parameters look like `type Item<'a>;`")
-                    .with_span(self.span()));
-                }
-            };
-            params.push(name);
+            if matches!(self.peek(), Some(Token::Const)) {
+                const_params.push(self.parse_const_param(bump)?);
+            } else if matches!(self.peek(), Some(Token::Ghost)) {
+                const_params.push(self.parse_ghost_param(bump)?);
+            } else {
+                self.expect(Token::Apostrophe)?;
+                let name = match self.advance() {
+                    Some(Token::Ident(n)) => n,
+                    _ => {
+                        return Err(Diagnostic::error(
+                            "expected a lifetime name after `'` in GAT parameters",
+                        )
+                        .with_code_str(ErrCode::E004)
+                        .with_help("GAT parameters look like `type Item<'a>` or `type Map<'a, const N: usize>`")
+                        .with_span(self.current_span()));
+                    }
+                };
+                params.push(name);
+            }
             if matches!(self.peek(), Some(Token::Comma)) {
                 self.advance();
                 continue;
@@ -187,6 +238,6 @@ impl<'src, 'input> Parser<'src, 'input> {
             break;
         }
         self.expect_gt()?;
-        Ok(params)
+        Ok((params, const_params))
     }
 }

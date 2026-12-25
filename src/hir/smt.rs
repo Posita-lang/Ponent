@@ -806,6 +806,7 @@ impl SmtSolver {
                 kind: _,
                 def_id,
                 args,
+                ..
             } => {
                 // Encode as (type-struct def_id first_arg) for the first arg
                 if let Some(&arg) = args.first() {

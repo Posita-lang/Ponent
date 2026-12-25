@@ -7,7 +7,7 @@ use crate::diagnostics::ErrCode;
 use crate::lexer::Token;
 use crate::symbol::Symbol;
 
-impl<'src, 'input> Parser<'src, 'input> {
+impl<'src, 'input, A: ParseArenaSource<'input>> Parser<'src, 'input, A> {
     // -------------------------------------------------------------------------
     // Block parsing
     // -------------------------------------------------------------------------
@@ -23,7 +23,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E006)
                 .with_help("the parser reached its recursion limit — the type/structure may be deeply nested or self-referential")
                 .with_suggestion("try breaking up deeply nested structures, or use less complex type expressions")
-                .with_span(self.span()));
+                .with_span(self.current_span()));
         }
         let result = self.parse_block_inner(bump);
         self.recursion_depth -= 1;
@@ -50,10 +50,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                         Err(diag) => {
                             this.diagnostics.push(diag);
                             this.synchronize();
+                            let recovery_span = this.current_span();
                             stmts.push(&*bump.alloc(Stmt::Error(Span::new(
                                 this.file_id,
-                                this.span().start,
-                                this.span().start,
+                                recovery_span.start,
+                                recovery_span.start,
                             ))));
                         }
                     },
@@ -78,7 +79,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E006)
                 .with_help("the parser reached its recursion limit — the type/structure may be deeply nested or self-referential")
                 .with_suggestion("try breaking up deeply nested structures, or use less complex type expressions")
-                .with_span(self.span()));
+                .with_span(self.current_span()));
         }
         let result = self.parse_stmt_inner(bump);
         self.recursion_depth -= 1;
@@ -154,11 +155,11 @@ impl<'src, 'input> Parser<'src, 'input> {
             Some(Token::Continue) => self.parse_continue_stmt(),
             Some(Token::Return) => self.parse_return_stmt(bump),
             Some(Token::LBrace) => {
-                let start = self.span().start;
+                let start = self.current_span().start;
                 self.advance();
                 let body = self.parse_block(bump)?;
                 self.expect(Token::RBrace)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Stmt::Expression(Self::alloc_shared(
                     bump,
                     Expr::Block(body, Span::new(self.file_id, start, end)),
@@ -172,7 +173,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             Some(Token::Ghost) => self.parse_ghost_variable(bump),
             Some(Token::Isolate) => self.parse_isolate_block(bump),
             Some(Token::Match) => {
-                let start = self.span().start;
+                let start = self.current_span().start;
                 let expr = self.parse_match_expr(bump)?;
                 // Same leniency the expression fallback applies: a block-final expression needs
                 // no `;`, and `match` at the end of a block is a very common shape.  The peek
@@ -180,7 +181,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 if !matches!(self.peek(), Some(Token::RBrace) | None) {
                     self.expect(Token::Semicolon)?;
                 }
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Stmt::Expression(Self::alloc_shared(bump, expr)))
             }
             Some(Token::Def) => {
@@ -236,7 +237,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 Ok(Stmt::Item(Self::alloc_shared(bump, item)))
             }
             _ => {
-                let start = self.span().start;
+                let start = self.current_span().start;
                 let lhs = self.parse_expr(bump)?;
                 if matches!(
                     self.peek(),
@@ -264,7 +265,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     };
                     let value = self.parse_expr(bump)?;
                     self.expect(Token::Semicolon)?;
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     // The lvalue invariant is established HERE (parse time):
                     // an invalid assignment target (`1 = 2`, `f() = x`, …)
                     // is a parse error with the target's own span, and
@@ -309,7 +310,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         attributes: Vec<Attribute<'input>>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         let kind = match self.advance().ok_or_else(|| {
             Diagnostic::error("unexpected token")
                 .with_code_str(ErrCode::E003)
@@ -324,7 +325,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             _ => {
                 return Err(Diagnostic::error("expected `set` or `let` to begin a variable definition")
                     .with_code_str(ErrCode::E003)
-                    .with_span(self.span()))
+                    .with_span(self.current_span()))
             }
         };
         let mutable = if kind == VariableKind::Set && matches!(self.peek(), Some(Token::Mut)) {
@@ -371,12 +372,12 @@ impl<'src, 'input> Parser<'src, 'input> {
                     .with_code_str(ErrCode::E004)
                     .with_help("a variable name must follow `set` or `let` — use a valid identifier")
                     .with_suggestion("use a valid identifier like `x` or `counter` for the variable name")
-                    .with_span(self.span())),
+                    .with_span(self.current_span())),
                 None => return Err(Diagnostic::error("unexpected end of file in variable definition")
                     .with_code_str(ErrCode::E002)
                     .with_help("variable definition is incomplete — expected a name or pattern after `set`/`let`")
                     .with_suggestion("add a variable name after `set`/`let`, e.g. `set x = 42;`")
-                    .with_span(self.span())),
+                    .with_span(self.current_span())),
             };
             (Some(ident), None)
         };
@@ -416,7 +417,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             None
         };
         self.expect(Token::Semicolon)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Stmt::VariableDef {
             kind,
             mutable,
@@ -441,7 +442,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         attributes: Vec<Attribute<'input>>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let trusted = if matches!(self.peek(), Some(Token::At)) {
             let attr = self.parse_attribute(bump)?;
@@ -461,7 +462,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             let mut captures = bumpalo::collections::Vec::with_capacity_in(4, bump);
             self.advance();
             loop {
-                let name_span = self.span();
+                let name_span = self.current_span();
                 match self.peek() {
                     Some(Token::RBracket) => {
                         self.advance();
@@ -481,7 +482,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                     other
                                 ))
                                 .with_code_str(ErrCode::E005)
-                                .with_span(self.span()));
+                                .with_span(self.current_span()));
                             }
                         }
                     }
@@ -491,7 +492,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             other
                         ))
                         .with_code_str(ErrCode::E005)
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                     }
                 }
             }
@@ -515,7 +516,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         self.expect(Token::LBrace)?;
         let body = self.parse_block(bump)?;
         self.expect(Token::RBrace)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         let item = Item::ComptimeBlock {
             captures,
             trusted,
@@ -534,7 +535,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         match self.advance() {
             Some(Token::For) => {}
@@ -543,11 +544,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                     "expected `for` after `generate`, found {:?}",
                     tok
                 ))
-                .with_span(self.span()));
+                .with_span(self.current_span()));
             }
             None => {
                 return Err(
-                    Diagnostic::error("expected `for` after `generate`").with_span(self.span())
+                    Diagnostic::error("expected `for` after `generate`").with_span(self.current_span())
                 );
             }
         }
@@ -555,7 +556,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         self.expect(Token::LBrace)?;
         let body = self.parse_block(bump)?;
         self.expect(Token::RBrace)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         let item = Item::Generate {
             attributes: &[],
             for_type,
@@ -594,7 +595,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         let mut links: Vec<Link<'input>> = Vec::new();
         let mut else_block: Option<&'input [&'input Stmt<'input>]> = None;
         loop {
-            let span_start = self.span().start;
+            let span_start = self.current_span().start;
             self.advance(); // consume `if`
             if matches!(self.peek(), Some(Token::Let)) {
                 self.advance();
@@ -640,7 +641,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             break;
         }
 
-        let overall_end = self.span().end;
+        let overall_end = self.last_span().end;
         let mut tail = else_block;
         let mut result: Option<Stmt<'input>> = None;
         for (index, link) in links.into_iter().enumerate().rev() {
@@ -695,7 +696,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         label: Option<Symbol>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         if matches!(self.peek(), Some(Token::Let)) {
             self.advance();
@@ -716,7 +717,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         if invariant.is_some() {
                             return Err(Diagnostic::error("duplicate `invariant` clause")
                                 .with_code_str(ErrCode::E004)
-                                .with_span(this.span())
+                                .with_span(this.current_span())
                                 .with_help("a loop carries at most one `invariant`"));
                         }
                         invariant = Some(this.parse_expr(bump)?);
@@ -726,7 +727,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         if decreases.is_some() {
                             return Err(Diagnostic::error("duplicate `decreases` clause")
                                 .with_code_str(ErrCode::E004)
-                                .with_span(this.span())
+                                .with_span(this.current_span())
                                 .with_help("a loop carries at most one `decreases`"));
                         }
                         decreases = Some(this.parse_expr(bump)?);
@@ -738,7 +739,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             self.expect(Token::LBrace)?;
             let body = self.parse_block(bump)?;
             self.expect(Token::RBrace)?;
-            let end = self.span().end;
+            let end = self.last_span().end;
             return Ok(Stmt::WhileLet {
                 label,
                 pattern: &*bump.alloc(pattern),
@@ -765,7 +766,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     if invariant.is_some() {
                         return Err(Diagnostic::error("duplicate `invariant` clause")
                             .with_code_str(ErrCode::E004)
-                            .with_span(self.span())
+                            .with_span(self.current_span())
                             .with_help("a loop carries at most one `invariant`"));
                     }
                     let inv = self
@@ -779,7 +780,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     if decreases.is_some() {
                         return Err(Diagnostic::error("duplicate `decreases` clause")
                             .with_code_str(ErrCode::E004)
-                            .with_span(self.span())
+                            .with_span(self.current_span())
                             .with_help("a loop carries at most one `decreases`"));
                     }
                     let dec = self
@@ -794,7 +795,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         self.expect(Token::LBrace)?;
         let body = self.parse_block(bump)?;
         self.expect(Token::RBrace)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Stmt::While {
             label,
             cond: Self::alloc_shared(bump, cond),
@@ -814,7 +815,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         label: Option<Symbol>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let pattern = self.parse_pattern(bump)?;
         self.expect(Token::In)?;
@@ -832,7 +833,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     if invariant.is_some() {
                         return Err(Diagnostic::error("duplicate `invariant` clause")
                             .with_code_str(ErrCode::E004)
-                            .with_span(self.span())
+                            .with_span(self.current_span())
                             .with_help("a loop carries at most one `invariant`"));
                     }
                     let inv = self
@@ -846,7 +847,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     if decreases.is_some() {
                         return Err(Diagnostic::error("duplicate `decreases` clause")
                             .with_code_str(ErrCode::E004)
-                            .with_span(self.span())
+                            .with_span(self.current_span())
                             .with_help("a loop carries at most one `decreases`"));
                     }
                     let dec = self
@@ -861,7 +862,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         self.expect(Token::LBrace)?;
         let body = self.parse_block(bump)?;
         self.expect(Token::RBrace)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Stmt::For {
             label,
             pattern: &*bump.alloc(pattern),
@@ -882,12 +883,12 @@ impl<'src, 'input> Parser<'src, 'input> {
         label: Option<Symbol>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         self.expect(Token::LBrace)?;
         let body = self.parse_block(bump)?;
         self.expect(Token::RBrace)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Stmt::Loop {
             label,
             body,
@@ -903,13 +904,13 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         if matches!(self.peek(), Some(Token::With)) {
             self.advance();
             let expr = self.parse_expr(bump)?;
             self.expect(Token::Semicolon)?;
-            let end = self.span().end;
+            let end = self.last_span().end;
             Ok(Stmt::Expression(Self::alloc_shared(bump, Expr::LeaveWith {
                 expr: Self::alloc_shared(bump, expr),
                 is_return: false,
@@ -924,14 +925,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                         _ => {
                             return Err(Diagnostic::error("expected a label after `'` in leave")
                                 .with_code_str(ErrCode::E004)
-                                .with_span(self.span()));
+                                .with_span(self.current_span()));
                         }
                     }
                 }
                 _ => None,
             };
             self.expect(Token::Semicolon)?;
-            let end = self.span().end;
+            let end = self.last_span().end;
             Ok(Stmt::Leave {
                 label,
                 span: Span::new(self.file_id, start, end),
@@ -944,7 +945,7 @@ impl<'src, 'input> Parser<'src, 'input> {
     // -------------------------------------------------------------------------
 
     pub(super) fn parse_continue_stmt(&mut self) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let label = match self.peek().clone() {
             Some(Token::Apostrophe) => {
@@ -954,14 +955,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                     _ => {
                         return Err(Diagnostic::error("expected a label after `'` in continue")
                             .with_code_str(ErrCode::E004)
-                            .with_span(self.span()));
+                            .with_span(self.current_span()));
                     }
                 }
             }
             _ => None,
         };
         self.expect(Token::Semicolon)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Stmt::Continue {
             label,
             span: Span::new(self.file_id, start, end),
@@ -976,7 +977,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let mut labels = Vec::new();
         while matches!(self.peek(), Some(Token::At)) {
@@ -993,14 +994,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                     .with_code_str(ErrCode::E004)
                     .with_help("a path label must be an identifier: `@label_name`")
                     .with_suggestion("write `return @even 4` instead of `return @ 4`")
-                    .with_span(self.span()));
+                    .with_span(self.current_span()));
                 }
                 None => {
                     return Err(Diagnostic::error(
                         "unexpected end of file after `@` in return label",
                     )
                     .with_code_str(ErrCode::E002)
-                    .with_span(self.span()));
+                    .with_span(self.current_span()));
                 }
             }
         }
@@ -1010,7 +1011,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             None
         };
         self.expect(Token::Semicolon)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Stmt::Return {
             value: value.map(|e| Self::alloc_shared(bump, e)),
             labels: bump.alloc_slice_clone(&labels),
@@ -1026,7 +1027,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         self.expect(Token::At)?;
         let name = match self.advance() {
@@ -1035,7 +1036,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E004)
                 .with_help("`scope_cleanup` must be followed by `@<name>` — e.g. `scope_cleanup @cleanup { ... }`")
                 .with_suggestion("use `scope_cleanup @identifier { body }` syntax")
-                .with_span(self.span())),
+                .with_span(self.current_span())),
         };
         let when_condition = if matches!(self.peek(), Some(Token::When)) {
             self.advance();
@@ -1060,13 +1061,13 @@ impl<'src, 'input> Parser<'src, 'input> {
                 Diagnostic::error("`overrides` must be used together with `propagates`")
                     .with_code_str(ErrCode::E004)
                     .with_suggestion("use both modifiers: `propagates overrides`")
-                    .with_span(self.span()),
+                    .with_span(self.current_span()),
             );
         }
         self.expect(Token::LBrace)?;
         let body = self.parse_block(bump)?;
         self.expect(Token::RBrace)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Stmt::ScopeCleanup {
             name,
             when_condition,
@@ -1082,7 +1083,7 @@ impl<'src, 'input> Parser<'src, 'input> {
     // -------------------------------------------------------------------------
 
     pub(super) fn parse_trigger(&mut self) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         self.expect(Token::At)?;
         let name = match self.advance() {
@@ -1092,11 +1093,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                     .with_code_str(ErrCode::E004)
                     .with_help("`trigger` must be followed by `@<name>` — e.g. `trigger @cleanup;`")
                     .with_suggestion("use `trigger @identifier;` syntax")
-                    .with_span(self.span()));
+                    .with_span(self.current_span()));
             }
         };
         self.expect(Token::Semicolon)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Stmt::Trigger {
             name,
             span: Span::new(self.file_id, start, end),
@@ -1111,12 +1112,12 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         self.expect(Token::LBrace)?;
         let body = self.parse_block(bump)?;
         self.expect(Token::RBrace)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Stmt::Unsafe {
             body,
             span: Span::new(self.file_id, start, end),
@@ -1131,7 +1132,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         // `parse_variable_def` matches `Set`/`Let` and had an `unreachable!()` for everything
         // else, which `ghost x = 1;` reached from ordinary source text — a parser panic on
@@ -1140,7 +1141,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             return Err(
                 Diagnostic::error("expected variable definition after ghost")
                     .with_code_str(ErrCode::E004)
-                    .with_span(self.span())
+                    .with_span(self.current_span())
                     .with_help(
                         "`ghost` must be followed by a variable definition — e.g. `ghost set x = 0;`",
                     )
@@ -1149,7 +1150,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         }
         let mut stmt = self.parse_variable_def(Vec::new(), bump)?;
         if let Stmt::VariableDef { .. } = &mut stmt {
-            let end = self.span().end;
+            let end = self.last_span().end;
             return Ok(Stmt::GhostVariableDef {
                 inner: Self::alloc_shared(bump, stmt),
                 span: Span::new(self.file_id, start, end),
@@ -1162,7 +1163,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     "`ghost` must be followed by a variable definition — e.g. `ghost set x = 0;`",
                 )
                 .with_suggestion("add a variable definition: `ghost set <name> = <value>;`")
-                .with_span(self.span()),
+                .with_span(self.current_span()),
         )
     }
 
@@ -1174,12 +1175,12 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Stmt<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         self.expect(Token::LBrace)?;
         let body = self.parse_block(bump)?;
         self.expect(Token::RBrace)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Stmt::Isolate {
             attributes: &[],
             body,

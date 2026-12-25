@@ -13,7 +13,7 @@ use super::{
     Statement, SwitchTarget, Terminator,
 };
 use crate::ast::{BinOp, Literal, Span, UnaryOp};
-use crate::hir::hir::{HirCatchBranch, HirExpr, HirMatchArm, HirPattern, HirStmt};
+use crate::hir::hir::{CallKind, HirCatchBranch, HirExpr, HirMatchArm, HirPattern, HirStmt};
 use crate::hir::types::TypeId;
 use crate::symbol::Symbol;
 use std::collections::{HashMap, HashSet};
@@ -127,6 +127,15 @@ pub struct MirBuilder {
     globals: HashSet<Symbol>,
     moved_locals: HashSet<LocalId>,
     moved_fields: HashSet<(LocalId, Symbol)>,
+    /// Runtime drop flags for named locals (and pattern bindings).  A flag is
+    /// true exactly while the local currently holds a live drop value on the
+    /// executing path; scope exits branch on it before dropping.
+    drop_flags: HashMap<LocalId, LocalId>,
+    /// Runtime drop flags for individual fields of field-only aggregates
+    /// (types without their own `Drop` impl).  Each flag tracks the live
+    /// status of that field independently so partial/conditional field moves
+    /// drop only the fields actually still owned on the executing path.
+    field_drop_flags: HashMap<(LocalId, Symbol), LocalId>,
 }
 
 impl MirBuilder {
@@ -151,6 +160,8 @@ impl MirBuilder {
             globals: HashSet::new(),
             moved_locals: HashSet::new(),
             moved_fields: HashSet::new(),
+            drop_flags: HashMap::new(),
+            field_drop_flags: HashMap::new(),
         }
     }
 
@@ -240,30 +251,271 @@ impl MirBuilder {
         drops
     }
 
+    fn local_needs_drop(&self, id: LocalId) -> bool {
+        let ty = self
+            .locals
+            .get(id.index())
+            .map(|decl| decl.ty)
+            .unwrap_or(TypeId::NONE);
+        self.drop_types.contains(&ty)
+            || self
+                .drop_fields
+                .get(&ty)
+                .is_some_and(|fields| fields.iter().any(|(_, field_ty)| self.drop_types.contains(field_ty)))
+    }
+
+    fn register_drop_flag(&mut self, id: LocalId, span: Span, initialized: bool) {
+        let ty = self
+            .locals
+            .get(id.index())
+            .map(|decl| decl.ty)
+            .unwrap_or(TypeId::NONE);
+        let droppable: Vec<(Symbol, TypeId)> = self
+            .drop_fields
+            .get(&ty)
+            .into_iter()
+            .flatten()
+            .filter(|(_, field_ty)| self.drop_types.contains(field_ty))
+            .copied()
+            .collect();
+        if !droppable.is_empty() {
+            for (field, _) in droppable {
+                let key = (id, field);
+                if let Some(&flag) = self.field_drop_flags.get(&key) {
+                    if initialized {
+                        self.emit(Statement::Assign(
+                            Place::Local(flag),
+                            Rvalue::Use(Operand::Const(MirConst::Bool(true))),
+                            span,
+                        ));
+                    }
+                    continue;
+                }
+                let flag = self.declare_local(LocalDecl {
+                    name: None,
+                    ty: TypeId::NONE,
+                    mutable: true,
+                    is_temp: true,
+                    span,
+                });
+                self.field_drop_flags.insert(key, flag);
+                self.emit(Statement::Assign(
+                    Place::Local(flag),
+                    Rvalue::Use(Operand::Const(MirConst::Bool(initialized))),
+                    span,
+                ));
+            }
+            return;
+        }
+        if self.drop_types.contains(&ty) {
+            if let Some(&flag) = self.drop_flags.get(&id) {
+                if initialized {
+                    self.emit(Statement::Assign(
+                        Place::Local(flag),
+                        Rvalue::Use(Operand::Const(MirConst::Bool(true))),
+                        span,
+                    ));
+                }
+                return;
+            }
+            let flag = self.declare_local(LocalDecl {
+                name: None,
+                ty: TypeId::NONE,
+                mutable: true,
+                is_temp: true,
+                span,
+            });
+            self.drop_flags.insert(id, flag);
+            self.emit(Statement::Assign(
+                Place::Local(flag),
+                Rvalue::Use(Operand::Const(MirConst::Bool(initialized))),
+                span,
+            ));
+        }
+    }
+
+    fn set_place_flag(&mut self, place: &Place, initialized: bool, span: Span) {
+        let Some(root) = place.root_local() else {
+            return;
+        };
+        if let Some((field_local, field)) = top_level_field(place) {
+            if let Some(&flag) = self.field_drop_flags.get(&(field_local, field)) {
+                self.emit(Statement::Assign(
+                    Place::Local(flag),
+                    Rvalue::Use(Operand::Const(MirConst::Bool(initialized))),
+                    span,
+                ));
+            }
+            if initialized {
+                self.moved_fields.remove(&(field_local, field));
+            } else {
+                self.moved_fields.insert((field_local, field));
+            }
+            return;
+        }
+        if let Some(&flag) = self.drop_flags.get(&root) {
+            self.emit(Statement::Assign(
+                Place::Local(flag),
+                Rvalue::Use(Operand::Const(MirConst::Bool(initialized))),
+                span,
+            ));
+            if initialized {
+                self.moved_locals.remove(&root);
+            } else {
+                self.moved_locals.insert(root);
+            }
+            return;
+        }
+        let flags: Vec<(Symbol, LocalId)> = self
+            .field_drop_flags
+            .iter()
+            .filter_map(|((local, field), flag)| (*local == root).then_some((*field, *flag)))
+            .collect();
+        for (field, flag) in flags {
+            self.emit(Statement::Assign(
+                Place::Local(flag),
+                Rvalue::Use(Operand::Const(MirConst::Bool(initialized))),
+                span,
+            ));
+            if initialized {
+                self.moved_fields.remove(&(root, field));
+            } else {
+                self.moved_fields.insert((root, field));
+            }
+        }
+        if initialized {
+            self.moved_locals.remove(&root);
+        } else {
+            self.moved_locals.insert(root);
+        }
+    }
+
+    fn emit_guarded_drop(&mut self, place: Place, flag: LocalId, span: Span) {
+        if !self.is_open() {
+            return;
+        }
+        let drop_block = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            cond: Operand::Copy(Place::Local(flag)),
+            then_block: drop_block,
+            else_block: cont,
+        });
+        self.open_block(drop_block);
+        self.emit(Statement::Drop(place, span));
+        self.emit(Statement::Assign(
+            Place::Local(flag),
+            Rvalue::Use(Operand::Const(MirConst::Bool(false))),
+            span,
+        ));
+        self.terminate(Terminator::Goto(cont));
+        self.open_block(cont);
+    }
+
+    fn detach_non_drop_temps_since(&mut self, mark: usize) -> Vec<(LocalId, Span)> {
+        let tail = match self.scope_locals.last_mut() {
+            Some(locals) => {
+                let start = mark.min(locals.len());
+                locals.split_off(start)
+            }
+            None => Vec::new(),
+        };
+        let mut dead = Vec::new();
+        for (id, span) in tail {
+            if self.local_needs_drop(id) {
+                if let Some(locals) = self.scope_locals.last_mut() {
+                    locals.push((id, span));
+                }
+            } else {
+                dead.push((id, span));
+            }
+        }
+        dead
+    }
+
+    fn collect_exit_dead(&self, min_depth: usize) -> Vec<(LocalId, Span)> {
+        let mut dead = Vec::new();
+        for scope in self.scope_locals.iter().skip(min_depth) {
+            for &(id, span) in scope.iter().rev() {
+                dead.push((id, span));
+            }
+        }
+        dead
+    }
+
+    fn emit_storage_dead(&mut self, locals: &[(LocalId, Span)]) {
+        for &(id, span) in locals {
+            self.emit(Statement::StorageDead(id, span));
+        }
+    }
+
     fn emit_drops(&mut self, drops: &[(LocalId, Span)]) {
         for &(id, span) in drops {
-            if self.moved_locals.contains(&id) {
-                continue;
-            }
             let ty = self
                 .locals
                 .get(id.index())
                 .map(|decl| decl.ty)
                 .unwrap_or(TypeId::NONE);
-            if !self.drop_types.contains(&ty) {
+            let has_flag = self.drop_flags.get(&id).copied();
+            if has_flag.is_none() && self.moved_locals.contains(&id) {
+                continue;
+            }
+            if !self.drop_types.contains(&ty) && !self.local_needs_drop(id) {
                 continue;
             }
             let fields = self.drop_fields.get(&ty).cloned().unwrap_or_default();
             if !fields.is_empty() {
-                for (field, field_ty) in fields {
-                    if self.moved_fields.contains(&(id, field)) {
+                if let Some(flag) = has_flag {
+                    let drops = fields
+                        .into_iter()
+                        .filter(|(field, field_ty)| {
+                            !self.moved_fields.contains(&(id, *field))
+                                && self.drop_types.contains(field_ty)
+                        })
+                        .collect::<Vec<_>>();
+                    if drops.is_empty() {
                         continue;
                     }
-                    self.emit(Statement::Drop(
-                        Place::Field(Box::new(Place::Local(id)), field, field_ty),
+                    if !self.is_open() {
+                        continue;
+                    }
+                    let drop_block = self.new_block();
+                    let cont = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond: Operand::Copy(Place::Local(flag)),
+                        then_block: drop_block,
+                        else_block: cont,
+                    });
+                    self.open_block(drop_block);
+                    for (field, field_ty) in drops {
+                        self.emit(Statement::Drop(
+                            Place::Field(Box::new(Place::Local(id)), field, field_ty),
+                            span,
+                        ));
+                    }
+                    self.emit(Statement::Assign(
+                        Place::Local(flag),
+                        Rvalue::Use(Operand::Const(MirConst::Bool(false))),
                         span,
                     ));
+                    self.terminate(Terminator::Goto(cont));
+                    self.open_block(cont);
+                } else {
+                    for (field, field_ty) in fields {
+                        if !self.drop_types.contains(&field_ty) {
+                            continue;
+                        }
+                        let field_place =
+                            Place::Field(Box::new(Place::Local(id)), field, field_ty);
+                        if let Some(&flag) = self.field_drop_flags.get(&(id, field)) {
+                            self.emit_guarded_drop(field_place, flag, span);
+                        } else if !self.moved_fields.contains(&(id, field)) {
+                            self.emit(Statement::Drop(field_place, span));
+                        }
+                    }
                 }
+            } else if let Some(flag) = has_flag {
+                self.emit_guarded_drop(Place::Local(id), flag, span);
             } else {
                 self.emit(Statement::Drop(Place::Local(id), span));
             }
@@ -272,20 +524,44 @@ impl MirBuilder {
 
     fn mark_moved_place(&mut self, place: &Place) {
         if let Some((field_local, field)) = top_level_field(place) {
+            let span = self
+                .locals
+                .get(field_local.index())
+                .map(|decl| decl.span)
+                .unwrap_or_else(|| Span::new(crate::ast::FileId::DUMMY, 0, 0));
+            if let Some(&flag) = self.field_drop_flags.get(&(field_local, field)) {
+                self.emit(Statement::Assign(
+                    Place::Local(flag),
+                    Rvalue::Use(Operand::Const(MirConst::Bool(false))),
+                    span,
+                ));
+            }
             self.moved_fields.insert((field_local, field));
             return;
         }
         if let Some(local) = place.root_local() {
+            let span = self
+                .locals
+                .get(local.index())
+                .map(|decl| decl.span)
+                .unwrap_or_else(|| Span::new(crate::ast::FileId::DUMMY, 0, 0));
+            self.set_place_flag(place, false, span);
             self.moved_locals.insert(local);
         }
     }
 
     fn mark_moved_if_drop_place(&mut self, place: &Place) {
         if let Some(local) = place.root_local() {
-            if let Some((field_local, field)) = direct_field(place) {
-                if let Place::Field(_, _, field_ty) = place
-                    && self.drop_types.contains(field_ty)
-                {
+            let span = self
+                .locals
+                .get(local.index())
+                .map(|decl| decl.span)
+                .unwrap_or_else(|| Span::new(crate::ast::FileId::DUMMY, 0, 0));
+            if let Some((field_local, field)) = top_level_field(place) {
+                let field_needs_drop = self.field_drop_flags.contains_key(&(field_local, field))
+                    || matches!(place, Place::Field(_, _, field_ty) if self.drop_types.contains(field_ty));
+                if field_needs_drop {
+                    self.set_place_flag(place, false, span);
                     self.moved_fields.insert((field_local, field));
                     return;
                 }
@@ -295,7 +571,8 @@ impl MirBuilder {
                 .get(local.index())
                 .map(|decl| decl.ty)
                 .unwrap_or(TypeId::NONE);
-            if self.drop_types.contains(&ty) {
+            if self.drop_types.contains(&ty) || self.local_needs_drop(local) {
+                self.set_place_flag(place, false, span);
                 self.moved_locals.insert(local);
             }
         }
@@ -328,6 +605,7 @@ impl MirBuilder {
             &outer,
             &drops,
             &outer_drops,
+            &[],
             span,
         );
         if let Some(locals) = self.scope_locals.pop() {
@@ -349,6 +627,7 @@ impl MirBuilder {
         outer_cleanups: &[CleanupBinding],
         drops: &[(LocalId, Span)],
         outer_drops: &[(LocalId, Span)],
+        exit_dead: &[(LocalId, Span)],
         span: Span,
     ) {
         if cleanups.is_empty() {
@@ -367,6 +646,7 @@ impl MirBuilder {
                 }
                 CleanupFinalMode::Goto(target) => {
                     self.emit_drops(drops);
+                    self.emit_storage_dead(exit_dead);
                     self.terminate(Terminator::Goto(target));
                 }
                 CleanupFinalMode::Open => {
@@ -483,6 +763,7 @@ impl MirBuilder {
                         &[],
                         outer_drops,
                         &[],
+                        &[],
                         span,
                     );
                 }
@@ -493,6 +774,7 @@ impl MirBuilder {
                         self.terminate(Terminator::Return(value));
                     }
                     CleanupFinalMode::Goto(target) => {
+                        self.emit_storage_dead(exit_dead);
                         self.terminate(Terminator::Goto(target));
                     }
                     CleanupFinalMode::Open => {}
@@ -523,6 +805,11 @@ impl MirBuilder {
             .collect();
         let drops = self.collect_drops(min_depth, self.scope_locals.len());
         let outer_drops = self.collect_drops(0, min_depth);
+        let exit_dead = if matches!(final_mode, CleanupFinalMode::Goto(_)) {
+            self.collect_exit_dead(min_depth)
+        } else {
+            Vec::new()
+        };
         self.run_cleanup_sequence(
             &inner,
             initial_error,
@@ -530,6 +817,7 @@ impl MirBuilder {
             &outer,
             &drops,
             &outer_drops,
+            &exit_dead,
             span,
         );
     }
@@ -660,18 +948,21 @@ impl MirBuilder {
         temp.globals = self.globals.clone();
         temp.push_scope();
         let mut local_map = Vec::new();
-        for (name, main_local) in &visible {
+        let mut visible_entries: Vec<(Symbol, LocalId)> = visible.into_iter().collect();
+        visible_entries.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        let placeholder_count = visible_entries.len();
+        for (name, main_local) in visible_entries {
             let temp_local = temp.new_local(LocalDecl {
-                name: Some(*name),
+                name: Some(name),
                 ty: TypeId::NONE,
                 mutable: false,
                 is_temp: false,
                 span,
             });
-            temp.bind_name(*name, temp_local);
+            temp.bind_name(name, temp_local);
             // Placeholder locals occupy indices in the order created; keep the
             // map indexed by temp_local index below.
-            local_map.push((temp_local.index(), *main_local));
+            local_map.push((temp_local.index(), main_local));
         }
         let entry = temp.new_block();
         temp.open_block(entry);
@@ -707,7 +998,6 @@ impl MirBuilder {
         // emitted them relative to template blocks. Remap all template locals:
         // placeholders reuse the outer main locals; fresh locals are appended
         // to the main body.
-        let placeholder_count = visible.len();
         let mut map = vec![LocalId(0); temp.locals.len()];
         for &(temp_index, main_local) in &local_map {
             if let Some(slot) = map.get_mut(temp_index) {
@@ -760,6 +1050,7 @@ impl MirBuilder {
         }
         if let Some(name) = name {
             self.bind_name(name, id);
+            self.register_drop_flag(id, span, false);
         }
         id
     }
@@ -811,12 +1102,13 @@ impl MirBuilder {
             deferred: self.deferred,
         };
         let body = compact_reachable(body);
-        debug_assert!(
-            body.validate().is_ok(),
-            "lowering produced invalid MIR for {}: {:?}",
-            body.func_name,
-            body.validate().err()
-        );
+        if let Err(err) = body.validate() {
+            panic!(
+                "lowering produced invalid MIR for {}: {err}\n{}",
+                body.func_name,
+                body.pretty()
+            );
+        }
         body
     }
 }
@@ -1170,6 +1462,7 @@ pub fn lower_function_with_context(
             locals.push((id, p.span));
         }
         b.emit(Statement::StorageLive(id, p.span));
+        b.register_drop_flag(id, p.span, true);
     }
 
     // The body is its own lexical scope so that function-level `finally`
@@ -1283,6 +1576,33 @@ fn predeclare_top_level_pattern(
     }
 }
 
+fn lower_local_binding(
+    b: &mut MirBuilder,
+    name: Symbol,
+    ty: TypeId,
+    value: Option<&HirExpr<'_>>,
+    span: Span,
+) {
+    let local = b.new_named_local(LocalDecl {
+        name: Some(name),
+        ty,
+        mutable: false,
+        is_temp: false,
+        span,
+    });
+    if let Some(value) = value {
+        let operand = lower_expr(b, value);
+        b.mark_moved_if_drop_operand(&operand);
+        b.emit(Statement::Assign(
+            Place::Local(local),
+            Rvalue::Use(operand),
+            span,
+        ));
+        b.set_place_flag(&Place::Local(local), true, span);
+    }
+    let _ = local;
+}
+
 fn lower_block(b: &mut MirBuilder, stmts: &[HirStmt<'_>]) {
     b.push_scope();
     lower_stmts(b, stmts);
@@ -1332,6 +1652,7 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
                     if let Some(binding_name) = name {
                         b.bind_name(*binding_name, local);
                     }
+                    b.register_drop_flag(local, *span, false);
                     local
                 }
                 None => b.new_named_local(LocalDecl {
@@ -1350,6 +1671,7 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
                     Rvalue::Use(operand),
                     *span,
                 ));
+                b.set_place_flag(&Place::Local(local), true, *span);
             }
             if let Some(pattern) = pattern {
                 let place = Place::Local(local);
@@ -1422,15 +1744,17 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
                     *span,
                 ));
                 b.emit(Statement::Assign(
-                    lhs,
+                    lhs.clone(),
                     Rvalue::Use(Operand::Copy(Place::Local(tmp))),
                     *span,
                 ));
+                b.set_place_flag(&lhs, true, *span);
             } else {
                 let place = lower_place(b, target);
                 let operand = lower_expr(b, value);
                 b.mark_moved_if_drop_operand(&operand);
-                b.emit(Statement::Assign(place, Rvalue::Use(operand), *span));
+                b.emit(Statement::Assign(place.clone(), Rvalue::Use(operand), *span));
+                b.set_place_flag(&place, true, *span);
             }
         }
 
@@ -1632,6 +1956,7 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
                         &[],
                         &drops,
                         &[],
+                        &[],
                         *span,
                     );
                     b.open_block(continuation);
@@ -1645,7 +1970,16 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
             }
         }
 
-        HirStmt::Const { .. } | HirStmt::Static { .. } => {}
+        HirStmt::Const {
+            name, ty, value, span, ..
+        } => {
+            lower_local_binding(b, *name, *ty, Some(value.as_ref()), *span);
+        }
+        HirStmt::Static {
+            name, ty, value, span, ..
+        } => {
+            lower_local_binding(b, *name, *ty, value.as_deref(), *span);
+        }
         HirStmt::Isolate { body, .. } => lower_block(b, body),
 
         HirStmt::FunctionDef { .. }
@@ -1658,8 +1992,6 @@ fn lower_stmt(b: &mut MirBuilder, stmt: &HirStmt<'_>) {
         | HirStmt::LayoutDef { .. }
         | HirStmt::ImplBlock { .. }
         | HirStmt::Generate { .. }
-        | HirStmt::Const { .. }
-        | HirStmt::Static { .. }
         | HirStmt::Stripped { .. }
         | HirStmt::Error => {}
 
@@ -1801,7 +2133,9 @@ fn lower_while(
     b.terminate(Terminator::Goto(head));
 
     b.open_block(head);
+    let cond_mark = b.scope_locals.last().map_or(0, Vec::len);
     let cond_operand = lower_expr(b, cond);
+    let cond_temps = b.detach_non_drop_temps_since(cond_mark);
     if b.is_open() {
         b.terminate(Terminator::Branch {
             cond: cond_operand,
@@ -1811,6 +2145,7 @@ fn lower_while(
     }
 
     b.open_block(body_block);
+    b.emit_storage_dead(&cond_temps);
     b.loops.push(LoopFrame {
         label,
         break_block: exit,
@@ -1841,7 +2176,9 @@ fn lower_while_let(
     b.terminate(Terminator::Goto(head));
 
     b.open_block(head);
+    let scrutinee_mark = b.scope_locals.last().map_or(0, Vec::len);
     let scrutinee_place = lower_expr_place(b, scrutinee);
+    let scrutinee_temps = b.detach_non_drop_temps_since(scrutinee_mark);
     let mut bindings = PatternBindings::empty();
     collect_pattern_bindings(b, pattern, &mut bindings);
     lower_pattern_with_bindings(
@@ -1855,6 +2192,7 @@ fn lower_while_let(
     );
 
     b.open_block(body_block);
+    b.emit_storage_dead(&scrutinee_temps);
     b.push_scope();
     bindings.bind_scope(b);
     b.loops.push(LoopFrame {
@@ -1944,6 +2282,7 @@ fn lower_for(
 
             b.terminate(Terminator::Goto(head));
             b.open_block(head);
+            let head_mark = b.scope_locals.last().map_or(0, Vec::len);
             if let Some(end_local) = end_local {
                 let cond = b.new_temp(TypeId::NONE, span);
                 b.emit(Statement::Assign(
@@ -1963,10 +2302,12 @@ fn lower_for(
             } else {
                 b.terminate(Terminator::Goto(item_block));
             }
+            let cond_temps = b.detach_non_drop_temps_since(head_mark);
 
             let mut bindings = PatternBindings::empty();
             collect_pattern_bindings(b, pattern, &mut bindings);
             b.open_block(item_block);
+            b.emit_storage_dead(&cond_temps);
             lower_pattern_with_bindings(
                 b,
                 &Place::Local(current),
@@ -2021,6 +2362,7 @@ fn lower_for(
             ));
             b.terminate(Terminator::Goto(head));
             b.open_block(head);
+            let head_mark = b.scope_locals.last().map_or(0, Vec::len);
             let cond = b.new_temp(TypeId::NONE, span);
             b.emit(Statement::Assign(
                 Place::Local(cond),
@@ -2036,6 +2378,7 @@ fn lower_for(
                 then_block: item_block,
                 else_block: exit,
             });
+            let cond_temps = b.detach_non_drop_temps_since(head_mark);
 
             let item_ty = pattern_ty(pattern);
             let item_place = Place::Index(
@@ -2046,6 +2389,7 @@ fn lower_for(
             let mut bindings = PatternBindings::empty();
             collect_pattern_bindings(b, pattern, &mut bindings);
             b.open_block(item_block);
+            b.emit_storage_dead(&cond_temps);
             lower_pattern_with_bindings(
                 b,
                 &item_place,
@@ -2145,6 +2489,9 @@ fn lower_match_value(
                     else_block: guard_fail,
                 });
                 b.open_block(guard_fail);
+                let scope_index = b.scope_locals.len().saturating_sub(1);
+                let binding_drops = b.collect_drops(scope_index, b.scope_locals.len());
+                b.emit_drops(&binding_drops);
                 bindings.emit_dead(b);
                 b.terminate(Terminator::Goto(next_arm));
             }
@@ -2465,6 +2812,7 @@ fn lower_deferred_body(
             locals.push((id, p.span));
         }
         b.emit(Statement::StorageLive(id, p.span));
+        b.register_drop_flag(id, p.span, true);
     }
     let mut capture_decls = Vec::with_capacity(captures.len());
     for capture in captures {
@@ -2496,11 +2844,29 @@ fn lower_deferred_body(
     let result = b.new_temp(result_ty, span);
     let _ = lower_arm_value_into(&mut b, result, body, result_ty, span);
     if b.is_open() {
+        let ret_slot = if kind == DeferredKind::Task {
+            None
+        } else {
+            let slot = b.new_local(LocalDecl {
+                name: None,
+                ty: result_ty,
+                mutable: false,
+                is_temp: true,
+                span,
+            });
+            b.emit(Statement::StorageLive(slot, span));
+            b.emit(Statement::Assign(
+                Place::Local(slot),
+                Rvalue::Use(Operand::Copy(Place::Local(result))),
+                span,
+            ));
+            Some(slot)
+        };
         b.pop_scope();
         let ret = if kind == DeferredKind::Task {
             Operand::Const(MirConst::Unit)
         } else {
-            Operand::Copy(Place::Local(result))
+            Operand::Copy(Place::Local(ret_slot.expect("closure return slot")))
         };
         b.terminate(Terminator::Return(Some(ret)));
     } else {
@@ -2531,10 +2897,16 @@ fn lower_catch_expr(
     branches: &[HirCatchBranch<'_>],
     error_conversion: Option<crate::hir::hir::HirErrorConversion>,
     ty: TypeId,
+    error_ty: TypeId,
     span: Span,
 ) -> Operand {
     let inner_place = lower_expr_place(b, inner);
     let result = b.new_temp(ty, span);
+    // The error value and its drop flag are created before the Ok/Err split so
+    // their StorageLive dominates every path; only the Err path sets the flag.
+    let err_drop = b.drop_types.contains(&error_ty);
+    let err_value = b.new_temp(error_ty, span);
+    b.register_drop_flag(err_value, span, false);
     let ok_block = b.new_block();
     let err_block = b.new_block();
     let join = b.new_block();
@@ -2560,40 +2932,42 @@ fn lower_catch_expr(
     b.terminate(Terminator::Goto(join));
 
     b.open_block(err_block);
-    let err_value = b.new_temp(TypeId::NONE, span);
     let err_payload = Place::Field(
         Box::new(Place::Downcast(
             Box::new(inner_place),
             Symbol::intern("Err"),
         )),
         Symbol::intern("0"),
-        TypeId::NONE,
+        error_ty,
     );
+    if err_drop {
+        b.mark_moved_place(&err_payload);
+    }
     b.emit(Statement::Assign(
         Place::Local(err_value),
-        Rvalue::Use(operand_of_place(err_payload, TypeId::NONE)),
+        Rvalue::Use(if err_drop {
+            Operand::Move(err_payload)
+        } else {
+            operand_of_place(err_payload, error_ty)
+        }),
         span,
     ));
+    b.set_place_flag(&Place::Local(err_value), true, span);
 
     let mut tails = Vec::new();
     for branch in branches {
         let mut bindings = PatternBindings::empty();
         collect_pattern_bindings(b, &branch.pattern, &mut bindings);
         b.push_scope();
-        if let Some(alias) = branch.bind {
-            let local = b.new_named_local(LocalDecl {
+        let alias_local = branch.bind.map(|alias| {
+            b.new_named_local(LocalDecl {
                 name: Some(alias),
-                ty: TypeId::NONE,
+                ty: error_ty,
                 mutable: false,
                 is_temp: false,
                 span: branch.span,
-            });
-            b.emit(Statement::Assign(
-                Place::Local(local),
-                Rvalue::Use(Operand::Copy(Place::Local(err_value))),
-                branch.span,
-            ));
-        }
+            })
+        });
         bindings.bind_scope(b);
         let body_block = b.new_block();
         let next_branch = b.new_block();
@@ -2607,6 +2981,20 @@ fn lower_catch_expr(
             branch.span,
         );
         b.open_block(body_block);
+        if let Some(local) = alias_local {
+            let operand = if err_drop {
+                b.mark_moved_place(&Place::Local(err_value.clone()));
+                Operand::Move(Place::Local(err_value.clone()))
+            } else {
+                Operand::Copy(Place::Local(err_value))
+            };
+            b.emit(Statement::Assign(
+                Place::Local(local),
+                Rvalue::Use(operand),
+                branch.span,
+            ));
+            b.set_place_flag(&Place::Local(local), true, branch.span);
+        }
         let _ = lower_arm_value_into(b, result, &branch.body, ty, branch.span);
         if b.is_open() {
             b.pop_scope();
@@ -2724,6 +3112,7 @@ fn collect_pattern_bindings(
                     });
                 out.names.insert(*name, local);
                 out.locals.push((local, *span));
+                b.register_drop_flag(local, *span, false);
             }
         }
         HirPattern::Tuple(subs, _) => {
@@ -2787,6 +3176,7 @@ fn lower_pattern_bindings_into(
                 Rvalue::Use(operand),
                 *span,
             ));
+            b.set_place_flag(&Place::Local(local), true, *span);
         }
         HirPattern::Tuple(subs, _) => {
             for (index, sub) in subs.iter().enumerate() {
@@ -2933,7 +3323,7 @@ fn element_ref_for_slice(b: &mut MirBuilder, place: &Place, span: Span) -> Place
         Rvalue::Ref(place.clone(), BorrowKind::Shared),
         span,
     ));
-    Place::Local(tmp)
+    Place::Deref(Box::new(Place::Local(tmp)), ty)
 }
 
 fn pattern_has_bindings(pattern: &HirPattern<'_>) -> bool {
@@ -3341,6 +3731,7 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
         HirExpr::Call {
             callee,
             args,
+            call_kind,
             ty,
             span,
             ..
@@ -3353,6 +3744,10 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
                     ),
                     None => (Callee::Fn(*name), Vec::new()),
                 },
+                HirExpr::FieldAccess { base, field, .. } if *call_kind == CallKind::Field => {
+                    let value = lower_expr(b, callee);
+                    (Callee::Value(value), Vec::new())
+                }
                 HirExpr::FieldAccess { base, field, .. } => {
                     let receiver = lower_expr(b, base);
                     (Callee::Method { receiver, name: *field }, Vec::new())
@@ -3613,10 +4008,16 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
         HirExpr::Return {
             value,
             ty: _,
-            span: _,
+            span,
         } => {
             let operand = lower_expr(b, value);
-            b.terminate(Terminator::Return(Some(operand)));
+            b.mark_moved_if_drop_operand(&operand);
+            b.run_cleanups_for_exit(
+                0,
+                None,
+                CleanupFinalMode::Return(Some(operand)),
+                *span,
+            );
             Operand::Const(MirConst::Opaque)
         }
         HirExpr::LeaveWith { expr: inner, ty, span } => {
@@ -3633,6 +4034,7 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
         HirExpr::Try {
             expr: inner,
             ty,
+            error_ty,
             error_conversion,
             span,
             ..
@@ -3671,7 +4073,7 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
                     Symbol::intern("Err"),
                 )),
                 Symbol::intern("0"),
-                TypeId::NONE,
+                *error_ty,
             );
             let err_operand = match error_conversion {
                 Some(conversion) => {
@@ -3679,7 +4081,7 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
                     b.emit(Statement::Assign(
                         Place::Local(converted),
                         Rvalue::ErrorConvert {
-                            operand: Operand::Copy(err_payload),
+                            operand: operand_of_place(err_payload, *error_ty),
                             from: conversion.from,
                             to: conversion.to,
                         },
@@ -3687,7 +4089,14 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
                     ));
                     Operand::Copy(Place::Local(converted))
                 }
-                None => operand_of_place(err_payload, TypeId::NONE),
+                None => {
+                    if b.drop_types.contains(error_ty) {
+                        b.mark_moved_place(&err_payload);
+                        Operand::Move(err_payload)
+                    } else {
+                        operand_of_place(err_payload, *error_ty)
+                    }
+                }
             };
             b.run_cleanups_for_exit(
                 0,
@@ -3769,15 +4178,16 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
             expr: inner,
             branches,
             ty,
+            error_ty,
             error_conversion,
             span,
-            ..
         } => lower_catch_expr(
             b,
             inner,
             branches,
             *error_conversion,
             *ty,
+            *error_ty,
             *span,
         ),
         HirExpr::Await { expr: inner, ty, span } => {
@@ -3846,13 +4256,21 @@ fn lower_expr(b: &mut MirBuilder, expr: &HirExpr<'_>) -> Operand {
                     visible.insert(*name, *local);
                 }
             }
+            let mut used: Vec<Symbol> = Vec::new();
+            for stmt in block {
+                used.extend(crate::hir::cfg_graph::used_vars_in_stmt(stmt));
+            }
+            used.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            used.dedup();
             let mut captures: Vec<crate::ast::Capture> = Vec::new();
-            for (name, _) in &visible {
-                captures.push(crate::ast::Capture {
-                    name: *name,
-                    mode: crate::ast::CaptureMode::ByCopy,
-                    span: *span,
-                });
+            for name in used {
+                if visible.contains_key(&name) {
+                    captures.push(crate::ast::Capture {
+                        name,
+                        mode: crate::ast::CaptureMode::ByCopy,
+                        span: *span,
+                    });
+                }
             }
             let deferred = lower_deferred_body(
                 DeferredKind::Task,
@@ -4172,7 +4590,9 @@ mod lowering_tests {
             .expect("`main` must exist");
         let context = MirLoweringContext::from_program(&program);
         let body = lower_function_with_context(item, &context);
-        body.validate().expect("lowered MIR must validate");
+        if let Err(err) = body.validate() {
+            panic!("lowered MIR must validate: {err}\n{}", body.pretty());
+        }
         body
     }
 
@@ -4222,6 +4642,32 @@ mod lowering_tests {
         assert!(destination.is_some());
         assert_ne!(target.0, index, "a call must continue in another block");
         assert!(target.0 < body.blocks.len());
+    }
+
+    #[test]
+    fn callable_field_call_lowers_as_value_callee() {
+        let body = lower_main(
+            "type Holder = struct { f: (Int<32>) -> Int<32> }
+             def main() -> Int<32> {
+                 set h = Holder { f = |x: Int<32>| x + 1 };
+                 return h.f(41);
+             }",
+        );
+        assert!(!has_unsupported(&body));
+        let saw_value_callee = body.blocks.iter().any(|block| {
+            matches!(
+                block.terminator,
+                Terminator::Call {
+                    callee: Callee::Value(_),
+                    ..
+                }
+            )
+        });
+        assert!(
+            saw_value_callee,
+            "callable field must lower to Callee::Value\n{}",
+            body.pretty()
+        );
     }
 
     #[test]
@@ -4417,6 +4863,51 @@ mod lowering_tests {
             stmt,
             Statement::Assign(_, Rvalue::Len(..), _)
         )));
+    }
+
+    #[test]
+    fn task_captures_only_used_outer_bindings() {
+        let body = lower_main(
+            "def main() -> () {
+                 let a = 1;
+                 let b = 2;
+                 set t = task { let y = a; };
+                 return ();
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        let task = body
+            .deferred
+            .iter()
+            .find(|d| d.kind == DeferredKind::Task)
+            .expect("task deferred body");
+        let names: Vec<&str> = task
+            .captures
+            .iter()
+            .map(|capture| capture.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["a"], "task must capture only used bindings");
+    }
+
+    #[test]
+    fn catch_with_drop_error_type_moves_value_without_unsupported() {
+        let body = lower_main(
+            "type Token = struct { id: Int<32> }
+             impl Drop for Token { def drop(&mut self) { } }
+             type MyResult = Result<Int<32>, Token>
+             def danger() -> MyResult {
+                 if true { leave with Token { id = 1 }; }
+                 return MyResult::Ok(0);
+             }
+             def main() -> MyResult {
+                 let x = danger() catch {
+                     |e| { leave with e; }
+                 };
+                 return MyResult::Ok(x);
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        assert!(body.validate().is_ok(), "{:?}", body.validate());
     }
 
     #[test]
@@ -4667,6 +5158,118 @@ mod lowering_tests {
     }
 
     #[test]
+    fn drop_flags_handle_reinitialization_after_move() {
+        let body = lower_main(
+            "type Token = struct { id: Int<32> }
+             impl Drop for Token { def drop(&mut self) { } }
+             def drop_token(t: Token) -> Int<32> { return 0; }
+             def main() -> Int<32> {
+                 set mut s = Token { id = 1 };
+                 drop_token(move s);
+                 s = Token { id = 2 };
+                 return 0;
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        let s = body
+            .locals
+            .iter()
+            .position(|decl| decl.name.is_some_and(|name| name.eq_str("s")))
+            .expect("s local");
+        let s = LocalId(s as u32);
+        assert!(
+            all_stmts(&body).any(|stmt| matches!(
+                stmt,
+                Statement::Drop(Place::Local(local), _) if *local == s
+            )),
+            "reinitialized drop local must still be dropped: {}",
+            body.pretty()
+        );
+        assert!(body.validate().is_ok(), "{:?}", body.validate());
+    }
+
+    #[test]
+    fn drop_flags_handle_conditional_move() {
+        let body = lower_main(
+            "type Token = struct { id: Int<32> }
+             impl Drop for Token { def drop(&mut self) { } }
+             def drop_token(t: Token) -> Int<32> { return 0; }
+             def main() -> Int<32> {
+                 let s = Token { id = 1 };
+                 if 1 == 1 {
+                     drop_token(move s);
+                 }
+                 return 0;
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        let s = body
+            .locals
+            .iter()
+            .position(|decl| decl.name.is_some_and(|name| name.eq_str("s")))
+            .expect("s local");
+        let s = LocalId(s as u32);
+        assert!(
+            all_stmts(&body).any(|stmt| matches!(
+                stmt,
+                Statement::Drop(Place::Local(local), _) if *local == s
+            )),
+            "conditionally moved local must still drop on the non-moved path: {}",
+            body.pretty()
+        );
+        assert!(body.validate().is_ok(), "{:?}", body.validate());
+    }
+
+    #[test]
+    fn field_drop_flags_handle_conditional_field_move() {
+        let body = lower_main(
+            "type Token = struct { id: Int<32> }
+             impl Drop for Token { def drop(&mut self) { } }
+             type Pair = struct { first: Token, second: Token }
+             def drop_token(t: Token) -> Int<32> { return 0; }
+             def main() -> Int<32> {
+                 let p = Pair { first = Token { id = 1 }, second = Token { id = 2 } };
+                 if 1 == 1 {
+                     drop_token(move p.first);
+                 }
+                 return 0;
+             }",
+        );
+        assert!(!has_unsupported(&body), "{}", body.pretty());
+        let p = body
+            .locals
+            .iter()
+            .position(|decl| decl.name.is_some_and(|name| name.eq_str("p")))
+            .expect("aggregate local");
+        let p = LocalId(p as u32);
+        let field_drops: Vec<Symbol> = all_stmts(&body)
+            .filter_map(|stmt| match stmt {
+                Statement::Drop(Place::Field(base, field, _), _) => match base.as_ref() {
+                    Place::Local(local) if *local == p => Some(*field),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert!(
+            field_drops.contains(&Symbol::intern("first"))
+                && field_drops.contains(&Symbol::intern("second")),
+            "both fields need runtime-guarded drops after a conditional move: {}",
+            body.pretty()
+        );
+        assert!(
+            body.blocks
+                .iter()
+                .filter(|block| matches!(block.terminator, Terminator::Branch { .. }))
+                .count()
+                >= 3,
+            "conditional field move must produce guarded drop branches: {}",
+            body.pretty()
+        );
+        assert!(body.validate().is_ok(), "{:?}", body.validate());
+    }
+
+    #[test]
     fn drop_impl_elaborates_parameter_drops() {
         let body = lower_main(
             "type Token = struct { id: Int<32> }
@@ -4842,6 +5445,34 @@ mod lowering_tests {
 
     #[test]
     fn scope_cleanup_and_finally_execute_on_exit_paths() {
+        let expression_return = lower_main(
+            "def main() -> Int<32> {
+                 set mut x = 5;
+                 set y = match 0 {
+                     1 => { return x; },
+                     _ => { 0 }
+                 };
+                 return y;
+             } finally { x = 6; }",
+        );
+        assert!(
+            !has_unsupported(&expression_return),
+            "{}",
+            expression_return.pretty()
+        );
+        assert!(
+            all_stmts(&expression_return).any(|stmt| matches!(
+                stmt,
+                Statement::Assign(
+                    _,
+                    Rvalue::Use(Operand::Const(MirConst::Int(6))),
+                    _
+                )
+            )),
+            "expression-position return must run finally cleanup: {}",
+            expression_return.pretty()
+        );
+
         let cleanup = lower_main(
             "def main() -> Int<32> {
                  set mut x = 0;

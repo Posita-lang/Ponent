@@ -48,6 +48,17 @@ impl MirBody {
     /// Check local/block references, rvalue shapes, terminator targets, and
     /// reachability from `entry`.
     pub fn validate(&self) -> Result<(), MirValidationError> {
+        let mut worklist: Vec<&MirBody> = vec![self];
+        while let Some(body) = worklist.pop() {
+            body.validate_single()?;
+            for deferred in &body.deferred {
+                worklist.push(&deferred.body);
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_single(&self) -> Result<(), MirValidationError> {
         if self.blocks.is_empty() {
             return Err(MirValidationError::body("function body has no blocks"));
         }
@@ -72,7 +83,9 @@ impl MirBody {
         }
 
         for (index, deferred) in self.deferred.iter().enumerate() {
-            if deferred.kind == super::DeferredKind::Closure && deferred.body.arg_count != deferred.params.len() {
+            if deferred.kind == super::DeferredKind::Closure
+                && deferred.body.arg_count != deferred.params.len()
+            {
                 return Err(MirValidationError::body(format!(
                     "deferred body {index} param count {} disagrees with arg_count {}",
                     deferred.params.len(),
@@ -87,10 +100,111 @@ impl MirBody {
                     )));
                 }
             }
-            deferred.body.validate()?;
         }
 
-        self.validate_reachability()
+        self.validate_reachability()?;
+        self.validate_storage_markers()
+    }
+
+    fn validate_storage_markers(&self) -> Result<(), MirValidationError> {
+        let locals = self.locals.len();
+        let mut live_in: Vec<Option<Vec<bool>>> = vec![None; self.blocks.len()];
+        live_in[self.entry.0] = Some(vec![false; locals]);
+        let mut worklist = vec![self.entry];
+        let mut queued = vec![false; self.blocks.len()];
+        queued[self.entry.0] = true;
+        while let Some(block) = worklist.pop() {
+            queued[block.0] = false;
+            let mut state = live_in[block.0].clone().unwrap();
+            for stmt in &self.blocks[block.0].stmts {
+                match stmt {
+                    Statement::StorageLive(local, _) => state[local.0 as usize] = true,
+                    Statement::StorageDead(local, _) => state[local.0 as usize] = false,
+                    _ => {}
+                }
+            }
+            for target in self.successors(block) {
+                if target.0 >= self.blocks.len() {
+                    continue;
+                }
+                let changed = match &mut live_in[target.0] {
+                    Some(existing) => {
+                        let mut changed = false;
+                        for (slot, value) in existing.iter_mut().zip(state.iter()) {
+                            if *value && !*slot {
+                                *slot = true;
+                                changed = true;
+                            }
+                        }
+                        changed
+                    }
+                    None => {
+                        live_in[target.0] = Some(state.clone());
+                        true
+                    }
+                };
+                if changed && !queued[target.0] {
+                    queued[target.0] = true;
+                    worklist.push(target);
+                }
+            }
+        }
+
+        for (index, block) in self.blocks.iter().enumerate() {
+            let Some(initial) = &live_in[index] else {
+                continue;
+            };
+            let mut state = initial.clone();
+            let id = BlockId(index);
+            for stmt in &block.stmts {
+                match stmt {
+                    Statement::StorageLive(local, _) => {
+                        let slot = &mut state[local.0 as usize];
+                        if *slot {
+                            return Err(MirValidationError::in_block(
+                                id,
+                                format!("double StorageLive for local _{ }", local.0),
+                            ));
+                        }
+                        *slot = true;
+                    }
+                    Statement::StorageDead(local, _) => {
+                        let slot = &mut state[local.0 as usize];
+                        if !*slot {
+                            return Err(MirValidationError::in_block(
+                                id,
+                                format!("StorageDead for non-live local _{ }", local.0),
+                            ));
+                        }
+                        *slot = false;
+                    }
+                    _ => {
+                        let mut uses = Vec::new();
+                        collect_stmt_uses(stmt, &mut uses);
+                        for local in uses {
+                            if !state[local.0 as usize] {
+                                return Err(MirValidationError::in_block(
+                                    id,
+                                    format!("use of local _{ } while not storage-live", local.0),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut uses = Vec::new();
+            collect_terminator_uses(&block.terminator, &mut uses);
+            for local in uses {
+                if !state[local.0 as usize] {
+                    return Err(MirValidationError::in_block(
+                        id,
+                        format!("use of local _{ } in terminator while not storage-live", local.0),
+                    ));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn validate_block(&self, id: BlockId, block: &BasicBlock) -> Result<(), MirValidationError> {
@@ -149,21 +263,11 @@ impl MirBody {
                 }
                 Ok(())
             }
-            Rvalue::Closure { deferred, captures } | Rvalue::Task { deferred, captures } => {
-                if deferred.0 as usize >= self.deferred.len() {
-                    return Err(MirValidationError::in_block(
-                        block,
-                        format!(
-                            "deferred body {} is out of range ({} deferred)",
-                            deferred.0,
-                            self.deferred.len()
-                        ),
-                    ));
-                }
-                for capture in captures {
-                    self.validate_operand(block, capture)?;
-                }
-                Ok(())
+            Rvalue::Closure { deferred, captures } => {
+                self.validate_deferred_ref(block, *deferred, captures, super::DeferredKind::Closure)
+            }
+            Rvalue::Task { deferred, captures } => {
+                self.validate_deferred_ref(block, *deferred, captures, super::DeferredKind::Task)
             }
             Rvalue::Aggregate(kind, operands) => {
                 for operand in operands {
@@ -196,6 +300,49 @@ impl MirBody {
         }
     }
 
+    fn validate_deferred_ref(
+        &self,
+        block: BlockId,
+        deferred: super::DeferredId,
+        captures: &[Operand],
+        expected_kind: super::DeferredKind,
+    ) -> Result<(), MirValidationError> {
+        let Some(target) = self.deferred.get(deferred.0 as usize) else {
+            return Err(MirValidationError::in_block(
+                block,
+                format!(
+                    "deferred body {} is out of range ({} deferred)",
+                    deferred.0,
+                    self.deferred.len()
+                ),
+            ));
+        };
+        if target.kind != expected_kind {
+            return Err(MirValidationError::in_block(
+                block,
+                format!(
+                    "deferred body {} kind {:?} does not match rvalue kind {:?}",
+                    deferred.0, target.kind, expected_kind
+                ),
+            ));
+        }
+        if captures.len() != target.captures.len() {
+            return Err(MirValidationError::in_block(
+                block,
+                format!(
+                    "deferred body {} expects {} captures, rvalue supplies {}",
+                    deferred.0,
+                    target.captures.len(),
+                    captures.len()
+                ),
+            ));
+        }
+        for capture in captures {
+            self.validate_operand(block, capture)?;
+        }
+        Ok(())
+    }
+
     fn validate_terminator(
         &self,
         block: BlockId,
@@ -214,21 +361,39 @@ impl MirBody {
             }
             Terminator::Switch { discr, targets } => {
                 self.validate_operand(block, discr)?;
-                let (arms, fallback) = match targets {
+                let fallback = match targets {
                     SwitchTarget::Int(arms, fallback) => {
-                        for (_, target) in arms {
+                        let mut previous: Option<i128> = None;
+                        for (value, target) in arms {
+                            if let Some(prev) = previous
+                                && *value <= prev
+                            {
+                                return Err(MirValidationError::in_block(
+                                    block,
+                                    format!(
+                                        "int switch arms must be strictly increasing and unique ({} after {})",
+                                        value, prev
+                                    ),
+                                ));
+                            }
+                            previous = Some(*value);
                             self.validate_target(block, *target)?;
                         }
-                        (arms.len(), *fallback)
+                        *fallback
                     }
                     SwitchTarget::Enum(arms, fallback) => {
-                        for (_, target) in arms {
+                        for (index, (variant, target)) in arms.iter().enumerate() {
+                            if arms[..index].iter().any(|(seen, _)| seen == variant) {
+                                return Err(MirValidationError::in_block(
+                                    block,
+                                    format!("duplicate enum switch variant `{variant}`"),
+                                ));
+                            }
                             self.validate_target(block, *target)?;
                         }
-                        (arms.len(), *fallback)
+                        *fallback
                     }
                 };
-                let _ = arms;
                 self.validate_target(block, fallback)
             }
             Terminator::Call {
@@ -354,6 +519,124 @@ impl MirBody {
     }
 }
 
+fn collect_place_uses(place: &Place, out: &mut Vec<LocalId>) {
+    match place {
+        Place::Local(local) => out.push(*local),
+        Place::Global(_) => {}
+        Place::Field(base, _, _)
+        | Place::ConstIndex(base, _, _)
+        | Place::Deref(base, _)
+        | Place::Downcast(base, _) => collect_place_uses(base, out),
+        Place::Index(base, index, _) => {
+            collect_place_uses(base, out);
+            out.push(*index);
+        }
+    }
+}
+
+fn collect_operand_uses(operand: &Operand, out: &mut Vec<LocalId>) {
+    if let Operand::Copy(place) | Operand::Move(place) = operand {
+        collect_place_uses(place, out);
+    }
+}
+
+fn collect_rvalue_uses(rvalue: &Rvalue, out: &mut Vec<LocalId>) {
+    match rvalue {
+        Rvalue::Use(operand)
+        | Rvalue::UnaryOp(_, operand)
+        | Rvalue::PolyBox(operand)
+        | Rvalue::PolyUnbox(operand)
+        | Rvalue::Cast { operand, .. }
+        | Rvalue::ErrorConvert { operand, .. } => collect_operand_uses(operand, out),
+        Rvalue::Ref(place, _) | Rvalue::Len(place) | Rvalue::AttrAccess { base: place, .. } => {
+            collect_place_uses(place, out)
+        }
+        Rvalue::BinaryOp(_, left, right) => {
+            collect_operand_uses(left, out);
+            collect_operand_uses(right, out);
+        }
+        Rvalue::Aggregate(_, operands) => {
+            for operand in operands {
+                collect_operand_uses(operand, out);
+            }
+        }
+        Rvalue::Closure { captures, .. } | Rvalue::Task { captures, .. } => {
+            for capture in captures {
+                collect_operand_uses(capture, out);
+            }
+        }
+        Rvalue::Slice { place, start, end, .. } => {
+            collect_place_uses(place, out);
+            collect_operand_uses(start, out);
+            if let Some(end) = end {
+                collect_operand_uses(end, out);
+            }
+        }
+    }
+}
+
+fn collect_stmt_uses(stmt: &Statement, out: &mut Vec<LocalId>) {
+    match stmt {
+        Statement::Assign(place, rvalue, _) => {
+            collect_place_uses(place, out);
+            collect_rvalue_uses(rvalue, out);
+        }
+        Statement::Drop(place, _) => collect_place_uses(place, out),
+        Statement::StorageLive(..)
+        | Statement::StorageDead(..)
+        | Statement::GhostDef(..)
+        | Statement::ComptimeBlock(..)
+        | Statement::Ghost(..)
+        | Statement::Unsupported(..) => {}
+    }
+}
+
+fn collect_terminator_uses(terminator: &Terminator, out: &mut Vec<LocalId>) {
+    match terminator {
+        Terminator::Goto(_) | Terminator::Unreachable => {}
+        Terminator::Branch { cond, .. } => collect_operand_uses(cond, out),
+        Terminator::Switch { discr, .. } => collect_operand_uses(discr, out),
+        Terminator::Return(value) => {
+            if let Some(value) = value {
+                collect_operand_uses(value, out);
+            }
+        }
+        Terminator::LeaveWith(value) => {
+            if let Some(value) = value {
+                collect_operand_uses(value, out);
+            }
+        }
+        Terminator::Call {
+            callee,
+            args,
+            destination,
+            ..
+        } => {
+            match callee {
+                super::Callee::Value(operand) => collect_operand_uses(operand, out),
+                super::Callee::Method { receiver, .. } => collect_operand_uses(receiver, out),
+                super::Callee::Fn(_) | super::Callee::Opaque(_) => {}
+            }
+            for arg in args {
+                collect_operand_uses(arg, out);
+            }
+            if let Some(destination) = destination {
+                collect_place_uses(destination, out);
+            }
+        }
+        Terminator::Await {
+            future,
+            destination,
+            ..
+        } => {
+            collect_operand_uses(future, out);
+            if let Some(destination) = destination {
+                collect_place_uses(destination, out);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,5 +743,64 @@ mod tests {
         let body = body(vec![basic], vec![local(TypeId::NONE, span)]);
         let error = body.validate().unwrap_err();
         assert!(error.message.contains("field names"));
+    }
+
+    #[test]
+    fn int_switch_arms_must_be_strictly_increasing() {
+        let body = body(
+            vec![block(Terminator::Switch {
+                discr: Operand::Const(super::super::MirConst::Int(0)),
+                targets: super::super::SwitchTarget::Int(
+                    vec![(2, BlockId(0)), (1, BlockId(0))],
+                    BlockId(0),
+                ),
+            })],
+            Vec::new(),
+        );
+        let error = body.validate().unwrap_err();
+        assert!(error.message.contains("strictly increasing"), "{error}");
+    }
+
+    #[test]
+    fn duplicate_enum_switch_variants_are_rejected() {
+        let body = body(
+            vec![block(Terminator::Switch {
+                discr: Operand::Const(super::super::MirConst::Unit),
+                targets: super::super::SwitchTarget::Enum(
+                    vec![
+                        (Symbol::from("A"), BlockId(0)),
+                        (Symbol::from("A"), BlockId(0)),
+                    ],
+                    BlockId(0),
+                ),
+            })],
+            Vec::new(),
+        );
+        let error = body.validate().unwrap_err();
+        assert!(error.message.contains("duplicate enum switch variant"), "{error}");
+    }
+
+    #[test]
+    fn closure_rvalue_must_match_deferred_kind_and_capture_count() {
+        let span = Span::new(crate::ast::FileId::DUMMY, 0, 0);
+        let deferred_body = body(vec![block(Terminator::Return(None))], Vec::new());
+        let mut basic = block(Terminator::Return(None));
+        basic.stmts.push(Statement::Assign(
+            Place::Local(LocalId(0)),
+            Rvalue::Closure {
+                deferred: super::super::DeferredId(0),
+                captures: Vec::new(),
+            },
+            span,
+        ));
+        let mut body = body(vec![basic], vec![local(TypeId::NONE, span)]);
+        body.deferred.push(super::super::MirDeferred {
+            kind: super::super::DeferredKind::Task,
+            name: None,
+            params: Vec::new(),
+            captures: Vec::new(),
+            body: Box::new(deferred_body),
+        });
+        assert!(body.validate().unwrap_err().message.contains("does not match"));
     }
 }

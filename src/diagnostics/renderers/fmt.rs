@@ -203,6 +203,11 @@ pub fn push_uint_padded(out: &mut String, n: u64, width: usize) {
     // math), and this dual oracle is exactly the drift class this module's history records.
     let mut buf = itoa::Buffer::new();
     let s = buf.format(n);
+    // One reserve for the **whole** output: the padding and the digits are two
+    // separate pushes, and `push_spaces` reserved only the padding, so the
+    // digit push could reallocate — one extra allocation per padded number,
+    // and this runs once per rendered source line.
+    out.reserve(width.max(s.len()));
     if width > s.len() {
         push_spaces(out, width - s.len());
     }

@@ -664,6 +664,7 @@ pub fn register_builtins<'input>(
             kind: crate::hir::types::AdtKind::Struct,
             def_id: crate::hir::types::DefId::SENTINEL_RANGE,
             args: smallvec![range_t],
+            lifetimes: Default::default(),
         });
         if let Err(e) = trait_env.add_impl(
             ImplCandidate {

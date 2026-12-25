@@ -64,6 +64,7 @@
 use crate::ast::{FileId, Span};
 use crate::diagnostics::{Applicability, Diagnostic, Suggestion, SuggestionStyle};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 /// Which suggestion applicability levels a fix pass accepts.
 ///
@@ -235,6 +236,46 @@ struct ResolveScratch {
     weights: Vec<u8>,
     /// Backtrack result (indices, ascending) — reused across groups.
     idx: Vec<u32>,
+}
+
+/// Accepted atomic-group parts during `collect`'s groups-first pass, indexed for
+/// logarithmic conflict queries.
+///
+/// Invariant: for each file the stored intervals are pairwise disjoint under
+/// [`FixSet::spans_conflict`]. `conflicts` checks only the greatest predecessor
+/// plus the range of starts inside the candidate span; that is sufficient because
+/// the set is disjoint, and the invariant is checked before every insertion.
+#[derive(Default)]
+struct OccupiedIntervals {
+    intervals: BTreeSet<(FileId, usize, usize)>,
+}
+
+impl OccupiedIntervals {
+    /// Would inserting `[start, end)` for `file` conflict with an accepted part?
+    ///
+    /// The closed-point rule from [`FixSet::spans_conflict`] is delegated to the
+    /// one predicate; this method only narrows the candidates. An existing
+    /// interval can conflict only if it starts inside `[start, end]` or starts
+    /// before `start` and still contains `start`. Disjointness makes a single
+    /// predecessor lookup enough for the second case.
+    fn conflicts(&self, file: FileId, start: usize, end: usize) -> bool {
+        if let Some(&(f, os, oe)) = self
+            .intervals
+            .range((file, 0usize, 0usize)..=(file, start, usize::MAX))
+            .next_back()
+            && FixSet::spans_conflict(f, os, oe, file, start, end)
+        {
+            return true;
+        }
+        self.intervals
+            .range((file, start, 0usize)..=(file, end, usize::MAX))
+            .any(|&(f, os, oe)| FixSet::spans_conflict(f, os, oe, file, start, end))
+    }
+
+    fn insert(&mut self, file: FileId, start: usize, end: usize) {
+        let inserted = self.intervals.insert((file, start, end));
+        debug_assert!(inserted, "accepted group intervals must stay pairwise disjoint");
+    }
 }
 
 #[cfg(test)]
@@ -437,45 +478,70 @@ impl<'src> FixSet<'src> {
         // would be false.  The greedy is deterministic (group ids ascend in diagnostic/part order) and
         // matches `cargo fix`, which matters more than an unverifiable optimum; the DP then optimises
         // among the singles that survive.  See `research/suggestion-parts/DESIGN.md` §4.
-        let mut occupied: Vec<(FileId, usize, usize)> = Vec::new();
+        let mut occupied = OccupiedIntervals::default();
         let mut kept: Vec<FixEdit<'src>> = Vec::new();
-        if candidates.iter().any(|e| e.group != UNGROUPED) {
-            let mut ids: Vec<u32> = candidates
-                .iter()
-                .filter(|e| e.group != UNGROUPED)
-                .map(|e| e.group)
-                .collect();
-            ids.sort_unstable();
-            ids.dedup();
-            for id in ids {
-                let parts: Vec<&FixEdit<'src>> =
-                    candidates.iter().filter(|e| e.group == id).collect();
-                // Closed-point conflict rule, same as the interval resolver, applied against
-                // everything already accepted **and** this group's own parts: a grouped
-                // suggestion whose parts overlap each other is malformed and is rejected
-                // wholesale rather than admitted and half-applied.
-                let fits = {
-                    let mut local: Vec<(FileId, usize, usize)> =
-                        Vec::with_capacity(parts.len());
-                    parts.iter().all(|p| {
-                        let (s, e) = (p.span.start_as_usize(), p.span.end_as_usize());
-                        let ok = !occupied
-                            .iter()
-                            .chain(local.iter())
-                            .any(|&(f, os, oe)| Self::spans_conflict(f, os, oe, p.span.file, s, e));
-                        if ok {
-                            local.push((p.span.file, s, e));
-                        }
-                        ok
-                    })
-                };
+        // Group ids are dense 0..next_group (assigned while collecting eligible
+        // suggestions), so build group -> candidate indices in one CSR pass.
+        // The earlier per-id scan was O(groups × candidates).
+        let group_count = next_group as usize;
+        if group_count > 0 {
+            let mut counts = vec![0usize; group_count];
+            let mut grouped = 0usize;
+            for edit in &candidates {
+                if edit.group != UNGROUPED {
+                    counts[edit.group as usize] += 1;
+                    grouped += 1;
+                }
+            }
+            let mut offsets = Vec::with_capacity(group_count + 1);
+            offsets.push(0usize);
+            let mut acc = 0usize;
+            for &c in &counts {
+                acc += c;
+                offsets.push(acc);
+            }
+            let mut cursor = offsets[..group_count].to_vec();
+            let mut order = vec![0usize; grouped];
+            for (idx, edit) in candidates.iter().enumerate() {
+                if edit.group != UNGROUPED {
+                    let g = edit.group as usize;
+                    order[cursor[g]] = idx;
+                    cursor[g] += 1;
+                }
+            }
+            let mut local: Vec<(FileId, usize, usize)> = Vec::new();
+            for g in 0..group_count {
+                let idxs = &order[offsets[g]..offsets[g + 1]];
+                local.clear();
+                local.reserve(idxs.len());
+                let mut fits = true;
+                for &idx in idxs {
+                    let p = &candidates[idx];
+                    let (s, e) = (p.span.start_as_usize(), p.span.end_as_usize());
+                    if occupied.conflicts(p.span.file, s, e) {
+                        fits = false;
+                        break;
+                    }
+                    local.push((p.span.file, s, e));
+                }
+                // A malformed group whose own parts overlap is rejected
+                // wholesale. Sorting by `(file, start, end)` makes conflicts
+                // adjacent (the same invariant the final kept set is checked
+                // against).
                 if fits {
-                    for p in parts {
-                        occupied.push((
-                            p.span.file,
-                            p.span.start_as_usize(),
-                            p.span.end_as_usize(),
-                        ));
+                    local.sort_unstable();
+                    if local.windows(2).any(|w| {
+                        Self::spans_conflict(w[0].0, w[0].1, w[0].2, w[1].0, w[1].1, w[1].2)
+                    }) {
+                        fits = false;
+                    }
+                }
+                if fits {
+                    local.clear();
+                    for &idx in idxs {
+                        let p = &candidates[idx];
+                        let (s, e) = (p.span.start_as_usize(), p.span.end_as_usize());
+                        occupied.insert(p.span.file, s, e);
                         kept.push(p.clone());
                     }
                 }
@@ -483,16 +549,16 @@ impl<'src> FixSet<'src> {
         }
         // A single that conflicts with an accepted group part is dropped before the DP: the group won
         // on determinism, not on weight, and that is the disclosed suboptimality.
-        let singles: Vec<FixEdit<'src>> = candidates
-            .into_iter()
-            .filter(|e| e.group == UNGROUPED)
-            .filter(|e| {
-                let (s, en) = (e.span.start_as_usize(), e.span.end_as_usize());
-                !occupied.iter().any(|&(f, os, oe)| {
-                    Self::spans_conflict(f, os, oe, e.span.file, s, en)
-                })
-            })
-            .collect();
+        let mut singles: Vec<FixEdit<'src>> = Vec::new();
+        for edit in candidates {
+            if edit.group != UNGROUPED {
+                continue;
+            }
+            let (s, en) = (edit.span.start_as_usize(), edit.span.end_as_usize());
+            if !occupied.conflicts(edit.span.file, s, en) {
+                singles.push(edit);
+            }
+        }
         kept.extend(Self::resolve_overlaps(singles));
         // Group parts and DP survivors occupy disjoint positions, so restore the type's documented
         // `(file, start, end)` order once, here.
@@ -1399,29 +1465,31 @@ impl<'src> FixSet<'src> {
     ///
     /// Group parts are bucketed by id rather than assumed adjacent: after the position sort, a
     /// disjoint standalone edit can sit *between* two parts of the same group, so adjacency would
-    /// silently split the group.  Bucketing is O(edits × groups), and grouped suggestions are rare.
+    /// silently split the group. One hash-indexed pass groups them in O(edits) instead of the
+    /// earlier O(edits × groups) linear bucket search.
     #[must_use]
     pub fn units_for(&self, file: FileId) -> Vec<FixUnit<'src>> {
         let (lo, hi) = self.file_range(file);
         let mut units: Vec<FixUnit<'src>> = Vec::new();
-        let mut buckets: Vec<(u32, FixUnit<'src>)> = Vec::new();
+        let mut buckets: Vec<FixUnit<'src>> = Vec::new();
+        let mut bucket_of: rustc_hash::FxHashMap<u32, usize> =
+            rustc_hash::FxHashMap::default();
         for edit in &self.edits[lo..hi] {
             if edit.group == UNGROUPED {
                 units.push(FixUnit {
                     edits: vec![edit.clone()],
                 });
-            } else if let Some((_, unit)) = buckets.iter_mut().find(|(id, _)| *id == edit.group) {
-                unit.edits.push(edit.clone());
+            } else if let Some(&bucket) = bucket_of.get(&edit.group) {
+                buckets[bucket].edits.push(edit.clone());
             } else {
-                buckets.push((
-                    edit.group,
-                    FixUnit {
-                        edits: vec![edit.clone()],
-                    },
-                ));
+                let bucket = buckets.len();
+                bucket_of.insert(edit.group, bucket);
+                buckets.push(FixUnit {
+                    edits: vec![edit.clone()],
+                });
             }
         }
-        units.extend(buckets.into_iter().map(|(_, unit)| unit));
+        units.extend(buckets);
         units.sort_by_key(|u| {
             let env = u.envelope();
             (env.start_as_usize(), env.end_as_usize())
@@ -1779,6 +1847,98 @@ mod tests {
     use crate::ast::Span;
     use crate::diagnostics::Diagnostic;
     use crate::diagnostics::ErrCode;
+
+    #[test]
+    fn occupied_intervals_conflict_queries_match_closed_point_rules() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let other = FileId::from_raw(FileId::FIRST_REAL + 1);
+        let mut occupied = OccupiedIntervals::default();
+        occupied.insert(f, 10, 20);
+        // Starts-inside-range conflicts.
+        assert!(occupied.conflicts(f, 5, 25));
+        assert!(occupied.conflicts(f, 15, 16));
+        // Boundary-touching intervals/points are disjoint.
+        assert!(!occupied.conflicts(f, 2, 5));
+        assert!(!occupied.conflicts(f, 5, 10));
+        assert!(!occupied.conflicts(f, 20, 30));
+        assert!(!occupied.conflicts(f, 10, 10));
+        assert!(!occupied.conflicts(f, 20, 20));
+        // Points break only when strictly inside.
+        assert!(occupied.conflicts(f, 11, 11));
+        // Different files never conflict.
+        assert!(!occupied.conflicts(other, 10, 20));
+        // A second disjoint interval is visible to range/predecessor queries.
+        occupied.insert(f, 30, 32);
+        assert!(occupied.conflicts(f, 25, 31));
+        assert!(occupied.conflicts(f, 31, 31));
+        assert!(!occupied.conflicts(f, 20, 30));
+    }
+
+    #[test]
+    fn units_for_groups_non_adjacent_parts_in_one_pass() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let group = Suggestion::grouped(
+            "group",
+            Applicability::MachineApplicable,
+            SuggestionStyle::ShowAlways,
+            [
+                crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 0, 2),
+                    replacement: "AA".into(),
+                },
+                crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 6, 8),
+                    replacement: "BB".into(),
+                },
+            ],
+        );
+        let single = diag_with_fix(Span::new(f, 4, 5), "X", Applicability::MachineApplicable);
+        let set = FixSet::collect(
+            &[
+                Diagnostic::error("g").with_suggestions(vec![group]),
+                single,
+            ],
+            FixHints::Auto,
+        );
+        assert_eq!(set.len(), 3);
+        let units = set.units_for(f);
+        assert_eq!(units.len(), 2, "one grouped unit plus one standalone edit");
+        assert_eq!((units[0].edits.len(), units[1].edits.len()), (2, 1));
+        assert_eq!(
+            (
+                units[0].envelope().start_as_usize(),
+                units[0].envelope().end_as_usize()
+            ),
+            (0, 8)
+        );
+    }
+
+    #[test]
+    fn malformed_group_with_internal_overlap_is_rejected_wholesale() {
+        let f = FileId::from_raw(FileId::FIRST_REAL);
+        let malformed = Suggestion {
+            message: "bad group".into(),
+            applicability: Applicability::MachineApplicable,
+            style: SuggestionStyle::ShowAlways,
+            parts: vec![
+                crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 0, 4),
+                    replacement: "AA".into(),
+                },
+                crate::diagnostics::SuggestionPart {
+                    span: Span::new(f, 2, 6),
+                    replacement: "BB".into(),
+                },
+            ]
+            .into_boxed_slice(),
+        };
+        let set = FixSet::collect(
+            &[Diagnostic::error("m").with_suggestions(vec![malformed])],
+            FixHints::Auto,
+        );
+        assert_eq!(set.len(), 0, "no part of a malformed group may apply");
+        assert_eq!(set.dropped(), 2);
+    }
 
     /// Equal *total* weight (4 vs 2+2) resolved by geometry: the narrow pair
     /// covers `[0,5)` completely, so both sets fit — and the wider edit wins

@@ -15,14 +15,17 @@
 //! change: ids are assigned in interning order, so it needs an audit of
 //! everywhere a `Symbol` is used for ordering in user-visible output first.
 //!
-//! Lifetime strategy: the source text and each file's arena are
-//! `Box::leak`ed and tracked by the returned [`LoadedFile`].  `Box::leak` is
-//! permanent by definition, so dropping a `LoadedFile` frees **nothing**:
-//! this memory is reclaimed only at process exit.  That is deliberate for the
-//! one-shot compiler driver (parsing is the last consumer), but a long-lived
-//! LSP session that reloads files must account for it — see the `LoadedFile`
-//! doc for the escape-hatch caveat.  This mirrors the `Box::leak` pattern
-//! already used throughout the checker tests.
+//! Lifetime strategy: each parsed file owns a minimal self-referential cell
+//! holding its `bumpalo::Bump` arena and the canonical source `Arc<str>` that
+//! is shared with the `SourceMap` content store.  The cell lends the parsed
+//! `Program` to [`LoadedFile::program`] / [`LoadedFile::with_program`], and
+//! both the arena and the source handle are reclaimed when the `LoadedFile`
+//! is dropped.  No per-file arena or source handle is leaked.  UTF-8 is
+//! validated exactly once per file (`String::from_utf8` here); the SourceMap
+//! validated-text entry points intern that decoded string without re-running
+//! the SIMD validator.  Parser diagnostics are detached to owned `'static`
+//! diagnostics at the cell boundary; callers re-attach source text from the
+//! lifetime they own (workspace copies it into its session arena).
 
 use crate::ast::{FileId, Item, Program};
 use crate::diagnostics::Diagnostic;
@@ -31,25 +34,112 @@ use crate::parser::Parser;
 use crate::source_map::{ModulePath, SourceMap};
 use crate::symbol::Symbol;
 use crate::vfs::VfsBackend;
+use self_cell::self_cell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// One parsed file plus everything needed to keep its memory alive
-/// for the lifetime of the process.
+/// Owner half of a [`LoadedFile`]'s self-referential cell.
 ///
-/// All three fields are process-lifetime: `program` borrows the leaked text
-/// and arena, and `_arena` is a *reference* to memory that was leaked (so
-/// dropping this struct frees nothing).  Because `program` is `pub`, a caller
-/// can smuggle `'static` borrows out; safety of any future reclamation
-/// scheme therefore depends on sealing that field first.
+/// Both the AST arena and the canonical source allocation live here, so the
+/// dependent [`ParsedProgram`] borrows from the owner and is dropped before
+/// the owner when the cell is dropped.
+struct FileArenaOwner {
+    bump: bumpalo::Bump,
+    text: Arc<str>,
+}
+
+/// One-lifetime dependent wrapper: `Program` has separate arena/source
+/// lifetimes, but inside the cell both are the owner borrow lifetime.
+struct ParsedProgram<'a> {
+    program: Program<'a, 'a>,
+}
+
+self_cell!(
+    struct LoadedFileCell {
+        owner: FileArenaOwner,
+
+        #[covariant]
+        dependent: ParsedProgram,
+    }
+);
+
+/// One parsed file whose arena and source allocation are reclaimed on drop.
+///
+/// `id` is the `SourceMap` id this file was registered under.  The AST is
+/// reachable only through borrowing accessors (`program` / `with_program`),
+/// so callers cannot smuggle a `'static` borrow past the cell's lifetime.
 pub struct LoadedFile {
-    /// The `SourceMap` id this file was registered under.
     pub id: FileId,
-    /// Parsed program (`'static` because text and arena are leaked).
-    pub program: Program<'static, 'static>,
-    /// The file's arena handle (`SyncArena` is `Send + Sync`, so parsed
-    /// programs can travel out of a worker thread).  Leaked, not owned:
-    /// dropping this handle does not free the arena.
-    pub _arena: &'static crate::arena::SyncArena<'static>,
+    cell: LoadedFileCell,
+}
+
+impl LoadedFile {
+    /// Canonical source text shared with the `SourceMap` content payload.
+    pub fn text(&self) -> &str {
+        self.cell.borrow_owner().text.as_ref()
+    }
+
+    /// Parsed program borrowing this file's arena and source text.
+    ///
+    /// The returned borrow ties both program lifetimes to `&self`, so all
+    /// modules in a `Vec<LoadedFile>` can be borrowed together for one
+    /// workspace-linking pass.
+    pub fn program<'a>(&'a self) -> &'a Program<'a, 'a> {
+        self.cell.with_dependent(|_, dependent| &dependent.program)
+    }
+
+    /// Run a closure with the parsed program and owner source text.
+    pub fn with_program<R>(&self, f: impl for<'a> FnOnce(&'a Program<'a, 'a>) -> R) -> R {
+        self.cell.with_dependent(|_, dependent| f(&dependent.program))
+    }
+}
+
+fn parse_loaded_cell(
+    id: FileId,
+    source_arc: Arc<str>,
+) -> (LoadedFile, Vec<Diagnostic<'static>>) {
+    let mut captured: Option<Vec<Diagnostic<'static>>> = None;
+    let cell = LoadedFileCell::new(
+        FileArenaOwner {
+            bump: bumpalo::Bump::new(),
+            text: source_arc,
+        },
+        |owner| {
+            let mut parser = Parser::new_with_bump(&owner.text, id, &owner.bump);
+            let shared_source = crate::diagnostics::SharedSource::new(owner.text.clone(), id);
+            let mut diags = Vec::new();
+            let program = match parser.parse_program() {
+                Ok(program) => program,
+                Err(errors) => {
+                    diags.extend(
+                        errors
+                            .into_iter()
+                            .map(|d| d.into_owned_with_source(shared_source.clone())),
+                    );
+                    // Keep going with an error program: resolver skips error items.
+                    Program {
+                        items: Vec::new(),
+                        span: crate::ast::Span::new(id, 0, 0),
+                        doc_map: crate::ast::DocMap {
+                            file: id,
+                            ..Default::default()
+                        },
+                    }
+                }
+            };
+            diags.extend(
+                std::mem::take(&mut parser.warnings)
+                    .into_iter()
+                    .map(|d| d.into_owned_with_source(shared_source.clone())),
+            );
+            captured = Some(diags);
+            ParsedProgram { program }
+        },
+    );
+    (
+        LoadedFile { id, cell },
+        captured.expect("self_cell builder runs exactly once"),
+    )
 }
 
 /// A fatal parse failure, kept out of band: the caller decides how to
@@ -58,6 +148,8 @@ pub struct LoadOutcome {
     pub loaded: Vec<LoadedFile>,
     /// Fatal diagnostics per failed file, in plan order.
     pub fatal: Vec<Diagnostic<'static>>,
+    /// Non-fatal diagnostics (e.g. parser deprecation warnings), in plan order.
+    pub warnings: Vec<Diagnostic<'static>>,
 }
 
 /// Read, register, and parse one file.
@@ -81,16 +173,19 @@ pub fn load_and_parse(
             return (
                 None,
                 vec![Diagnostic::fatal(format!(
-                    "cannot read '{}': {:?}",
-                    path.display(),
-                    e
-                ))],
+                    "cannot read '{}': {e}",
+                    path.display()
+                ))
+                .with_file_name(path.display().to_string())
+                .with_help("check that the file exists and is readable")],
             );
         }
     };
     // Byte-exact: a file that is not valid UTF-8 gets a diagnostic instead of
     // a silent U+FFFD decode (which would make every byte span wrong relative
-    // to the on-disk file).
+    // to the on-disk file). This is the only UTF-8 validation pass: the
+    // SourceMap validated-text path interns the decoded string without a
+    // second SIMD scan.
     let text_owned = match String::from_utf8(raw) {
         Ok(text) => text,
         Err(e) => {
@@ -100,72 +195,60 @@ pub fn load_and_parse(
                 vec![Diagnostic::fatal(format!(
                     "invalid UTF-8 in '{}' at byte {at}",
                     path.display()
-                ))],
+                ))
+                .with_file_name(path.display().to_string())
+                .with_help("source files must be valid UTF-8")],
             );
         }
     };
-    let id = match sourcemap.insert_or_get(
-        path.clone(),
-        module,
-        // The validated text's bytes are the original file bytes.
-        text_owned.as_bytes(),
-        default_edition,
-        mtime,
-    ) {
-        Ok(id) => id,
-        Err(e) => {
-            return (
-                None,
-                vec![Diagnostic::fatal(format!(
-                    "cannot register '{}': {e}",
-                    path.display()
-                ))],
-            );
+    let physical_path = backend
+        .canonicalize(&path.to_string_lossy())
+        .unwrap_or_else(|_| path.clone());
+    let id = match sourcemap.file_id_by_path(&physical_path) {
+        Some(id) => {
+            if let Err(e) = sourcemap.set_file_contents_text(id, &text_owned, mtime) {
+                return (
+                    None,
+                    vec![Diagnostic::fatal(format!(
+                        "cannot refresh '{}': {e}",
+                        path.display()
+                    ))
+                    .with_file_name(path.display().to_string())
+                    .with_help("check that the file is readable")],
+                );
+            }
+            id
         }
+        None => match sourcemap.insert_or_get_text(
+            physical_path,
+            module,
+            &text_owned,
+            default_edition,
+            mtime,
+        ) {
+            Ok(id) => id,
+            Err(e) => {
+                return (
+                    None,
+                    vec![Diagnostic::fatal(format!(
+                        "cannot register '{}': {e}",
+                        path.display()
+                    ))
+                    .with_file_name(path.display().to_string())
+                    .with_help("check that the file is not duplicated and is readable")],
+                );
+            }
+        },
     };
 
-    // Session-lifetime text + private arena per file (Box::leak pattern
-    // as in the checker tests; `LoadedFile` tracks both for the session
-    // to release).
-    let text: &'static str = Box::leak(text_owned.into_boxed_str());
-    let bump: &'static mut bumpalo::Bump = Box::leak(Box::new(bumpalo::Bump::new()));
-    let arena: &'static crate::arena::SyncArena<'static> =
-        Box::leak(Box::new(crate::arena::SyncArena::new(bump)));
-
-    let mut parser = Parser::new(text, id, arena);
-    let program = match parser.parse_program() {
-        Ok(program) => program,
-        Err(diags) => {
-            // Keep going with an error program: resolver skips error items.
-            let program = Program {
-                items: Vec::new(),
-                span: crate::ast::Span::new(id, 0, 0),
-                doc_map: crate::ast::DocMap {
-                    file: id,
-                    ..Default::default()
-                },
-            };
-            // `text` was leaked to `'static` above, so the parser was
-            // instantiated at `'static` and `diags` already has the
-            // session lifetime — no coercion needed.
-            return (
-                Some(LoadedFile {
-                    id,
-                    program,
-                    _arena: arena,
-                }),
-                diags,
-            );
-        }
-    };
-    (
-        Some(LoadedFile {
-            id,
-            program,
-            _arena: arena,
-        }),
-        Vec::new(),
-    )
+    // Share the canonical (BOM-stripped) source allocation with the cell
+    // owner instead of leaking an `Arc<str>` handle; the bytes still exist
+    // once (in `ContentStore`).  The source is released when the LoadedFile
+    // cell drops.
+    let source_arc = sourcemap.file_or_dummy(id).text_arc();
+    drop(text_owned);
+    let (loaded, diagnostics) = parse_loaded_cell(id, source_arc);
+    (Some(loaded), diagnostics)
 }
 
 /// Parse a whole module plan, in parallel.
@@ -174,13 +257,13 @@ pub fn load_and_parse(
 /// downstream consumers see a deterministic file sequence; sort
 /// diagnostics by span for full determinism before emitting.
 pub fn load_tree(
-    backend: &(impl VfsBackend + Sync),
+    backend: &dyn VfsBackend,
     sourcemap: &SourceMap,
     plan: Vec<(ModulePath, PathBuf)>,
     default_edition: Edition,
 ) -> LoadOutcome {
     let sourcemap = &sourcemap;
-    let backend = &backend;
+    let backend = backend;
     // Deterministic duplicate-module handling: keep the lexicographically
     // smallest path per module and report the rest, instead of letting
     // `insert_or_get` decide (nondeterministically under parallel load) which
@@ -199,9 +282,15 @@ pub fn load_tree(
     for &idx in &order {
         match last_kept {
             Some(prev) if plan[prev].0 == plan[idx].0 => {
+                // The duplicate's own path is the actionable coordinate: the
+                // diagnostic says "this module name is taken", and the user
+                // must know **which file** to rename or delete.  Without it
+                // the diagnostic carried no location at all — the header
+                // rendered `<input>` and the user had to search the tree.
                 duplicates.push(
                     Diagnostic::error(format!("duplicate module `{}`", plan[idx].0))
-                        .with_code_str("E-module-duplicate")
+                        .with_code_str("E122")
+                        .with_file_name(plan[idx].1.display().to_string())
                         .with_help(format!(
                             "already provided by '{}'; this file is ignored for import resolution",
                             plan[prev].1.display()
@@ -232,7 +321,7 @@ pub fn load_tree(
         .map(|(module, path)| {
             let display = path.display().to_string();
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                load_and_parse(*backend, sourcemap, module, path, default_edition)
+                load_and_parse(backend, sourcemap, module, path, default_edition)
             })) {
                 Ok(result) => result,
                 Err(_) => (
@@ -246,14 +335,25 @@ pub fn load_tree(
         .collect();
     let mut loaded: Vec<LoadedFile> = Vec::with_capacity(results.len());
     let mut fatal: Vec<Diagnostic<'static>> = Vec::new();
+    let mut warnings: Vec<Diagnostic<'static>> = Vec::new();
     for (file, diags) in results {
         if let Some(file) = file {
             loaded.push(file);
         }
-        fatal.extend(diags);
+        for diag in diags {
+            if diag.is_error() {
+                fatal.push(diag);
+            } else {
+                warnings.push(diag);
+            }
+        }
     }
     fatal.extend(duplicates);
-    LoadOutcome { loaded, fatal }
+    LoadOutcome {
+        loaded,
+        fatal,
+        warnings,
+    }
 }
 
 /// One `import` statement, as an edge in the module import graph.
@@ -311,10 +411,10 @@ pub fn import_sites(prog: &Program<'_, '_>) -> Vec<ImportSite> {
 
 /// Resolve every import site against the `SourceMap`, reporting:
 ///
-/// - `E-import-unresolved` when the target module is not registered,
+/// - `E125` when the target module is not registered,
 ///   with a "did you mean" help line for the closest registered module
 ///   path (OSA distance ≤ 2, `MaybeIncorrect`-style suggestion);
-/// - `E-import-cycle` — one diagnostic per cyclic strongly-connected
+/// - `E126` — one diagnostic per cyclic strongly-connected
 ///   component, carrying a secondary "imported here" label at every
 ///   site on the cycle (cross-file labels; the renderer groups them by
 ///   file).
@@ -371,7 +471,7 @@ pub fn resolve_and_check(
                                     "item `{}` in module `{target}` is private",
                                     item.as_str()
                                 ))
-                                .with_code_str("E-import-private")
+                                .with_code_str("E123")
                                 .with_span(site.span)
                                 .with_help(format!(
                                     "mark `{}` with `pub` in module `{target}` to export it",
@@ -384,7 +484,7 @@ pub fn resolve_and_check(
                             "module `{target}` has no item `{}`",
                             item.as_str()
                         ))
-                        .with_code_str("E-import-no-item")
+                        .with_code_str("E124")
                         .with_span(site.span)
                         .with_help(format!("`{target}` does not export `{}`", item.as_str()));
                         if let Some(near) = closest_item(*item, names) {
@@ -398,7 +498,7 @@ pub fn resolve_and_check(
             }
             None => {
                 let mut diag = Diagnostic::error(format!("unresolved module `{target}`"))
-                    .with_code_str("E-import-unresolved")
+                    .with_code_str("E125")
                     .with_span(site.span)
                     .with_help(format!("no module `{target}` is registered in this build"));
                 if let Some(near) = closest_module(target, sourcemap) {
@@ -416,7 +516,7 @@ pub fn resolve_and_check(
         // `cycle` is every import site whose edge lies inside one cyclic SCC
         // (not necessarily a simple ring: SCCs are not Hamiltonian in general).
         // One primary anchor, one secondary label per contributing site.
-        let mut diag = Diagnostic::error("cyclic module import").with_code_str("E-import-cycle");
+        let mut diag = Diagnostic::error("cyclic module import").with_code_str("E126");
         let mut first = true;
         // Per-file "this file's module" memo: the previous loop rebuilt the
         // same `ModulePath` string once per label.
@@ -490,7 +590,7 @@ fn closest_module(name: &ModulePath, sourcemap: &SourceMap) -> Option<String> {
 }
 
 /// The name an item exports at module scope, if it has one.
-fn item_name(item: &Item<'_>) -> Option<Symbol> {
+pub(crate) fn item_name(item: &Item<'_>) -> Option<Symbol> {
     match item {
         Item::FunctionDef { name, .. }
         | Item::TypeDef { name, .. }
@@ -648,7 +748,14 @@ fn cycles_in(edges: &[(FileId, FileId, &ImportSite)]) -> Vec<Vec<ImportSite>> {
     out
 }
 
-/// Convenience: build a plan by walking `root` for `*.pos` files whose
+/// Strip the recognized source extension (`.ps`, then `.pos`) from a
+/// directory entry name.  `.ps` is the canonical spelling; `.pos` is the
+/// compatibility alias and both use the same module-name rules.
+fn find_source_stem(name: &str) -> Option<&str> {
+    name.strip_suffix(".ps").or_else(|| name.strip_suffix(".pos"))
+}
+
+/// Convenience: build a plan by walking `root` for `*.ps` / `*.pos` files whose
 /// module path is their `::`-joined path relative to `root` (file-style
 /// modules, no wildcards — `posita.toml`'s job is done by the caller).
 pub fn plan_from_dir(
@@ -695,19 +802,23 @@ pub fn plan_from_dir(
                     stack.push((child, join_module(&prefix, &entry.name), depth + 1));
                 }
                 crate::vfs::VfsNodeKind::File => {
-                    if let Some(stem) = entry.name.strip_suffix(".pos") {
-                        // `mod.pos` names its *parent* module (`utils/mod.pos`
-                        // is `utils`), mirroring `main.pos` for the root; a
-                        // root-level `mod.pos` has no module name to claim.
+                    if let Some(stem) = find_source_stem(&entry.name) {
+                        // `mod.ps` / `mod.pos` names its *parent* module
+                        // (`utils/mod.ps` is `utils`), mirroring `main`
+                        // for the root; a root-level `mod` has no module
+                        // name to claim.
                         let module = if stem == "mod" {
-                            if prefix.is_empty() {
-                                continue;
+                            if !prefix.is_empty() {
+                                Some(prefix.clone())
+                            } else {
+                                None
                             }
-                            prefix.clone()
                         } else {
-                            join_module(&prefix, stem)
+                            Some(join_module(&prefix, stem))
                         };
-                        plan.push((ModulePath::new(module), child));
+                        if let Some(module) = module {
+                            plan.push((ModulePath::new(module), child));
+                        }
                     }
                 }
             }
@@ -741,6 +852,18 @@ mod tests {
     }
 
     #[test]
+    fn plan_from_dir_accepts_ps_and_pos_sources() {
+        let mut b = MemoryBackend::new();
+        b.insert_file("/src/main.ps", "def main() -> Int<32> { return 0; }");
+        b.insert_file("/src/utils/mod.pos", "def helper() -> Int<32> { return 1; }");
+        b.insert_file("/src/legacy.pos", "def old() -> Int<32> { return 2; }");
+        b.insert_file("/src/README.txt", "ignored");
+        let plan = plan_from_dir(&b, Path::new("/src")).expect("plan");
+        let modules: Vec<&str> = plan.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(modules, vec!["legacy", "main", "utils"]);
+    }
+
+    #[test]
     fn load_tree_parses_all_files_and_keeps_plan_order() {
         let b = backend();
         let sm = SourceMap::new();
@@ -755,8 +878,8 @@ mod tests {
         );
         assert_eq!(outcome.loaded.len(), 2);
         // Plan order (sorted by path): main.pos before utils/math.pos.
-        assert_eq!(outcome.loaded[0].program.items.len(), 2); // import + def
-        assert_eq!(outcome.loaded[1].program.items.len(), 1);
+        assert_eq!(outcome.loaded[0].program().items.len(), 2); // import + def
+        assert_eq!(outcome.loaded[1].program().items.len(), 1);
 
         // Both registered in the SourceMap under their module paths.
         assert!(sm.file_id_by_module(&ModulePath::new("main")).is_some());
@@ -773,7 +896,7 @@ mod tests {
         let plan = plan_from_dir(b.as_ref(), Path::new("/src")).expect("plan");
         let outcome = load_tree(b.as_ref(), &sm, plan, Edition::Year2026);
         let main = &outcome.loaded[0];
-        let sites = import_sites(&main.program);
+        let sites = import_sites(main.program());
         assert_eq!(sites.len(), 1);
         assert_eq!(site_module_path(&sites[0]), ModulePath::new("utils::math"));
         assert!(sites[0].items.is_none());
@@ -797,7 +920,7 @@ mod tests {
             seq_counts.push(
                 loaded
                     .expect("sequential load succeeded")
-                    .program
+                    .program()
                     .items
                     .len(),
             );
@@ -808,7 +931,7 @@ mod tests {
         let par_counts: Vec<_> = outcome
             .loaded
             .iter()
-            .map(|l| l.program.items.len())
+            .map(|l| l.program().items.len())
             .collect();
         assert_eq!(seq_counts, par_counts);
     }
@@ -834,31 +957,73 @@ mod tests {
             .iter()
             .find(|l| sm.file_or_dummy(l.id).module_path == ModulePath::new("good"))
             .expect("good.pos loaded");
-        assert_eq!(good.program.items.len(), 1);
+        assert_eq!(good.program().items.len(), 1);
     }
 
     fn parse_registered(b: &MemoryBackend, sm: &SourceMap, path: &str, module: &str) -> LoadedFile {
-        let raw = b.read_file(path).expect("file exists");
-        let id = sm
-            .insert_or_get(
-                PathBuf::from(path),
-                ModulePath::new(module),
-                raw.as_bytes(),
-                Edition::Year2026,
-                None,
-            )
-            .expect("register");
-        let text: &'static str = Box::leak(raw.into_boxed_str());
-        let bump: &'static mut bumpalo::Bump = Box::leak(Box::new(bumpalo::Bump::new()));
-        let arena: &'static crate::arena::SyncArena<'static> =
-            Box::leak(Box::new(crate::arena::SyncArena::new(bump)));
-        let mut parser = Parser::new(text, id, arena);
-        let program = parser.parse_program().expect("parse ok");
-        LoadedFile {
-            id,
-            program,
-            _arena: arena,
-        }
+        let (loaded, diags) = load_and_parse(
+            b,
+            sm,
+            ModulePath::new(module),
+            PathBuf::from(path),
+            Edition::Year2026,
+        );
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+        loaded.expect("file loaded")
+    }
+
+    #[test]
+    fn load_and_parse_shares_canonical_source_with_sourcemap() {
+        let mut b = MemoryBackend::new();
+        b.insert_file(
+            "/src/main.ps",
+            "\u{feff}def main() -> Int<32> { return 0; }",
+        );
+        let sm = SourceMap::new();
+        let (loaded, diags) = load_and_parse(
+            &b,
+            &sm,
+            ModulePath::new("main"),
+            PathBuf::from("/src/main.ps"),
+            Edition::Year2026,
+        );
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+        let loaded = loaded.expect("file loaded");
+        let registered = sm.file_or_dummy(loaded.id);
+        assert!(registered.had_bom, "BOM metadata must survive the text path");
+        assert_eq!(loaded.text(), "def main() -> Int<32> { return 0; }");
+        assert_eq!(
+            registered.text().as_ptr(),
+            loaded.text().as_ptr(),
+            "parser source must reuse the SourceMap content allocation, not a duplicate copy"
+        );
+        assert_eq!(loaded.program().span.file, loaded.id);
+    }
+
+    #[test]
+    fn load_and_parse_refreshes_existing_sourcemap_content_on_reload() {
+        let mut b = MemoryBackend::new();
+        b.insert_file("/src/main.ps", "def main() -> Int<32> { return 0; }");
+        let sm = SourceMap::new();
+        let module = ModulePath::new("main");
+        let path = PathBuf::from("/src/main.ps");
+        let (first, diags) = load_and_parse(&b, &sm, module.clone(), path.clone(), Edition::Year2026);
+        assert!(diags.is_empty());
+        let first = first.expect("first load");
+        assert_eq!(first.text(), "def main() -> Int<32> { return 0; }");
+
+        b.insert_file("/src/main.ps", "def main() -> Int<32> { return 1; }");
+        let (second, diags) =
+            load_and_parse(&b, &sm, module, path, Edition::Year2026);
+        assert!(diags.is_empty());
+        let second = second.expect("reload");
+        assert_eq!(second.id, first.id, "same physical path keeps its FileId");
+        assert_eq!(second.text(), "def main() -> Int<32> { return 1; }");
+        assert_eq!(
+            sm.file_or_dummy(second.id).text(),
+            second.text(),
+            "SourceMap content must be refreshed on reload"
+        );
     }
 
     #[test]
@@ -873,7 +1038,7 @@ mod tests {
         let a = parse_registered(&b, &sm, "/src/a.pos", "a");
         let _u = parse_registered(&b, &sm, "/src/utils/math.pos", "utils::math");
 
-        let diags = resolve_and_check(&[&a.program], &sm);
+        let diags = resolve_and_check(&[a.program()], &sm);
         assert_eq!(diags.len(), 1, "{:?}", diags);
         assert!(
             diags[0]
@@ -884,7 +1049,7 @@ mod tests {
         );
         assert_eq!(
             diags[0].code(),
-            Some(&crate::diagnostics::ErrCode::new("E-import-unresolved"))
+            Some(&crate::diagnostics::ErrCode::new("E125"))
         );
         assert!(
             diags[0]
@@ -906,11 +1071,11 @@ mod tests {
         let a = parse_registered(&b, &sm, "/src/a.pos", "a");
         let bb = parse_registered(&b, &sm, "/src/b.pos", "b");
 
-        let diags = resolve_and_check(&[&a.program, &bb.program], &sm);
+        let diags = resolve_and_check(&[a.program(), bb.program()], &sm);
         assert_eq!(diags.len(), 1, "one cycle diag, got: {:?}", diags);
         assert_eq!(
             diags[0].code(),
-            Some(&crate::diagnostics::ErrCode::new("E-import-cycle"))
+            Some(&crate::diagnostics::ErrCode::new("E126"))
         );
         // Primary + one secondary label per ring member.
         assert!(diags[0].spans().primary_ref().len() >= 1);
@@ -948,11 +1113,11 @@ mod tests {
         b.insert_file("/src/a.pos", "import a;\ndef f() -> Int<32> { return 0; }");
         let sm = SourceMap::new();
         let a = parse_registered(&b, &sm, "/src/a.pos", "a");
-        let diags = resolve_and_check(&[&a.program], &sm);
+        let diags = resolve_and_check(&[a.program()], &sm);
         assert_eq!(diags.len(), 1);
         assert_eq!(
             diags[0].code(),
-            Some(&crate::diagnostics::ErrCode::new("E-import-cycle"))
+            Some(&crate::diagnostics::ErrCode::new("E126"))
         );
     }
 
@@ -962,7 +1127,7 @@ mod tests {
         let sm = SourceMap::new();
         let plan = plan_from_dir(b.as_ref(), Path::new("/src")).expect("plan");
         let outcome = load_tree(b.as_ref(), &sm, plan, Edition::Year2026);
-        let refs: Vec<&Program<'_, '_>> = outcome.loaded.iter().map(|l| &l.program).collect();
+        let refs: Vec<&Program<'_, '_>> = outcome.loaded.iter().map(|l| l.program()).collect();
         let diags = resolve_and_check(&refs, &sm);
         assert!(
             diags.is_empty(),
@@ -972,8 +1137,72 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_module_paths_are_reported_and_deduplicated() {
+    fn load_tree_keeps_parser_warnings_separate_from_fatal() {
         let mut b = MemoryBackend::new();
+        b.insert_file(
+            "/src/main.ps",
+            "def f(p: *Int<32>) -> Int<32> { return 0; }",
+        );
+        let sm = SourceMap::new();
+        let outcome = load_tree(
+            &b,
+            &sm,
+            vec![(ModulePath::new("main"), PathBuf::from("/src/main.ps"))],
+            Edition::Year2026,
+        );
+        assert!(
+            outcome.fatal.is_empty(),
+            "parser warnings must not become fatal: {:?}",
+            outcome.fatal
+        );
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|d| d.is_warning() && d.message().contains("deprecated")),
+            "bare pointer deprecation warning was dropped: {:?}",
+            outcome.warnings
+        );
+    }
+
+    #[test]
+    fn parser_diagnostics_keep_shared_source_after_loaded_file_drops() {
+        let mut b = MemoryBackend::new();
+        b.insert_file("/src/bad.ps", "def g( {");
+        let sm = SourceMap::new();
+        let (loaded, mut diags) = load_and_parse(
+            &b,
+            &sm,
+            ModulePath::new("bad"),
+            PathBuf::from("/src/bad.ps"),
+            Edition::Year2026,
+        );
+        let loaded = loaded.expect("error program still yields a LoadedFile");
+        let id = loaded.id;
+        let expected = loaded.text().to_string();
+        assert!(!diags.is_empty(), "broken syntax must report a diagnostic");
+        let diag = diags.remove(0);
+        drop(loaded);
+
+        assert_eq!(
+            diag.source(),
+            Some(expected.as_str()),
+            "loader diagnostic must retain source text after its cell drops"
+        );
+        assert_eq!(
+            diag.source_file(),
+            Some(id),
+            "loader diagnostic source must be anchored to the file it came from"
+        );
+        assert_eq!(
+            diag.source_for_file(id),
+            Some(expected.as_str()),
+            "source_for_file must resolve through the shared attachment"
+        );
+    }
+
+    #[test]
+    fn duplicate_module_paths_are_reported_and_deduplicated() {        let mut b = MemoryBackend::new();
         b.insert_file("/src/one.pos", "def f() -> Int<32> { return 0; }");
         b.insert_file("/src/two.pos", "def g() -> Int<32> { return 1; }");
         let sm = SourceMap::new();
@@ -1009,7 +1238,7 @@ mod tests {
         let sm = SourceMap::new();
         let a = parse_registered(&b, &sm, "/src/a.pos", "a");
         let m = parse_registered(&b, &sm, "/src/utils/math.pos", "utils::math");
-        let diags = resolve_and_check(&[&a.program, &m.program], &sm);
+        let diags = resolve_and_check(&[a.program(), m.program()], &sm);
         assert!(
             diags
                 .iter()
@@ -1042,7 +1271,7 @@ mod tests {
         let sm = SourceMap::new();
         let a = parse_registered(&b, &sm, "/src/a.pos", "a");
         let m = parse_registered(&b, &sm, "/src/utils/math.pos", "utils::math");
-        let diags = resolve_and_check(&[&a.program, &m.program], &sm);
+        let diags = resolve_and_check(&[a.program(), m.program()], &sm);
         assert_eq!(diags.len(), 1, "only the private import must fail: {:?}", diags);
         assert!(
             diags[0]
@@ -1053,7 +1282,7 @@ mod tests {
         );
         assert_eq!(
             diags[0].code(),
-            Some(&crate::diagnostics::ErrCode::new("E-import-private"))
+            Some(&crate::diagnostics::ErrCode::new("E123"))
         );
         assert!(
             !diags
@@ -1078,7 +1307,7 @@ mod tests {
         let sm = SourceMap::new();
         let a = parse_registered(&b, &sm, "/src/a.pos", "a");
         let m = parse_registered(&b, &sm, "/src/utils/math.pos", "utils::math");
-        let diags = resolve_and_check(&[&a.program, &m.program], &sm);
+        let diags = resolve_and_check(&[a.program(), m.program()], &sm);
         assert!(
             diags.is_empty(),
             "public item import must be accepted: {:?}",
@@ -1101,7 +1330,7 @@ mod tests {
         let a = parse_registered(&b, &sm, "/src/a.pos", "a");
         let bb = parse_registered(&b, &sm, "/src/b.pos", "b");
         let c = parse_registered(&b, &sm, "/src/c.pos", "c");
-        let diags = resolve_and_check(&[&a.program, &bb.program, &c.program], &sm);
+        let diags = resolve_and_check(&[a.program(), bb.program(), c.program()], &sm);
         assert_eq!(diags.len(), 1, "one SCC diag, got: {:?}", diags);
         assert_eq!(
             diags[0].labels().len(),

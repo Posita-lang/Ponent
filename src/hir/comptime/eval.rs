@@ -1,7 +1,7 @@
 use crate::ast::FileId;
 use crate::ast::IntLit;
 use crate::diagnostics::DiagCtxt;
-use crate::diagnostics::kind::{ComptimeErrorKind, ComptimeReason, DiagnosticKind, maybe_span};
+use crate::diagnostics::kind::{ComptimeReason, maybe_span};
 use crate::hir::hir::{HirExpr, HirMatchArm, HirPattern, HirProgram, HirStmt};
 use crate::hir::symbol::SymbolTable;
 use crate::hir::types::{TypeContext, TypeData, TypeId};
@@ -39,8 +39,10 @@ fn signed_range(bits: u32) -> (i128, i128) {
 fn unsigned_range(bits: u32) -> (i128, i128) {
     if bits >= 128 {
         (0, i128::MAX)
+    } else if bits == 127 {
+        (0, i128::MAX)
     } else {
-        let max = (1i128 << bits) - 1;
+        let max = ((1u128 << bits) - 1) as i128;
         (0, max)
     }
 }
@@ -101,6 +103,26 @@ fn checked_float<'input>(r: f64, op: &str) -> Result<f64, ComptimeError> {
             "{op} produced NaN (IEEE 754 invalid operation) — SYNTAX.md float default is `trap`"
         )))
     }
+}
+
+/// Round a float result to the target type's IEEE width before checking for
+/// overflow/NaN.  `Float<32>` operations must be computed at f32 precision to
+/// match the runtime representation instead of silently retaining f64 precision.
+fn checked_float_typed<'input>(
+    r: f64,
+    op: &str,
+    ty: TypeId,
+    ctx: &TypeContext<'input>,
+) -> Result<f64, ComptimeError> {
+    let rounded = if ty == TypeId::NONE {
+        r
+    } else {
+        match ctx.get(ty) {
+            crate::hir::types::TypeData::Float { bits: 32 } => r as f32 as f64,
+            _ => r,
+        }
+    };
+    checked_float(rounded, op)
 }
 
 fn check_range<'input>(
@@ -239,17 +261,157 @@ fn is_pure_expr<'input>(expr: &HirExpr<'input>) -> bool {
                 && is_pure_block(then_branch)
                 && else_branch.as_ref().map_or(true, |b| is_pure_block(b))
         }
-        HirExpr::Tuple(..) => true,
-        HirExpr::Array(..) => true,
-        HirExpr::StructLit { .. } => true,
-        HirExpr::EnumLit { .. } => true,
+        HirExpr::Tuple(elems, _, _) => elems.iter().all(is_pure_expr),
+        HirExpr::Array(elems, _, _) => elems.iter().all(is_pure_expr),
+        HirExpr::StructLit { fields, .. } => fields.iter().all(|(_, e)| is_pure_expr(e)),
+        HirExpr::EnumLit { payload, .. } => {
+            payload.as_deref().map_or(true, is_pure_expr)
+        }
         HirExpr::TypeInfo(..) => true,
         HirExpr::LayoutOf(..) => true,
         HirExpr::CompileError(..) => true,
         HirExpr::TypeAnnotated { expr, .. } => is_pure_expr(expr),
-        HirExpr::Cast { .. } => true,
+        HirExpr::Cast { expr, .. } => is_pure_expr(expr),
         _ => false,
     }
+}
+
+/// Apply a binary operator to two already-evaluated comptime values.
+/// Used by compound assignment; mirrors the evaluator's binary-op semantics.
+fn apply_binop_values<'input>(
+    ctx: &TypeContext<'input>,
+    l: ComptimeValue<'input>,
+    r: ComptimeValue<'input>,
+    op: crate::ast::BinOp,
+    ty: TypeId,
+) -> Result<ComptimeValue<'input>, ComptimeError> {
+    use crate::ast::BinOp;
+    match (l, r, op) {
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::Add) => {
+            let result = a.checked_add(b).ok_or(ComptimeError::Overflow)?;
+            check_range(result, ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::Sub) => {
+            let result = a.checked_sub(b).ok_or(ComptimeError::Overflow)?;
+            check_range(result, ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::Mul) => {
+            let result = a.checked_mul(b).ok_or(ComptimeError::Overflow)?;
+            check_range(result, ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::Div) => {
+            if b == 0 {
+                Err(ComptimeError::DivisionByZero)
+            } else if a == i128::MIN && b == -1 {
+                Err(ComptimeError::Overflow)
+            } else {
+                check_range(a / b, ty, ctx).map(ComptimeValue::Int)
+            }
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::Rem) => {
+            if b == 0 {
+                Err(ComptimeError::DivisionByZero)
+            } else if a == i128::MIN && b == -1 {
+                Err(ComptimeError::Overflow)
+            } else {
+                check_range(a % b, ty, ctx).map(ComptimeValue::Int)
+            }
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::BitAnd) => {
+            check_range(a & b, ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::BitOr) => {
+            check_range(a | b, ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::BitXor) => {
+            check_range(a ^ b, ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::Shl) => {
+            if !(0..128).contains(&b) {
+                return Err(ComptimeError::Overflow);
+            }
+            check_range(a << (b as u32), ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::Shr) => {
+            if !(0..128).contains(&b) {
+                return Err(ComptimeError::Overflow);
+            }
+            check_range(a >> (b as u32), ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::AddWrap) => {
+            check_range(a.wrapping_add(b), ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::SubWrap) => {
+            check_range(a.wrapping_sub(b), ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::MulWrap) => {
+            check_range(a.wrapping_mul(b), ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::AddSaturate) => {
+            let result = a.checked_add(b).unwrap_or(if b >= 0 { i128::MAX } else { i128::MIN });
+            clamp_saturating(result, ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), BinOp::SubSaturate) => {
+            let result = a.checked_sub(b).unwrap_or(if b >= 0 { i128::MIN } else { i128::MAX });
+            clamp_saturating(result, ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Int(a), ComptimeValue::Int(b), op @ (BinOp::AddTrap | BinOp::SubTrap | BinOp::MulTrap)) => {
+            let result = match op {
+                BinOp::AddTrap => a.checked_add(b).ok_or(ComptimeError::Overflow)?,
+                BinOp::SubTrap => a.checked_sub(b).ok_or(ComptimeError::Overflow)?,
+                _ => a.checked_mul(b).ok_or(ComptimeError::Overflow)?,
+            };
+            check_range(result, ty, ctx).map(ComptimeValue::Int)
+        }
+        (ComptimeValue::Float(a), ComptimeValue::Float(b), BinOp::Add) => Ok(
+            ComptimeValue::Float(checked_float_typed(a + b, "comptime float addition", ty, ctx)?),
+        ),
+        (ComptimeValue::Float(a), ComptimeValue::Float(b), BinOp::Sub) => Ok(
+            ComptimeValue::Float(checked_float_typed(a - b, "comptime float subtraction", ty, ctx)?),
+        ),
+        (ComptimeValue::Float(a), ComptimeValue::Float(b), BinOp::Mul) => {
+            Ok(ComptimeValue::Float(checked_float_typed(
+                a * b,
+                "comptime float multiplication",
+                ty,
+                ctx,
+            )?))
+        }
+        (ComptimeValue::Float(a), ComptimeValue::Float(b), BinOp::Div) => Ok(
+            ComptimeValue::Float(checked_float_typed(a / b, "comptime float division", ty, ctx)?),
+        ),
+        (ComptimeValue::String(a), ComptimeValue::String(b), BinOp::Add) => {
+            let mut result = String::with_capacity(a.len() + b.len());
+            result.push_str(&a);
+            result.push_str(&b);
+            Ok(ComptimeValue::String(Arc::from(result)))
+        }
+        _ => Err(ComptimeError::type_error("unsupported compound assignment operation")),
+    }
+}
+
+/// Clamp an integer result to the target type's representable range for
+/// saturating compound assignment.
+fn clamp_saturating<'input>(
+    result: i128,
+    ty: TypeId,
+    ctx: &TypeContext<'input>,
+) -> Result<i128, ComptimeError> {
+    let (min, max) = match ctx.get(ty) {
+        crate::hir::types::TypeData::Int { bits, .. } => signed_range(*bits),
+        crate::hir::types::TypeData::UInt { bits, .. } => unsigned_range(*bits),
+        crate::hir::types::TypeData::InferVar { .. } => return Ok(result),
+        _ => return Ok(result),
+    };
+    Ok(result.clamp(min, max))
+}
+
+const MAX_CALL_DEPTH: usize = 512;
+
+#[derive(Clone, Copy)]
+enum PlaceStep {
+    Field(Symbol),
+    Index(usize),
 }
 
 /// Evaluation context for comptime blocks.
@@ -428,6 +590,7 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
     ) -> Result<u32, ComptimeError> {
         let next_slot_at_entry = self.next_slot;
         self.scope_shadows.push(HashMap::new());
+        let mut installed = Vec::with_capacity(bindings.len());
         for (name, value) in bindings {
             let slot = self.allocate_slot();
             if let Some(shadows) = self.scope_shadows.last_mut()
@@ -435,82 +598,138 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
             {
                 shadows.entry(name).or_insert(old_slot);
             }
-            self.track_variable_memory(None, &value)?;
             self.cur_slot.insert(name, slot);
+            if let Err(err) = self.track_variable_memory(None, &value) {
+                self.cur_slot.remove(&name);
+                self.leave_pattern_scope(next_slot_at_entry, installed);
+                return Err(err);
+            }
             self.variables.insert(slot, value);
+            installed.push(name);
         }
         Ok(next_slot_at_entry)
     }
 
-    /// Leave a pattern scope opened by [`Self::enter_pattern_scope`]: restore shadowed slots, drop the
-    /// names that were introduced, and reclaim their storage.
-    fn leave_pattern_scope(&mut self, next_slot_at_entry: u32, bound_names: Vec<Symbol>) {
+    /// Leave a pattern scope opened by [`Self::enter_pattern_scope`]: restore every
+    /// shadowed slot (including names shadowed by variable definitions inside the
+    /// scope), remove names whose slots were introduced by the scope, and reclaim
+    /// their storage.
+    fn leave_pattern_scope(&mut self, next_slot_at_entry: u32, _bound_names: Vec<Symbol>) {
         let shadows = self.scope_shadows.pop().unwrap_or_default();
-        for name in bound_names {
-            match shadows.get(&name) {
-                Some(&old_slot) => {
-                    self.cur_slot.insert(name, old_slot);
-                }
-                None => {
-                    self.cur_slot.remove(&name);
-                }
+        for (name, &old_slot) in &shadows {
+            if self.variables.contains_key(&old_slot) {
+                self.cur_slot.insert(*name, old_slot);
+            } else {
+                self.cur_slot.remove(name);
             }
         }
+        self.cur_slot.retain(|_, slot| slot.0 < next_slot_at_entry);
         self.remove_new_slots_since(next_slot_at_entry);
     }
 
-    /// Emit a comptime diagnostic via the diagnostic context.
-    /// Converts the error to a structured DiagnosticKind::Comptime.
-    fn emit_comptime_error(&mut self, err: &ComptimeError, span: crate::ast::Span) {
-        use crate::diagnostics::Diagnostic;
-        let is_fatal = matches!(
-            err,
-            ComptimeError::SandboxViolation(_) | ComptimeError::MemoryLimitExceeded(_)
-        );
-        let kind = match err {
-            ComptimeError::StepLimitExceeded => ComptimeErrorKind::StepLimitExceeded,
-            ComptimeError::DivisionByZero => ComptimeErrorKind::DivisionByZero,
-            ComptimeError::Overflow => ComptimeErrorKind::Overflow,
-            ComptimeError::TypeError(s) => {
-                ComptimeErrorKind::TypeError(std::sync::Arc::from(s.as_str()))
-            }
-            ComptimeError::AssertionFailed(s) => {
-                ComptimeErrorKind::AssertionFailed(std::sync::Arc::from(s.as_str()))
-            }
-            ComptimeError::UnknownIdentifier(s) => {
-                ComptimeErrorKind::UnknownIdentifier(std::sync::Arc::from(s.as_str()))
-            }
-            ComptimeError::NotComptimeAllowed(s) => {
-                ComptimeErrorKind::NotComptimeAllowed(std::sync::Arc::from(s.as_str()))
-            }
-            ComptimeError::Deferred => ComptimeErrorKind::Deferred,
-            ComptimeError::SandboxViolation(s) => {
-                ComptimeErrorKind::SandboxViolation(std::sync::Arc::from(s.as_str()))
-            }
-            ComptimeError::MemoryLimitExceeded(s) => {
-                ComptimeErrorKind::MemoryLimitExceeded(std::sync::Arc::from(s.as_str()))
-            }
-            ComptimeError::Internal(s) => {
-                ComptimeErrorKind::Internal(std::sync::Arc::from(s.as_str()))
-            }
+    /// Evaluate a statement block in a fresh lexical scope using the same
+    /// shadow/watermark cleanup protocol as pattern bindings.
+    fn eval_scoped_block(&mut self, stmts: &[HirStmt<'input>]) -> Result<ComptimeValue<'input>, ComptimeError> {
+        let next_slot_at_entry = self.next_slot;
+        self.scope_shadows.push(HashMap::new());
+        let result = self.eval_block(stmts);
+        self.leave_pattern_scope(next_slot_at_entry, Vec::new());
+        result
+    }
+
+    /// Attempt to read a field/index chain directly from its root variable,
+    /// cloning only the selected final value instead of deep-cloning the whole
+    /// aggregate at every access.  Falls back to the general evaluator when
+    /// the chain is not a simple lvalue path.
+    fn try_lookup_place_value(
+        &mut self,
+        expr: &HirExpr<'input>,
+    ) -> Result<Option<ComptimeValue<'input>>, ComptimeError> {
+        let Some((slot, steps)) = self.resolve_place_steps(expr)? else {
+            return Ok(None);
         };
-        // Merge the outer traceback (from the checker's `region_tree`) with the inner call stack.
-        let traceback =
-            compose_traceback(&self.outer_traceback, self.format_call_stack_traceback());
-        let diag = if is_fatal {
-            Diagnostic::fatal_kind(DiagnosticKind::Comptime {
-                kind,
-                span,
-                traceback,
-            })
-        } else {
-            Diagnostic::error_kind(DiagnosticKind::Comptime {
-                kind,
-                span,
-                traceback,
-            })
+        let value = {
+            let Some(root) = self.variables.get(&slot) else {
+                return Ok(None);
+            };
+            let Some(value) = Self::navigate_place_value(&self.variables, root, &steps) else {
+                return Ok(None);
+            };
+            value.clone()
         };
-        self.diag.push(diag);
+        Ok(Some(value))
+    }
+
+    fn resolve_place_steps(
+        &mut self,
+        expr: &HirExpr<'input>,
+    ) -> Result<Option<(SlotId, Vec<PlaceStep>)>, ComptimeError> {
+        match expr {
+            HirExpr::Ident(name, _, _) => Ok(self
+                .cur_slot
+                .get(name)
+                .copied()
+                .map(|slot| (slot, Vec::new()))),
+            HirExpr::FieldAccess { base, field, .. } => {
+                let Some((slot, mut steps)) = self.resolve_place_steps(base)? else {
+                    return Ok(None);
+                };
+                steps.push(PlaceStep::Field(*field));
+                Ok(Some((slot, steps)))
+            }
+            HirExpr::Index { base, index, .. } => {
+                let Some((slot, mut steps)) = self.resolve_place_steps(base)? else {
+                    return Ok(None);
+                };
+                if !is_pure_expr(index) {
+                    return Ok(None);
+                }
+                let idx_val = self.eval_expr(index)?;
+                let idx = match idx_val {
+                    ComptimeValue::Int(n) => n as usize,
+                    _ => {
+                        return Err(ComptimeError::type_error(
+                            "index must be an integer in comptime",
+                        ));
+                    }
+                };
+                steps.push(PlaceStep::Index(idx));
+                Ok(Some((slot, steps)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn navigate_place_value<'v>(
+        variables: &'v HashMap<SlotId, ComptimeValue<'input>>,
+        mut current: &'v ComptimeValue<'input>,
+        steps: &[PlaceStep],
+    ) -> Option<&'v ComptimeValue<'input>> {
+        for step in steps {
+            match step {
+                PlaceStep::Field(name) => match current {
+                    ComptimeValue::Aggregate { fields } => {
+                        current = fields
+                            .iter()
+                            .find(|(field, _)| field == name)
+                            .map(|(_, value)| value)?;
+                    }
+                    _ => return None,
+                },
+                PlaceStep::Index(idx) => {
+                    if let ComptimeValue::Pointer { slot, .. } = current {
+                        current = variables.get(slot)?;
+                    }
+                    match current {
+                        ComptimeValue::Aggregate { fields } => {
+                            current = fields.get(*idx).map(|(_, value)| value)?;
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        Some(current)
     }
 
     /// Resolve an AST type to a TypeId for layout_of! evaluation.
@@ -802,56 +1021,63 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                 HirStmt::Assign {
                     target,
                     value,
+                    op,
                     span,
-                    ..
                 } => {
-                    let val = self.eval_expr(value)?;
-                    if let HirExpr::Ident(name, _, _) = target.as_ref() {
-                        // Assignment to a named variable: look up its current slot.
-                        match self.cur_slot.get(name) {
-                            Some(&slot) => {
-                                self.track_variable_memory(Some(&slot), &val)?;
-                                self.variables.insert(slot, val.clone());
-                                result = val;
-                            }
+                    let rhs = self.eval_expr(value)?;
+                    // Determine the assignment slot first, then apply a compound
+                    // operator (if present) to the current value.
+                    let (slot, check_mutable) = match target.as_ref() {
+                        HirExpr::Ident(name, _, _) => match self.cur_slot.get(name) {
+                            Some(&slot) => (slot, false),
                             None => {
                                 return Err(ComptimeError::UnknownIdentifier(
                                     name.as_str().to_string(),
                                 ));
                             }
-                        }
-                    } else if let HirExpr::UnaryOp {
-                        op: crate::ast::UnaryOp::Deref,
-                        expr: ptr_expr,
-                        ..
-                    } = target.as_ref()
-                    {
-                        // *ptr = val — assign through a comptime pointer.
-                        let ptr_val = self.eval_expr(ptr_expr)?;
-                        match ptr_val {
-                            ComptimeValue::Pointer { slot, mutable, .. } => {
-                                if !mutable {
-                                    return Err(ComptimeError::not_allowed(
-                                        "cannot assign through an immutable pointer; \
-                                         use `&mut` to create a mutable reference",
+                        },
+                        HirExpr::UnaryOp {
+                            op: crate::ast::UnaryOp::Deref,
+                            expr: ptr_expr,
+                            ..
+                        } => {
+                            let ptr_val = self.eval_expr(ptr_expr)?;
+                            match ptr_val {
+                                ComptimeValue::Pointer { slot, mutable, .. } => (slot, !mutable),
+                                _ => {
+                                    return Err(ComptimeError::type_error(
+                                        "cannot assign through a non-pointer value",
                                     ));
                                 }
-                                self.track_variable_memory(Some(&slot), &val)?;
-                                self.variables.insert(slot, val.clone());
-                                result = val;
-                            }
-                            _ => {
-                                return Err(ComptimeError::type_error(
-                                    "cannot assign through a non-pointer value",
-                                ));
                             }
                         }
-                    } else {
+                        _ => {
+                            return Err(ComptimeError::not_allowed(
+                                "only simple variable assignments and pointer dereference assignments \
+                                 are supported in comptime blocks",
+                            ));
+                        }
+                    };
+                    if check_mutable {
                         return Err(ComptimeError::not_allowed(
-                            "only simple variable assignments and pointer dereference assignments \
-                             are supported in comptime blocks",
+                            "cannot assign through an immutable pointer; \
+                             use `&mut` to create a mutable reference",
                         ));
                     }
+                    let val = if let Some(op) = op {
+                        let current = self.variables.get(&slot).cloned().ok_or_else(|| {
+                            ComptimeError::type_error(format!(
+                                "assignment target slot {:?} is uninitialized",
+                                slot,
+                            ))
+                        })?;
+                        apply_binop_values(self.ctx, current, rhs, *op, target.ty())?
+                    } else {
+                        rhs
+                    };
+                    self.track_variable_memory(Some(&slot), &val)?;
+                    self.variables.insert(slot, val.clone());
+                    result = val;
                 }
                 HirStmt::Return { value, .. } => {
                     // A comptime function body may `return`; the value unwinds to the call site. The
@@ -861,7 +1087,9 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                         Some(expr) => self.eval_expr(expr)?,
                         None => ComptimeValue::Unit,
                     };
-                    self.returning = Some(val);
+                    if self.returning.is_none() {
+                        self.returning = Some(val);
+                    }
                 }
                 HirStmt::While {
                     cond, body, span, ..
@@ -877,31 +1105,11 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                                 // the body (set x = 1) must not leak to subsequent
                                 // iterations or to code after the loop.  Modifications
                                 // to outer variables (e.g. i = i + 1) are preserved.
-                                let next_slot_at_entry = self.next_slot;
-                                self.scope_shadows.push(HashMap::new());
-                                self.eval_block(body)?;
+                                let body_result = self.eval_scoped_block(body);
+                                body_result?;
                                 if let Some(value) = self.returning.clone() {
                                     return Ok(value);
                                 }
-                                // Restore `cur_slot` for variables that were shadowed
-                                // by `set` (VariableDef) inside the body — name-based
-                                // lookups should find the outer slot again.
-                                if let Some(shadows) = self.scope_shadows.last() {
-                                    for (name, &old_slot) in shadows {
-                                        self.cur_slot.insert(*name, old_slot);
-                                    }
-                                }
-                                self.scope_shadows.pop();
-                                // Remove any new slots created inside the body
-                                // (O(m) where m = new slots, vs O(n) for retain).
-                                self.remove_new_slots_since(next_slot_at_entry);
-                                // Also purge `cur_slot` entries pointing to the
-                                // now-removed slots, so write-after-scope for
-                                // body-internal variables (e.g. assigning to `x`
-                                // after the loop ends) correctly fails with
-                                // UnknownIdentifier instead of silently succeeding.
-                                self.cur_slot
-                                    .retain(|_, &mut slot| slot.0 < next_slot_at_entry);
                             }
                             ComptimeValue::Bool(false) => break,
                             ComptimeValue::Float(_) => {
@@ -953,14 +1161,27 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
         if self.steps >= self.step_limit {
             return Err(ComptimeError::StepLimitExceeded);
         }
+        if let Some(value) = &self.returning {
+            return Ok(value.clone());
+        }
         self.steps = self.steps.saturating_add(1);
 
+        if matches!(
+            expr,
+            HirExpr::FieldAccess { .. } | HirExpr::Index { .. }
+        ) && let Some(value) = self.try_lookup_place_value(expr)?
+        {
+            return Ok(value);
+        }
+
         match expr {
-            HirExpr::Literal(lit, _ty, _span) => match lit {
+            HirExpr::Literal(lit, ty, _span) => match lit {
                 crate::ast::Literal::Int(n) => Ok(ComptimeValue::Int(
                     n.to_i128().ok_or(ComptimeError::Overflow)?,
                 )),
-                crate::ast::Literal::Float(f) => Ok(ComptimeValue::Float(*f)),
+                crate::ast::Literal::Float(f) => Ok(ComptimeValue::Float(
+                    checked_float_typed(*f, "comptime float literal", *ty, self.ctx)?,
+                )),
                 crate::ast::Literal::Char(c) => Ok(ComptimeValue::Int(*c as i128)),
                 crate::ast::Literal::Byte(b) => Ok(ComptimeValue::Int(*b as i128)),
                 crate::ast::Literal::Bool(b) => Ok(ComptimeValue::Bool(*b)),
@@ -969,18 +1190,7 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                     String::from_utf8_lossy(b).as_ref(),
                 ))),
             },
-            HirExpr::Block(stmts, _ty, _span) => {
-                // Blocks introduce a new lexical scope: variable definitions
-                // inside the block must not leak to the outer scope, but
-                // modifications to existing variables (e.g. through pointers)
-                // must be preserved.
-                let next_slot_at_entry = self.next_slot;
-                let saved_cur_slot = self.cur_slot.clone();
-                let result = self.eval_block(stmts);
-                self.remove_new_slots_since(next_slot_at_entry);
-                self.cur_slot = saved_cur_slot;
-                result
-            }
+            HirExpr::Block(stmts, _ty, _span) => self.eval_scoped_block(stmts),
             HirExpr::BinaryOp {
                 left,
                 op,
@@ -1050,27 +1260,35 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                     // flags (FE_OVERFLOW / FE_INVALID / FE_DIVBYZERO): a
                     // flagged result is a COMPILE ERROR.
                     (ComptimeValue::Float(a), ComptimeValue::Float(b), crate::ast::BinOp::Add) => {
-                        Ok(ComptimeValue::Float(checked_float(
+                        Ok(ComptimeValue::Float(checked_float_typed(
                             a + b,
                             "comptime float addition",
+                            *ty,
+                            self.ctx,
                         )?))
                     }
                     (ComptimeValue::Float(a), ComptimeValue::Float(b), crate::ast::BinOp::Sub) => {
-                        Ok(ComptimeValue::Float(checked_float(
+                        Ok(ComptimeValue::Float(checked_float_typed(
                             a - b,
                             "comptime float subtraction",
+                            *ty,
+                            self.ctx,
                         )?))
                     }
                     (ComptimeValue::Float(a), ComptimeValue::Float(b), crate::ast::BinOp::Mul) => {
-                        Ok(ComptimeValue::Float(checked_float(
+                        Ok(ComptimeValue::Float(checked_float_typed(
                             a * b,
                             "comptime float multiplication",
+                            *ty,
+                            self.ctx,
                         )?))
                     }
                     (ComptimeValue::Float(a), ComptimeValue::Float(b), crate::ast::BinOp::Div) => {
-                        Ok(ComptimeValue::Float(checked_float(
+                        Ok(ComptimeValue::Float(checked_float_typed(
                             a / b,
                             "comptime float division",
+                            *ty,
+                            self.ctx,
                         )?))
                     }
                     // ── Float comparisons ──────────────────────────────
@@ -1213,10 +1431,10 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
             } => {
                 let cond_val = self.eval_expr(cond)?;
                 match cond_val {
-                    ComptimeValue::Bool(true) => self.eval_block(then_branch),
+                    ComptimeValue::Bool(true) => self.eval_scoped_block(then_branch),
                     ComptimeValue::Bool(false) => {
                         if let Some(else_branch) = else_branch {
-                            self.eval_block(else_branch)
+                            self.eval_scoped_block(else_branch)
                         } else {
                             Ok(ComptimeValue::Unit)
                         }
@@ -1230,7 +1448,7 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                     _ => Err(ComptimeError::type_error("if condition must be a boolean")),
                 }
             }
-            HirExpr::Ident(name, _ty, _span) => {
+            HirExpr::Ident(name, _ty, span) => {
                 // 1. Check local variables first via the name→slot mapping.
                 if let Some(&slot) = self.cur_slot.get(name)
                     && let Some(val) = self.variables.get(&slot)
@@ -1239,13 +1457,28 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                 }
                 // 2. Check if the name is a zero-argument comptime function
                 //    (e.g. `comptime def N() -> Int<32> { 5 }` referenced as `N`).
+                //    It must use the same isolation protocol as a comp-time call:
+                //    save/restore variables, cur_slot and memory accounting, and
+                //    push a traceback frame.
                 if let Some((params, body)) = self.fn_registry.get(name)
                     && params.is_empty()
                 {
+                    if self.call_stack.len() >= MAX_CALL_DEPTH {
+                        return Err(ComptimeError::Internal(format!(
+                            "comptime call depth limit ({MAX_CALL_DEPTH}) exceeded"
+                        )));
+                    }
                     let body = Arc::clone(body);
-                    let saved = std::mem::take(&mut self.variables);
+                    let saved_variables = std::mem::take(&mut self.variables);
+                    let saved_cur_slot = std::mem::take(&mut self.cur_slot);
+                    let saved_memory = self.memory_used;
+                    self.call_stack
+                        .push((*name, ComptimeReason::ComptimeFnCall, *span));
                     let result = self.eval_block(&body);
-                    self.variables = saved;
+                    self.call_stack.pop();
+                    self.variables = saved_variables;
+                    self.cur_slot = saved_cur_slot;
+                    self.memory_used = saved_memory;
                     if let Some(value) = self.returning.take() {
                         return Ok(value);
                     }
@@ -1343,6 +1576,11 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                     }
                     // Look up the function in the registry.
                     if let Some((params, body)) = self.fn_registry.get(&fn_name) {
+                        if self.call_stack.len() >= MAX_CALL_DEPTH {
+                            return Err(ComptimeError::Internal(format!(
+                                "comptime call depth limit ({MAX_CALL_DEPTH}) exceeded"
+                            )));
+                        }
                         let params = params.clone();
                         let body = Arc::clone(body);
                         // Evaluate arguments.
@@ -1350,6 +1588,9 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                             .iter()
                             .map(|a| self.eval_expr(a))
                             .collect::<Result<Vec<_>, _>>()?;
+                        if let Some(value) = &self.returning {
+                            return Ok(value.clone());
+                        }
                         if arg_vals.len() != params.len() {
                             return Err(ComptimeError::type_error(format!(
                                 "comptime function `{}` expected {} arguments, got {}",
@@ -1500,9 +1741,9 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                         }
                     }
                     ComptimeValue::Aggregate { fields } => fields
-                        .iter()
+                        .into_iter()
                         .find(|(name, _)| name == field)
-                        .map(|(_, val)| val.clone())
+                        .map(|(_, val)| val)
                         .ok_or_else(|| {
                             ComptimeError::type_error(format!(
                                 "unknown field `{}` on aggregate value",
@@ -1551,14 +1792,16 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                             )));
                         }
                     }
-                    ComptimeValue::Aggregate { fields } => {
-                        fields.get(idx).map(|(_, val)| val.clone()).ok_or_else(|| {
+                    ComptimeValue::Aggregate { fields } => fields
+                        .into_iter()
+                        .nth(idx)
+                        .map(|(_, val)| val)
+                        .ok_or_else(|| {
                             ComptimeError::type_error(format!(
                                 "index {} out of bounds for array",
                                 idx
                             ))
-                        })
-                    }
+                        }),
                     _ => Err(ComptimeError::type_error(
                         "indexing is only supported on Aggregate and Pointer values in comptime",
                     )),
@@ -1622,7 +1865,13 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                 Ok(ComptimeValue::Aggregate { fields: agg_fields })
             }
             HirExpr::TypeAnnotated { expr, .. } => self.eval_expr(expr),
-            HirExpr::Cast { expr, ty, .. } => {
+            HirExpr::Cast {
+                expr,
+                ty,
+                safe: _,
+                rounding,
+                ..
+            } => {
                 let val = self.eval_expr(expr)?;
                 let target_tag = crate::hir::types::TypeTag::from(self.ctx.get(*ty));
                 match (val, target_tag) {
@@ -1638,21 +1887,48 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                         check_range(n, *ty, self.ctx).map(ComptimeValue::Int)
                     }
                     (ComptimeValue::Int(n), crate::hir::types::TypeTag::Float) => {
-                        Ok(ComptimeValue::Float(n as f64))
+                        Ok(ComptimeValue::Float(checked_float_typed(
+                            n as f64,
+                            "comptime int-to-float cast",
+                            *ty,
+                            self.ctx,
+                        )?))
                     }
-                    (ComptimeValue::Float(f), crate::hir::types::TypeTag::Int) => {
+                    (ComptimeValue::Int(n), crate::hir::types::TypeTag::Bool) => {
+                        Ok(ComptimeValue::Bool(n != 0))
+                    }
+                    (ComptimeValue::Bool(b), crate::hir::types::TypeTag::Int) => {
+                        check_range(if b { 1 } else { 0 }, *ty, self.ctx).map(ComptimeValue::Int)
+                    }
+                    (ComptimeValue::Bool(b), crate::hir::types::TypeTag::UInt) => {
+                        check_range(if b { 1 } else { 0 }, *ty, self.ctx).map(ComptimeValue::Int)
+                    }
+                    (ComptimeValue::Float(f), tag) if tag == crate::hir::types::TypeTag::Int
+                        || tag == crate::hir::types::TypeTag::UInt =>
+                    {
                         if f.is_nan() || f.is_infinite() {
                             return Err(ComptimeError::type_error(format!(
                                 "cannot cast {} float to integer",
                                 if f.is_nan() { "NaN" } else { "infinite" },
                             )));
                         }
+                        let rounded = match rounding.unwrap_or(crate::ast::Rounding::Trunc) {
+                            crate::ast::Rounding::Round => f.round_ties_even(),
+                            crate::ast::Rounding::Trunc => f.trunc(),
+                            crate::ast::Rounding::Ceil => f.ceil(),
+                            crate::ast::Rounding::Floor => f.floor(),
+                        };
+                        if tag == crate::hir::types::TypeTag::UInt && rounded < 0.0 {
+                            return Err(ComptimeError::type_error(
+                                "cannot cast negative float to unsigned integer",
+                            ));
+                        }
                         // Check range BEFORE the `as i128` cast to avoid misleading
                         // "integer overflow" error when the saturating cast produces
                         // i128::MAX/MIN but the target type is smaller (e.g. Int<32>).
                         let max_int = i128::MAX as f64;
                         let min_int = i128::MIN as f64;
-                        if f > max_int || f < min_int {
+                        if rounded > max_int || rounded < min_int {
                             return Err(ComptimeError::type_error(format!(
                                 "cannot cast float value {} to integer — value exceeds \
                                  representable integer range ({} .. {})",
@@ -1661,13 +1937,33 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                                 i128::MAX,
                             )));
                         }
-                        let n = f as i128;
+                        let n = rounded as i128;
                         check_range(n, *ty, self.ctx).map(ComptimeValue::Int)
                     }
                     (ComptimeValue::Float(f), crate::hir::types::TypeTag::Float) => {
-                        Ok(ComptimeValue::Float(f))
+                        Ok(ComptimeValue::Float(checked_float_typed(
+                            f,
+                            "comptime float cast",
+                            *ty,
+                            self.ctx,
+                        )?))
                     }
-                    (v, _) => Ok(v),
+                    (v, tag) => Err(ComptimeError::type_error(format!(
+                        "unsupported comptime cast from {} to {}",
+                        match v {
+                            ComptimeValue::Int(_) => "Int",
+                            ComptimeValue::Float(_) => "Float",
+                            ComptimeValue::Bool(_) => "Bool",
+                            ComptimeValue::String(_) => "String",
+                            ComptimeValue::Unit => "Unit",
+                            ComptimeValue::Type(_) => "Type",
+                            ComptimeValue::Aggregate { .. } => "Aggregate",
+                            ComptimeValue::Pointer { .. } => "Pointer",
+                            ComptimeValue::TypeInfo(_) => "TypeInfo",
+                            ComptimeValue::LayoutDescriptor(_) => "LayoutDescriptor",
+                        },
+                        format!("{:?}", tag),
+                    ))),
                 }
             }
             HirExpr::EnumLit {
@@ -1715,7 +2011,7 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
             } => {
                 let val = self.eval_expr(scrutinee)?;
                 let mut bindings = Vec::new();
-                if self.eval_pattern(pattern, &val, &mut bindings) {
+                if self.eval_pattern(pattern, &val, &mut bindings)? {
                     // `if let` binds its pattern exactly like a `match` arm does.
                     let bound_names: Vec<Symbol> = bindings.iter().map(|(name, _)| *name).collect();
                     let next_slot_at_entry = self.enter_pattern_scope(bindings)?;
@@ -1734,8 +2030,9 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
             // ── Partially supported expression types ──────────────────
             HirExpr::Closure { body, params, .. } => {
                 if params.is_empty() {
-                    // Zero-parameter closure: evaluate the body immediately.
-                    self.eval_block(body)
+                    // Zero-parameter closure: evaluate the body immediately in an
+                    // isolated lexical scope (same discipline as a block).
+                    self.eval_scoped_block(body)
                 } else {
                     Err(ComptimeError::Deferred)
                 }
@@ -1770,7 +2067,7 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                 // Unsafe blocks in comptime: evaluate the body.
                 // The checker already verifies that comptime code cannot
                 // call @trusted/@io functions, so unsafe is just a block.
-                self.eval_block(body)
+                self.eval_scoped_block(body)
             }
             HirExpr::PolyBox { expr, .. } => {
                 // `poly(expr)` — box a polymorphic expression.
@@ -1795,6 +2092,15 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                     ))),
                 }
             }
+            HirExpr::Return { value, .. } => {
+                let val = self.eval_expr(value)?;
+                if let Some(existing) = &self.returning {
+                    Ok(existing.clone())
+                } else {
+                    self.returning = Some(val.clone());
+                    Ok(val)
+                }
+            }
             _ => Err(ComptimeError::Deferred),
         }
     }
@@ -1810,20 +2116,25 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
         let val = self.eval_expr(scrutinee)?;
         for arm in arms {
             let mut bindings = Vec::new();
-            if self.eval_pattern(&arm.pattern, &val, &mut bindings) {
+            if self.eval_pattern(&arm.pattern, &val, &mut bindings)? {
                 // Pattern bindings live in the arm's own scope: they shadow outer names for the guard and
                 // the body only, and their slots are reclaimed when the arm finishes — the same discipline
                 // `VariableDef` follows inside a scoped block.
                 let bound_names: Vec<Symbol> = bindings.iter().map(|(name, _)| *name).collect();
                 let next_slot_at_entry = self.enter_pattern_scope(bindings)?;
                 let outcome = match &arm.guard {
-                    Some(guard) => match self.eval_expr(guard)? {
-                        ComptimeValue::Bool(true) => Some(self.eval_expr(&arm.body)),
-                        ComptimeValue::Bool(false) => None,
-                        _ => {
+                    Some(guard) => match self.eval_expr(guard) {
+                        Ok(ComptimeValue::Bool(true)) => Some(self.eval_expr(&arm.body)),
+                        Ok(ComptimeValue::Bool(false)) => None,
+                        Ok(_) => {
+                            self.leave_pattern_scope(next_slot_at_entry, bound_names);
                             return Err(ComptimeError::type_error(
                                 "match arm guard must evaluate to a boolean",
                             ));
+                        }
+                        Err(err) => {
+                            self.leave_pattern_scope(next_slot_at_entry, bound_names);
+                            return Err(err);
                         }
                     },
                     None => Some(self.eval_expr(&arm.body)),
@@ -1849,64 +2160,62 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
         pattern: &HirPattern<'input>,
         val: &ComptimeValue<'input>,
         bindings: &mut Vec<(Symbol, ComptimeValue<'input>)>,
-    ) -> bool {
+    ) -> Result<bool, ComptimeError> {
         match pattern {
-            HirPattern::Wildcard(_) => true,
+            HirPattern::Wildcard(_) => Ok(true),
             HirPattern::Ident(name, _, _) => {
                 bindings.push((*name, val.clone()));
-                true
+                Ok(true)
             }
             HirPattern::Literal(pat_expr, _) => {
-                match self.eval_expr(pat_expr) {
-                    Ok(pat_val) => {
-                        let matched = match (&pat_val, val) {
-                            (ComptimeValue::Int(a), ComptimeValue::Int(b)) => a == b,
-                            (ComptimeValue::Float(a), ComptimeValue::Float(b)) => {
-                                // Exact bitwise comparison for comptime pattern matching.
-                                // `a.to_bits() == b.to_bits()` matches identical bit patterns,
-                                // including NaN == NaN (unlike IEEE 754).  This is intentional:
-                                // comptime code should not depend on floating-point semantics.
-                                a.to_bits() == b.to_bits()
-                            }
-                            (ComptimeValue::Bool(a), ComptimeValue::Bool(b)) => a == b,
-                            (ComptimeValue::String(a), ComptimeValue::String(b)) => a == b,
-                            _ => std::mem::discriminant(&pat_val) == std::mem::discriminant(val),
-                        };
-                        if matched { true } else { false }
+                let pat_val = self.eval_expr(pat_expr)?;
+                let matched = match (&pat_val, val) {
+                    (ComptimeValue::Int(a), ComptimeValue::Int(b)) => a == b,
+                    (ComptimeValue::Float(a), ComptimeValue::Float(b)) => {
+                        // Exact bitwise comparison for comptime pattern matching.
+                        // `a.to_bits() == b.to_bits()` matches identical bit patterns,
+                        // including NaN == NaN (unlike IEEE 754).  This is intentional:
+                        // comptime code should not depend on floating-point semantics.
+                        a.to_bits() == b.to_bits()
                     }
-                    Err(_) => false,
-                }
+                    (ComptimeValue::Bool(a), ComptimeValue::Bool(b)) => a == b,
+                    (ComptimeValue::String(a), ComptimeValue::String(b)) => a == b,
+                    (ComptimeValue::Unit, ComptimeValue::Unit) => true,
+                    _ => false,
+                };
+                Ok(matched)
             }
             HirPattern::Enum {
                 path,
                 variant,
                 inner,
                 ..
-            } => {
-                match val {
-                    ComptimeValue::Aggregate { fields } => {
-                        // The EnumLit handler stores the variant name as the
-                        // first field (index 0) — check it by position rather
-                        // than scanning all fields by name, avoiding false
-                        // matches when a variant name coincides with a
-                        // metadata field name like "$path" or "payload".
-                        let variant_matches = fields
-                            .first()
-                            .map(|(name, _)| *name == *variant)
-                            .unwrap_or(false);
-                        if !variant_matches {
-                            return false;
-                        }
-                        // Also check the enum type path if present in the
-                        // pattern (e.g. Result::Ok vs MyEnum::Ok).
-                        // Look up "$path" by name rather than relying on position index.
-                        let path_matches = if !path.is_empty() {
-                            let pattern_path = path
-                                .iter()
-                                .map(|s| s.as_str())
-                                .collect::<Vec<_>>()
-                                .join("::");
-                            fields.iter().find_map(|(name, val)| {
+            } => match val {
+                ComptimeValue::Aggregate { fields } => {
+                    // The EnumLit handler stores the variant name as the
+                    // first field (index 0) — check it by position rather
+                    // than scanning all fields by name, avoiding false
+                    // matches when a variant name coincides with a
+                    // metadata field name like "$path" or "payload".
+                    let variant_matches = fields
+                        .first()
+                        .map(|(name, _)| *name == *variant)
+                        .unwrap_or(false);
+                    if !variant_matches {
+                        return Ok(false);
+                    }
+                    // Also check the enum type path if present in the
+                    // pattern (e.g. Result::Ok vs MyEnum::Ok).
+                    // Look up "$path" by name rather than relying on position index.
+                    let path_matches = if !path.is_empty() {
+                        let pattern_path = path
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        fields
+                            .iter()
+                            .find_map(|(name, val)| {
                                 if name.eq_str("$path") {
                                     Some(matches!(val, ComptimeValue::String(s) if s.as_ref() == pattern_path))
                                 } else {
@@ -1914,76 +2223,83 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                                 }
                             })
                             .unwrap_or(false)
-                        } else {
-                            true
-                        };
-                        if !path_matches {
-                            return false;
-                        }
-                        // If there's an inner pattern, match it against the
-                        // payload field (stored at the last position only when
-                        // the enum variant has a payload).
-                        if let Some(inner_pat) = inner {
-                            fields
-                                .iter()
-                                .find(|(name, _)| name.eq_str(PAYLOAD_FIELD))
-                                .map(|(_, v)| self.eval_pattern(inner_pat, v, bindings))
-                                .unwrap_or(false)
-                        } else {
-                            true
-                        }
+                    } else {
+                        true
+                    };
+                    if !path_matches {
+                        return Ok(false);
                     }
-                    _ => false,
+                    // If there's an inner pattern, match it against the
+                    // payload field (stored at the last position only when
+                    // the enum variant has a payload).
+                    if let Some(inner_pat) = inner {
+                        match fields.iter().find(|(name, _)| name.eq_str(PAYLOAD_FIELD)) {
+                            Some((_, v)) => self.eval_pattern(inner_pat, v, bindings),
+                            None => Ok(false),
+                        }
+                    } else {
+                        Ok(true)
+                    }
                 }
-            }
+                _ => Ok(false),
+            },
             HirPattern::Tuple(patterns, _) => match val {
                 ComptimeValue::Aggregate { fields } => {
-                    fields.len() == patterns.len()
-                        && patterns
-                            .iter()
-                            .zip(fields.iter())
-                            .all(|(p, (_, v))| self.eval_pattern(p, v, bindings))
+                    if fields.len() != patterns.len() {
+                        return Ok(false);
+                    }
+                    for (p, (_, v)) in patterns.iter().zip(fields.iter()) {
+                        if !self.eval_pattern(p, v, bindings)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
                 }
-                _ => false,
+                _ => Ok(false),
             },
-            HirPattern::Struct { fields, rest, .. } => match val {
+            HirPattern::Struct { fields, rest: _, .. } => match val {
                 ComptimeValue::Aggregate { fields: val_fields } => {
                     for (field_name, pat) in fields {
                         let field_val = val_fields.iter().find(|(n, _)| n == field_name);
                         match field_val {
                             Some((_, v)) => {
-                                if !self.eval_pattern(pat, v, bindings) {
-                                    return false;
+                                if !self.eval_pattern(pat, v, bindings)? {
+                                    return Ok(false);
                                 }
                             }
                             None => {
-                                if !rest {
-                                    return false;
-                                }
+                                // `..` tolerates extra fields on the value; a
+                                // missing explicitly named field never matches.
+                                return Ok(false);
                             }
                         }
                     }
-                    true
+                    Ok(true)
                 }
-                _ => false,
+                _ => Ok(false),
             },
-            HirPattern::Or(alternatives, _) => alternatives
-                .iter()
-                .any(|alt| self.eval_pattern(alt, val, bindings)),
+            HirPattern::Or(alternatives, _) => {
+                for alt in alternatives {
+                    if self.eval_pattern(alt, val, bindings)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
             HirPattern::Slice(before, mid, after, _) => match val {
                 ComptimeValue::Aggregate { fields } => {
                     let total = before.len() + after.len();
                     if fields.len() < total {
-                        return false;
+                        return Ok(false);
                     }
                     let remaining = fields.len() - total;
                     if mid.is_none() && remaining != 0 {
-                        return false;
+                        return Ok(false);
                     }
                     let mut pos = 0;
                     for p in before {
-                        if !self.eval_pattern(p, &fields[pos].1, bindings) {
-                            return false;
+                        if !self.eval_pattern(p, &fields[pos].1, bindings)? {
+                            return Ok(false);
                         }
                         pos += 1;
                     }
@@ -1994,22 +2310,22 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
                             mid_pat,
                             &ComptimeValue::Aggregate { fields: mid_fields },
                             bindings,
-                        ) {
-                            return false;
+                        )? {
+                            return Ok(false);
                         }
                         pos += remaining;
                     }
                     for p in after {
-                        if !self.eval_pattern(p, &fields[pos].1, bindings) {
-                            return false;
+                        if !self.eval_pattern(p, &fields[pos].1, bindings)? {
+                            return Ok(false);
                         }
                         pos += 1;
                     }
-                    true
+                    Ok(true)
                 }
-                _ => false,
+                _ => Ok(false),
             },
-            HirPattern::Error(_) => false,
+            HirPattern::Error(_) => Ok(false),
         }
     }
 }
@@ -2018,6 +2334,13 @@ impl<'a, 'src, 'input> ComptimeEvalContext<'a, 'src, 'input> {
 mod tests {
     use super::*;
     use crate::ast::Span;
+
+    #[test]
+    fn unsigned_range_127_does_not_overflow() {
+        assert_eq!(unsigned_range(127), (0, i128::MAX));
+        assert_eq!(unsigned_range(128), (0, i128::MAX));
+        assert_eq!(unsigned_range(8), (0, 255));
+    }
 
     /// The producer's ordering contract and the window it feeds: outer frames first, then the inner
     /// call stack, with the middle elided and the marker armed.

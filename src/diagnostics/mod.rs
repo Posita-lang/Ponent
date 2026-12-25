@@ -790,10 +790,14 @@ impl DiagFilter {
         // `ErrCode::unknown("e030")`.  If a future refactor made `entry()` return
         // `None` for every `Other`, the `verbatim` set below would still catch the
         // exact spelling, silently degrading case-insensitive filtering.
-        if let Some(entry) = code.entry()
-            && slots.contains(entry.slot)
-        {
-            return true;
+        if let Some(entry) = code.entry() {
+            // A **registered** code: `classify` routes every pattern that names a
+            // registry code into the slot set (`lookup_uppercased` finds it), so the
+            // verbatim set can never hold a registered spelling — the hash and the
+            // uppercase retry below provably cannot hit.  Skipping them saves a
+            // hash lookup per code-bearing diagnostic whenever `--allow`/`--only-codes`
+            // is armed.
+            return slots.contains(entry.slot);
         }
         let canonical = code.canonical();
         // A verbatim pattern matches only on whole-string equality, so a longer spelling cannot hit:
@@ -909,12 +913,33 @@ impl DiagFilter {
                 _ => return false,
             }
         }
-        if !self.only_files.is_empty() {
-            if !self.only_files.is_match(diag.file_name().as_bytes()) {
-                return false;
-            }
+        if !self.only_files.is_empty() && !Self::files_match(&self.only_files, diag) {
+            return false;
         }
         true
+    }
+
+    /// Whether `--only-files` matches *any* file this diagnostic displays.
+    ///
+    /// The primary display name alone is not enough: a diagnostic whose primary
+    /// span's file is unknown (the default `<input>`) but which renders
+    /// `┌─ other.rs` sections through `foreign_sources` names `other.rs` on
+    /// screen, and a user reaching for `--only-files other.rs` expects that
+    /// diagnostic.  `stable_id` already resolves its hashed file name the same
+    /// way (`file_name_for`, which falls back to the foreign entries) precisely
+    /// to avoid cross-file collisions — the filter was the one consumer that
+    /// did not resolve, so a multi-file diagnostic could be silently dropped by
+    /// a filter that reported itself active.
+    ///
+    /// The semantics are therefore "any file this diagnostic displays", not
+    /// "the primary file".
+    fn files_match(files: &FilesMatcher, diag: &Diagnostic<'_>) -> bool {
+        if files.is_match(diag.file_name().as_bytes()) {
+            return true;
+        }
+        diag.foreign_sources()
+            .iter()
+            .any(|(_, name, _)| files.is_match(name.as_bytes()))
     }
 }
 
@@ -1043,6 +1068,15 @@ impl<'src> From<Box<[DiagMessage<'src>]>> for JoinedParts<'src> {
     /// dismantling is a shallow drop rather than a recursive one.  The explicit worklist `Drop`
     /// that duplicated this invariant is gone (one invariant, one enforcement point).
     fn from(parts: Box<[DiagMessage<'src>]>) -> Self {
+        // Flat fast path: a flat composition is the overwhelmingly common shape
+        // (a comptime traceback, a humanizer's parts), and the worklist below
+        // costs two allocations plus two full copies for it — `parts.into_vec()`
+        // (allocation + copy) and the `flat` vector (allocation + copy) — before
+        // `into_boxed_slice` shrinks it back.  A flat list needs no flattening at
+        // all, and "depth is 1" stays a property of the *type* either way.
+        if parts.iter().all(|p| !matches!(p, DiagMessage::Joined(_))) {
+            return Self(Some(parts));
+        }
         let mut flat: Vec<DiagMessage<'src>> = Vec::with_capacity(parts.len());
         let mut work = parts.into_vec();
         work.reverse();
@@ -1769,7 +1803,7 @@ impl std::fmt::Debug for Diagnostic<'_> {
             .field("message_len", &self.message.len())
             .field("labels", &self.labels.len())
             .field("suggestions", &self.suggestions.len())
-            .field("source_len", &self.source.map(|s| s.text.len()))
+            .field("source_len", &self.attached_source().map(|(text, _)| text.len()))
             .field("kind", &self.kind.is_some())
             .field("call_chain", &self.call_chain.is_some())
             .finish_non_exhaustive()
@@ -1842,10 +1876,46 @@ impl Derivation {
 /// anchor, and anchored text — and the illegal "file anchor without text" state is unrepresentable.
 /// `Some` uses the non-null pointer niche of `&str`, so the whole field is 24 bytes rather than
 /// the 32-byte three-variant enum, keeping `Diagnostic` inside its 416-byte guard.
+///
+/// Ownership boundaries such as the loader's per-file cell need diagnostics
+/// that outlive their borrowed source.  Those carry a single optional
+/// `Arc<SharedSource>` (`shared_source` below, 8 bytes via pointer niche)
+/// instead of widening this borrowed attachment; one shared allocation is
+/// created per file and cloned across its diagnostics.
 #[derive(Clone, Copy, Debug)]
 struct SourceAttachment<'src> {
     text: &'src str,
     file: Option<crate::ast::FileId>,
+}
+
+/// Shared canonical source buffer retained across an ownership boundary.
+#[derive(Debug)]
+pub(crate) struct SharedSource {
+    text: std::sync::Arc<str>,
+    file: crate::ast::FileId,
+}
+
+impl SharedSource {
+    pub(crate) fn new(
+        text: std::sync::Arc<str>,
+        file: crate::ast::FileId,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { text, file })
+    }
+}
+
+/// Extra source buffers carried by a diagnostic.
+///
+/// `entries` are the historical per-file foreign sources used for multi-file
+/// rendering.  `shared_primary` is the loader/ownership-boundary form of the
+/// primary source: one `Arc<SharedSource>` shared by every diagnostic of a
+/// file, so the diagnostic can outlive its per-file arena without copying the
+/// source or leaking the owner.  Putting both behind the existing single
+/// pointer field keeps `Diagnostic` within its 416-byte guard.
+#[derive(Clone, Debug, Default)]
+struct ForeignSources<'src> {
+    shared_primary: Option<std::sync::Arc<SharedSource>>,
+    entries: Vec<(crate::ast::FileId, Cow<'src, str>, &'src str)>,
 }
 
 pub struct Diagnostic<'src> {
@@ -1876,6 +1946,11 @@ pub struct Diagnostic<'src> {
     /// `None`/unanchored are the legacy migration-safe states, an anchored attachment is
     /// machine-checked by the renderers' `debug_assert!`.
     source: Option<SourceAttachment<'src>>,
+    /// Source buffers beyond the borrowed primary attachment: historical
+    /// per-file foreign entries plus the ownership-boundary shared primary
+    /// source.  A single `Option<Arc<..>>` keeps the diagnostic footprint
+    /// unchanged.
+    foreign_sources: Option<std::sync::Arc<ForeignSources<'src>>>,
     /// Source file name displayed in the `┌─ <input>:1:1` location header.
     file_name: Cow<'src, str>,
     /// Origin of `file_name`: constructor default, caller-supplied synthetic name, or real path.
@@ -1894,11 +1969,6 @@ pub struct Diagnostic<'src> {
     children: Vec<Subdiag<'src>>,
     /// Related errors displayed alongside this diagnostic in a single merged box.
     related_errors: Vec<RelatedError<'src>>,
-    /// Copy-on-write: `augment` used to deep-copy the whole tuple vector even
-    /// when the target merely inherited the same source set, which is the common
-    /// case for a derived diagnostic.  `Arc` makes that a refcount bump and
-    /// `Arc::make_mut` clones only on a real mutation.
-    foreign_sources: Option<std::sync::Arc<Vec<(FileId, Cow<'src, str>, &'src str)>>>,
     /// Whether `spans` were set by a user-facing builder rather than left
     /// at the constructor default.  `humanize()` leaves them alone in that
     /// case instead of deriving fresh primary spans from the kind's labels.
@@ -2083,7 +2153,309 @@ impl<'src> Clone for Diagnostic<'src> {
     }
 }
 
+/// Convert a diagnostic into an owning, detached `'static` diagnostic.
+///
+/// Used at ownership boundaries that cannot return borrows tied to a
+/// self-referential owner (the loader's per-file cell and workspace
+/// type-check staging).  All text is made owned, the source buffer attachment
+/// is dropped (the caller re-attaches a source from its own lifetime), and
+/// parse/checker-only fields that are never present on these paths are
+/// validated in debug builds and dropped.  Structured kinds are preserved.
+pub(crate) fn diagnostic_into_owned_detached(d: Diagnostic<'_>) -> Diagnostic<'static> {
+    let Diagnostic {
+        level,
+        message,
+        code,
+        kind,
+        spans,
+        help,
+        suggestions,
+        labels,
+        call_chain,
+        source: _,
+        file_name,
+        file_name_origin,
+        children,
+        related_errors,
+        foreign_sources,
+        spans_user_set,
+        help_user_set,
+        suggestions_user_set,
+        kind_derived_labels,
+        derivation: _,
+        kind_epoch: _,
+        superseded,
+        stable_id_cache: _,
+    } = d;
+    // A real `assert!`, not `debug_assert!`: the two invariants below protect
+    // *user-visible output*.  A diagnostic that crossed the ownership boundary
+    // with a call chain lost its "referenced by" section; one with foreign
+    // sources lost its multi-file sections (or rendered them against the wrong
+    // buffer).  In release those were silent losses — a correct-looking
+    // diagnostic with a section missing — which this subsystem treats as its
+    // worst class.  The same precedent as `SlotSet::insert`'s release assert
+    // (loud at the definition site) and `cached_slot_string`'s deliberate
+    // release guard.
+    assert!(
+        call_chain.is_none(),
+        "owned-detached diagnostics must not carry call chains"
+    );
+    assert!(
+        foreign_sources.is_none(),
+        "owned-detached diagnostics must not carry foreign source tables"
+    );
+    // `superseded` is a pure optimization (a language-memo cache), so a breach
+    // there costs nothing but a re-derive: debug-only is the right strength.
+    debug_assert!(
+        superseded.iter().all(Option::is_none),
+        "owned-detached diagnostics must be raw, not language-memoized"
+    );
+    Diagnostic {
+        level,
+        message: Cow::Owned(message.into_owned()),
+        code,
+        kind: kind.map(|k| Arc::new(diagnostic_kind_into_owned((*k).clone()))),
+        spans,
+        help: help.map(|h| Cow::Owned(h.into_owned())),
+        suggestions: suggestions
+            .into_iter()
+            .map(suggestion_into_owned)
+            .collect::<Vec<_>>()
+            .into(),
+        labels: labels
+            .into_iter()
+            .map(label_into_owned)
+            .collect::<Vec<_>>()
+            .into(),
+        call_chain: None,
+        source: None,
+        file_name: Cow::Owned(file_name.into_owned()),
+        file_name_origin,
+        children: children.into_iter().map(subdiag_into_owned).collect(),
+        related_errors: related_errors.into_iter().map(related_into_owned).collect(),
+        foreign_sources: None,
+        spans_user_set,
+        help_user_set,
+        suggestions_user_set,
+        kind_derived_labels,
+        derivation: Derivation::Raw,
+        kind_epoch: 0,
+        superseded: std::array::from_fn(|_| None),
+        stable_id_cache: AtomicU64::new(0),
+    }
+}
+
+fn label_text_into_owned(text: LabelText<'_>) -> LabelText<'static> {
+    match text {
+        LabelText::Text(text) => LabelText::Text(Cow::Owned(text.into_owned())),
+        LabelText::Slug(slug) => LabelText::Slug(slug),
+        LabelText::Slug1(slug, arg) => LabelText::Slug1(slug, Cow::Owned(arg.into_owned())),
+        LabelText::SlugN(slug, pairs) => LabelText::SlugN(
+            slug,
+            pairs
+                .into_iter()
+                .map(|(key, value)| (key, Cow::Owned(value.into_owned())))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        ),
+    }
+}
+
+fn label_into_owned(label: Label<'_>) -> Label<'static> {
+    Label {
+        span: label.span,
+        message: label_text_into_owned(label.message),
+        kind: label.kind,
+    }
+}
+
+fn suggestion_part_into_owned(part: SuggestionPart<'_>) -> SuggestionPart<'static> {
+    SuggestionPart {
+        span: part.span,
+        replacement: Cow::Owned(part.replacement.into_owned()),
+    }
+}
+
+fn suggestion_into_owned(suggestion: Suggestion<'_>) -> Suggestion<'static> {
+    Suggestion {
+        message: Cow::Owned(suggestion.message.into_owned()),
+        applicability: suggestion.applicability,
+        style: suggestion.style,
+        parts: suggestion
+            .parts
+            .into_iter()
+            .map(suggestion_part_into_owned)
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    }
+}
+
+fn styled_into_owned(styled: StyledString<'_>) -> StyledString<'static> {
+    StyledString(
+        styled
+            .0
+            .into_iter()
+            .map(|part| StringPart {
+                content: Cow::Owned(part.content.into_owned()),
+                style: part.style,
+            })
+            .collect(),
+    )
+}
+
+fn subdiag_into_owned(sub: Subdiag<'_>) -> Subdiag<'static> {
+    Subdiag {
+        level: sub.level,
+        message: sub.message.map(|m| Cow::Owned(m.into_owned())),
+        styled_message: sub.styled_message.map(styled_into_owned),
+        span: sub.span,
+        labels: sub
+            .labels
+            .into_iter()
+            .map(label_into_owned)
+            .collect::<Vec<_>>()
+            .into(),
+    }
+}
+
+fn related_into_owned(related: RelatedError<'_>) -> RelatedError<'static> {
+    RelatedError {
+        code: related.code,
+        message: Cow::Owned(related.message.into_owned()),
+        span: related.span,
+        label: related.label.map(|l| Cow::Owned(l.into_owned())),
+    }
+}
+
+fn diagnostic_kind_into_owned(kind: DiagnosticKind<'_>) -> DiagnosticKind<'static> {
+    use DiagnosticKind as K;
+    match kind {
+        K::TypeMismatch {
+            expected,
+            found,
+            span,
+            found_span,
+            reason,
+            context,
+        } => K::TypeMismatch {
+            expected: Cow::Owned(expected.into_owned()),
+            found: Cow::Owned(found.into_owned()),
+            span,
+            found_span,
+            reason: reason.map(|r| Cow::Owned(r.into_owned())),
+            context,
+        },
+        K::NoSuchField {
+            field_name,
+            type_name,
+            span,
+        } => K::NoSuchField {
+            field_name: Cow::Owned(field_name.into_owned()),
+            type_name: Cow::Owned(type_name.into_owned()),
+            span,
+        },
+        K::ArgumentTypeMismatch {
+            callee,
+            param_name,
+            expected,
+            found,
+            span,
+            param_span,
+        } => K::ArgumentTypeMismatch {
+            callee: Cow::Owned(callee.into_owned()),
+            param_name: Cow::Owned(param_name.into_owned()),
+            expected: Cow::Owned(expected.into_owned()),
+            found: Cow::Owned(found.into_owned()),
+            span,
+            param_span,
+        },
+        K::NameNotFound {
+            name,
+            span,
+            suggestions,
+        } => K::NameNotFound {
+            name: Cow::Owned(name.into_owned()),
+            span,
+            suggestions,
+        },
+        K::DuplicateDefinition {
+            name,
+            this_span,
+            original_span,
+        } => K::DuplicateDefinition {
+            name: Cow::Owned(name.into_owned()),
+            this_span,
+            original_span,
+        },
+        K::ContractNonBool {
+            clause,
+            found,
+            span,
+        } => K::ContractNonBool {
+            clause: Cow::Owned(clause.into_owned()),
+            found: Cow::Owned(found.into_owned()),
+            span,
+        },
+        K::ImplMissingMethod {
+            trait_name,
+            method_name,
+            impl_span,
+            trait_span,
+        } => K::ImplMissingMethod {
+            trait_name: Cow::Owned(trait_name.into_owned()),
+            method_name: Cow::Owned(method_name.into_owned()),
+            impl_span,
+            trait_span,
+        },
+        K::Comptime {
+            kind,
+            span,
+            traceback,
+        } => K::Comptime {
+            kind,
+            span,
+            traceback,
+        },
+    }
+}
+
 impl<'src> Diagnostic<'src> {
+    /// Convert into an owning, detached `'static` diagnostic.
+    ///
+    /// See [`diagnostic_into_owned_detached`].  This consumes `self` rather
+    /// than cloning so callers on ownership boundaries avoid a second copy.
+    pub(crate) fn into_owned_detached(self) -> Diagnostic<'static> {
+        diagnostic_into_owned_detached(self)
+    }
+
+    /// Convert into an owning `'static` diagnostic while retaining the source
+    /// attachment as a shared [`Arc<str>`] canonical buffer.
+    ///
+    /// Used at ownership boundaries that cannot return borrows tied to a
+    /// self-referential owner (the loader's per-file cell).  The source bytes
+    /// are the owner's canonical allocation, so no copy is made; diagnostics
+    /// that did not carry source text stay unattached.  An unanchored source is
+    /// anchored to `file`, which restores the renderers' span/file pairing
+    /// check across the loader boundary.
+    pub(crate) fn into_owned_with_source(
+        self,
+        shared: std::sync::Arc<SharedSource>,
+    ) -> Diagnostic<'static> {
+        let had_source = self.source.is_some()
+            || self
+                .foreign_sources
+                .as_deref()
+                .is_some_and(|sources| sources.shared_primary.is_some());
+        let mut owned = diagnostic_into_owned_detached(self);
+        if had_source {
+            owned.foreign_sources = Some(std::sync::Arc::new(ForeignSources {
+                shared_primary: Some(shared),
+                entries: Vec::new(),
+            }));
+        }
+        owned
+    }
+
     // ── Read-only accessors ─────────────────────────────────────────
     pub fn level(&self) -> DiagnosticLevel {
         self.level
@@ -2194,11 +2566,51 @@ impl<'src> Diagnostic<'src> {
         );
         &self.labels
     }
+
+    /// The files this diagnostic's labels point at.
+    ///
+    /// Unlike [`labels`](Self::labels) this accessor does **not** require the
+    /// diagnostic to be humanized: it reads the raw label vector, so a
+    /// kind-built diagnostic that has not been derived yet still reports the
+    /// files its (already attached) labels name.  That matters for the
+    /// workspace driver, which registers a **foreign source** for every file
+    /// a diagnostic mentions — a cross-file label in a not-yet-humanized
+    /// diagnostic would otherwise be invisible, and the renderer could not
+    /// draw the foreign section.
+    ///
+    /// The list may repeat a file (one entry per label); the caller decides
+    /// whether it wants the distinct set.
+    pub(crate) fn label_spans(&self) -> impl Iterator<Item = crate::ast::Span> + '_ {
+        self.labels.iter().map(|lbl| lbl.span)
+    }
     pub fn call_chain(&self) -> Option<&CallChain<'src>> {
         self.call_chain.as_deref()
     }
+    /// The attached source text and optional file anchor, regardless of
+    /// whether the attachment is borrowed or shared across an owner boundary.
+    fn attached_source(&self) -> Option<(&str, Option<crate::ast::FileId>)> {
+        if let Some(source) = self.source {
+            return Some((source.text, source.file));
+        }
+        self.foreign_sources
+            .as_deref()
+            .and_then(|sources| sources.shared_primary.as_deref())
+            .map(|shared| (shared.text.as_ref(), Some(shared.file)))
+    }
+
+    /// Foreign source entries (excluding the shared primary source), exposed
+    /// to renderers that iterate cross-file sections.
+    pub(crate) fn foreign_sources(
+        &self,
+    ) -> &[(crate::ast::FileId, std::borrow::Cow<'src, str>, &'src str)] {
+        self.foreign_sources
+            .as_deref()
+            .map(|sources| sources.entries.as_slice())
+            .unwrap_or(&[])
+    }
+
     pub fn source(&self) -> Option<&str> {
-        self.source.map(|s| s.text)
+        self.attached_source().map(|(text, _)| text)
     }
     pub fn file_name(&self) -> &str {
         &self.file_name
@@ -2273,7 +2685,7 @@ impl<'src> Diagnostic<'src> {
     /// [`Self::set_source_for`]).
     #[must_use]
     pub fn source_file(&self) -> Option<crate::ast::FileId> {
-        self.source.and_then(|s| s.file)
+        self.attached_source().and_then(|(_, file)| file)
     }
     pub fn set_file_name(&mut self, file_name: impl AsRef<str>) {
         // Deliberately `AsRef<str>`, not `Into<Cow<'src, str>>`: the `Cow` form
@@ -2313,8 +2725,8 @@ impl<'src> Diagnostic<'src> {
             .foreign_sources
             .get_or_insert_with(std::sync::Arc::default);
         let sources = std::sync::Arc::make_mut(sources);
-        if !sources.iter().any(|(f, _, _)| *f == file) {
-            sources.push((file, name.into(), source));
+        if !sources.entries.iter().any(|(f, _, _)| *f == file) {
+            sources.entries.push((file, name.into(), source));
         }
         // `stable_id` hashes `file_name_for(first span)`, which resolves through
         // `foreign_sources` whenever the primary name is not real (the constructor's
@@ -2323,18 +2735,18 @@ impl<'src> Diagnostic<'src> {
         self
     }
 
-    pub fn source_for_file(&self, file: FileId) -> Option<&'src str> {
+    pub fn source_for_file(&self, file: FileId) -> Option<&str> {
         // Only answer from the primary side when it actually carries text: a producer may attach spans
         // without a source, and a foreign entry for the *same* file is a legal coexistence — returning
         // early here silently hid text that exists.
         if self.spans().first().is_some_and(|s| s.file == file)
-            && let Some(source) = self.source.map(|s| s.text)
+            && let Some((source, _)) = self.attached_source()
         {
             return Some(source);
         }
-        self.foreign_sources
-            .as_deref()
-            .and_then(|sources| sources.iter().find(|(f, _, _)| *f == file))
+        self.foreign_sources()
+            .iter()
+            .find(|(f, _, _)| *f == file)
             .map(|(_, _, s)| *s)
     }
 
@@ -2353,9 +2765,9 @@ impl<'src> Diagnostic<'src> {
         if self.spans().first().is_some_and(|s| s.file == file) && self.has_real_file_name() {
             return Some(self.file_name());
         }
-        self.foreign_sources
-            .as_deref()
-            .and_then(|sources| sources.iter().find(|(f, _, _)| *f == file))
+        self.foreign_sources()
+            .iter()
+            .find(|(f, _, _)| *f == file)
             .map(|(_, n, _)| n.as_ref())
     }
 
@@ -3810,11 +4222,12 @@ impl<'src> Diagnostic<'src> {
         // `augment` only ever append), the order the builders establish.
         // Truncating just the derived block makes re-humanization on a
         // language change idempotent: derived labels refresh, user labels
-        // neither duplicate nor vanish.  (A >255-label kind would saturate
-        // the counter; kinds derive a handful of labels, so the bound is
-        // unreachable in practice.  `min` below also tolerates external
-        // mutation through `labels_mut()` that shrank the vector under our
-        // bookkeeping.)
+        // neither duplicate nor vanish.  (The boundary counter is a `u32`,
+        // so it cannot saturate at 255 — the `debug_assert!` above pins the
+        // real bound at `u32::MAX - 1`.  Kinds derive a handful of labels, so
+        // even that is unreachable in practice.  `min` below also tolerates
+        // external mutation through `labels_mut()` that shrank the vector
+        // under our bookkeeping.)
         // Inline capacity 4, not 1: the staging vector holds only the user-added
         // tail, and an LSP language switch re-humanizes every diagnostic, so a
         // `^`+`~` pair (the common two-label shape) paid a heap allocation per
@@ -3992,12 +4405,26 @@ impl<'src> Diagnostic<'src> {
             // `stable_id` hashes the file name (see `invalidate_stable_id`'s coverage note).
             self.invalidate_stable_id();
         }
-        if self.source.is_none() {
+        let other_shared = other
+            .foreign_sources
+            .as_deref()
+            .and_then(|sources| sources.shared_primary.clone());
+        let self_has_shared = self
+            .foreign_sources
+            .as_deref()
+            .is_some_and(|sources| sources.shared_primary.is_some());
+        if self.source.is_none() && !self_has_shared {
             // The whole attachment (text + anchor) moves as one value: the illegal
             // `(no text, some anchor)` pair is unrepresentable, and `augment` is precisely the
             // cross-pass path where spans and sources come from different diagnostics — adopting
             // the pair keeps the renderers' span/file assert armed.
             self.source = other.source;
+            if let Some(shared) = other_shared {
+                let sources = self
+                    .foreign_sources
+                    .get_or_insert_with(std::sync::Arc::default);
+                std::sync::Arc::make_mut(sources).shared_primary = Some(shared);
+            }
         }
         if self.call_chain.is_none() {
             self.call_chain.clone_from(&other.call_chain);
@@ -4062,10 +4489,14 @@ impl<'src> Diagnostic<'src> {
                 self.labels.push(lbl.clone());
             }
         }
-        if let Some(other_sources) = other.foreign_sources.as_deref() {
+        if let Some(other_sources) = other
+            .foreign_sources
+            .as_deref()
+            .map(|sources| sources.entries.as_slice())
+        {
             // No intermediate `Vec`: `other_sources` borrows `other` (a shared
             // reference to a *different* diagnostic), so mutating ours inside the
-            // loop is fine — `Arc::make_mut` may clone **our** vector, which the
+            // loop is fine — `Arc::make_mut` may clone **our** set, which the
             // borrow does not touch.  (An earlier draft cloned the tuples first; that
             // shape is gone, and the sentence describing it only contradicted this one.)
             // One `make_mut` for the whole loop, not one per tuple: the old form
@@ -4076,20 +4507,22 @@ impl<'src> Diagnostic<'src> {
             // common case), larger ones use a keyed set.
             let self_sources = self
                 .foreign_sources
-                .get_or_insert_with(std::sync::Arc::default);
+                .get_or_insert_with(|| {
+                    std::sync::Arc::new(ForeignSources::default())
+                });
             let self_sources = std::sync::Arc::make_mut(self_sources);
-            if self_sources.len() <= 8 && other_sources.len() <= 8 {
+            if self_sources.entries.len() <= 8 && other_sources.len() <= 8 {
                 for (file, name, source) in other_sources.iter() {
-                    if !self_sources.iter().any(|(f, _, _)| f == file) {
-                        self_sources.push((*file, name.clone(), *source));
+                    if !self_sources.entries.iter().any(|(f, _, _)| f == file) {
+                        self_sources.entries.push((*file, name.clone(), *source));
                     }
                 }
             } else {
                 let mut seen: rustc_hash::FxHashSet<crate::ast::FileId> =
-                    self_sources.iter().map(|(f, _, _)| *f).collect();
+                    self_sources.entries.iter().map(|(f, _, _)| *f).collect();
                 for (file, name, source) in other_sources.iter() {
                     if seen.insert(*file) {
-                        self_sources.push((*file, name.clone(), *source));
+                        self_sources.entries.push((*file, name.clone(), *source));
                     }
                 }
             }
@@ -4229,7 +4662,7 @@ impl fmt::Display for Diagnostic<'_> {
             write!(
                 f,
                 "{}",
-                chain.render(false, self.source.map(|s| s.text), &self.file_name)
+                chain.render(false, self.attached_source().map(|(text, _)| text), &self.file_name)
             )?;
         }
 
@@ -4278,6 +4711,12 @@ pub fn explain_error_code(code_str: &str, use_color: bool) -> String {
 /// indentation choice.
 #[inline]
 fn explain_line_is_code(line: &str) -> bool {
+    // The documented contract is **two spaces or one tab** — the `CODE_TABLE`
+    // format's own indentation.  The previous predicate accepted a *single*
+    // leading space, so a hand-edited body with one-space indentation rendered
+    // as an unwrapped, backgrounded "code" line and broke the column
+    // alignment the whole page shares.  The leniency was invisible precisely
+    // because every registered body happened to be well-formed.
     (line.starts_with("  ") || line.starts_with('\t')) && !line.trim().is_empty()
 }
 
@@ -6002,13 +6441,33 @@ impl SharedSourceTables {
     /// From a freshly built index: the only path that knows the four fields agree.
     pub(crate) fn of(index: &LineIndex<'_>) -> Self {
         let source = index.source();
+        Self::of_with_fp(index, crate::diagnostics::render::source_fingerprint(source))
+    }
+
+    /// From a freshly built index whose content fingerprint is already known.
+    ///
+    /// The caller must pass the fingerprint **of this index's source** — the
+    /// one it computed for the same `&str` it built the index from.  Every
+    /// caller that already holds a fingerprint (the render cache's cold path
+    /// computes one per source and reuses it across the tiers) uses this
+    /// entry, so the source is hashed once per render instead of once per
+    /// table construction.
+    ///
+    /// The invariant "one content, one fingerprint" is what makes the tables
+    /// verifiable: `from_shared` compares the table's fingerprint against the
+    /// source's, and a table built with *another* source's fingerprint would
+    /// make that check compare a value against itself.
+    pub(crate) fn of_with_fp(
+        index: &LineIndex<'_>,
+        fingerprint: crate::diagnostics::render::Fingerprint,
+    ) -> Self {
         Self {
             starts: Arc::clone(index.starts_arc()),
             ascii: index.ascii(),
             char_prefixes: index.char_prefixes_arc().clone(),
             generation: index.generation(),
-            len: source.len(),
-            fingerprint: crate::diagnostics::render::source_fingerprint(source),
+            len: index.source().len(),
+            fingerprint,
         }
     }
 
@@ -6615,7 +7074,21 @@ fn scan_line_starts_and_ascii_capped(
     // Per-line sparse char tables, built here because this scan already touches
     // every byte and computes the high-bit mask per chunk: the old shape rebuilt
     // each line's table lazily inside a `RwLock` write on the render hot path.
-    let mut spans: Vec<(u32, u32)> = Vec::with_capacity(capacity);
+    //
+    // The table is **materialized lazily**: a pure-ASCII source never needs it
+    // (every line's char column is its byte column), and building it eagerly
+    // meant one 8-byte store per line plus an up-to-8 MB transient allocation
+    // for the dominant case — all of it discarded at the end.  The materializing
+    // event is the **first byte ≥ 0x80**, which is exactly the event that clears
+    // the `ascii` flag; the ASCII lines closed before it are backfilled with
+    // their `(MAX, 0)` sentinel, so the table is byte-identical to the eager
+    // shape.  `gate_fired!` reads `spans.len()`, so materialization must
+    // precede it — hence it happens at the top of the high-byte arm.
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    // Lines closed while the source was still provably ASCII: their slots are
+    // backfilled at materialization, so nothing is stored per line until then.
+    let mut ascii_pending: usize = 0;
+    let mut materialized = false;
     // Grown, not pre-sized: the pathological single-line case then allocates only for
     // the entries it has (the pre-size above is what `shrink_to_fit` reclaims for
     // `starts`/`spans`).
@@ -6632,6 +7105,18 @@ fn scan_line_starts_and_ascii_capped(
     // lock-free fast path; only a line the gate actually cut short encodes `(MAX, 1)` "unknown".
     let mut line_gated = false;
 
+    /// Materialize the per-line slot table at the first high byte, backfilling the
+    /// ASCII lines closed so far with their sentinel.
+    macro_rules! materialize_slots {
+        () => {{
+            if !materialized {
+                spans.reserve(capacity);
+                spans.resize(ascii_pending, (u32::MAX, 0));
+                materialized = true;
+            }
+        }};
+    }
+
     /// Close the current line: record its table (`None` for a pure-ASCII line, "unknown" for a
     /// line the high-byte gate cut short).
     macro_rules! close_line {
@@ -6641,8 +7126,19 @@ fn scan_line_starts_and_ascii_capped(
             // throw away the tables built *before* the gate.
             match (line_gated, cur.len()) {
                 (true, _) => spans.push((u32::MAX, 1)),
-                (false, 0) => spans.push((u32::MAX, 0)),
+                (false, 0) => {
+                    if materialized {
+                        spans.push((u32::MAX, 0));
+                    } else {
+                        // Provably ASCII so far: the slot is backfilled when the
+                        // table is materialized, so no store happens per line.
+                        ascii_pending += 1;
+                    }
+                }
                 (false, len) => {
+                    // A line with entries has seen a lead byte, and a lead byte
+                    // materialized the table — so this arm is only reachable after.
+                    debug_assert!(materialized, "a line with entries implies a materialized table");
                     let off = entries.len() as u32;
                     debug_assert_ne!(
                         off,
@@ -6711,18 +7207,24 @@ fn scan_line_starts_and_ascii_capped(
                     starts.push((pos + 1) as u32);
                     close_line!();
                     line_start = (pos + 1) as u32;
-                } else if bytes[pos] & 0xC0 != 0x80 {
-                    // The budget is in *entries* (one per character), so count lead
-                    // bytes only: charging continuation bytes made the effective budget
-                    // 2–4× tighter than documented and forced the on-demand fallback
-                    // earlier on CJK-dense sources.
-                    high_bytes += 1;
-                    if high_bytes > max_high_bytes {
-                        gate_fired!(trusted, line_gated, spans, cur, extra);
-                    } else {
-                        let k = continuation_len(bytes, pos);
-                        extra += k;
-                        cur.push((pos as u32 - line_start, extra));
+                } else {
+                    // Any byte ≥ 0x80 (lead *or* continuation) clears the ASCII fast
+                    // path, so the per-line table is materialized here — before the
+                    // budget check, because `gate_fired!` reads `spans.len()`.
+                    materialize_slots!();
+                    if bytes[pos] & 0xC0 != 0x80 {
+                        // The budget is in *entries* (one per character), so count lead
+                        // bytes only: charging continuation bytes made the effective budget
+                        // 2–4× tighter than documented and forced the on-demand fallback
+                        // earlier on CJK-dense sources.
+                        high_bytes += 1;
+                        if high_bytes > max_high_bytes {
+                            gate_fired!(trusted, line_gated, spans, cur, extra);
+                        } else {
+                            let k = continuation_len(bytes, pos);
+                            extra += k;
+                            cur.push((pos as u32 - line_start, extra));
+                        }
                     }
                 }
             }
@@ -6756,17 +7258,23 @@ fn scan_line_starts_and_ascii_capped(
                 starts.push((pos + 1) as u32);
                 close_line!();
                 line_start = (pos + 1) as u32;
-            } else if bytes[pos] & 0xC0 != 0x80 {
-                // A *lead* byte: charge the entry budget and open one
-                // `(start, cumulative_extra)` entry.  Continuation bytes add no entry and
-                // (per `MAX_PREFIX_HIGH_BYTES`) no budget.
-                high_bytes += 1;
-                if high_bytes > max_high_bytes {
-                    gate_fired!(trusted, line_gated, spans, cur, extra);
-                } else {
-                    let k = continuation_len(bytes, pos);
-                    extra += k;
-                    cur.push((pos as u32 - line_start, extra));
+            } else {
+                // Any byte ≥ 0x80 (lead *or* continuation) clears the ASCII fast
+                // path, so the per-line table is materialized here — before the
+                // budget check, because `gate_fired!` reads `spans.len()`.
+                materialize_slots!();
+                if bytes[pos] & 0xC0 != 0x80 {
+                    // A *lead* byte: charge the entry budget and open one
+                    // `(start, cumulative_extra)` entry.  Continuation bytes add no entry and
+                    // (per `MAX_PREFIX_HIGH_BYTES`) no budget.
+                    high_bytes += 1;
+                    if high_bytes > max_high_bytes {
+                        gate_fired!(trusted, line_gated, spans, cur, extra);
+                    } else {
+                        let k = continuation_len(bytes, pos);
+                        extra += k;
+                        cur.push((pos as u32 - line_start, extra));
+                    }
                 }
             }
         }
@@ -6783,15 +7291,21 @@ fn scan_line_starts_and_ascii_capped(
             starts.push((i + 1) as u32);
             close_line!();
             line_start = (i + 1) as u32;
-        } else if b >= 0x80 && b & 0xC0 != 0x80 {
-            // Lead byte only: the budget is in entries (one per character).
-            high_bytes += 1;
-            if high_bytes > max_high_bytes {
-                gate_fired!(trusted, line_gated, spans, cur, extra);
-            } else {
-                let k = continuation_len(bytes, i);
-                extra += k;
-                cur.push((i as u32 - line_start, extra));
+        } else if b >= 0x80 {
+            // Any byte ≥ 0x80 clears the ASCII fast path: materialize the per-line
+            // table before the budget check, because `gate_fired!` reads
+            // `spans.len()`.
+            materialize_slots!();
+            if b & 0xC0 != 0x80 {
+                // Lead byte only: the budget is in entries (one per character).
+                high_bytes += 1;
+                if high_bytes > max_high_bytes {
+                    gate_fired!(trusted, line_gated, spans, cur, extra);
+                } else {
+                    let k = continuation_len(bytes, i);
+                    extra += k;
+                    cur.push((i as u32 - line_start, extra));
+                }
             }
         }
         i += 1;
@@ -6819,19 +7333,21 @@ fn scan_line_starts_and_ascii_capped(
     // The final line: `starts` begins with line 0 and gains one entry per newline,
     // so this leaves `prefixes.len() == starts.len()` — with or without the gate.
     close_line!();
+    if !materialized {
+        // Pure ASCII: no byte ≥ 0x80 was seen, so no per-line table was built at
+        // all — and none is needed, because every line's char column is its byte
+        // column.  `AllAscii` is the complete answer.
+        debug_assert!(
+            ascii,
+            "a source with a high byte must have materialized the per-line table"
+        );
+        return (starts, ascii, hash, LinePrefixTables::AllAscii);
+    }
     debug_assert_eq!(spans.len(), starts.len(), "one prefix slot per line");
     if trusted == usize::MAX {
         trusted = spans.len();
     }
     debug_assert!(trusted <= spans.len());
-    if ascii {
-        // The scan built the slots while it still did not know the whole source was ASCII;
-        // retain nothing.  Every line's char column is its byte column, so `AllAscii` is
-        // the complete answer and the 8 B/line slot table is pure dead weight.
-        drop(spans);
-        drop(entries);
-        return (starts, ascii, hash, LinePrefixTables::AllAscii);
-    }
     spans.shrink_to_fit();
     entries.shrink_to_fit();
     (

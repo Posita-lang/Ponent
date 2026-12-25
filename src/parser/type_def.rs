@@ -8,7 +8,7 @@ use crate::lexer::Token;
 use crate::lexer::literal::parse_string_literal;
 use crate::symbol::Symbol;
 
-impl<'src, 'input> Parser<'src, 'input> {
+impl<'src, 'input, A: ParseArenaSource<'input>> Parser<'src, 'input, A> {
     // -------------------------------------------------------------------------
     // Main `type` definition entry
     // -------------------------------------------------------------------------
@@ -18,7 +18,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         attributes: Vec<Attribute<'input>>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
@@ -28,7 +28,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     "after `type`, a type name (identifier) is expected — e.g. `type MyType = ...`",
                 )
                 .with_suggestion("add a type name after `type`, e.g. `type MyType = Int<32>;`")
-                .with_span(self.span())),
+                .with_span(self.current_span())),
         };
         let params = if self
             .restrictions
@@ -41,13 +41,18 @@ impl<'src, 'input> Parser<'src, 'input> {
         };
         self.expect(Token::Assign)?;
         let mut ty = if let Some(Token::Ident(s)) = self.peek().clone() {
-            if s.eq_str("struct") {
+            if s.eq_str("struct") && matches!(self.peek_next(), Some(Token::LBrace)) {
                 self.advance();
                 return self.parse_struct_def(start, name, params, attributes, bump);
-            } else if s.eq_str("impl") {
+            } else if s.eq_str("impl")
+                && !matches!(
+                    self.peek_next(),
+                    Some(Token::Semicolon | Token::With | Token::Where | Token::Pipe) | None
+                )
+            {
                 self.advance();
                 return self.parse_opaque_def(start, name, params, attributes, bump);
-            } else if s.eq_str("enum") {
+            } else if s.eq_str("enum") && matches!(self.peek_next(), Some(Token::LBrace)) {
                 self.advance();
                 return self.parse_enum_def(start, name, params, attributes, bump);
             } else {
@@ -63,7 +68,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             ty = Type::WhereShorthand {
                 base: Self::alloc_shared(bump, ty),
                 invariant: Self::alloc_shared(bump, invariant),
-                span: Span::new(self.file_id, start, self.span().end),
+                span: Span::new(self.file_id, start, self.last_span().end),
             };
         }
 
@@ -75,7 +80,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
             ty = Type::Union(
                 bump.alloc_slice_clone(&types),
-                Span::new(self.file_id, start, self.span().end),
+                Span::new(self.file_id, start, self.last_span().end),
             );
         }
 
@@ -83,7 +88,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         if matches!(self.peek(), Some(Token::Semicolon)) {
             self.advance();
         }
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::TypeDef {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
@@ -114,6 +119,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.advance();
                 break;
             }
+            let field_start = self.current_span().start;
             let field_name = match self.advance() {
                 Some(Token::Ident(n)) => n,
                 _ => {
@@ -121,7 +127,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_code_str(ErrCode::E004)
                         .with_help("struct fields must have a name — e.g. `name: String`")
                         .with_suggestion("add a field name like `name`, `age`, or `value`")
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                 }
             };
             self.expect(Token::Colon)?;
@@ -129,6 +135,23 @@ impl<'src, 'input> Parser<'src, 'input> {
             let default = if matches!(self.peek(), Some(Token::Assign)) {
                 self.advance();
                 Some(self.parse_expr(bump)?)
+            } else if matches!(self.peek(), Some(Token::With)) {
+                self.advance();
+                match self.advance() {
+                    Some(Token::Default) => {
+                        self.expect(Token::Assign)?;
+                        Some(self.parse_expr(bump)?)
+                    }
+                    other => {
+                        return Err(Diagnostic::error(format!(
+                            "expected `default` after `with` on a struct field, found {:?}",
+                            other
+                        ))
+                        .with_code_str(ErrCode::E004)
+                        .with_help("struct field defaults are written `field: Type with default = expr`")
+                        .with_span(self.current_span()));
+                    }
+                }
             } else {
                 None
             };
@@ -136,7 +159,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 name: field_name,
                 ty: field_ty,
                 default,
-                span: Span::new(self.file_id, start, self.span().end),
+                span: Span::new(self.file_id, field_start, self.last_span().end),
             });
             if matches!(self.peek(), Some(Token::Comma)) {
                 self.advance();
@@ -146,7 +169,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
         }
         let modifiers = self.parse_type_modifiers(bump)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::TypeDef {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
@@ -178,7 +201,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         if matches!(self.peek(), Some(Token::Semicolon)) {
             self.advance();
         }
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::TypeDef {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
@@ -209,6 +232,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.advance();
                 break;
             }
+            let v_start = self.current_span().start;
             let v_name = match self.advance() {
                 Some(Token::Ident(n)) => n,
                 _ => {
@@ -216,7 +240,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_code_str(ErrCode::E004)
                         .with_help("enum variants must have a name — e.g. `enum { A, B }`")
                         .with_suggestion("add a variant name like `VariantA`, `None`, or `Some`")
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                 }
             };
             let mut variant_exists_params = Vec::new();
@@ -232,13 +256,13 @@ impl<'src, 'input> Parser<'src, 'input> {
                                     "expected type variable name in `exists` clause, found {:?}",
                                     tok
                                 ))
-                                .with_span(self.span()));
+                                .with_span(self.current_span()));
                             }
                             None => {
                                 return Err(Diagnostic::error(
                                     "unexpected end of file in `exists` clause",
                                 )
-                                .with_span(self.span()));
+                                .with_span(self.current_span()));
                             }
                         }
                         match self.peek() {
@@ -255,7 +279,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                     "expected `:` after `exists` variable list",
                                 )
                                 .with_help("use `exists X: Type` or `exists X, Y: Type` syntax")
-                                .with_span(self.span()));
+                                .with_span(self.current_span()));
                             }
                         }
                     }
@@ -264,7 +288,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 if !variant_exists_params.is_empty() && matches!(self.peek(), Some(Token::Comma)) {
                     return Err(Diagnostic::error("expected `)` after the `exists` variable type")
                         .with_help("multiple `exists` variables share ONE type — use `exists X, Y: Type` (comma-separated names, then a single `:` and one type), not `exists X: T, exists Y: T`")
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                 }
                 self.expect(Token::RParen)?;
                 Some(ty)
@@ -282,7 +306,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 payload,
                 eq_spec,
                 exists_params: variant_exists_params,
-                span: Span::new(self.file_id, start, self.span().end),
+                span: Span::new(self.file_id, v_start, self.last_span().end),
             });
             if matches!(self.peek(), Some(Token::Comma)) {
                 self.advance();
@@ -311,7 +335,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             "`missing_match` expects a string literal — e.g. `with missing_match = \"message\"`",
                         )
                         .with_suggestion("use a string literal like `\"not all variants covered\"`")
-                        .with_span(self.span()))
+                        .with_span(self.current_span()))
                     }
                 },
                 _ => {
@@ -321,7 +345,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             "`missing_match` expects a string literal — e.g. `with missing_match = \"message\"`",
                         )
                         .with_suggestion("use a string literal like `\"not all variants covered\"`")
-                        .with_span(self.span()))
+                        .with_span(self.current_span()))
                 }
             };
             self.expect(Token::Semicolon)?;
@@ -330,7 +354,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             None
         };
         let enum_modifiers = self.parse_type_modifiers(bump)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::TypeDef {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
@@ -366,14 +390,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                     .with_code_str(ErrCode::E004)
                     .with_help("GADT constraints use `Param == ConcreteType` syntax")
                     .with_suggestion("use `T == Int<32>` where `T` is a type parameter of the enum")
-                    .with_span(self.span()));
+                    .with_span(self.current_span()));
                 }
                 None => {
                     return Err(
                         Diagnostic::error("unexpected end of file in GADT constraint")
                             .with_code_str(ErrCode::E002)
                             .with_help("GADT constraints use `Param == ConcreteType` syntax")
-                            .with_span(self.span()),
+                            .with_span(self.current_span()),
                     );
                 }
             };
@@ -403,11 +427,14 @@ impl<'src, 'input> Parser<'src, 'input> {
         while matches!(self.peek(), Some(Token::With)) {
             self.advance();
             match self.peek() {
-                Some(Token::Ident(_)) | Some(Token::Default) | Some(Token::NoDefault) => {
+                Some(Token::Ident(_))
+                | Some(Token::Default)
+                | Some(Token::NoDefault)
+                | Some(Token::Validate) => {
                     let tok = self.advance().ok_or_else(|| Diagnostic::error("unexpected token")
                         .with_code_str(ErrCode::E003)
                         .with_help("expected a type modifier name (`overflow`, `validate`, `default`, `no_default`) after `with`")
-                        .with_span(Span::new(self.file_id, 0, 0)))?;
+                        .with_span(self.current_span()))?;
                     match tok {
                         Token::Ident(ref s) if s.eq_str("overflow") => {
                             self.expect(Token::Assign)?;
@@ -420,16 +447,16 @@ impl<'src, 'input> Parser<'src, 'input> {
                                     .with_code_str(ErrCode::E007)
                                     .with_help("`overflow` policy must be one of: `wrap`, `saturate`, `trap`, or `ieee` (floats only)")
                                     .with_suggestion("use one of: `wrap`, `saturate`, `trap`, or `ieee`")
-                                    .with_span(self.span())),
+                                    .with_span(self.current_span())),
                             };
                             modifiers.push(TypeModifier::Overflow(policy));
                             if matches!(self.peek(), Some(Token::Semicolon)) {
                                 self.advance();
                             }
                         }
-                        Token::Ident(ref s) if s.eq_str("validate") => {
+                        Token::Validate => {
                             self.expect(Token::Assign)?;
-                            let closure = self.parse_closure(self.span().start, bump)?;
+                            let closure = self.parse_closure(self.current_span().start, bump)?;
                             modifiers.push(TypeModifier::Validate(closure));
                             if matches!(self.peek(), Some(Token::Semicolon)) {
                                 self.advance();
@@ -450,28 +477,42 @@ impl<'src, 'input> Parser<'src, 'input> {
                             }
                         }
                         _ => {
-                            while !matches!(
-                                self.peek(),
-                                Some(Token::Semicolon) | Some(Token::RBrace) | None
-                            ) {
-                                self.advance();
-                            }
-                            if matches!(self.peek(), Some(Token::Semicolon)) {
-                                self.advance();
-                            }
+                            let found = match self.peek() {
+                                Some(tok) => format!("{:?}", tok),
+                                None => "end of file".to_string(),
+                            };
+                            return Err(Diagnostic::error(format!(
+                                "unknown type modifier `{}`",
+                                found
+                            ))
+                            .with_code_str(ErrCode::E004)
+                            .with_help(
+                                "supported modifiers are `overflow`, `validate`, `default`, `no_default`",
+                            )
+                            .with_suggestion(
+                                "use one of: `with overflow = trap|wrap|saturate|ieee`, `with validate = || ...`, `with default = ...`, or `with no_default`",
+                            )
+                            .with_span(self.current_span()));
                         }
                     }
                 }
                 _ => {
-                    while !matches!(
-                        self.peek(),
-                        Some(Token::Semicolon) | Some(Token::RBrace) | None
-                    ) {
-                        self.advance();
-                    }
-                    if matches!(self.peek(), Some(Token::Semicolon)) {
-                        self.advance();
-                    }
+                    let found = match self.peek() {
+                        Some(tok) => format!("{:?}", tok),
+                        None => "end of file".to_string(),
+                    };
+                    return Err(Diagnostic::error(format!(
+                        "expected a type modifier after `with`, found {}",
+                        found
+                    ))
+                    .with_code_str(ErrCode::E004)
+                    .with_help(
+                        "supported modifiers are `overflow`, `validate`, `default`, `no_default`",
+                    )
+                    .with_suggestion(
+                        "add a modifier after `with`, e.g. `with overflow = trap`",
+                    )
+                    .with_span(self.current_span()));
                 }
             }
         }
@@ -487,7 +528,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         mut attributes: Vec<Attribute<'input>>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
             Some(tok) => match self.keyword_to_ident(&tok) {
@@ -496,14 +537,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                     return Err(Diagnostic::error("expected a layout alias name")
                         .with_code_str(ErrCode::E004)
                         .with_help("`layout` must be followed by an identifier, e.g. `layout MmioLayout { ... }`")
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                 }
             },
             None => {
                 return Err(
                     Diagnostic::error("unexpected end of file in layout definition")
                         .with_code_str(ErrCode::E002)
-                        .with_span(self.span()),
+                        .with_span(self.current_span()),
                 );
             }
         };
@@ -525,8 +566,9 @@ impl<'src, 'input> Parser<'src, 'input> {
                     .with_code_str(ErrCode::E004)
                     .with_help("SYNTAX.md terminates the layout attribute list with a semicolon before `}`")
                     .with_suggestion("add `;` before `}`")
-                    .with_span(self.span()));
+                    .with_span(self.current_span()));
             }
+            let attr_start = self.current_span().start;
             let attr_name = match self.advance() {
                 Some(Token::Ident(name)) => name,
                 Some(tok) => match self.keyword_to_ident(&tok) {
@@ -535,7 +577,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         return Err(Diagnostic::error("expected a layout attribute name")
                             .with_code_str(ErrCode::E004)
                             .with_help("layout attributes are built-in names such as `packed`, `align(N)`, or `C`")
-                            .with_span(self.span()));
+                            .with_span(self.current_span()));
                     }
                 },
                 None => break,
@@ -551,7 +593,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 let arg = match *self.peek() {
                     Some(Token::Ident(name)) => {
                         self.advance();
-                        crate::ast::Expr::Ident(name, self.span())
+                        crate::ast::Expr::Ident(name, self.last_span())
                     }
                     Some(Token::IntLiteral(_) | Token::HexLiteral(_) | Token::BinLiteral(_)) => {
                         self.parse_literal(bump)?
@@ -559,7 +601,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     Some(tok) => match self.keyword_to_ident(&tok) {
                         Some(sym) => {
                             self.advance();
-                            crate::ast::Expr::Ident(sym, self.span())
+                            crate::ast::Expr::Ident(sym, self.last_span())
                         }
                         None => {
                             return Err(Diagnostic::error("expected a layout attribute argument")
@@ -568,13 +610,13 @@ impl<'src, 'input> Parser<'src, 'input> {
                                     "layout attribute arguments are names (e.g. `lsb_to_msb`) \
                                      or integers (e.g. `align(8)`)",
                                 )
-                                .with_span(self.span()));
+                                .with_span(self.current_span()));
                         }
                     },
                     None => {
                         return Err(Diagnostic::error("expected a layout attribute argument")
                             .with_code_str(ErrCode::E004)
-                            .with_span(self.span()));
+                            .with_span(self.current_span()));
                     }
                 };
                 args.push(arg);
@@ -584,11 +626,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                 name: attr_name,
                 args,
                 named_args: Vec::new(),
-                span: Span::new(self.file_id, start, self.span().end),
+                span: Span::new(self.file_id, attr_start, self.last_span().end),
             });
         }
         self.expect(Token::RBrace)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::LayoutDef {
             name,
             attributes: bump.alloc_slice_clone(&attributes),
@@ -619,7 +661,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         name,
                         bounds: &[],
                         kind: TypeParamKind::Type,
-                        span: self.span(),
+                        span: self.last_span(),
                     });
                     if matches!(self.peek(), Some(Token::Comma)) {
                         self.advance();
@@ -630,14 +672,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                         return Err(Diagnostic::error(
                             "expected `,` or `>` in capture parameter list",
                         )
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                     }
                 }
                 _ => {
                     return Err(Diagnostic::error(
                         "expected capture parameter name or `>` in `set auto<...>`",
                     )
-                    .with_span(self.span()));
+                    .with_span(self.current_span()));
                 }
             }
         }

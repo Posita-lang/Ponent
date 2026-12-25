@@ -23,7 +23,7 @@ fn item_pub_flag_mut<'a, 'input>(item: &'a mut Item<'input>) -> Option<&'a mut b
     }
 }
 
-impl<'src, 'input> Parser<'src, 'input> {
+impl<'src, 'input, A: ParseArenaSource<'input>> Parser<'src, 'input, A> {
     // -------------------------------------------------------------------------
     // Item dispatch
     // -------------------------------------------------------------------------
@@ -45,9 +45,9 @@ impl<'src, 'input> Parser<'src, 'input> {
                         return Err(Diagnostic::error("duplicate `pub` modifier")
                             .with_code_str(ErrCode::E004)
                             .with_help("write `pub` once before the declaration")
-                            .with_span(self.span()));
+                            .with_span(self.current_span()));
                     }
-                    pub_span = Some(self.span());
+                    pub_span = Some(self.current_span());
                     self.advance();
                 }
                 _ => break,
@@ -105,7 +105,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 )
                 .with_code_str(ErrCode::E003)
                 .with_help("top-level bindings are immutable `const` or `static` declarations")
-                .with_span(self.span()));
+                .with_span(self.current_span()));
             }
             Some(Token::Layout) => {
                 self.advance();
@@ -117,7 +117,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 let mut diag = Diagnostic::error(format!("unexpected token at top level: {}", tok.as_ref().map(|t| t.to_user_string()).unwrap_or_else(|| "end of file".into())))
                     .with_code_str(ErrCode::E003)
                     .with_help("only items (`def`, `const`, `static`, `type`, `trait`, `import`, `edition`, `constraint`, `extern`, `impl`, `comptime`, `async`, `layout`, `generate`) are allowed at the top level")
-                    .with_span(self.span());
+                    .with_span(self.current_span());
                 if let Some(Token::Ident(name)) = &tok {
                     // Reuse the parser-owned suggestion buffers (error path;
                     // avoids re-allocating the char/DP vectors per diagnostic).
@@ -137,7 +137,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     // Carry the offending token's span: a zero span made the
                     // error item anchor at offset 0, so doc comments attached
                     // to it and IDE navigation pointed at the file start.
-                    let err_span = self.span();
+                    let err_span = self.current_span();
                     self.skip_to_next_top_level();
                     return Ok(Item::Error(err_span));
                 }
@@ -170,7 +170,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         attributes: Vec<Attribute<'input>>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let trusted = if matches!(self.peek(), Some(Token::At)) {
             let attr = self.parse_attribute(bump)?;
@@ -194,7 +194,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_code_str(ErrCode::E004)
                         .with_help("for functions, use `@trusted comptime def f(...) { ... }` — `@trusted` should appear before `comptime`")
                         .with_suggestion("move `@trusted` before `comptime`: `@trusted comptime def f(...) { ... }`")
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                 }
                 self.advance();
                 self.with_restrictions(ParseRestrictions::ALLOW_TYPE_PARAMS, |this| {
@@ -202,11 +202,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                 })
             }
             Some(Token::LBracket) => {
-                let start = self.span().start;
+                let start = self.current_span().start;
                 self.advance();
                 let mut captures = bumpalo::collections::Vec::with_capacity_in(4, bump);
                 loop {
-                    let name_span = self.span();
+                    let name_span = self.current_span();
                     match self.peek() {
                         Some(Token::RBracket) => {
                             self.advance();
@@ -226,7 +226,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                         other
                                     ))
                                     .with_code_str(ErrCode::E005)
-                                    .with_span(self.span()));
+                                    .with_span(self.current_span()));
                                 }
                             }
                         }
@@ -236,7 +236,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 other
                             ))
                             .with_code_str(ErrCode::E005)
-                            .with_span(self.span()));
+                            .with_span(self.current_span()));
                         }
                     }
                 }
@@ -256,7 +256,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.expect(Token::LBrace)?;
                 let body = self.parse_block(bump)?;
                 self.expect(Token::RBrace)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Item::ComptimeBlock {
                     captures: captures.into_bump_slice(),
                     trusted,
@@ -266,11 +266,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                 })
             }
             Some(Token::LBrace) => {
-                let start = self.span().start;
+                let start = self.current_span().start;
                 self.expect(Token::LBrace)?;
                 let body = self.parse_block(bump)?;
                 self.expect(Token::RBrace)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Item::ComptimeBlock {
                     captures: &[],
                     trusted,
@@ -285,7 +285,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     .with_code_str(ErrCode::E004)
                     .with_help("`comptime` must be followed by `def` (to declare a comptime function) or `{` (to start a comptime block)")
                     .with_suggestion("try `comptime def name(...) { ... }` for a comptime function, or `comptime { ... }` for a comptime block")
-                    .with_span(self.span()))
+                    .with_span(self.current_span()))
             }
         }
     }
@@ -301,13 +301,18 @@ impl<'src, 'input> Parser<'src, 'input> {
         is_async: bool,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        // `def` was consumed by the caller (`parse_item` / `comptime` /
+        // `async def`); the declaration span must start at that keyword,
+        // not at the function name. Doc anchors point at the first token of
+        // the item (`def`), so starting at the name would place the anchor
+        // outside the item span and lose all attached docs.
+        let start = self.last_span().start;
         let name = match self.advance() {
             Some(Token::Ident(name)) => {
                 if name.eq_str("layout_of") {
                     return Err(Diagnostic::error("`layout_of` is a reserved identifier and cannot be used as a function name")
                         .with_code_str(ErrCode::E004)
-                        .with_span(self.span())
+                        .with_span(self.current_span())
                         .with_help("`layout_of` is a built-in comptime intrinsic that reports a type's layout")
                         .with_suggestion("rename the function to something else, or use `layout_of!(Type)` syntax to invoke the builtin"));
                 }
@@ -317,12 +322,12 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E004)
                 .with_help("a function name must follow `def` — use a valid identifier")
                 .with_suggestion("use a valid identifier like `my_function` — keywords cannot be used as function names")
-                .with_span(self.span())),
+                .with_span(self.current_span())),
             None => return Err(Diagnostic::error("unexpected end of file in function definition")
                 .with_code_str(ErrCode::E002)
                 .with_help("function definition is incomplete — expected a name after `def`")
                 .with_suggestion("add a function name after `def`, e.g. `def main() { ... }`")
-                .with_span(self.span())),
+                .with_span(self.current_span())),
         };
         let type_params = if self
             .restrictions
@@ -394,7 +399,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         } else {
             None
         };
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::FunctionDef {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
@@ -421,7 +426,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         attributes: Vec<Attribute<'input>>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let name =
             match self.advance() {
@@ -432,7 +437,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     .with_suggestion(
                         "add a trait name after `trait`, e.g. `trait MyTrait { def foo(&self); }`",
                     )
-                    .with_span(self.span())),
+                    .with_span(self.current_span())),
             };
         let type_params = if matches!(self.peek(), Some(Token::Lt)) {
             self.parse_type_params(bump)?
@@ -476,24 +481,36 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 .with_code_str(ErrCode::E004)
                                 .with_help("`type` in a trait body must be followed by a name — e.g. `type Output;`")
                                 .with_suggestion("add an associated type name, e.g. `type Output;` or `type Item = Int<32>;`")
-                                .with_span(self.span())),
+                                .with_span(self.current_span())),
                         };
-                        let lifetime_params = self.parse_associated_type_lifetime_params()?;
+                        let (lifetime_params, const_params) =
+                            self.parse_associated_type_lifetime_params(bump)?;
+                        let mut where_clause = if matches!(self.peek(), Some(Token::Where)) {
+                            Some(self.parse_where_clause(bump)?)
+                        } else {
+                            None
+                        };
                         let default = if matches!(self.peek(), Some(Token::Assign)) {
                             self.advance();
                             Some(self.parse_type(bump)?)
                         } else {
                             None
                         };
+                        if where_clause.is_none() && matches!(self.peek(), Some(Token::Where)) {
+                            where_clause = Some(self.parse_where_clause(bump)?);
+                        }
                         self.expect(Token::Semicolon)?;
                         associated_types.push(AssociatedType {
                             name: assoc_name,
                             lifetime_params,
+                            const_params,
+                            where_clause,
                             default,
-                            span: Span::new(self.file_id, start, self.span().end),
+                            span: Span::new(self.file_id, start, self.last_span().end),
                         });
                     }
                     Some(Token::Def) => {
+                        let method_start = self.current_span().start;
                         self.advance();
                         let method_name = match self.advance() {
                             Some(Token::Ident(n)) => n,
@@ -501,10 +518,17 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 .with_code_str(ErrCode::E004)
                                 .with_help("`def` in a trait body must be followed by a method name")
                                 .with_suggestion("add a method name after `def`, e.g. `def method_name(&self) -> Int<32>;`")
-                                .with_span(self.span())),
+                                .with_span(self.current_span())),
+                        };
+                        let method_type_params = if matches!(self.peek(), Some(Token::Lt)) {
+                            self.parse_type_params(bump)?
+                        } else {
+                            Vec::new()
                         };
                         self.expect(Token::LParen)?;
                         let mut params = bumpalo::collections::Vec::with_capacity_in(4, bump);
+                        let mut param_grades: Vec<(Symbol, crate::grade::GradeBound, &'input Expr<'input>)> =
+                            Vec::new();
                         loop {
                             match self.peek() {
                                 Some(Token::RParen) => { self.advance(); break; }
@@ -526,7 +550,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                     params.push(param);
                                 }
                                 _ => {
-                                    let param = self.parse_param(bump, None)?;
+                                    let param = self.parse_param(bump, Some(&mut param_grades))?;
                                     params.push(param);
                                 }
                             }
@@ -537,11 +561,17 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 break;
                             }
                         }
+                        let mut method_attributes = Vec::new();
+                        self.push_consume_attribute(
+                            &mut method_attributes,
+                            &param_grades,
+                            Span::new(self.file_id, method_start, method_start),
+                        );
                         let return_type = if matches!(self.peek(), Some(Token::Arrow)) {
                             self.advance();
                             self.parse_type(bump)?
                         } else {
-                            Type::Never(self.span())
+                            Type::Never(self.current_span())
                         };
                         let mut contracts = Vec::new();
                         while matches!(
@@ -565,22 +595,24 @@ impl<'src, 'input> Parser<'src, 'input> {
                         };
                         methods.push(TraitMethod {
                             name: method_name,
+                            type_params: method_type_params,
                             params: params.into_bump_slice(),
                             return_type,
+                            attributes: method_attributes,
                             body,
                             contracts: bump.alloc_slice_clone(&contracts),
-                            span: Span::new(self.file_id, start, self.span().end),
+                            span: Span::new(self.file_id, start, self.last_span().end),
                         });
                     }
                     _ => return Err(Diagnostic::error("expected 'type' or 'def' in trait body")
                         .with_code_str(ErrCode::E004)
                         .with_help("trait bodies can contain `type` (associated types) or `def` (method signatures)")
                         .with_suggestion("use `type AssocType;` for an associated type or `def method(&self);` for a method")
-                        .with_span(self.span())),
+                        .with_span(self.current_span())),
                 }
             }
         }
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::TraitDef {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
@@ -603,7 +635,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         attributes: Vec<Attribute<'input>>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let type_params = if matches!(self.peek(), Some(Token::Lt)) {
             self.parse_type_params(bump)?
@@ -643,24 +675,32 @@ impl<'src, 'input> Parser<'src, 'input> {
                     _ => return Err(Diagnostic::error("expected associated type name")
                         .with_code_str(ErrCode::E004)
                         .with_help("`type` in an impl block must be followed by a name — e.g. `type Output = Int<32>;`")
-                        .with_span(self.span())),
+                        .with_span(self.current_span())),
                 };
-                let lifetime_params = self.parse_associated_type_lifetime_params()?;
+                let (lifetime_params, const_params) =
+                    self.parse_associated_type_lifetime_params(bump)?;
                 self.expect(Token::Assign)?;
                 let assoc_ty = self.parse_type(bump)?;
+                let where_clause = if matches!(self.peek(), Some(Token::Where)) {
+                    Some(self.parse_where_clause(bump)?)
+                } else {
+                    None
+                };
                 self.expect(Token::Semicolon)?;
                 associated_types.push(AssociatedType {
                     name: assoc_name,
                     lifetime_params,
+                    const_params,
+                    where_clause,
                     default: Some(assoc_ty),
-                    span: Span::new(self.file_id, start, self.span().end),
+                    span: Span::new(self.file_id, start, self.last_span().end),
                 });
             } else {
                 methods.push(self.parse_impl_method(bump)?);
             }
         }
         self.expect(Token::RBrace)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::ImplBlock {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
@@ -681,10 +721,15 @@ impl<'src, 'input> Parser<'src, 'input> {
         while matches!(self.peek(), Some(Token::At)) {
             attributes.push(self.parse_attribute(bump)?);
         }
-        if matches!(self.peek(), Some(Token::Def)) {
-            self.advance();
+        let start = self.current_span().start;
+        if !matches!(self.peek(), Some(Token::Def)) {
+            return Err(Diagnostic::error("expected `def` before impl method name")
+                .with_code_str(ErrCode::E004)
+                .with_help("impl methods are declared with `def name(...) -> Type { ... }`")
+                .with_suggestion("write `def method_name(...)` inside the impl block")
+                .with_span(self.current_span()));
         }
-        let start = self.span().start;
+        self.advance();
         let name =
             match self.advance() {
                 Some(Token::Ident(name)) => name,
@@ -696,7 +741,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     .with_code_str(ErrCode::E004)
                     .with_help("a method name must follow `def` in an impl block")
                     .with_suggestion("use a valid identifier like `my_method` for the method name")
-                    .with_span(self.span()));
+                    .with_span(self.current_span()));
                 }
                 None => return Err(Diagnostic::error(
                     "unexpected end of file in method definition",
@@ -706,8 +751,13 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_suggestion(
                     "add a method name after `def`, e.g. `def process(&mut self) { ... }`",
                 )
-                .with_span(self.span())),
+                .with_span(self.current_span())),
             };
+        let type_params = if matches!(self.peek(), Some(Token::Lt)) {
+            self.parse_type_params(bump)?
+        } else {
+            Vec::new()
+        };
         self.expect(Token::LParen)?;
         let mut params = bumpalo::collections::Vec::with_capacity_in(4, bump);
         // Method parameters carry grades exactly like free-function parameters; the checker uses them
@@ -755,7 +805,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             self.advance();
             self.parse_type(bump)?
         } else {
-            Type::Never(self.span())
+            Type::Never(self.current_span())
         };
         // A method's contracts sit exactly where a free function's do: after the return type, before the
         // body (or the `;` of a trait declaration).
@@ -782,9 +832,10 @@ impl<'src, 'input> Parser<'src, 'input> {
             self.expect(Token::Semicolon)?;
             None
         };
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(ImplMethod {
             name,
+            type_params,
             attributes,
             params: params.into_bump_slice(),
             return_type,
@@ -802,10 +853,25 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Param<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         let has_ampersand = matches!(self.peek(), Some(Token::Ampersand));
+        let mut lifetime: Option<Symbol> = None;
         let mutable = if has_ampersand {
             self.advance();
+            if matches!(self.peek(), Some(Token::Apostrophe)) {
+                self.advance();
+                match self.advance() {
+                    Some(Token::Ident(name)) => {
+                        lifetime = Some(Symbol::intern_prefixed('\'', name.as_str()));
+                    }
+                    _ => {
+                        return Err(Diagnostic::error("expected lifetime name after `'`")
+                            .with_code_str(ErrCode::E004)
+                            .with_help("reference lifetimes use `'name` syntax — e.g. `&'a self`")
+                            .with_span(self.current_span()));
+                    }
+                }
+            }
             let m = matches!(self.peek(), Some(Token::Mut));
             if m {
                 self.advance();
@@ -816,7 +882,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         };
         match self.advance() {
             Some(Token::Ident(s)) if s.eq_str("self") => {
-                let end = self.span().end;
+                let end = self.last_span().end;
                 let ty: Type<'input> = if has_ampersand {
                     Type::Reference {
                         inner: Self::alloc_shared(
@@ -827,7 +893,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             ),
                         ),
                         mutable,
-                        lifetime: None,
+                        lifetime,
                         span: Span::new(self.file_id, start, end),
                     }
                 } else {
@@ -844,7 +910,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 })
             }
             Some(Token::SelfKw) => {
-                let end = self.span().end;
+                let end = self.last_span().end;
                 let ty: Type<'input> = if has_ampersand {
                     Type::Reference {
                         inner: Self::alloc_shared(
@@ -855,7 +921,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             ),
                         ),
                         mutable,
-                        lifetime: None,
+                        lifetime,
                         span: Span::new(self.file_id, start, end),
                     }
                 } else {
@@ -875,7 +941,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E004)
                 .with_help("method parameters must start with `self`, `&self`, or `&mut self`")
                 .with_suggestion("try `self`, `&self`, or `&mut self` as the first parameter")
-                .with_span(self.span())),
+                .with_span(self.current_span())),
         }
     }
 
@@ -897,7 +963,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         if !matches!(self.peek(), Some(Token::At)) {
             return Ok(None);
         }
-        let span = self.span();
+        let span = self.current_span();
         self.advance(); // `@`
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
@@ -950,7 +1016,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                      `comptime` call (`capacity()`)",
                 )
                 .with_suggestion("write `@consume(1)`, `@consume(<= 2)`, or `@consume(<= N)`")
-                .with_span(self.span()));
+                .with_span(self.current_span()));
         }
         Ok(Some((bound, expr)))
     }
@@ -994,7 +1060,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         bump: &'input bumpalo::Bump,
         mut grades: Option<&mut Vec<(Symbol, crate::grade::GradeBound, &'input Expr<'input>)>>,
     ) -> Result<Param<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         let grade = self.parse_param_grade(bump)?;
         if grade.is_some() && grades.is_none() {
             return Err(Diagnostic::error(
@@ -1006,7 +1072,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                  body to check against",
             )
             .with_suggestion("move the parameter to a `def`, or drop the `@consume` annotation")
-            .with_span(self.span()));
+            .with_span(self.current_span()));
+        }
+        let variadic = matches!(self.peek(), Some(Token::Ellipsis));
+        if variadic {
+            self.advance();
         }
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
@@ -1018,7 +1088,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_suggestion(
                             "use a valid identifier like `x` or `value` for the parameter",
                         )
-                        .with_span(self.span()),
+                        .with_span(self.current_span()),
                 );
             }
             None => {
@@ -1029,7 +1099,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             "parameter list is incomplete — expected a parameter name or `)`",
                         )
                         .with_suggestion("close the parameter list with `)` or add more parameters")
-                        .with_span(self.span()),
+                        .with_span(self.current_span()),
                 );
             }
         };
@@ -1040,19 +1110,37 @@ impl<'src, 'input> Parser<'src, 'input> {
                 grades.push((name, bound, expr));
             }
         }
-        let ty = if matches!(self.peek(), Some(Token::Colon)) {
+        let mut ty = if matches!(self.peek(), Some(Token::Colon)) {
             self.advance();
             Some(self.parse_type(bump)?)
         } else {
             None
         };
+        if variadic {
+            let Some(inner_ty) = ty.take() else {
+                return Err(Diagnostic::error(
+                    "variadic parameter requires a type annotation",
+                )
+                .with_code_str(ErrCode::E004)
+                .with_help("variadic parameters are written `...args: T` and have type `&[T]` inside the body")
+                .with_span(self.current_span()));
+            };
+            let span = Span::new(self.file_id, start, self.last_span().end);
+            let slice_ty = Type::Slice(Self::alloc_shared(bump, inner_ty), span);
+            ty = Some(Type::Reference {
+                inner: Self::alloc_shared(bump, slice_ty),
+                mutable: false,
+                lifetime: None,
+                span,
+            });
+        }
         let default = if matches!(self.peek(), Some(Token::Assign)) {
             self.advance();
             Some(self.parse_expr(bump)?)
         } else {
             None
         };
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Param {
             name,
             ty,
@@ -1069,7 +1157,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Contract<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         match self.advance().ok_or_else(|| Diagnostic::error("unexpected token")
             .with_code_str(ErrCode::E003)
             .with_help("unexpected syntax in contract — expected `requires`, `ensures`, `invariant`, `decreases`, or `terminates`")
@@ -1077,7 +1165,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         {
             Token::Requires => {
                 let expr = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| this.parse_expr(bump))?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Contract::Requires(
                     Self::alloc_shared(bump, expr),
                     Span::new(self.file_id, start, end),
@@ -1096,7 +1184,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 .with_code_str(ErrCode::E004)
                                 .with_help("`ensures on_timeout` must be followed by `=> <expression>`")
                                 .with_suggestion("add `=> <expression>` after `on_timeout`")
-                                .with_span(self.span()));
+                                .with_span(self.current_span()));
                         }
                         self.advance();
                         target = EnsuresTarget::OnTimeout;
@@ -1108,7 +1196,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 .with_code_str(ErrCode::E004)
                                 .with_help("`ensures on_cancel` must be followed by `=> <expression>`")
                                 .with_suggestion("add `=> <expression>` after `on_cancel`")
-                                .with_span(self.span()));
+                                .with_span(self.current_span()));
                         }
                         self.advance();
                         target = EnsuresTarget::OnCancel;
@@ -1130,7 +1218,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                         .with_code_str(ErrCode::E004)
                                         .with_help("`ensures on Ok(...)` must be followed by `=> <expression>`")
                                         .with_suggestion("add `=> <expression>` after `on Ok(pat)`")
-                                        .with_span(self.span()));
+                                        .with_span(self.current_span()));
                                 }
                                 self.advance();
                                 target = EnsuresTarget::OnOk(pat);
@@ -1149,7 +1237,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                         .with_code_str(ErrCode::E004)
                                         .with_help("`ensures on Err(...)` must be followed by `=> <expression>`")
                                         .with_suggestion("add `=> <expression>` after `on Err(pat)`")
-                                        .with_span(self.span()));
+                                        .with_span(self.current_span()));
                                 }
                                 self.advance();
                                 target = EnsuresTarget::OnErr(pat);
@@ -1158,7 +1246,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 .with_code_str(ErrCode::E004)
                                 .with_help("`ensures on` must be followed by `Ok(...)` or `Err(...)`")
                                 .with_suggestion("try `ensures on Ok(result) => result != 0` or `ensures on Err(e) => e != 0`")
-                                .with_span(self.span())),
+                                .with_span(self.current_span())),
                         }
                     }
                     _ => {}
@@ -1166,7 +1254,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 let expr = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| this.parse_expr(bump))?;
                 let mut labels = Vec::new();
                 crate::ast::collect_path_labels_in_expr(&expr, &mut labels);
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Contract::Ensures {
                     expr: Self::alloc_shared(bump, expr),
                     span: Span::new(self.file_id, start, end),
@@ -1176,7 +1264,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
             Token::Invariant => {
                 let expr = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| this.parse_expr(bump))?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Contract::Invariant(
                     Self::alloc_shared(bump, expr),
                     Span::new(self.file_id, start, end),
@@ -1184,7 +1272,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
             Token::Decreases => {
                 let expr = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| this.parse_expr(bump))?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Contract::Decreases(
                     Self::alloc_shared(bump, expr),
                     Span::new(self.file_id, start, end),
@@ -1192,7 +1280,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
             Token::Terminates => {
                 let expr = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| this.parse_expr(bump))?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Contract::Terminates(
                     Self::alloc_shared(bump, expr),
                     Span::new(self.file_id, start, end),
@@ -1210,7 +1298,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<WhereClause<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let mut predicates = Vec::new();
         let mut equalities = Vec::new();
@@ -1225,7 +1313,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             "expected a lifetime name after `'` in where clause",
                         )
                         .with_code_str(ErrCode::E004)
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                     }
                 };
                 self.expect(Token::Colon)?;
@@ -1236,7 +1324,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             "expected a lifetime (`'a`) after `:` in a lifetime outlives predicate",
                         )
                         .with_code_str(ErrCode::E004)
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                     }
                     self.advance();
                     let bound = match self.advance() {
@@ -1246,7 +1334,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 "expected a lifetime name after `'` in where clause",
                             )
                             .with_code_str(ErrCode::E004)
-                            .with_span(self.span()));
+                            .with_span(self.current_span()));
                         }
                     };
                     outlives.push(bound);
@@ -1264,7 +1352,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     equalities.push(WhereEquality {
                         left: ty,
                         right,
-                        span: Span::new(self.file_id, start, self.span().end),
+                        span: Span::new(self.file_id, start, self.last_span().end),
                     });
                 } else {
                     self.expect(Token::Colon)?;
@@ -1276,7 +1364,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         }
                         self.advance();
                     }
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     predicates.push(WherePredicate {
                         ty,
                         bounds: bump.alloc_slice_clone(&bounds),
@@ -1309,7 +1397,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         attributes: Vec<Attribute<'input>>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
@@ -1317,7 +1405,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 return Err(Diagnostic::error("expected constant name after `const`")
                     .with_code_str(ErrCode::E004)
                     .with_help("use `const NAME: Type = expr;` for a compile-time constant")
-                    .with_span(self.span()));
+                    .with_span(self.current_span()));
             }
         };
         self.expect(Token::Colon)?;
@@ -1325,7 +1413,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         self.expect(Token::Assign)?;
         let value = Self::alloc_shared(bump, self.parse_expr(bump)?);
         self.expect(Token::Semicolon)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::Const {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
@@ -1341,7 +1429,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         attributes: Vec<Attribute<'input>>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         if matches!(self.peek(), Some(Token::Mut)) {
             return Err(Diagnostic::error("`static mut` is not supported")
@@ -1350,7 +1438,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     "a top-level `static` binding is immutable; mutable shared state belongs in `Global<T, P>`",
                 )
                 .with_suggestion("write `static NAME: Global<T, Atomic>` or `static NAME: Global<T, Mutex>`")
-                .with_span(self.span()));
+                .with_span(self.current_span()));
         }
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
@@ -1358,7 +1446,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 return Err(Diagnostic::error("expected static binding name after `static`")
                     .with_code_str(ErrCode::E004)
                     .with_help("use `static NAME: Type = expr;` or `static NAME: Type;`")
-                    .with_span(self.span()));
+                    .with_span(self.current_span()));
             }
         };
         self.expect(Token::Colon)?;
@@ -1370,7 +1458,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             None
         };
         self.expect(Token::Semicolon)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::Static {
             span: Span::new(self.file_id, start, end),
             attributes: bump.alloc_slice_clone(&attributes),
@@ -1390,7 +1478,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         attributes: Vec<Attribute<'input>>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let abi = match self.advance() {
             Some(Token::StringLiteral(s)) => match parse_string_literal(s) {
@@ -1401,7 +1489,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         e
                     ))
                     .with_code_str(ErrCode::E004)
-                    .with_span(self.span()));
+                    .with_span(self.current_span()));
                 }
             },
             _ => {
@@ -1409,7 +1497,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     .with_code_str(ErrCode::E004)
                     .with_help("`extern` must be followed by an ABI string — e.g. `extern \"C\"`")
                     .with_suggestion("add an ABI string like `\"C\"` after `extern`")
-                    .with_span(self.span()));
+                    .with_span(self.current_span()));
             }
         };
         self.expect(Token::Def)?;
@@ -1422,7 +1510,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     .with_suggestion(
                         "add a function name after `def`, e.g. `extern \"C\" def my_function()`",
                     )
-                    .with_span(self.span())),
+                    .with_span(self.current_span())),
             };
         self.expect(Token::LParen)?;
         let mut params = bumpalo::collections::Vec::with_capacity_in(4, bump);
@@ -1448,10 +1536,10 @@ impl<'src, 'input> Parser<'src, 'input> {
             self.advance();
             self.parse_type(bump)?
         } else {
-            Type::Never(self.span())
+            Type::Never(self.current_span())
         };
         self.expect(Token::Semicolon)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::ExternFunction {
             abi,
             name,
@@ -1468,7 +1556,7 @@ impl<'src, 'input> Parser<'src, 'input> {
     // -------------------------------------------------------------------------
 
     pub(super) fn parse_edition(&mut self) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         self.expect(Token::Assign)?;
         let edition = match self.advance() {
@@ -1476,21 +1564,21 @@ impl<'src, 'input> Parser<'src, 'input> {
                 Ok(c) => c.into_owned(),
                 Err(e) => return Err(Diagnostic::error(format!("invalid edition string: {}", e))
                     .with_code_str(ErrCode::E004)
-                    .with_span(self.span())),
+                    .with_span(self.current_span())),
             },
             Some(tok) => return Err(Diagnostic::error(format!("expected edition string, found {:?}", tok))
                 .with_code_str(ErrCode::E004)
                 .with_help("`edition = \"<version>\"` expects a string literal — e.g. `edition = \"2024\"`")
                 .with_suggestion("use a string literal like `\"2024\"` for the edition")
-                .with_span(self.span())),
+                .with_span(self.current_span())),
             None => return Err(Diagnostic::error("unexpected end of file in edition declaration")
                 .with_code_str(ErrCode::E002)
                 .with_help("`edition = \"<version>\"` declaration is incomplete — expected a string literal after `=`")
                 .with_suggestion("add a string literal after `=`, e.g. `edition = \"2024\";`")
-                .with_span(self.span())),
+                .with_span(self.current_span())),
         };
         self.expect(Token::Semicolon)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::Edition(edition, Span::new(self.file_id, start, end)))
     }
 
@@ -1502,7 +1590,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         // Consume the leading `import` keyword (the item dispatcher
         // matches `Token::Import` by peek only) — this arm is the
         // single place that consumes it.
@@ -1515,7 +1603,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E005)
                 .with_help("explicit imports improve clarity and maintainability — list the items you need, or use `import path` for the module itself")
                 .with_suggestion("use named imports: `import path::Item` or `import path::{Item1, Item2}`")
-                .with_span(self.span())),
+                .with_span(self.current_span())),
             // Path position accepts any keyword (Track-A: keywords are
             // not reserved in path position — `import std::io;`).
             Some(tok) if tok.as_ident_symbol().is_some() => path.push(tok.as_ident_symbol().unwrap()),
@@ -1523,7 +1611,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E004)
                 .with_help("after `import`, provide a module path — e.g. `import std::collections`")
                 .with_suggestion("add a module path like `std::collections` or `my_module`")
-                .with_span(self.span())),
+                .with_span(self.current_span())),
         }
         while matches!(self.peek(), Some(Token::ColonColon)) {
             self.advance();
@@ -1536,7 +1624,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_code_str(ErrCode::E005)
                         .with_help("explicit imports improve clarity and maintainability")
                         .with_suggestion("use named imports: `import path::Item`")
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                 }
                 // Keyword in path position (`std::io`) — Track-A.
                 Some(tok) if tok.as_ident_symbol().is_some() => {
@@ -1548,7 +1636,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         "`::` must be followed by an identifier — e.g. `std::collections::HashMap`",
                     )
                     .with_suggestion("add an identifier after `::`, e.g. `MyModule::MyType`")
-                    .with_span(self.span())),
+                    .with_span(self.current_span())),
             }
         }
         if matches!(self.peek(), Some(Token::LBrace)) {
@@ -1564,14 +1652,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_code_str(ErrCode::E005)
                         .with_help("explicit imports improve clarity and maintainability")
                         .with_suggestion("use named imports: `import path::Item`")
-                        .with_span(self.span())),
+                        .with_span(self.current_span())),
                     // Item names accept keywords too (`import m::{io}`).
                     Some(tok) if tok.as_ident_symbol().is_some() => tok.as_ident_symbol().unwrap(),
                     _ => return Err(Diagnostic::error("expected import item name")
                         .with_code_str(ErrCode::E004)
                         .with_help("import items must be identifiers — e.g. `import std::{HashMap, HashSet}`")
                         .with_suggestion("list specific item names: `import path::{Item1, Item2}`")
-                        .with_span(self.span())),
+                        .with_span(self.current_span())),
                 });
                 if matches!(self.peek(), Some(Token::Comma)) {
                     self.advance();
@@ -1592,13 +1680,13 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_suggestion(
                             "add an alias name after `as`, e.g. `import path as MyAlias`",
                         )
-                        .with_span(self.span())),
+                        .with_span(self.current_span())),
                 }
             } else {
                 None
             };
             self.expect(Token::Semicolon)?;
-            let end = self.span().end;
+            let end = self.last_span().end;
             return Ok(Item::Import {
                 path: bump.alloc_slice_clone(&path),
                 items: Some(bump.alloc_slice_clone(&items)),
@@ -1622,13 +1710,13 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_suggestion(
                             "add an alias name after `as`, e.g. `import path as MyAlias`",
                         )
-                        .with_span(self.span())),
+                        .with_span(self.current_span())),
                 }
             } else {
                 None
             };
         self.expect(Token::Semicolon)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::Import {
             path: bump.alloc_slice_clone(&path),
             items,
@@ -1645,7 +1733,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let name = match self.advance() {
             Some(Token::Ident(name)) => name,
@@ -1653,7 +1741,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E004)
                 .with_help("`constraint` must be followed by a name — e.g. `constraint MyConstraint { ... }`")
                 .with_suggestion("add a name after `constraint`, e.g. `constraint MyConstraint { T: Display + Debug }`")
-                .with_span(self.span())),
+                .with_span(self.current_span())),
         };
         let params = if matches!(self.peek(), Some(Token::Lt)) {
             self.parse_type_params(bump)?
@@ -1667,7 +1755,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.advance();
                 break;
             }
-            let pred_start = self.span().start;
+            let pred_start = self.current_span().start;
             let subject = self.parse_type(bump)?;
             if !matches!(self.peek(), Some(Token::Colon)) {
                 return Err(Diagnostic::error(
@@ -1676,7 +1764,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E004)
                 .with_help("constraint predicates must have the form `Subject: Bound1 + Bound2`")
                 .with_suggestion("add a colon after the subject type, e.g. `T: Display + Debug`")
-                .with_span(self.span()));
+                .with_span(self.current_span()));
             }
             self.advance();
             let mut bs = vec![self.parse_type(bump)?];
@@ -1687,7 +1775,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             predicates.push(WherePredicate {
                 ty: subject,
                 bounds: bump.alloc_slice_clone(&bs),
-                span: Span::new(self.file_id, pred_start, self.span().end),
+                span: Span::new(self.file_id, pred_start, self.last_span().end),
             });
             if !matches!(self.peek(), Some(Token::Comma)) {
                 break;
@@ -1695,7 +1783,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             self.advance();
         }
         self.expect(Token::RBrace)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::Constraint {
             name,
             params: bump.alloc_slice_clone(&params),
@@ -1714,7 +1802,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         attributes: Vec<Attribute<'input>>,
         bump: &'input bumpalo::Bump,
     ) -> Result<Item<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         match self.advance() {
             Some(Token::For) => {}
@@ -1725,21 +1813,21 @@ impl<'src, 'input> Parser<'src, 'input> {
                 ))
                 .with_code_str(ErrCode::E004)
                 .with_help("`generate` must be followed by `for` and a type name or module path")
-                .with_span(self.span()));
+                .with_span(self.current_span()));
             }
             None => {
                 return Err(Diagnostic::error(
                     "expected `for` after `generate`, found end of file",
                 )
                 .with_code_str(ErrCode::E004)
-                .with_span(self.span()));
+                .with_span(self.current_span()));
             }
         }
         let for_type = Self::alloc_shared(bump, self.parse_type(bump)?);
         self.expect(Token::LBrace)?;
         let body = self.parse_block(bump)?;
         self.expect(Token::RBrace)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Item::Generate {
             attributes: bump.alloc_slice_clone(&attributes),
             for_type,

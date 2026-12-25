@@ -659,6 +659,94 @@ impl BitPositions {
     }
 }
 
+/// Explicit state of a bitwise BII synthesis driver.
+///
+/// Both `synthesize_bitwise_bii` and `synthesize_problem_bii` run the same
+/// propose-and-refine state machine (Algorithm 4 + 5 of Zuo et al. 2026):
+/// the only per-driver difference is the query/transition encoding.  Keeping
+/// the counters and the cross-round control flags here makes every transition
+/// named (`begin_round`, `note_refine_unsat`, `note_adopted`,
+/// `note_leap_undecided`) instead of relying on scattered `bool`/`usize`
+/// writes whose ordering is only documented in comments.
+struct BiiSearchState {
+    calls: usize,
+    max_queries: usize,
+    /// The last refine round was UNSAT: the next round must advance the bit
+    /// position pointers before proposing.
+    pending_advance: bool,
+    /// At least one SAT witness has passed the Init+Inductiveness obligation;
+    /// the current template is therefore a sound any-time partial invariant.
+    adopted: bool,
+    /// Remaining rounds to skip bounded-leap queries after the solver
+    /// answered `unknown`/`error` on one.
+    leap_cooldown: u8,
+}
+
+impl BiiSearchState {
+    const LEAP_COOLDOWN: u8 = 5;
+
+    fn new(max_queries: usize) -> Self {
+        BiiSearchState {
+            calls: 0,
+            max_queries,
+            pending_advance: false,
+            adopted: false,
+            leap_cooldown: 0,
+        }
+    }
+
+    #[inline]
+    fn budget_exhausted(&self) -> bool {
+        self.calls >= self.max_queries
+    }
+
+    /// Record one solver query about to be issued (callers check budget first).
+    #[inline]
+    fn charge_query(&mut self) {
+        self.calls += 1;
+    }
+
+    /// Consume the previous round's pending UNSAT advance and decay the leap
+    /// cooldown by one round.
+    fn begin_round(&mut self, pos: &mut BitPositions) {
+        if self.pending_advance {
+            pos.advance();
+            self.leap_cooldown = self.leap_cooldown.saturating_sub(1);
+        }
+        self.pending_advance = false;
+    }
+
+    #[inline]
+    fn note_refine_unsat(&mut self) {
+        self.pending_advance = true;
+    }
+
+    #[inline]
+    fn note_adopted(&mut self) {
+        self.adopted = true;
+    }
+
+    #[inline]
+    fn note_leap_undecided(&mut self) {
+        self.leap_cooldown = Self::LEAP_COOLDOWN;
+    }
+
+    #[inline]
+    fn leap_ready(&self) -> bool {
+        self.leap_cooldown == 0
+    }
+
+    #[inline]
+    fn partial_outcome(&self, cur: BiiTemplate) -> Option<BiiOutcome> {
+        self.adopted.then(|| BiiOutcome::Partial(cur))
+    }
+
+    #[inline]
+    fn proven_outcome(cur: BiiTemplate) -> Option<BiiOutcome> {
+        Some(BiiOutcome::Proven(cur))
+    }
+}
+
 /// Algorithm 4's `Propose`: decide each bound bit from high to low.
 /// For the lower bound of row `i`, hypothesize that the optimal bound has
 /// the highest unfixed unset bit set (and all lower bits cleared); for the
@@ -891,20 +979,93 @@ impl BoundaryLimits {
     }
 }
 
+/// Result of a completed BII synthesis run.
+///
+/// Zuo et al. (2026) §4 (remark after Algorithm 2) makes the
+/// propose-and-refine framework *anytime*: every intermediate `A` is a sound
+/// inductive invariant, but only termination that discharges the optimality
+/// obligation identifies the Best Inductive Invariant. Keeping the two states
+/// distinct prevents callers from treating an unproven partial invariant as
+/// optimal merely because it is inductive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BiiOutcome {
+    /// The BII: either every bit position was decided and the final bounded
+    /// leap proved no strictly tighter template exists (Algorithm 4/5
+    /// exhausted), or a bounded-leap UNSAT proved optimality directly.
+    Proven(BiiTemplate),
+    /// An any-time PARTIAL invariant: at least one refinement was adopted,
+    /// so the template is sound/inductive, but synthesis stopped before
+    /// optimality was proven (budget, solver unknown/error, witness parse
+    /// failure, or query-encoding failure).
+    Partial(BiiTemplate),
+}
+
+impl BiiOutcome {
+    /// Borrow the synthesized template regardless of provenance.
+    pub(crate) fn template(&self) -> &BiiTemplate {
+        match self {
+            BiiOutcome::Proven(t) | BiiOutcome::Partial(t) => t,
+        }
+    }
+
+    /// Consume the outcome and return the synthesized template.
+    pub(crate) fn into_template(self) -> BiiTemplate {
+        match self {
+            BiiOutcome::Proven(t) | BiiOutcome::Partial(t) => t,
+        }
+    }
+
+    /// Whether optimality was proven (not merely soundness/inductiveness).
+    pub(crate) fn is_proven(&self) -> bool {
+        matches!(self, BiiOutcome::Proven(_))
+    }
+}
+
+/// Test helper for asserting synthesis provenance at call sites.
+#[cfg(test)]
+pub(crate) trait OptionBiiOutcomeExt {
+    fn expect_proven(self, msg: &str) -> BiiTemplate;
+    fn expect_partial(self, msg: &str) -> BiiTemplate;
+}
+
+#[cfg(test)]
+impl OptionBiiOutcomeExt for Option<BiiOutcome> {
+    fn expect_proven(self, msg: &str) -> BiiTemplate {
+        match self {
+            Some(BiiOutcome::Proven(tpl)) => tpl,
+            Some(BiiOutcome::Partial(_)) => {
+                panic!("{msg}: synthesis returned a partial invariant, not a proven BII")
+            }
+            None => panic!("{msg}: synthesis returned no template"),
+        }
+    }
+
+    fn expect_partial(self, msg: &str) -> BiiTemplate {
+        match self {
+            Some(BiiOutcome::Partial(tpl)) => tpl,
+            Some(BiiOutcome::Proven(_)) => {
+                panic!("{msg}: synthesis proven-optimal, expected a partial invariant")
+            }
+            None => panic!("{msg}: synthesis returned no template"),
+        }
+    }
+}
+
 /// Synthesize the BII with the bitwise greedy strategy (Algorithm 4) and
 /// the boundary-limit bounded leap (Algorithm 5). Solver-call count is
 /// bounded by `2·Σ bwᵢ + 1` queries (Theorem 5.3) instead of the linear
 /// search's `O(Σ 2^bwᵢ)`.
 ///
 /// Return contract:
-/// - `Some(tpl)` — the BII (every bit position decided, or a bounded-leap
-///   UNSAT proving no tighter inductive template exists), OR a PARTIAL
-///   inductive invariant: on budget exhaustion, solver `unknown`/error,
-///   or a witness-parse failure after at least one refinement was
-///   adopted, the last adopted template is returned — the paper's
-///   any-time property (§4, remark after Algorithm 2). Only best-ness
-///   is forfeited: every adopted witness passed the ∃∀ query carrying
-///   both the Init and the Inductiveness obligation.
+/// - `Some(BiiOutcome::Proven(tpl))` — the BII (every bit position decided,
+///   or a bounded-leap UNSAT proving no tighter inductive template exists).
+/// - `Some(BiiOutcome::Partial(tpl))` — a PARTIAL inductive invariant: on
+///   budget exhaustion, solver `unknown`/error, or a witness-parse failure
+///   after at least one refinement was adopted, the last adopted template
+///   is returned — the paper's any-time property (§4, remark after
+///   Algorithm 2). Only best-ness is forfeited: every adopted witness
+///   passed the ∃∀ query carrying both the Init and the Inductiveness
+///   obligation.
 /// - `None` — nothing was adopted before the failure (the result would
 ///   be the uninformative ⊤), or a query encoding failed.
 ///
@@ -921,7 +1082,7 @@ pub(crate) fn synthesize_bitwise_bii(
     signed: &[bool],
     max_queries: usize,
     use_bv: bool,
-) -> Option<BiiTemplate> {
+) -> Option<BiiOutcome> {
     // BII refinement issues exists/forall bit-vector queries that are much
     // harder than plain discharge queries.  The caller's own per-query budget
     // stays in force — nothing here truncates a query on a clock, because
@@ -956,37 +1117,20 @@ pub(crate) fn synthesize_bitwise_bii(
     // forall block (transition, guard, template formula) is built ONCE and
     // each round splices only the O(rows) factored disjunction.
     let refine_sk = build_refine_query_skeleton(&cur, init, body, true, use_bv, bit_widths, signed);
-    let mut calls = 0usize;
-    // Whether the previous refine step left `cur` unchanged (= UNSAT).
-    // Only then do position pointers advance (Algorithm 4 line 7-8).
-    let mut prev_unsat = false;
-    // Any-time partial invariant: whether at least one refinement was
-    // adopted (see the budget-exhaustion return below).
-    let mut adopted = false;
-    // Adaptive leap cooldown: when the solver struggles on the bounded-leap
-    // query (unknown/error), back off to the bitwise search for a few
-    // iterations instead of thrashing or aborting — the leap is retried
-    // after the cooldown expires. (Mirrors `synthesize_problem_bii`.)
-    let mut leap_cooldown = 0;
+    let mut state = BiiSearchState::new(max_queries);
+    let mut query_buf = String::new();
 
     loop {
-        if calls >= max_queries {
+        if state.budget_exhausted() {
             // Budget exhausted: `cur` is inductive by construction — every
             // adopted witness passed the ∃∀ query carrying BOTH the Init and
             // the Inductiveness obligation. Return the PARTIAL invariant (the
             // any-time property of Zuo et al. (2026), §4 remark after Algorithm 2); `None`
             // only when nothing was adopted (the result would be the
             // uninformative ⊤).
-            return if adopted { Some(cur) } else { None };
+            return state.partial_outcome(cur);
         }
-        if prev_unsat {
-            pos.advance();
-            // Each standard UNSAT tick decays the cooldown.
-            if leap_cooldown > 0 {
-                leap_cooldown -= 1;
-            }
-        }
-        prev_unsat = false;
+        state.begin_round(&mut pos);
 
         let candidates = propose_bitwise(&cur, &pos, &limits);
         if candidates.is_empty() {
@@ -1035,18 +1179,20 @@ pub(crate) fn synthesize_bitwise_bii(
                 } else {
                     None
                 };
-                if calls < max_queries {
+                if !state.budget_exhausted() {
                     if let Some(q) = build_bounded_leap_query(
                         &cur, lim, init, body, true, use_bv, bit_widths, signed,
                     ) {
-                        calls += 1;
+                        state.charge_query();
                         match solver.run_raw_query(&q) {
-                            RawQueryOutcome::Unsat => return Some(cur), // proven BII
+                            RawQueryOutcome::Unsat => {
+                                return BiiSearchState::proven_outcome(cur);
+                            } // proven BII
                             RawQueryOutcome::Sat(model) => {
                                 if let Some(bounds) = parse_witness(&model, &cur.rows, use_bv) {
                                     apply_bounds(&mut cur, &bounds);
                                     limits.tighten_sat(&bounds);
-                                    adopted = true;
+                                    state.note_adopted();
                                     // Restart the walk: the witness changed
                                     // `cur`, so bits may be undecided again.
                                     pos = BitPositions::new(&cur);
@@ -1055,7 +1201,7 @@ pub(crate) fn synthesize_bitwise_bii(
                                 // An unparsable witness is not an invariant: return the any-time
                                 // partial, and `None` when nothing was ever adopted, because an
                                 // unvalidated template is not something a caller may trust.
-                                return if adopted { Some(cur) } else { None };
+                                return state.partial_outcome(cur);
                             }
                             RawQueryOutcome::Unknown | RawQueryOutcome::Error(_) => {
                                 // One hopeless candidate, not a verdict on the synthesis: back off to
@@ -1063,7 +1209,7 @@ pub(crate) fn synthesize_bitwise_bii(
                                 // does decide.  This is the progress the removed wall clock used to
                                 // buy by abandoning a slow query, now driven by the answer instead of
                                 // by elapsed time.
-                                leap_cooldown = 5;
+                                state.note_leap_undecided();
                             }
                         }
                     }
@@ -1084,17 +1230,17 @@ pub(crate) fn synthesize_bitwise_bii(
         // Encoding failure: if witnesses were already adopted, return the
         // partial invariant rather than discarding it (any-time property).
         let Some(refine_sk) = refine_sk.as_ref() else {
-            return if adopted { Some(cur) } else { None };
+            return state.partial_outcome(cur);
         };
-        let query = assemble_refine_query(refine_sk, &cur, &candidates, use_bv);
-        calls += 1;
+        assemble_refine_query_into(&mut query_buf, refine_sk, &cur, &candidates, use_bv);
+        state.charge_query();
 
-        match solver.run_raw_query(&query) {
+        match solver.run_raw_query(&query_buf) {
             RawQueryOutcome::Unsat => {
                 // No candidate at these bit positions is inductive — prune
                 // the boundary limits (A stays, so the next iteration
                 // advances the position pointers).
-                prev_unsat = true;
+                state.note_refine_unsat();
                 limits.prune_unsat(&cur, &candidates);
 
                 // Bounded leap (Alg 5): with a non-empty under-approximation,
@@ -1102,9 +1248,9 @@ pub(crate) fn synthesize_bitwise_bii(
                 // region — SAT adopts the witness, UNSAT proves A is the BII.
                 // The leap is skipped while the cooldown is active (the
                 // solver backed off after an unknown/error on a leap query).
-                if limits.is_active() && leap_cooldown == 0 {
-                    if calls >= max_queries {
-                        return if adopted { Some(cur) } else { None };
+                if limits.is_active() && state.leap_ready() {
+                    if state.budget_exhausted() {
+                        return state.partial_outcome(cur);
                     }
                     // Single round-trip leap: `(get-model)` is appended up
                     // front; an `unsat` answer still classifies as `Unsat`
@@ -1119,17 +1265,17 @@ pub(crate) fn synthesize_bitwise_bii(
                         bit_widths,
                         signed,
                     ) else {
-                        return if adopted { Some(cur) } else { None };
+                        return state.partial_outcome(cur);
                     };
-                    calls += 1;
+                    state.charge_query();
                     match solver.run_raw_query(&leap) {
-                        RawQueryOutcome::Unsat => return Some(cur),
+                        RawQueryOutcome::Unsat => return BiiSearchState::proven_outcome(cur),
                         RawQueryOutcome::Sat(model) => {
                             match parse_witness(&model, &cur.rows, use_bv) {
                                 Some(bounds) => {
                                     apply_bounds(&mut cur, &bounds);
                                     limits.tighten_sat(&bounds);
-                                    adopted = true;
+                                    state.note_adopted();
                                     // Algorithm 4's `A = A_last` test:
                                     // the witness CHANGED `cur`, so the
                                     // pointers must NOT advance — the bits of
@@ -1138,7 +1284,7 @@ pub(crate) fn synthesize_bitwise_bii(
                                 }
                                 None => {
                                     eprintln!("witness parse failure in leap — synthesis bug");
-                                    return if adopted { Some(cur) } else { None };
+                                    return state.partial_outcome(cur);
                                 }
                             }
                         }
@@ -1148,7 +1294,7 @@ pub(crate) fn synthesize_bitwise_bii(
                             // iterations instead of abandoning the whole
                             // synthesis (same semantics as
                             // `synthesize_problem_bii`).
-                            leap_cooldown = 5;
+                            state.note_leap_undecided();
                         }
                     }
                 }
@@ -1159,18 +1305,18 @@ pub(crate) fn synthesize_bitwise_bii(
                     Some(bounds) => {
                         apply_bounds(&mut cur, &bounds);
                         limits.tighten_sat(&bounds);
-                        adopted = true;
+                        state.note_adopted();
                         // SAT changed cur — do NOT advance pointers.
                         // prev_unsat stays false.
                     }
                     None => {
                         eprintln!("witness parse failure in refine — synthesis bug");
-                        return if adopted { Some(cur) } else { None };
+                        return state.partial_outcome(cur);
                     }
                 }
             }
             RawQueryOutcome::Unknown | RawQueryOutcome::Error(_) => {
-                return if adopted { Some(cur) } else { None };
+                return state.partial_outcome(cur);
             }
         }
     }
@@ -1240,6 +1386,45 @@ fn encode_sequential_transition(
                 cur[*i] = name.clone();
                 inter.push(name);
             }
+            LoopInstr::MulVar(i, c) | LoopInstr::MulWrap(i, c) => {
+                let name = format!("xs_{}_{}", step, i);
+                step += 1;
+                if bv {
+                    let c_big = BigInt::from(*c);
+                    parts.push(format!(
+                        "(= {} (bvmul {} {}))",
+                        name,
+                        cur[*i],
+                        bv_const(&c_big, bws[*i] as u32)
+                    ));
+                } else {
+                    parts.push(format!("(= {} (* {} {}))", name, cur[*i], c));
+                }
+                cur[*i] = name.clone();
+                inter.push(name);
+            }
+            LoopInstr::CopyMulVar(i, j, c) => {
+                let name = format!("xs_{}_{}", step, i);
+                step += 1;
+                let src = if *j < cur.len() {
+                    cur[*j].clone()
+                } else {
+                    format!("x_{}", j)
+                };
+                if bv {
+                    let c_big = BigInt::from(*c);
+                    parts.push(format!(
+                        "(= {} (bvmul {} {}))",
+                        name,
+                        src,
+                        bv_const(&c_big, bws[*i] as u32)
+                    ));
+                } else {
+                    parts.push(format!("(= {} (* {} {}))", name, src, c));
+                }
+                cur[*i] = name.clone();
+                inter.push(name);
+            }
             LoopInstr::CopyAddVar(i, j, c) => {
                 // `i := j + c` — copy with constant offset. The source
                 // may be a separated param (external symbol, not a loop
@@ -1287,7 +1472,10 @@ fn encode_sequential_transition(
             // Guards are handled separately in the query builder — skip.
             // Explicit match (not `_ => {}`) so that future LoopInstr
             // variants cause a compile error rather than silent omission.
-            LoopInstr::TestLe(..) | LoopInstr::TestGe(..) | LoopInstr::TestDiffLe(..) => {}
+            LoopInstr::TestLe(..)
+            | LoopInstr::TestGe(..)
+            | LoopInstr::TestDiffLe(..)
+            | LoopInstr::TestCond(..) => {}
             // The OLD LoopInstr path (sequential SSA
             // transition) does not support `if` — fail closed so the
             // checker falls back (the BiiLoopProblem path handles `if`
@@ -1296,7 +1484,11 @@ fn encode_sequential_transition(
             // The OLD LoopInstr path (sequential SSA
             // transition) does not support saturating arithmetic — fail
             // closed so the checker falls back.
-            LoopInstr::AddSat(..) | LoopInstr::CopyAddSatVar(..) => return None,
+            LoopInstr::AddSat(..)
+            | LoopInstr::CopyAddSatVar(..)
+            | LoopInstr::MulSat(..)
+            | LoopInstr::CopyMulSatVar(..)
+            | LoopInstr::AssignExpr(..) => return None,
         }
     }
     for i in 0..n {
@@ -1743,11 +1935,8 @@ fn build_refine_query_skeleton(
     };
 
     let mut prefix = String::with_capacity(4096);
-    if bv {
-        prefix.push_str("(set-logic BV)\n");
-    } else {
-        prefix.push_str("(set-logic LIA)\n");
-    }
+    let has_mul = loop_instrs_contain_mul(init) || loop_instrs_contain_mul(body);
+    prefix.push_str(logic_line(bv, has_mul));
     // Bound constants for the witness template A' (the existential part).
     for (r, row) in rows.iter().enumerate() {
         let ebw = row.enc_bw();
@@ -1877,15 +2066,25 @@ fn build_refine_query_skeleton(
             }
             LoopInstr::AddVar(..)
             | LoopInstr::AddWrap(..)
+            | LoopInstr::MulVar(..)
+            | LoopInstr::MulWrap(..)
             | LoopInstr::CopyAddVar(..)
+            | LoopInstr::CopyMulVar(..)
             | LoopInstr::ConstVar(..)
-            | LoopInstr::CopyVar(..) => {}
+            | LoopInstr::CopyVar(..)
+            | LoopInstr::AssignExpr(..) => {}
             // `if` conditions are path conditions, not loop-header
             // guards — skipped here.
             LoopInstr::If(..) => {}
-            // `+?`/`-?` assignments are ignored for guard collection
-            // (the transfer encoding fails closed on them).
-            LoopInstr::AddSat(..) | LoopInstr::CopyAddSatVar(..) => {}
+            // Saturating assignments are ignored for guard collection
+            // (the transfer encoding handles/expands them elsewhere).
+            LoopInstr::AddSat(..)
+            | LoopInstr::CopyAddSatVar(..)
+            | LoopInstr::MulSat(..)
+            | LoopInstr::CopyMulSatVar(..) => {}
+            LoopInstr::TestCond(c) => {
+                guard_parts.push(cond_to_smt(c, bv, bws, signed, n)?);
+            }
         }
     }
     let guard = if guard_parts.is_empty() {
@@ -1927,16 +2126,35 @@ fn build_refine_query_skeleton(
 /// Splice the per-round candidate disjunction between the cached skeleton
 /// halves. The only work per refinement round: the factored O(rows)
 /// disjunction emission plus two string copies.
+///
+/// `assemble_refine_query_into` is the driver hot path: it reuses the caller's
+/// `String` capacity across rounds instead of allocating a fresh script every
+/// iteration. `assemble_refine_query` is the allocating convenience wrapper.
+fn assemble_refine_query_into(
+    out: &mut String,
+    sk: &RefineSkeleton,
+    cur: &BiiTemplate,
+    candidates: &[Candidate],
+    bv: bool,
+) {
+    out.clear();
+    let needed = sk.prefix.len() + sk.suffix.len() + 4096;
+    if out.capacity() < needed {
+        out.reserve(needed - out.len());
+    }
+    out.push_str(&sk.prefix);
+    emit_candidate_disjunction(out, cur, candidates, bv);
+    out.push_str(&sk.suffix);
+}
+
 fn assemble_refine_query(
     sk: &RefineSkeleton,
     cur: &BiiTemplate,
     candidates: &[Candidate],
     bv: bool,
 ) -> String {
-    let mut smt = String::with_capacity(sk.prefix.len() + sk.suffix.len() + 4096);
-    smt.push_str(&sk.prefix);
-    emit_candidate_disjunction(&mut smt, cur, candidates, bv);
-    smt.push_str(&sk.suffix);
+    let mut smt = String::new();
+    assemble_refine_query_into(&mut smt, sk, cur, candidates, bv);
     smt
 }
 
@@ -2251,6 +2469,26 @@ fn expr_to_smt_bw(
                 Some((format!("(- {ls} {rs})"), ctx_bw))
             }
         }
+        E::Mul(l, r, sem) => {
+            if *sem == crate::hir::loop_ir::ArithSem::Saturate {
+                return None; // saturating multiplication — fail closed (expanded by lowering)
+            }
+            let (ls, lbw) = expr_to_smt_bw(l, bv, bws, signed, vars_len, ctx_bw)?;
+            let (rs, rbw) = expr_to_smt_bw(r, bv, bws, signed, vars_len, ctx_bw)?;
+            if bv {
+                let bw = lbw.max(rbw);
+                Some((
+                    format!(
+                        "(bvmul {} {})",
+                        zext_term(ls, lbw, bw),
+                        zext_term(rs, rbw, bw)
+                    ),
+                    bw,
+                ))
+            } else {
+                Some((format!("(* {ls} {rs})"), ctx_bw))
+            }
+        }
         E::Ite(c, t, f) => {
             let (ts, tbw) = expr_to_smt_bw(t, bv, bws, signed, vars_len, ctx_bw)?;
             let (fs, fbw) = expr_to_smt_bw(f, bv, bws, signed, vars_len, ctx_bw)?;
@@ -2385,6 +2623,23 @@ fn lift_cmp_operand(
                 w,
             ))
         }
+        E::Mul(l, r, sem) => {
+            if *sem == ArithSem::Saturate {
+                return None;
+            }
+            let (ls, lw) = lift_cmp_operand(l, bws, signed, vars_len)?;
+            let (rs, rw) = lift_cmp_operand(r, bws, signed, vars_len)?;
+            // |v1| < 2^(lw−1), |v2| < 2^(rw−1) ⇒ |v1·v2| < 2^(lw+rw−2);
+            // W = lw + rw leaves a sign bit above the product.
+            let w = lw.checked_add(rw)?;
+            if w > 4096 {
+                return None; // absurdly wide product lift — fail closed
+            }
+            Some((
+                format!("(bvmul {} {})", sext_term(ls, lw, w), sext_term(rs, rw, w)),
+                w,
+            ))
+        }
         // Comparisons over Ite were never produced by the lowering — fail
         // closed rather than guess a semantics.
         E::Ite(..) => None,
@@ -2499,6 +2754,79 @@ fn join_and(mut parts: Vec<String>) -> String {
         parts.into_iter().next().unwrap()
     } else {
         format!("(and {})", parts.join(" "))
+    }
+}
+
+/// Does the scalar expression contain a `Mul` node?
+fn scalar_contains_mul(e: &crate::hir::loop_ir::ScalarExpr) -> bool {
+    use crate::hir::loop_ir::ScalarExpr as E;
+    match e {
+        E::Var(_) | E::Const(_) => false,
+        E::Add(l, r, _) | E::Sub(l, r, _) | E::Mul(l, r, _) => {
+            matches!(e, E::Mul(..)) || scalar_contains_mul(l) || scalar_contains_mul(r)
+        }
+        E::Ite(c, t, f) => {
+            cond_contains_mul(c) || scalar_contains_mul(t) || scalar_contains_mul(f)
+        }
+    }
+}
+
+/// Does the condition contain a `Mul` node?
+fn cond_contains_mul(c: &crate::hir::loop_ir::Cond) -> bool {
+    use crate::hir::loop_ir::Cond as C;
+    match c {
+        C::True | C::False => false,
+        C::Cmp { lhs, rhs, .. } => scalar_contains_mul(lhs) || scalar_contains_mul(rhs),
+        C::And(a, b) | C::Or(a, b) => cond_contains_mul(a) || cond_contains_mul(b),
+        C::Not(a) => cond_contains_mul(a),
+    }
+}
+
+/// Does any instruction in the sequence contain a `Mul` node (recursively)?
+fn loop_instrs_contain_mul(instrs: &[LoopInstr]) -> bool {
+    instrs.iter().any(|ins| match ins {
+        LoopInstr::MulVar(..)
+        | LoopInstr::MulWrap(..)
+        | LoopInstr::MulSat(..)
+        | LoopInstr::CopyMulVar(..)
+        | LoopInstr::CopyMulSatVar(..) => true,
+        LoopInstr::TestCond(c) => cond_contains_mul(c),
+        LoopInstr::AssignExpr(_, e) => scalar_contains_mul(e),
+        LoopInstr::If(c, then, else_) => {
+            cond_contains_mul(c)
+                || loop_instrs_contain_mul(then)
+                || loop_instrs_contain_mul(else_)
+        }
+        _ => false,
+    })
+}
+
+/// Does the problem contain a `Mul` node anywhere in init, guards,
+/// transition edges, or postcondition?
+fn problem_contains_mul(problem: &crate::hir::loop_ir::BiiLoopProblem) -> bool {
+    problem.init.iter().any(scalar_contains_mul)
+        || cond_contains_mul(&problem.loop_guard)
+        || problem
+            .back_edges
+            .iter()
+            .chain(problem.exit_edges.iter())
+            .any(|edge| {
+                edge.guard.as_ref().is_some_and(cond_contains_mul)
+                    || edge.definedness.as_ref().is_some_and(cond_contains_mul)
+                    || edge.next_values.iter().any(scalar_contains_mul)
+            })
+        || problem.post.as_ref().is_some_and(cond_contains_mul)
+}
+
+/// Set-logic line: `BV` for the bit-vector encoding; `NIA` when the integer
+/// problem contains multiplication (nonlinear arithmetic); otherwise `LIA`.
+fn logic_line(bv: bool, has_mul: bool) -> &'static str {
+    if bv {
+        "(set-logic BV)\n"
+    } else if has_mul {
+        "(set-logic NIA)\n"
+    } else {
+        "(set-logic LIA)\n"
     }
 }
 
@@ -2703,11 +3031,8 @@ fn build_refine_query_problem_skeleton(
     };
 
     let mut prefix = String::with_capacity(4096);
-    if bv {
-        prefix.push_str("(set-logic BV)\n");
-    } else {
-        prefix.push_str("(set-logic LIA)\n");
-    }
+    let has_mul = problem_contains_mul(problem);
+    prefix.push_str(logic_line(bv, has_mul));
     for (r, row) in rows.iter().enumerate() {
         let ebw = row.enc_bw();
         swrite!(
@@ -2848,11 +3173,8 @@ fn build_bounded_leap_query_problem(
     let lt = if bv { "bvult" } else { "<" };
 
     let mut smt = String::new();
-    if bv {
-        smt.push_str("(set-logic BV)\n");
-    } else {
-        smt.push_str("(set-logic LIA)\n");
-    }
+    let has_mul = problem_contains_mul(problem);
+    smt.push_str(logic_line(bv, has_mul));
     for (r, row) in rows.iter().enumerate() {
         let ebw = row.enc_bw();
         swrite!(
@@ -3012,15 +3334,15 @@ pub(crate) fn query_budget_floor(
 
 /// BiiLoopProblem BII synthesis (Algorithm 4 + 5 driver unchanged; the
 /// transition encoding is edge-wise ∀). Return contract identical to
-/// `synthesize_bitwise_bii`: `Some` = the BII or an any-time partial
-/// invariant (at least one refinement adopted); `None` = nothing was
-/// adopted, or an encoding failure.
+/// `synthesize_bitwise_bii`: `Some(Proven)` = the BII, `Some(Partial)` =
+/// an any-time partial invariant (at least one refinement adopted, but
+/// optimality unproven), `None` = nothing adopted or an encoding failure.
 pub(crate) fn synthesize_problem_bii(
     solver: &SmtSolver,
     problem: &crate::hir::loop_ir::BiiLoopProblem,
     max_queries: usize,
     use_bv: bool,
-) -> Option<BiiTemplate> {
+) -> Option<BiiOutcome> {
     // Same policy as the LoopInstr driver above: the caller's per-query budget stays in force, and
     // the only thing that stops a query early is the deterministic work bound.
     // The driver chose the encoding, so it declares the engine.  The bit-vector encoding produces
@@ -3064,35 +3386,20 @@ pub(crate) fn synthesize_problem_bii(
     // the per-back-edge ∀ implications and the Post ∀ are iteration-
     // invariant; only the candidate disjunction is spliced per round.
     let refine_sk = build_refine_query_problem_skeleton(problem, &cur, true, use_bv, &bws_all);
-    let mut calls = 0usize;
-    let mut prev_unsat = false;
-    // Any-time partial invariant: whether at least one refinement was
-    // adopted (see the budget-exhaustion return below).
-    let mut adopted = false;
-    // Adaptive leap cooldown: when the solver struggles on the bounded-leap
-    // query (unknown/error), back off to the bitwise search for a few
-    // iterations instead of thrashing — the leap is retried after the
-    // cooldown expires.
-    let mut leap_cooldown = 0;
+    let mut state = BiiSearchState::new(max_queries);
+    let mut query_buf = String::new();
 
     loop {
-        if calls >= max_queries {
+        if state.budget_exhausted() {
             // Budget exhausted: `cur` is inductive by construction — every
             // adopted witness passed the ∃∀ query carrying BOTH the Init and
             // the Inductiveness obligation. Return the PARTIAL invariant (the
             // any-time property of Zuo et al. (2026), §4 remark after Algorithm 2); `None`
             // only when nothing was adopted (the result would be the
             // uninformative ⊤).
-            return if adopted { Some(cur) } else { None };
+            return state.partial_outcome(cur);
         }
-        if prev_unsat {
-            pos.advance();
-            // Each standard UNSAT tick decays the cooldown.
-            if leap_cooldown > 0 {
-                leap_cooldown -= 1;
-            }
-        }
-        prev_unsat = false;
+        state.begin_round(&mut pos);
 
         let candidates = propose_bitwise(&cur, &pos, &limits);
         if candidates.is_empty() {
@@ -3141,18 +3448,20 @@ pub(crate) fn synthesize_problem_bii(
                 } else {
                     None
                 };
-                if calls < max_queries {
+                if !state.budget_exhausted() {
                     if let Some(q) =
                         build_bounded_leap_query_problem(problem, &cur, lim, true, use_bv, &bws_all)
                     {
-                        calls += 1;
+                        state.charge_query();
                         match solver.run_raw_query(&q) {
-                            RawQueryOutcome::Unsat => return Some(cur), // proven BII
+                            RawQueryOutcome::Unsat => {
+                                return BiiSearchState::proven_outcome(cur);
+                            } // proven BII
                             RawQueryOutcome::Sat(model) => {
                                 if let Some(bounds) = parse_witness(&model, &cur.rows, use_bv) {
                                     apply_bounds(&mut cur, &bounds);
                                     limits.tighten_sat(&bounds);
-                                    adopted = true;
+                                    state.note_adopted();
                                     // Restart the walk: the witness changed
                                     // `cur`, so bits may be undecided again.
                                     pos = BitPositions::new(&cur);
@@ -3160,13 +3469,13 @@ pub(crate) fn synthesize_problem_bii(
                                 }
                                 // An unparsable witness is not an invariant: return the any-time
                                 // partial, and `None` when nothing was ever adopted.
-                                return if adopted { Some(cur) } else { None };
+                                return state.partial_outcome(cur);
                             }
                             RawQueryOutcome::Unknown | RawQueryOutcome::Error(_) => {
                                 // One hopeless candidate, not a verdict on the synthesis: back off to
                                 // the bitwise search so the walk can reach a candidate the solver
                                 // does decide.
-                                leap_cooldown = 5;
+                                state.note_leap_undecided();
                             }
                         }
                     }
@@ -3191,16 +3500,16 @@ pub(crate) fn synthesize_problem_bii(
         // Encoding failure: if witnesses were already adopted, return the
         // partial invariant rather than discarding it (any-time property).
         let Some(refine_sk) = refine_sk.as_ref() else {
-            return if adopted { Some(cur) } else { None };
+            return state.partial_outcome(cur);
         };
-        let query = assemble_refine_query(refine_sk, &cur, &candidates, use_bv);
-        calls += 1;
-        match solver.run_raw_query(&query) {
+        assemble_refine_query_into(&mut query_buf, refine_sk, &cur, &candidates, use_bv);
+        state.charge_query();
+        match solver.run_raw_query(&query_buf) {
             RawQueryOutcome::Unsat => {
                 // No candidate at these bit positions is inductive — prune
                 // the boundary limits (A stays, so the next iteration
                 // advances the position pointers).
-                prev_unsat = true;
+                state.note_refine_unsat();
                 limits.prune_unsat(&cur, &candidates);
 
                 // Bounded leap (Alg 5): with a non-empty under-approximation,
@@ -3208,9 +3517,9 @@ pub(crate) fn synthesize_problem_bii(
                 // region — SAT adopts the witness, UNSAT proves A is the BII.
                 // The leap is skipped while the cooldown is active (the
                 // solver backed off after an unknown/error on a leap query).
-                if limits.is_active() && leap_cooldown == 0 {
-                    if calls >= max_queries {
-                        return if adopted { Some(cur) } else { None };
+                if limits.is_active() && state.leap_ready() {
+                    if state.budget_exhausted() {
+                        return state.partial_outcome(cur);
                     }
                     // Single round-trip leap: `(get-model)` is appended up
                     // front; an `unsat` answer still classifies as `Unsat`
@@ -3223,17 +3532,17 @@ pub(crate) fn synthesize_problem_bii(
                         use_bv,
                         &bws_all,
                     ) else {
-                        return if adopted { Some(cur) } else { None };
+                        return state.partial_outcome(cur);
                     };
-                    calls += 1;
+                    state.charge_query();
                     match solver.run_raw_query(&leap) {
-                        RawQueryOutcome::Unsat => return Some(cur),
+                        RawQueryOutcome::Unsat => return BiiSearchState::proven_outcome(cur),
                         RawQueryOutcome::Sat(model) => {
                             match parse_witness(&model, &cur.rows, use_bv) {
                                 Some(bounds) => {
                                     apply_bounds(&mut cur, &bounds);
                                     limits.tighten_sat(&bounds);
-                                    adopted = true;
+                                    state.note_adopted();
                                     // Algorithm 4's `A = A_last` test:
                                     // the witness CHANGED `cur`, so the
                                     // pointers must NOT advance — the bits of
@@ -3242,7 +3551,7 @@ pub(crate) fn synthesize_problem_bii(
                                 }
                                 None => {
                                     eprintln!("witness parse failure in leap — synthesis bug");
-                                    return if adopted { Some(cur) } else { None };
+                                    return state.partial_outcome(cur);
                                 }
                             }
                         }
@@ -3250,7 +3559,7 @@ pub(crate) fn synthesize_problem_bii(
                             // The solver struggles on the leap query —
                             // activate the cooldown and back off to the
                             // bitwise search instead of returning early.
-                            leap_cooldown = 5;
+                            state.note_leap_undecided();
                         }
                     }
                 }
@@ -3261,18 +3570,18 @@ pub(crate) fn synthesize_problem_bii(
                     Some(bounds) => {
                         apply_bounds(&mut cur, &bounds);
                         limits.tighten_sat(&bounds);
-                        adopted = true;
+                        state.note_adopted();
                         // SAT changed cur — do NOT advance pointers.
                         // prev_unsat stays false.
                     }
                     None => {
                         eprintln!("witness parse failure in refine — synthesis bug");
-                        return if adopted { Some(cur) } else { None };
+                        return state.partial_outcome(cur);
                     }
                 }
             }
             RawQueryOutcome::Unknown | RawQueryOutcome::Error(_) => {
-                return if adopted { Some(cur) } else { None };
+                return state.partial_outcome(cur);
             }
         }
     }
@@ -3385,8 +3694,10 @@ fn dbm_proves_inductiveness(
         return None;
     }
     for p in &problem.params {
-        if p.bw > 127 {
-            return None; // 1i128 << bw would overflow — stay on the SMT path
+        if p.bw == 0 || p.bw > 127 {
+            // `bw == 0` would underflow the shift below; `bw > 127` would
+            // overflow `1i128 << bw`.  Both stay on the SMT path.
+            return None;
         }
     }
     // Node mapping: template-domain variable i occupies DBM variable
@@ -3466,6 +3777,58 @@ fn dbm_proves_inductiveness(
         param_edges.push((2 * v, 2 * v + 1, hi.checked_mul(2)?)); // p ≤ hi
         param_edges.push((2 * v + 1, 2 * v, lo.checked_mul(-2)?)); // p ≥ lo
     }
+    // **Loop-variable** type ranges — the DBM counterpart of the SMT side's
+    // `var_range_conds` (bii.rs:2100), which the verifier conjoins into
+    // *every* obligation's antecedent: the Init implication (bii.rs:4405),
+    // the inductiveness step (bii.rs:2566), trap absence (bii.rs:4470) and
+    // the exit condition (bii.rs:4512).
+    //
+    // The DBM fast path carried only the *param* ranges, so its premise was
+    // strictly weaker than the solver's on the same obligation: a loop
+    // variable ranged over all of ℤ instead of its declared type domain.
+    // That asymmetry is not unsound — a weaker premise proves *less*, so the
+    // DBM reported `Some(false)` (a counterexample) on obligations the
+    // solver refutes, and the verifier fell through to a full SMT round
+    // trip.  It cost a solver query per such loop and made the fast path
+    // look weaker than the semantics it is supposed to mirror.
+    //
+    // Adding the ranges makes the two premises agree, so the DBM can
+    // discharge the obligations the SMT side discharges.  The scaling matches
+    // `param_edges` and `row_half`'s self-dual edge: the DBM's node encoding
+    // stores `2·x` as the node difference, so the bound is doubled.
+    //
+    // The **primed** nodes stay unconstrained, matching `var_range_conds`:
+    // an edge that traps may have an out-of-range successor, and the ∀
+    // antecedent must not exclude it.
+    let mut loop_var_edges: Vec<(usize, usize, i128)> = Vec::new();
+    for (idx, v) in problem.vars.iter().enumerate() {
+        if v.bw == 0 || v.bw > 127 {
+            // Same ceiling as the params: `bw == 0` underflows the shift
+            // below and `bw > 127` overflows `1i128 << bw`.
+            return None; // stay on the SMT path
+        }
+        let (lo, hi) = if v.signed {
+            let half = 1i128 << (v.bw as usize - 1);
+            (-half, half - 1)
+        } else {
+            (0, (1i128 << v.bw as usize) - 1)
+        };
+        // The loop variable's DBM node is `2·idx` (the template-domain
+        // index), because the params occupy the template slots *after* the
+        // loop variables.
+        loop_var_edges.push((2 * idx, 2 * idx + 1, hi.checked_mul(2)?)); // x ≤ hi
+        loop_var_edges.push((2 * idx + 1, 2 * idx, lo.checked_mul(-2)?)); // x ≥ lo
+    }
+    // The two range sets are conjoined into every obligation's premise, so
+    // they are collected once here.  `set_mirrored` keeps the **tightest**
+    // bound per node pair, so a type-range edge and an init-constant edge on
+    // the same pair intersect correctly (the init constant is inside the
+    // type range, and the tighter of the two wins).
+    let range_edges: Vec<(usize, usize, i128)> = param_edges
+        .iter()
+        .chain(loop_var_edges.iter())
+        .copied()
+        .collect();
     // Refute one counter-query against a CLOSED premise: SATISFIABLE
     // means a potential counterexample (Some(false) — the SMT verifier
     // decides); ⊥ means the half-bound is proven.
@@ -3511,7 +3874,7 @@ fn dbm_proves_inductiveness(
     // ── Check 1: init ∧ param-ranges ⟹ A(X) ──────────────────────
     {
         let mut dbm = Dbm::new(n_total);
-        for &(a, b, c) in &param_edges {
+        for &(a, b, c) in &range_edges {
             dbm.set_mirrored(a, b, c);
         }
         for (i, e) in problem.init.iter().enumerate() {
@@ -3559,7 +3922,7 @@ fn dbm_proves_inductiveness(
         }
         for (conds, values) in &paths {
             let mut dbm = Dbm::new(n_total + n_loop);
-            for &(a, b, c) in &param_edges {
+            for &(a, b, c) in &range_edges {
                 dbm.set_mirrored(a, b, c);
             }
             // A(X): every row, both halves, original side.
@@ -3629,7 +3992,7 @@ fn dbm_proves_inductiveness(
             continue;
         };
         let mut dbm = Dbm::new(n_total);
-        for &(a, b, c) in &param_edges {
+        for &(a, b, c) in &range_edges {
             dbm.set_mirrored(a, b, c);
         }
         for row in &live_rows {
@@ -3662,7 +4025,7 @@ fn dbm_proves_inductiveness(
     // ── Check 4: A(X) ∧ ¬G(X) ⇒ Post(X) ──────────────────────
     if let Some(post) = &problem.post {
         let mut dbm = Dbm::new(n_total);
-        for &(a, b, c) in &param_edges {
+        for &(a, b, c) in &range_edges {
             dbm.set_mirrored(a, b, c);
         }
         for row in &live_rows {
@@ -3748,6 +4111,36 @@ fn lin_of_scalar(e: &crate::hir::loop_ir::ScalarExpr) -> Option<(Vec<(usize, i12
             }
             lc.retain(|(_, a)| *a != 0);
             Some((lc, lk.checked_sub(rk)?))
+        }
+        E::Mul(l, r, sem) => {
+            if *sem == ArithSem::Saturate {
+                return None;
+            }
+            let (lc, lk) = lin_of_scalar(l)?;
+            let (rc, rk) = lin_of_scalar(r)?;
+            let scale_coefs = |coefs: Vec<(usize, i128)>, scale: i128| -> Option<Vec<(usize, i128)>> {
+                let mut out = Vec::with_capacity(coefs.len());
+                for (v, a) in coefs {
+                    let na = a.checked_mul(scale)?;
+                    if na != 0 {
+                        out.push((v, na));
+                    }
+                }
+                Some(out)
+            };
+            // Affine only when at least one factor is constant.
+            match (lc.is_empty(), rc.is_empty()) {
+                (true, true) => Some((Vec::new(), lk.checked_mul(rk)?)),
+                (true, false) => Some((
+                    scale_coefs(rc, lk)?,
+                    lk.checked_mul(rk)?,
+                )),
+                (false, true) => Some((
+                    scale_coefs(lc, rk)?,
+                    lk.checked_mul(rk)?,
+                )),
+                (false, false) => None, // genuinely nonlinear product
+            }
         }
         E::Ite(..) => None,
     }
@@ -4363,11 +4756,8 @@ pub(crate) fn verify_template_against_problem(
     let a_x = template_formula_concrete(rows, vars_len, false, bv, &bws_all, &signed_all, &[]);
 
     let mut logic = String::new();
-    if bv {
-        logic.push_str("(set-logic BV)\n");
-    } else {
-        logic.push_str("(set-logic LIA)\n");
-    }
+    let has_mul = problem_contains_mul(problem);
+    logic.push_str(logic_line(bv, has_mul));
 
     // 1. Pre ⇒ Inv: refutation query `¬∀X. init(X) ⇒ A(X)`; UNSAT = holds.
     let mut init_parts = Vec::new();
@@ -4588,11 +4978,8 @@ fn build_bounded_leap_query(
     let lt = if bv { "bvult" } else { "<" };
 
     let mut smt = String::new();
-    if bv {
-        smt.push_str("(set-logic BV)\n");
-    } else {
-        smt.push_str("(set-logic LIA)\n");
-    }
+    let has_mul = loop_instrs_contain_mul(init) || loop_instrs_contain_mul(body);
+    smt.push_str(logic_line(bv, has_mul));
     for (r, row) in rows.iter().enumerate() {
         let ebw = row.enc_bw();
         swrite!(
@@ -4756,15 +5143,25 @@ fn build_bounded_leap_query(
             }
             LoopInstr::AddVar(..)
             | LoopInstr::AddWrap(..)
+            | LoopInstr::MulVar(..)
+            | LoopInstr::MulWrap(..)
             | LoopInstr::CopyAddVar(..)
+            | LoopInstr::CopyMulVar(..)
             | LoopInstr::ConstVar(..)
-            | LoopInstr::CopyVar(..) => {}
+            | LoopInstr::CopyVar(..)
+            | LoopInstr::AssignExpr(..) => {}
             // `if` conditions are path conditions, not loop-header
             // guards — skipped here.
             LoopInstr::If(..) => {}
-            // `+?`/`-?` assignments are ignored for guard collection
-            // (the transfer encoding fails closed on them).
-            LoopInstr::AddSat(..) | LoopInstr::CopyAddSatVar(..) => {}
+            // Saturating assignments are ignored for guard collection
+            // (the transfer encoding handles/expands them elsewhere).
+            LoopInstr::AddSat(..)
+            | LoopInstr::CopyAddSatVar(..)
+            | LoopInstr::MulSat(..)
+            | LoopInstr::CopyMulSatVar(..) => {}
+            LoopInstr::TestCond(c) => {
+                guard_parts.push(cond_to_smt(c, bv, bws, signed, n)?);
+            }
         }
     }
     let guard = if guard_parts.is_empty() {
@@ -5147,7 +5544,7 @@ mod tests {
         )
         .expect("must lower");
         let tpl = synthesize_problem_bii(&solver, &problem, 512, true)
-            .expect("bw=128 + BV + AddSat must not fail closed");
+            .expect_proven("bw=128 + BV + AddSat must not fail closed");
         assert!(matches!(
             verify_template_against_problem(&solver, &problem, &tpl, true),
             VerifyOutcome::Verified
@@ -5260,7 +5657,7 @@ mod tests {
         let body = vec![LoopInstr::TestLe(0, 5), LoopInstr::AddVar(0, 1)];
         let bw = vec![8u8]; // wider than the linear-search test: 8 bits.
         let tpl = synthesize_bitwise_bii(&solver, &vars, &init, &body, &bw, &[false], 512, false)
-            .expect("bitwise BII synthesis should converge with Z3 available");
+            .expect_proven("bitwise BII synthesis should converge with Z3 available");
         let row = &tpl.rows[0];
         assert_eq!(row.kind, RowKind::Interval(0));
         assert_eq!(row.lb, BigInt::zero(), "init `i := 0` pins the lower bound");
@@ -5294,7 +5691,7 @@ mod tests {
         let body = vec![LoopInstr::TestLe(0, 5), LoopInstr::AddVar(0, 1)];
         let bw = vec![8u8];
         let tpl = synthesize_bitwise_bii(&solver, &vars, &init, &body, &bw, &[false], 3, false)
-            .expect("budget exhaustion must return the partial invariant, never None");
+            .expect_partial("budget exhaustion must return the partial invariant, never None");
         // (b) sound: partial ⊇ BII row-wise ([0,6] ⊆ [lb, ub]).
         assert!(tpl.rows[0].lb <= BigInt::zero(), "partial lb ≤ BII lb (0)");
         assert!(tpl.rows[0].ub >= BigInt::from(6), "partial ub ≥ BII ub (6)");
@@ -5343,7 +5740,7 @@ mod tests {
         )
         .expect("must lower");
         let tpl = synthesize_problem_bii(&solver, &problem, 3, false)
-            .expect("budget exhaustion must return the partial invariant, never None");
+            .expect_partial("budget exhaustion must return the partial invariant, never None");
         assert!(tpl.rows[0].lb <= BigInt::zero(), "partial lb ≤ BII lb (0)");
         assert!(tpl.rows[0].ub >= BigInt::from(6), "partial ub ≥ BII ub (6)");
         assert!(matches!(
@@ -5371,7 +5768,7 @@ mod tests {
         // bitwise greedy needs O(8) per bound. A budget of 40 (≈ 2·8·2 +
         // slack) must suffice.
         let tpl = synthesize_bitwise_bii(&solver, &vars, &init, &body, &[8], &[false], 40, false)
-            .expect("bitwise BII must converge within an O(Σbw) query budget");
+            .expect_proven("bitwise BII must converge within an O(Σbw) query budget");
         assert_eq!(tpl.rows[0].ub, BigInt::from(6));
     }
 
@@ -5453,7 +5850,7 @@ mod tests {
         // Guard `x ≤ 255` is always true in 8 bits; the body wraps.
         let body = vec![LoopInstr::TestLe(0, 255), LoopInstr::AddVar(0, 1)];
         let tpl = synthesize_bitwise_bii(&solver, &vars, &init, &body, &[8], &[false], 512, true)
-            .expect("BV synthesis must converge with Z3 available");
+            .expect_proven("BV synthesis must converge with Z3 available");
         let row = &tpl.rows[0];
         assert_eq!(row.kind, RowKind::Interval(0));
         // Modular successor keeps the BII inside the 8-bit range — the
@@ -5509,7 +5906,7 @@ mod tests {
                 512,
                 use_bv,
             )
-            .expect("octagon BII synthesis should converge with Z3 available");
+            .expect_proven("octagon BII synthesis should converge with Z3 available");
             // Row order: Interval(x), Interval(y), Diff(x,y), Sum(x,y).
             let diff = &tpl.rows[2];
             assert_eq!(diff.kind, RowKind::Diff(0, 1));
@@ -5637,13 +6034,14 @@ mod tests {
                 1024,
                 use_bv,
             );
-            let Some(tpl) = synthesized else {
+            let Some(outcome) = synthesized else {
                 eprintln!(
                     "support-three refinement (use_bv={use_bv}) was not decided within the work \
                      bound; the driver adopted nothing, which its any-time contract permits"
                 );
                 continue;
             };
+            let tpl = outcome.into_template();
             let s3: Vec<&BiiRow> = tpl
                 .rows
                 .iter()
@@ -6155,6 +6553,96 @@ mod tests {
         assert_eq!(limits.lb[sum_idx], BiiRow::max_sum_ub(8));
     }
 
+    #[test]
+    fn test_bii_search_state_explicit_transitions() {
+        let tpl = BiiTemplate::new(1, &[8], &[false]);
+        let mut pos = BitPositions::new(&tpl);
+        let original = pos.clone();
+        let mut st = BiiSearchState::new(3);
+
+        // A clean round does not advance pointers.
+        st.begin_round(&mut pos);
+        assert_eq!(pos.lpos, original.lpos);
+        assert_eq!(pos.upos, original.upos);
+
+        // UNSAT marks a pending advance consumed by the next round.
+        st.note_refine_unsat();
+        st.begin_round(&mut pos);
+        assert!(pos.lpos[0] < original.lpos[0]);
+        assert!(pos.upos[0] < original.upos[0]);
+        // The pending flag is consumed, so a second begin_round is a no-op.
+        let after_advance = pos.clone();
+        st.begin_round(&mut pos);
+        assert_eq!(pos.lpos, after_advance.lpos);
+
+        // Leap cooldown lasts five UNSAT ticks, each decayed by begin_round
+        // after the first pending advance, and is gated by leap_ready().
+        st.note_leap_undecided();
+        assert!(!st.leap_ready());
+        for round in 0..BiiSearchState::LEAP_COOLDOWN {
+            // The driver decays the cooldown on UNSAT refine ticks, i.e. rounds
+            // with a pending pointer advance.
+            st.note_refine_unsat();
+            st.begin_round(&mut pos);
+            if round + 1 < BiiSearchState::LEAP_COOLDOWN {
+                assert!(!st.leap_ready());
+            }
+        }
+        assert!(st.leap_ready());
+
+        // Budget exhaustion is exactly the query count bound; partial outcome
+        // is None until a witness is adopted, Proven is unconditional.
+        assert!(!st.budget_exhausted());
+        st.charge_query();
+        st.charge_query();
+        assert!(!st.budget_exhausted());
+        assert!(st.partial_outcome(tpl.clone()).is_none());
+        st.note_adopted();
+        assert!(matches!(
+            st.partial_outcome(tpl.clone()),
+            Some(BiiOutcome::Partial(_))
+        ));
+        st.charge_query();
+        assert!(st.budget_exhausted());
+        assert!(matches!(
+            BiiSearchState::proven_outcome(tpl),
+            Some(BiiOutcome::Proven(_))
+        ));
+    }
+
+    #[test]
+    fn test_assemble_refine_query_into_matches_allocating_and_reuses_buffer() {
+        let cur = BiiTemplate::new(1, &[8], &[false]);
+        let pos = BitPositions::new(&cur);
+        let limits = BoundaryLimits::new(&cur);
+        let candidates = propose_bitwise(&cur, &pos, &limits);
+        assert!(!candidates.is_empty(), "fixture must produce candidates");
+        let init = vec![LoopInstr::ConstVar(0, 0)];
+        let body = vec![LoopInstr::TestLe(0, 5), LoopInstr::AddVar(0, 1)];
+        let sk = build_refine_query_skeleton(
+            &cur,
+            &init,
+            &body,
+            true,
+            false,
+            &[8],
+            &[false],
+        )
+        .expect("refine skeleton must build");
+        let expected = assemble_refine_query(&sk, &cur, &candidates, false);
+
+        let mut buf = String::new();
+        assemble_refine_query_into(&mut buf, &sk, &cur, &candidates, false);
+        assert_eq!(buf, expected);
+        let capacity = buf.capacity();
+        assert!(capacity >= expected.len());
+
+        // A second assembly clears and reuses the same allocation.
+        assemble_refine_query_into(&mut buf, &sk, &cur, &candidates, false);
+        assert_eq!(buf, expected);
+        assert_eq!(buf.capacity(), capacity);
+    }
+
     /// `prev_unsat` flag: after SAT the pointers must NOT advance.
     /// This is a structural test — we verify that the `prev_unsat`
     /// flag is false after a SAT branch by checking that `propose_bitwise`
@@ -6387,6 +6875,132 @@ mod tests {
             dbm_proves_inductiveness(&problem, &tpl),
             Some(true),
             "Saturate transitions are proven by the DBM path via 3-path expansion"
+        );
+    }
+
+    /// The DBM fast path's premise must carry the **loop variables'** type
+    /// ranges, exactly like the SMT verifier's.
+    ///
+    /// The verifier conjoins `var_range_conds` into every obligation's
+    /// antecedent (the Init implication at bii.rs:4405, the inductiveness
+    /// step at bii.rs:2566, trap absence at bii.rs:4470 and the exit
+    /// condition at bii.rs:4512), while the DBM path carried only the
+    /// *param* ranges.  The premise was therefore strictly weaker on the DBM
+    /// side, which shows up in check 1 (`Init ∧ ranges ⟹ A(X)`): an
+    /// **uninitialized** loop variable has no edge in the premise at all
+    /// (the init pins only the variables it assigns), so the DBM could pick
+    /// an out-of-type counter-model and report `Some(false)` on an
+    /// obligation the solver discharges.
+    ///
+    /// Concretely: `x` is `UInt<8>` (domain `[0, 255]`) and `y` is
+    /// `UInt<8>`; `init` pins only `x = 0`; `y` is left untouched, so it
+    /// stays `Var(1)` — the tautology, i.e. unconstrained.  The template
+    /// says `y ∈ [0, 255]`, which the *type range* alone already implies.
+    /// Without the range edge the premise admits `y = 300` (a value the
+    /// declared type forbids), the negated half-bound `y ≥ 0` has a
+    /// counter-model, and check 1 reports `Some(false)` — a **spurious**
+    /// counterexample for a template that is in fact valid.
+    ///
+    /// With the range edge the premise pins `y ∈ [0, 255]`, the negated
+    /// half-bound has no model, and the DBM proves the template outright.
+    #[test]
+    fn test_dbm_carries_the_loop_variable_type_ranges() {
+        use crate::hir::loop_ir::{
+            BiiLoopProblem, BiiVar, Cond, EdgeKind, ScalarExpr, TransitionEdge,
+        };
+        let mk = |s: &str| BiiVar {
+            symbol: Symbol::intern(s),
+            bw: 8,
+            signed: false,
+        };
+        let problem = BiiLoopProblem {
+            vars: vec![mk("x"), mk("y")],
+            params: vec![],
+            // Only `x` is initialized; `y` stays the tautology `y = y`,
+            // so the init pins nothing about it.
+            init: vec![ScalarExpr::Const(BigInt::zero()), ScalarExpr::Var(1)],
+            loop_guard: Cond::True,
+            back_edges: vec![TransitionEdge {
+                kind: EdgeKind::Back,
+                guard: None,
+                definedness: None,
+                // x' = x, y' = y — the template is trivially inductive.
+                next_values: vec![ScalarExpr::Var(0), ScalarExpr::Var(1)],
+            }],
+            exit_edges: vec![],
+            saturates: vec![],
+            post: None,
+        };
+        let mut tpl = BiiTemplate::new(2, &[8, 8], &[false, false]);
+        tpl.rows[0].lb = BigInt::zero();
+        tpl.rows[0].ub = BigInt::from(255); // Interval(x): x ∈ [0, 255]
+        tpl.rows[1].lb = BigInt::zero();
+        tpl.rows[1].ub = BigInt::from(255); // Interval(y): y ∈ [0, 255]
+        assert_eq!(
+            dbm_proves_inductiveness(&problem, &tpl),
+            Some(true),
+            "the loop variable's declared type range must be part of the DBM premise — \
+             without it check 1 finds the out-of-type counter-model y = 300"
+        );
+        // Cross-check: the solver side agrees (it always carried the ranges).
+        let solver = SmtSolver::new("z3");
+        if solver.check_version() {
+            assert!(
+                matches!(
+                    verify_template_against_problem(&solver, &problem, &tpl, false),
+                    VerifyOutcome::Verified
+                ),
+                "the DBM and the SMT verifier must agree on the same template"
+            );
+        }
+    }
+
+    /// The type ranges must not make the DBM path **unsound** by proving
+    /// a template the solver rejects.
+    ///
+    /// The range edge is a premise *narrowing*, so it can only make the
+    /// DBM prove fewer things — but a narrowing that went the wrong way
+    /// (e.g. constraining the primed nodes, or halving the bound instead
+    /// of doubling it) would show up as a disagreement.  This test pins the
+    /// direction: the template `y ∈ [0, 255]` is proved, but the tightened
+    /// `y ∈ [0, 10]` is **not** (the init leaves `y` unconstrained, and the
+    /// template says nothing forces it down), so the DBM must report
+    /// `Some(false)` and let the solver decide.
+    #[test]
+    fn test_dbm_loop_variable_ranges_do_not_prove_a_false_template() {
+        use crate::hir::loop_ir::{
+            BiiLoopProblem, BiiVar, Cond, EdgeKind, ScalarExpr, TransitionEdge,
+        };
+        let mk = |s: &str| BiiVar {
+            symbol: Symbol::intern(s),
+            bw: 8,
+            signed: false,
+        };
+        let problem = BiiLoopProblem {
+            vars: vec![mk("x"), mk("y")],
+            params: vec![],
+            init: vec![ScalarExpr::Const(BigInt::zero()), ScalarExpr::Var(1)],
+            loop_guard: Cond::True,
+            back_edges: vec![TransitionEdge {
+                kind: EdgeKind::Back,
+                guard: None,
+                definedness: None,
+                next_values: vec![ScalarExpr::Var(0), ScalarExpr::Var(1)],
+            }],
+            exit_edges: vec![],
+            saturates: vec![],
+            post: None,
+        };
+        let mut tpl = BiiTemplate::new(2, &[8, 8], &[false, false]);
+        tpl.rows[0].lb = BigInt::zero();
+        tpl.rows[0].ub = BigInt::from(255);
+        tpl.rows[1].lb = BigInt::zero();
+        tpl.rows[1].ub = BigInt::from(10); // y ∈ [0, 10] — NOT implied
+        assert_eq!(
+            dbm_proves_inductiveness(&problem, &tpl),
+            Some(false),
+            "the type range says nothing about y's lower bound — the tightened template \
+             has a genuine counter-model (y = 200) and must not be proved"
         );
     }
 
@@ -6649,7 +7263,7 @@ mod tests {
         let solver = SmtSolver::new("z3");
         if solver.check_version() {
             let syn = synthesize_problem_bii(&solver, &problem, 512, false)
-                .expect("synthesis must converge");
+                .expect_proven("synthesis must converge");
             assert_eq!(syn.rows[0].lb, BigInt::zero());
             assert_eq!(syn.rows[0].ub, BigInt::from(249), "the BII is [0, 249]");
             assert!(matches!(
@@ -6702,7 +7316,7 @@ mod tests {
         let solver = SmtSolver::new("z3");
         if solver.check_version() {
             let syn = synthesize_problem_bii(&solver, &problem, 512, false)
-                .expect("synthesis must converge");
+                .expect_proven("synthesis must converge");
             assert_eq!(syn.rows[0].lb, BigInt::zero());
             assert_eq!(
                 syn.rows[0].ub,
@@ -6958,7 +7572,7 @@ mod tests {
             )
             .expect("must lower");
             let tpl = synthesize_problem_bii(&solver, &problem, 512, use_bv)
-                .expect("signed-pair synthesis must converge");
+                .expect_proven("signed-pair synthesis must converge");
             // Row order: Interval(x), Interval(y), Diff(x,y), Sum(x,y).
             assert_eq!(
                 tpl.rows[1].lb,
@@ -7034,7 +7648,7 @@ mod tests {
             )
             .expect("must lower");
             let tpl = synthesize_problem_bii(&solver, &problem, 512, use_bv)
-                .expect("signed Diff synthesis must converge");
+                .expect_proven("signed Diff synthesis must converge");
             let diff = &tpl.rows[2];
             assert_eq!(diff.kind, RowKind::Diff(0, 1));
             assert_eq!(
@@ -7106,7 +7720,7 @@ mod tests {
             )
             .expect("must lower");
             let tpl = synthesize_problem_bii(&solver, &problem, 512, use_bv)
-                .expect("signed negative-ub BII synthesis must converge");
+                .expect_proven("signed negative-ub BII synthesis must converge");
             let row = &tpl.rows[0];
             assert_eq!(row.kind, RowKind::Interval(0));
             assert_eq!(
@@ -7232,7 +7846,7 @@ mod tests {
             512,
             false,
         )
-        .expect("mixed-pair LIA synthesis must converge");
+        .expect_proven("mixed-pair LIA synthesis must converge");
         let diff = tpl
             .rows
             .iter()
@@ -7364,7 +7978,7 @@ mod tests {
             512,
             true,
         )
-        .expect("mixed-pair BV synthesis must converge");
+        .expect_proven("mixed-pair BV synthesis must converge");
         assert_eq!(
             (tpl.rows[0].lb.clone(), tpl.rows[0].ub.clone()),
             (BigInt::from(0), BigInt::from(4))
@@ -7441,7 +8055,7 @@ mod tests {
             512,
             true,
         )
-        .expect("negative mixed-pair BV synthesis must converge");
+        .expect_proven("negative mixed-pair BV synthesis must converge");
         // The reachable set is `(x, y) = (−k, k)` for k ∈ 0..=100, so the least inductive invariant
         // is `x ∈ [−100, 0]`, `y ∈ [0, 100]`, `x − y ∈ [−200, 0]`, `x + y = 0`. These assertions
         // check that the template *contains* it — the direction that makes it an invariant — rather
@@ -7520,7 +8134,8 @@ mod tests {
             rhs: Box::new(ScalarExpr::Const(BigInt::from(10))),
             signed: false,
         });
-        let tpl = synthesize_problem_bii(&solver, &problem, 512, false).expect("must synthesize");
+        let tpl = synthesize_problem_bii(&solver, &problem, 512, false)
+            .expect_proven("must synthesize");
         assert!(matches!(
             verify_template_against_problem(&solver, &problem, &tpl, false),
             VerifyOutcome::Verified
@@ -7555,7 +8170,8 @@ mod tests {
             rhs: Box::new(ScalarExpr::Const(BigInt::from(100))),
             signed: false,
         });
-        let tpl = synthesize_problem_bii(&solver, &problem, 512, false).expect("must synthesize");
+        let tpl = synthesize_problem_bii(&solver, &problem, 512, false)
+            .expect_proven("must synthesize");
         assert!(matches!(
             verify_template_against_problem(&solver, &problem, &tpl, false),
             VerifyOutcome::PostUnproven
@@ -7584,7 +8200,8 @@ mod tests {
         )
         .expect("must lower");
         assert!(problem.post.is_none());
-        let tpl = synthesize_problem_bii(&solver, &problem, 512, false).expect("must synthesize");
+        let tpl = synthesize_problem_bii(&solver, &problem, 512, false)
+            .expect_proven("must synthesize");
         assert!(matches!(
             verify_template_against_problem(&solver, &problem, &tpl, false),
             VerifyOutcome::Verified
@@ -7981,6 +8598,88 @@ mod tests {
         );
     }
 
+    /// `x := 1; while x ≤ 5 { x := x * 2 }` on UInt<8>: the BII is
+    /// [1, 10] under both LIA/NIA and BV semantics. Exercises the
+    /// `ScalarExpr::Mul` transition encoding and the nonlinear logic choice.
+    #[test]
+    fn test_problem_bii_mul_transition_is_proven_and_verified() {
+        let solver = SmtSolver::new("z3");
+        if !solver.check_version() {
+            eprintln!(
+                "z3 unavailable — skipping test_problem_bii_mul_transition_is_proven_and_verified"
+            );
+            return;
+        }
+        let vars = vec![Symbol::intern("x")];
+        let init = vec![LoopInstr::ConstVar(0, 1)];
+        let body = vec![LoopInstr::TestLe(0, 5), LoopInstr::MulVar(0, 2)];
+        let problem =
+            crate::hir::loop_ir::loop_instrs_to_loop_problem(&vars, &init, &body, &[8], &[false], &[], false)
+                .expect("must lower");
+        for use_bv in [false, true] {
+            let tpl = synthesize_problem_bii(&solver, &problem, 512, use_bv)
+                .expect_proven("mul-transition BII must synthesize");
+            assert_eq!(tpl.rows[0].lb, BigInt::from(1));
+            assert_eq!(
+                tpl.rows[0].ub,
+                BigInt::from(10),
+                "BII of x := 2x under x ≤ 5 is [1, 10] (use_bv={use_bv})"
+            );
+            assert!(matches!(
+                verify_template_against_problem(&solver, &problem, &tpl, use_bv),
+                VerifyOutcome::Verified
+            ));
+        }
+    }
+
+    /// `x := 0; while 2·x ≤ 10 { x := x + 1 }`: a guard containing `Mul`
+    /// lowers to `TestCond` and the BII is [0, 6].
+    #[test]
+    fn test_problem_bii_mul_guard_is_proven_and_verified() {
+        let solver = SmtSolver::new("z3");
+        if !solver.check_version() {
+            eprintln!(
+                "z3 unavailable — skipping test_problem_bii_mul_guard_is_proven_and_verified"
+            );
+            return;
+        }
+        let vars = vec![Symbol::intern("x")];
+        let cond = Cond::Cmp {
+            op: CmpOp::Le,
+            lhs: Box::new(ScalarExpr::Mul(
+                Box::new(ScalarExpr::Var(0)),
+                Box::new(ScalarExpr::Const(BigInt::from(2))),
+                crate::hir::loop_ir::ArithSem::Wrap,
+            )),
+            rhs: Box::new(ScalarExpr::Const(BigInt::from(10))),
+            signed: false,
+        };
+        let body = vec![
+            LoopInstr::TestCond(Box::new(cond)),
+            LoopInstr::AddVar(0, 1),
+        ];
+        let problem = crate::hir::loop_ir::loop_instrs_to_loop_problem(
+            &vars,
+            &[LoopInstr::ConstVar(0, 0)],
+            &body,
+            &[8],
+            &[false],
+            &[],
+            false,
+        )
+        .expect("must lower");
+        for use_bv in [false, true] {
+            let tpl = synthesize_problem_bii(&solver, &problem, 512, use_bv)
+                .expect_proven("mul-guard BII must synthesize");
+            assert_eq!(tpl.rows[0].lb, BigInt::zero());
+            assert_eq!(tpl.rows[0].ub, BigInt::from(6));
+            assert!(matches!(
+                verify_template_against_problem(&solver, &problem, &tpl, use_bv),
+                VerifyOutcome::Verified
+            ));
+        }
+    }
+
     /// After `synthesize_problem_bii` returns, the returned template is
     /// the best inductive invariant. A fresh manual `A' ⊏ A` optimality
     /// query must be UNSAT — no strictly tighter inductive template
@@ -8005,7 +8704,8 @@ mod tests {
             true,
         )
         .expect("must lower");
-        let tpl = synthesize_problem_bii(&solver, &problem, 512, false).expect("must synthesize");
+        let tpl = synthesize_problem_bii(&solver, &problem, 512, false)
+            .expect_proven("must synthesize");
         // Sanity: the BII for this loop is [0, 6].
         assert_eq!(tpl.rows[0].lb, BigInt::zero());
         assert_eq!(tpl.rows[0].ub, BigInt::from(6));

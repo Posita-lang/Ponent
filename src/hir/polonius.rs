@@ -44,10 +44,14 @@
 
 use crate::ast::FileId;
 use crate::ast::UnaryOp;
-use crate::hir::cfg_graph::{BlockId, CfgGraph, Point, Terminator, collect_borrow_data};
+use crate::hir::cfg_graph::{
+    BlockId, CfgGraph, Point, Terminator, collect_borrow_data, collect_borrow_data_with_facts,
+};
 use crate::hir::hir::{HirExpr, HirStmt};
 use crate::hir::place::place_is_prefix_of;
-use crate::hir::types::{FrozenPlace, LoanKind, SignatureFacts, TypeData, TypeId};
+use crate::hir::types::{
+    BindingId, FrozenPlace, LoanKind, SignatureFacts, TypeData, TypeId, ViewPerm, ViewStep, ViewType,
+};
 use crate::symbol::Symbol;
 use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet};
@@ -95,6 +99,73 @@ fn point_id(p: Point) -> Result<u64, String> {
 /// universal_region, loan_killed_at, known_placeholder_subset,
 /// var_dropped_at, drop_of_var_derefs_origin, var_defined_at, child_path,
 /// path_*_at_base, path_is_var — are empty in this model).
+pub use crate::hir::types::RegionVariance;
+
+/// Derive the variance direction of reference/lifetime occurrences inside a
+/// type.  Covariant occurrences propagate forward, contravariant backward,
+/// invariant (or mixed) bidirectionally.  A `&T` is covariant in its inner
+/// type and `&mut T` invariant in its inner type; wrapper ADTs/functions use
+/// the existing TypeContext variance edges.
+pub fn region_variance_of_type(
+    ctx: &crate::hir::types::TypeContext,
+    ty: TypeId,
+) -> RegionVariance {
+    fn walk(
+        ctx: &crate::hir::types::TypeContext,
+        ty: TypeId,
+        sign: isize,
+        out: &mut Vec<isize>,
+        seen: &mut HashSet<TypeId>,
+        depth: usize,
+    ) {
+        if depth > 32 {
+            out.push(0);
+            return;
+        }
+        let resolved = ctx.resolve_binding(ty);
+        if matches!(
+            ctx.get(resolved),
+            TypeData::InferVar { .. } | TypeData::Error
+        ) {
+            return;
+        }
+        if !seen.insert(resolved) {
+            out.push(0);
+            return;
+        }
+        match ctx.get(resolved) {
+            TypeData::Ref {
+                ty: inner, mutable, ..
+            } => {
+                out.push(sign);
+                let inner_sign = if *mutable { 0 } else { sign };
+                walk(ctx, *inner, inner_sign, out, seen, depth + 1);
+            }
+            _ => {
+                for edge in ctx.compute_variance_edges(resolved) {
+                    let child = match edge.sign {
+                        -1 => -sign,
+                        0 => 0,
+                        _ => sign,
+                    };
+                    walk(ctx, edge.target, child, out, seen, depth + 1);
+                }
+            }
+        }
+        seen.remove(&resolved);
+    }
+    let mut signs = Vec::new();
+    let mut seen = HashSet::new();
+    walk(ctx, ty, 1, &mut signs, &mut seen, 0);
+    if signs.is_empty() || signs.iter().all(|&s| s == 1) {
+        RegionVariance::Covariant
+    } else if signs.iter().all(|&s| s == -1) {
+        RegionVariance::Contravariant
+    } else {
+        RegionVariance::Invariant
+    }
+}
+
 #[derive(Default)]
 pub struct PoloniusFacts {
     pub cfg_edge: Vec<(u64, u64)>,
@@ -139,6 +210,81 @@ pub struct PoloniusFacts {
     pub child_path: Vec<(u32, u32)>,
     /// `path_is_var(path, var)` — the root path `path` starts at `var`.
     pub path_is_var: Vec<(u32, u32)>,
+    /// Per-origin variance direction for Alpha liveness edges.  Origins
+    /// absent from this relation default to `Covariant` (the historical
+    /// forward propagation direction).
+    pub origin_variance: Vec<(u32, RegionVariance)>,
+}
+
+/// Explicit state of a two-phase borrow loan.
+///
+/// A method-call receiver loan starts in `Reserved` at its issuance point and
+/// transitions to `Active` once evaluation leaves the issuance statement.
+/// The transition is a pure function of the query point, so callers do not
+/// carry an implicit "same statement and expr >= issuance" comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TwoPhaseState {
+    Active,
+    Reserved { issued_at: Point, activation: Point },
+}
+
+impl TwoPhaseState {
+    /// Compatibility constructor for unit tests and callers that only know
+    /// the reservation point: reserved for the rest of the issuance
+    /// statement.
+    pub fn reserved(issued_at: Point) -> Self {
+        TwoPhaseState::Reserved {
+            issued_at,
+            activation: Point {
+                block: issued_at.block,
+                stmt: issued_at.stmt,
+                expr: usize::MAX,
+            },
+        }
+    }
+
+    pub fn reserved_until(issued_at: Point, activation: Point) -> Self {
+        TwoPhaseState::Reserved {
+            issued_at,
+            activation,
+        }
+    }
+
+    pub fn activation_point(self) -> Option<Point> {
+        match self {
+            TwoPhaseState::Active => None,
+            TwoPhaseState::Reserved { activation, .. } => Some(activation),
+        }
+    }
+
+    /// The state at `at`: reserved from the issuance expression up to (but
+    /// not including) the explicit activation point; active elsewhere.
+    pub fn state_at(self, at: Point) -> Self {
+        match self {
+            TwoPhaseState::Active => TwoPhaseState::Active,
+            TwoPhaseState::Reserved {
+                issued_at,
+                activation,
+            } if at.block == issued_at.block
+                && at.stmt == issued_at.stmt
+                && at.expr >= issued_at.expr
+                && at.expr < activation.expr =>
+            {
+                self
+            }
+            TwoPhaseState::Reserved { .. } => TwoPhaseState::Active,
+        }
+    }
+
+    /// Whether an access at `at` sees the loan in its reserved (not yet
+    /// active) phase.
+    pub fn is_reserved_at(self, at: Point) -> bool {
+        matches!(self.state_at(at), TwoPhaseState::Reserved { .. })
+    }
+
+    pub fn is_active_at(self, at: Point) -> bool {
+        matches!(self.state_at(at), TwoPhaseState::Active)
+    }
 }
 
 /// A loan with its Polonius ids (for the equivalence correlation).
@@ -153,12 +299,10 @@ pub struct LoanInfo {
     /// The loan's source span (the diagnostic anchor for the
     /// rules→BorrowError mapping).
     pub span: crate::ast::Span,
-    /// TWO-PHASE BORROW (TPB) marker: the loan is the receiver of a
-    /// METHOD CALL (`v.push(...)` — `&mut v` is RESERVED until the
-    /// arguments are evaluated; a read of `v` in the args, e.g.
-    /// `v.len()`, must not conflict).  Mirrors the official Polonius
-    /// `MutBorrowKind::TwoPhaseBorrow` / `Reservation` modelling.
-    pub two_phase: bool,
+    /// TWO-PHASE BORROW (TPB) state: method-call receiver loans are
+    /// `Reserved { issued_at }` until their issuance statement ends, then
+    /// `Active`.  Mirrors Polonius' `Reservation` access kind.
+    pub two_phase: TwoPhaseState,
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -186,6 +330,10 @@ pub struct BorrowSignature {
     /// early-bound UniversalRegions mapping) maps every reference with
     /// the SAME explicit `'a` to the SAME placeholder origin.
     pub input_lifetimes: Vec<Option<Symbol>>,
+    /// PCG-style lifetime projections of input borrows through composite
+    /// parameter types (aligned with `input_borrows`): empty for a direct
+    /// reference parameter, `[a]` for field `a` of a by-value struct param.
+    pub input_paths: Vec<Vec<Symbol>>,
     /// The reference RETURN(s) — the output origins.  Plural: a
     /// function can return several references (a tuple/struct of refs);
     /// each gets its own placeholder origin and its own A(ρ) relation.
@@ -203,12 +351,21 @@ pub struct BorrowSignature {
 /// deriving input considered alive).  The input origins are `0..n`; the
 /// output origin is `n`.
 pub fn signature_facts(sig: &BorrowSignature, deriving: &[usize]) -> SignatureFacts {
+    let per_output = vec![deriving.to_vec(); sig.output_borrows.len()];
+    signature_facts_per_output(sig, &per_output)
+}
+
+/// Per-output A(ρ): each output origin constrains only its own deriving
+/// inputs. `deriving_per_output[k]` is the set of input indices that output
+/// position `k` may derive from. Missing trailing outputs contribute no
+/// constraint (callers supply one entry per output, or fall back to the flat
+/// union via `signature_facts`).
+pub fn signature_facts_per_output(
+    sig: &BorrowSignature,
+    deriving_per_output: &[Vec<usize>],
+) -> SignatureFacts {
     let mut facts = SignatureFacts::default();
     let n = sig.input_borrows.len();
-    // EARLY-BOUND mapping: every input with the SAME explicit lifetime
-    // (`&'a mut T` — `input_lifetimes[i] == Some('a)`) shares ONE
-    // placeholder origin (the rustc `UniversalRegions` early-bound
-    // region); elided/inferred lifetimes (None) get their own origin.
     let mut origin_of: HashMap<Option<Symbol>, u32> = HashMap::new();
     let mut next_origin = 0u32;
     let mut input_origins: Vec<u32> = Vec::with_capacity(n);
@@ -228,22 +385,24 @@ pub fn signature_facts(sig: &BorrowSignature, deriving: &[usize]) -> SignatureFa
         };
         facts.universal_region.push(origin);
         facts.input_borrow_mutable.push(sig.input_borrows[i].1);
+        facts
+            .input_paths
+            .push(sig.input_paths.get(i).cloned().unwrap_or_default());
         input_origins.push(origin);
     }
-    // The output origins follow the (deduplicated) input origins — each
-    // output is a distinct placeholder (out_start + k).
     let out_start = next_origin;
     for k in 0..sig.output_borrows.len() {
         facts.universal_region.push(out_start + k as u32);
     }
-    // A(ρ): every deriving input flows into every output origin (the
-    // cross-function returned-borrow freeze), using the input's ACTUAL
-    // (possibly shared) origin.
-    for i in 0..n {
-        let o = input_origins[i];
-        for k in 0..sig.output_borrows.len() {
-            let out_origin = out_start + k as u32;
-            if deriving.contains(&i) {
+    for (k, deriving) in deriving_per_output
+        .iter()
+        .enumerate()
+        .take(sig.output_borrows.len())
+    {
+        let out_origin = out_start + k as u32;
+        for &i in deriving {
+            if i < n {
+                let o = input_origins[i];
                 facts.known_placeholder_subset.push((o, out_origin));
             }
         }
@@ -257,6 +416,16 @@ pub fn signature_facts(sig: &BorrowSignature, deriving: &[usize]) -> SignatureFa
 /// a distinct output origin (`__ret0`, `__ret1`, …).  Generic-parameter
 /// fields are conservatively counted as 0 (an unresolved field cannot be
 /// asserted to be a reference without the substitution).
+/// Substitute a top-level generic parameter field with the concrete ADT
+/// argument (the same rule used by `count_return_refs` and the per-field
+/// output derivation).
+fn adt_field_type(ctx: &crate::hir::types::TypeContext, field: TypeId, args: &[TypeId]) -> TypeId {
+    match ctx.get(ctx.resolve_binding(field)) {
+        TypeData::GenericParam { index, .. } => args.get(*index).copied().unwrap_or(field),
+        _ => field,
+    }
+}
+
 pub fn count_return_refs(ctx: &crate::hir::types::TypeContext, ty: TypeId) -> usize {
     match ctx.get(ctx.resolve_binding(ty)) {
         TypeData::Ref { .. } => 1,
@@ -272,12 +441,7 @@ pub fn count_return_refs(ctx: &crate::hir::types::TypeContext, ty: TypeId) -> us
                         // the concrete args (the same pattern as
                         // `adt_field_is_copy`): a field `a: T` whose
                         // arg is a reference counts as an output.
-                        let substituted = match ctx.get(*f) {
-                            TypeData::GenericParam { index, .. } => {
-                                args.get(*index).copied().unwrap_or(*f)
-                            }
-                            _ => *f,
-                        };
+                        let substituted = adt_field_type(ctx, *f, args);
                         count_return_refs(ctx, substituted)
                     })
                     .sum()
@@ -307,6 +471,881 @@ pub fn count_return_refs_ast(ty: &crate::ast::Type) -> usize {
 /// input origins) + the reference return (the output origin).  The
 /// per-parameter reference-ness is supplied by the caller (the checker
 /// resolves `TypeData::Ref` via its context).
+/// Extract the reference positions of a parameter type as PCG-style
+/// lifetime projections: a direct `&T`/`&mut T` parameter contributes an
+/// empty path, while a by-value composite parameter contributes one input
+/// projection per reference field (recursively through structs).
+pub fn collect_param_borrow_projections(
+    ctx: &crate::hir::types::TypeContext,
+    params: &[(Symbol, TypeId)],
+) -> Vec<(usize, bool, Option<Symbol>, Vec<Symbol>)> {
+    fn walk(
+        ctx: &crate::hir::types::TypeContext,
+        ty: TypeId,
+        param_idx: usize,
+        path: &mut Vec<Symbol>,
+        depth: usize,
+        seen: &mut HashSet<TypeId>,
+        out: &mut Vec<(usize, bool, Option<Symbol>, Vec<Symbol>)>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let resolved = ctx.resolve_binding(ty);
+        match ctx.get(resolved) {
+            TypeData::Ref {
+                mutable, lifetime, ..
+            } => {
+                out.push((param_idx, *mutable, *lifetime, path.clone()));
+            }
+            TypeData::Adt { def_id, args, .. } => {
+                if let Some(def) = ctx.adt_def(*def_id)
+                    && def.field_names.len() == def.fields.len()
+                {
+                    for (name, field_ty) in def.field_names.iter().zip(def.fields.iter()) {
+                        let field_ty = adt_field_type(ctx, *field_ty, args);
+                        if !seen.insert(field_ty) {
+                            continue;
+                        }
+                        path.push(*name);
+                        walk(
+                            ctx, field_ty, param_idx, path, depth + 1, seen, out,
+                        );
+                        path.pop();
+                        seen.remove(&field_ty);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let mut path = Vec::new();
+    let mut seen = HashSet::new();
+    for (idx, (_, ty)) in params.iter().enumerate() {
+        seen.clear();
+        walk(
+            ctx, *ty, idx, &mut path, 0, &mut seen, &mut out,
+        );
+    }
+    out
+}
+
+/// Parse the syntactic projection of an expression rooted at `target` into
+/// view steps.  Borrow operators are stripped (the view is about the
+/// referent/place), `*` records a `Deref`, field accesses record `Field`.
+fn view_raw_path(e: &HirExpr, target: Symbol) -> Option<Vec<ViewStep>> {
+    match e {
+        HirExpr::Ident(name, _, _) if *name == target => Some(Vec::new()),
+        HirExpr::FieldAccess { base, field, .. } => {
+            let mut path = view_raw_path(base, target)?;
+            path.push(ViewStep::Field(*field));
+            Some(path)
+        }
+        HirExpr::Index { base, .. } => view_raw_path(base, target),
+        HirExpr::UnaryOp { op, expr, .. } => match op {
+            UnaryOp::Deref => {
+                let mut path = view_raw_path(expr, target)?;
+                path.push(ViewStep::Deref);
+                Some(path)
+            }
+            UnaryOp::Ref | UnaryOp::RefMut | UnaryOp::Ro => view_raw_path(expr, target),
+            _ => None,
+        },
+        HirExpr::TypeAnnotated { expr, .. }
+        | HirExpr::Cast { expr, .. }
+        | HirExpr::Move(expr, _, _) => view_raw_path(expr, target),
+        _ => None,
+    }
+}
+
+fn deref_type_id(ctx: &crate::hir::types::TypeContext, mut ty: TypeId) -> TypeId {
+    ty = ctx.resolve_binding(ty);
+    loop {
+        match ctx.get(ty) {
+            TypeData::Ref { ty: inner, .. } => ty = ctx.resolve_binding(*inner),
+            _ => return ty,
+        }
+    }
+}
+
+/// Validate a raw view path against the parameter's referent type and
+/// normalize implicit auto-derefs into explicit `Deref` steps.  Returns the
+/// normalized path and the type it denotes.
+fn resolve_view_prefix(
+    ctx: &crate::hir::types::TypeContext,
+    start_ty: TypeId,
+    raw: &[ViewStep],
+) -> (Vec<ViewStep>, TypeId, bool) {
+    let mut ty = ctx.resolve_binding(start_ty);
+    let mut out = Vec::new();
+    for step in raw {
+        match step {
+            ViewStep::Deref => match ctx.get(ty) {
+                TypeData::Ref { ty: inner, .. } => {
+                    out.push(ViewStep::Deref);
+                    ty = ctx.resolve_binding(*inner);
+                }
+                _ => return (out, ty, false),
+            },
+            ViewStep::Field(field) => {
+                let checkpoint = out.len();
+                let mut deref_only_type = ty;
+                while let TypeData::Ref { ty: inner, .. } = ctx.get(deref_only_type) {
+                    out.push(ViewStep::Deref);
+                    deref_only_type = ctx.resolve_binding(*inner);
+                }
+                let (def_id, args) = match ctx.get(deref_only_type) {
+                    TypeData::Adt { def_id, args, .. } => (*def_id, args.clone()),
+                    _ => {
+                        out.truncate(checkpoint);
+                        return (out, ty, false);
+                    }
+                };
+                let Some(def) = ctx.adt_def(def_id) else {
+                    out.truncate(checkpoint);
+                    return (out, ty, false);
+                };
+                if def.field_names.len() != def.fields.len() {
+                    out.truncate(checkpoint);
+                    return (out, ty, false);
+                }
+                let Some(idx) = def.field_names.iter().position(|f| f == field) else {
+                    out.truncate(checkpoint);
+                    return (out, ty, false);
+                };
+                out.push(ViewStep::Field(*field));
+                ty = ctx.resolve_binding(adt_field_type(ctx, def.fields[idx], &args));
+            }
+        }
+    }
+    (out, ty, true)
+}
+
+fn resolve_view_path(
+    ctx: &crate::hir::types::TypeContext,
+    start_ty: TypeId,
+    raw: &[ViewStep],
+) -> Option<(Vec<ViewStep>, TypeId)> {
+    let (out, ty, complete) = resolve_view_prefix(ctx, start_ty, raw);
+    complete.then_some((out, ty))
+}
+
+const MAX_VIEW_PATH_STEPS: usize = 24;
+
+struct ViewScanner<'a, 'input> {
+    ctx: &'a crate::hir::types::TypeContext<'input>,
+    registry: &'a [(Symbol, bool, Option<TypeId>, Vec<usize>, SignatureFacts)],
+    target: Symbol,
+    start_ty: TypeId,
+    paths: ViewType,
+    whole: bool,
+}
+
+impl<'a, 'input> ViewScanner<'a, 'input> {
+    fn record_resolved(&mut self, path: Vec<ViewStep>, perm: ViewPerm, complete: bool, wildcard: bool) {
+        let mut path = path;
+        let complete = complete && path.len() <= MAX_VIEW_PATH_STEPS;
+        if path.len() > MAX_VIEW_PATH_STEPS {
+            path.truncate(MAX_VIEW_PATH_STEPS);
+        }
+        if complete && !wildcard {
+            self.paths.record(path, perm);
+        } else {
+            self.paths.record_any_suffix(path, perm);
+        }
+    }
+
+    fn record_raw(&mut self, raw: Vec<ViewStep>, perm: ViewPerm) {
+        if raw.is_empty() {
+            self.paths.record_any_suffix(Vec::new(), perm);
+            return;
+        }
+        let (norm, _ty, complete) = resolve_view_prefix(self.ctx, self.start_ty, &raw);
+        self.record_resolved(norm, perm, complete, false);
+    }
+
+    fn normalize_prefix(&mut self, raw: Vec<ViewStep>) -> Option<(Vec<ViewStep>, TypeId)> {
+        match resolve_view_path(self.ctx, self.start_ty, &raw) {
+            Some(x) => Some(x),
+            None => {
+                let (prefix, _ty, _complete) = resolve_view_prefix(self.ctx, self.start_ty, &raw);
+                self.record_resolved(prefix, ViewPerm::Mut, false, true);
+                None
+            }
+        }
+    }
+
+    fn record_composed(&mut self, mut base: Vec<ViewStep>, end_ty: TypeId, view: &ViewType) {
+        // The callee view is relative to the fully dereferenced receiver
+        // referent.  Strip every reference layer (not just one) so nested
+        // references `&&T` / `&mut &mut T` compose to the same path space
+        // as `apply_view_steps` and `resolve_view_path` expect.
+        let mut cur = self.ctx.resolve_binding(end_ty);
+        loop {
+            match self.ctx.get(cur) {
+                TypeData::Ref { ty: inner, .. } => {
+                    if base.len() >= MAX_VIEW_PATH_STEPS {
+                        self.record_resolved(base, ViewPerm::Mut, false, true);
+                        return;
+                    }
+                    base.push(ViewStep::Deref);
+                    cur = self.ctx.resolve_binding(*inner);
+                }
+                _ => break,
+            }
+        }
+        if view.is_empty() {
+            return;
+        }
+        for (path, perm, wildcard) in view.entries_with_wildcard() {
+            let mut full = base.clone();
+            full.extend(path.iter().copied());
+            let (norm, _ty, complete) =
+                resolve_view_prefix(self.ctx, self.start_ty, &full);
+            self.record_resolved(norm, perm, complete, wildcard);
+        }
+    }
+
+    fn signature_matches_call(
+        &self,
+        sig: &SignatureFacts,
+        is_method: bool,
+        args_len: usize,
+        call_ty: Option<TypeId>,
+    ) -> bool {
+        if sig.param_count != 0 {
+            let expected = if is_method {
+                sig.param_count.saturating_sub(1)
+            } else {
+                sig.param_count
+            };
+            if expected != args_len {
+                return false;
+            }
+        }
+        if let (Some(call_ty), Some(ret)) = (call_ty, sig.return_type) {
+            let call_r = self.ctx.resolve_binding(call_ty);
+            if !matches!(
+                self.ctx.get(call_r),
+                TypeData::InferVar { .. } | TypeData::Error
+            ) {
+                let ret_r = self.ctx.resolve_binding(ret);
+                if self.ctx.get(call_r) != self.ctx.get(ret_r) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn receiver_type_is_unresolved(&self, receiver_ty: TypeId) -> bool {
+        let r = self.ctx.resolve_binding(deref_type_id(self.ctx, receiver_ty));
+        matches!(
+            self.ctx.get(r),
+            TypeData::InferVar { .. } | TypeData::Error
+        )
+    }
+
+    fn merge_receiver_views(
+        candidates: &[&(
+            Symbol,
+            bool,
+            Option<TypeId>,
+            Vec<usize>,
+            SignatureFacts,
+        )],
+    ) -> Option<ViewType> {
+        let mut merged = ViewType::default();
+        for (_, _, _, _, sig) in candidates {
+            let Some(view) = sig.receiver_partial_paths.as_ref() else {
+                return None;
+            };
+            merged.merge_from(view);
+        }
+        Some(merged)
+    }
+
+    fn merge_method_candidates(
+        candidates: &[&(
+            Symbol,
+            bool,
+            Option<TypeId>,
+            Vec<usize>,
+            SignatureFacts,
+        )],
+    ) -> Option<(Vec<usize>, SignatureFacts)> {
+        let first = candidates.first()?;
+        let positions = first.3.clone();
+        let mut merged = first.4.clone();
+        for entry in candidates.iter().skip(1) {
+            if entry.3 != positions
+                || entry.4.input_borrow_mutable != merged.input_borrow_mutable
+                || entry.4.input_partial_paths.len() != merged.input_partial_paths.len()
+            {
+                return None;
+            }
+            for (slot, other) in merged
+                .input_partial_paths
+                .iter_mut()
+                .zip(entry.4.input_partial_paths.iter())
+            {
+                match (slot.as_mut(), other) {
+                    (Some(cur), Some(other_view)) => {
+                        cur.merge_from(other_view);
+                    }
+                    (_, None) => *slot = None,
+                    (None, Some(_)) => {}
+                }
+            }
+        }
+        Some((positions, merged))
+    }
+
+    fn lookup_method_view(
+        &self,
+        name: Symbol,
+        receiver_ty: TypeId,
+        args_len: usize,
+        call_ty: Option<TypeId>,
+    ) -> Option<Option<ViewType>> {
+        let same = |rty: TypeId| {
+            self.ctx.get(deref_type_id(self.ctx, rty))
+                == self.ctx.get(deref_type_id(self.ctx, receiver_ty))
+        };
+        let exact: Vec<_> = self
+            .registry
+            .iter()
+            .filter(|(nm, is_m, rcv, _, sig)| {
+                *is_m
+                    && *nm == name
+                    && rcv.is_some_and(same)
+                    && self.signature_matches_call(sig, true, args_len, call_ty)
+            })
+            .collect();
+        if !exact.is_empty() {
+            if exact.len() == 1 {
+                return Some(exact[0].4.receiver_partial_paths.clone());
+            }
+            return Some(Self::merge_receiver_views(&exact));
+        }
+        if self.receiver_type_is_unresolved(receiver_ty) {
+            let candidates: Vec<_> = self
+                .registry
+                .iter()
+                .filter(|(nm, is_m, _, _, sig)| {
+                    *is_m
+                        && *nm == name
+                        && self.signature_matches_call(sig, true, args_len, call_ty)
+                })
+                .collect();
+            if !candidates.is_empty() {
+                if candidates.len() == 1 {
+                    return Some(candidates[0].4.receiver_partial_paths.clone());
+                }
+                return Some(Self::merge_receiver_views(&candidates));
+            }
+        }
+        None
+    }
+
+    fn lookup_free_facts(
+        &self,
+        name: Symbol,
+        args_len: usize,
+        call_ty: Option<TypeId>,
+    ) -> Option<(Vec<usize>, SignatureFacts)> {
+        let mut candidates = self
+            .registry
+            .iter()
+            .filter(|(nm, is_m, _, _, sig)| {
+                !*is_m
+                    && *nm == name
+                    && self.signature_matches_call(sig, false, args_len, call_ty)
+            });
+        let first = candidates.next()?;
+        if candidates.next().is_some() {
+            return None;
+        }
+        Some((first.3.clone(), first.4.clone()))
+    }
+
+    fn scan_place_components(&mut self, e: &HirExpr) {
+        match e {
+            HirExpr::FieldAccess { base, .. } => self.scan_place_components(base),
+            HirExpr::Index { base, index, .. } => {
+                self.scan_place_components(base);
+                self.scan_expr(index);
+            }
+            HirExpr::UnaryOp { expr, .. }
+            | HirExpr::TypeAnnotated { expr, .. }
+            | HirExpr::Cast { expr, .. }
+            | HirExpr::Move(expr, _, _) => self.scan_place_components(expr),
+            HirExpr::Call { .. } => self.scan_expr(e),
+            _ => {}
+        }
+    }
+
+    fn scan_args_with_view(
+        &mut self,
+        args: &[HirExpr],
+        positions: &[usize],
+        sig: &SignatureFacts,
+        is_method: bool,
+    ) {
+        for (arg_idx, arg) in args.iter().enumerate() {
+            if let Some(raw) = view_raw_path(arg, self.target) {
+                if let Some((prefix, end_ty)) = self.normalize_prefix(raw) {
+                    let param_index = if is_method { arg_idx + 1 } else { arg_idx };
+                    let mut handled = false;
+                    for (input_idx, entry) in sig.input_partial_paths.iter().enumerate() {
+                        if positions.get(input_idx).copied() != Some(param_index) {
+                            continue;
+                        }
+                        handled = true;
+                        match entry {
+                            Some(view) => {
+                                if !view.is_empty() {
+                                    self.record_composed(prefix.clone(), end_ty, view);
+                                }
+                            }
+                            None => {
+                                self.whole = true;
+                            }
+                        }
+                    }
+                    if !handled {
+                        if prefix.is_empty() {
+                            self.paths.record_any_suffix(Vec::new(), ViewPerm::Mut);
+                        } else {
+                            self.paths.record(prefix, ViewPerm::Mut);
+                        }
+                    }
+                    self.scan_place_components(arg);
+                }
+            } else {
+                self.scan_expr(arg);
+            }
+        }
+    }
+
+    fn scan_call(&mut self, callee: &HirExpr, args: &[HirExpr], call_ty: Option<TypeId>) {
+        let args_len = args.len();
+        match callee {
+            HirExpr::FieldAccess { base, field, .. } => {
+                let mut handled_receiver = false;
+                if let Some(raw) = view_raw_path(base, self.target) {
+                    if let Some((prefix, end_ty)) = self.normalize_prefix(raw) {
+                        handled_receiver = true;
+                        match self.lookup_method_view(*field, end_ty, args_len, call_ty) {
+                            Some(Some(view)) => {
+                                if !view.is_empty() {
+                                    self.record_composed(prefix.clone(), end_ty, &view);
+                                }
+                            }
+                            _ => {
+                                if prefix.is_empty() {
+                                    self.paths.record_any_suffix(Vec::new(), ViewPerm::Mut);
+                                } else {
+                                    self.paths.record(prefix.clone(), ViewPerm::Mut);
+                                }
+                            }
+                        }
+                        self.scan_place_components(base);
+                        if let Some((positions, sig)) =
+                            self.lookup_method_facts(*field, end_ty, args_len, call_ty)
+                        {
+                            self.scan_args_with_view(args, &positions, &sig, true);
+                        } else {
+                            for arg in args {
+                                self.scan_expr(arg);
+                            }
+                        }
+                    }
+                }
+                if !handled_receiver {
+                    self.scan_expr(callee);
+                    for arg in args {
+                        self.scan_expr(arg);
+                    }
+                }
+            }
+            HirExpr::Ident(name, _, _) => {
+                if let Some((positions, sig)) =
+                    self.lookup_free_facts(*name, args_len, call_ty)
+                {
+                    self.scan_args_with_view(args, &positions, &sig, false);
+                } else {
+                    for arg in args {
+                        self.scan_expr(arg);
+                    }
+                }
+            }
+            _ => {
+                self.scan_expr(callee);
+                for arg in args {
+                    self.scan_expr(arg);
+                }
+            }
+        }
+    }
+
+    fn lookup_method_facts(
+        &self,
+        name: Symbol,
+        receiver_ty: TypeId,
+        args_len: usize,
+        call_ty: Option<TypeId>,
+    ) -> Option<(Vec<usize>, SignatureFacts)> {
+        let same = |rty: TypeId| {
+            self.ctx.get(deref_type_id(self.ctx, rty))
+                == self.ctx.get(deref_type_id(self.ctx, receiver_ty))
+        };
+        let exact: Vec<_> = self
+            .registry
+            .iter()
+            .filter(|(nm, is_m, rcv, _, sig)| {
+                *is_m
+                    && *nm == name
+                    && rcv.is_some_and(same)
+                    && self.signature_matches_call(sig, true, args_len, call_ty)
+            })
+            .collect();
+        let candidates = if !exact.is_empty() {
+            exact
+        } else if self.receiver_type_is_unresolved(receiver_ty) {
+            self.registry
+                .iter()
+                .filter(|(nm, is_m, _, _, sig)| {
+                    *is_m
+                        && *nm == name
+                        && self.signature_matches_call(sig, true, args_len, call_ty)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if candidates.is_empty() {
+            return None;
+        }
+        if candidates.len() == 1 {
+            return Some((
+                candidates[0].3.clone(),
+                candidates[0].4.clone(),
+            ));
+        }
+        Self::merge_method_candidates(&candidates)
+    }
+
+    fn scan_expr(&mut self, e: &HirExpr) {
+        self.scan_expr_perm(e, ViewPerm::Shared);
+    }
+
+    fn scan_expr_perm(&mut self, e: &HirExpr, perm: ViewPerm) {
+        if let HirExpr::Call { callee, args, ty, .. } = e {
+            self.scan_call(callee, args, Some(*ty));
+            return;
+        }
+        if let HirExpr::UnaryOp {
+            op: UnaryOp::RefMut,
+            expr,
+            ..
+        } = e
+            && let Some(raw) = view_raw_path(expr, self.target)
+        {
+            self.record_raw(raw, ViewPerm::Mut);
+            self.scan_place_components(expr);
+            return;
+        }
+        if let Some(raw) = view_raw_path(e, self.target) {
+            self.record_raw(raw, perm);
+            self.scan_place_components(e);
+            return;
+        }
+        match e {
+            HirExpr::Literal(..)
+            | HirExpr::Ident(..)
+            | HirExpr::TypeInfo(..)
+            | HirExpr::LayoutOf(..)
+            | HirExpr::CompileError(..)
+            | HirExpr::Error(..) => {}
+            HirExpr::BinaryOp { left, right, .. } => {
+                self.scan_expr_perm(left, perm);
+                self.scan_expr_perm(right, perm);
+            }
+            HirExpr::UnaryOp { op, expr, .. } => {
+                let inner_perm = match op {
+                    UnaryOp::RefMut => ViewPerm::Mut,
+                    UnaryOp::Ref | UnaryOp::Ro => ViewPerm::Shared,
+                    _ => perm,
+                };
+                self.scan_expr_perm(expr, inner_perm);
+            }
+            HirExpr::TypeAnnotated { expr, .. }
+            | HirExpr::Cast { expr, .. }
+            | HirExpr::Move(expr, _, _)
+            | HirExpr::Try { expr, .. }
+            | HirExpr::LeaveWith { expr, .. }
+            | HirExpr::Return { value: expr, .. }
+            | HirExpr::Await { expr, .. }
+            | HirExpr::PolyBox { expr, .. }
+            | HirExpr::PolyUnbox { expr, .. }
+            | HirExpr::Old { expr, .. } => self.scan_expr_perm(expr, perm),
+            HirExpr::Index { base, index, .. } => {
+                self.scan_expr_perm(base, perm);
+                self.scan_expr(index);
+            }
+            HirExpr::FieldAccess { base, .. } => self.scan_expr_perm(base, perm),
+            HirExpr::AttrAccess { .. } => self.whole = true,
+            HirExpr::Range { start, end, .. } => {
+                if let Some(s) = start {
+                    self.scan_expr(s);
+                }
+                if let Some(e) = end {
+                    self.scan_expr(e);
+                }
+            }
+            HirExpr::StructLit { fields, .. } => {
+                for (_, v) in fields {
+                    self.scan_expr(v);
+                }
+            }
+            HirExpr::EnumLit { payload, .. } => {
+                if let Some(p) = payload {
+                    self.scan_expr(p);
+                }
+            }
+            HirExpr::Tuple(elems, ..) | HirExpr::Array(elems, ..) => {
+                for el in elems {
+                    self.scan_expr(el);
+                }
+            }
+            HirExpr::Closure { .. } | HirExpr::Task { .. } => self.whole = true,
+            HirExpr::UnsafeBlock { body, .. } => self.scan_stmts(body),
+            HirExpr::Catch { expr, branches, .. } => {
+                self.scan_expr(expr);
+                for b in branches {
+                    self.scan_stmts(&b.body);
+                }
+            }
+            HirExpr::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            }
+            | HirExpr::IfLet {
+                scrutinee: cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.scan_expr(cond);
+                self.scan_stmts(then_branch);
+                if let Some(eb) = else_branch {
+                    self.scan_stmts(eb);
+                }
+            }
+            HirExpr::Match {
+                scrutinee, arms, ..
+            } => {
+                self.scan_expr(scrutinee);
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        self.scan_expr(g);
+                    }
+                    self.scan_expr(&arm.body);
+                }
+            }
+            HirExpr::Block(stmts, ..) => self.scan_stmts(stmts),
+            HirExpr::Quantified { range, body, .. } => {
+                self.scan_expr(range);
+                self.scan_expr(body);
+            }
+            HirExpr::Call { .. } => unreachable!(),
+        }
+    }
+
+    fn scan_stmts(&mut self, stmts: &[HirStmt]) {
+        for stmt in stmts {
+            self.scan_stmt(stmt);
+            if self.whole {
+                return;
+            }
+        }
+    }
+
+    fn scan_stmt(&mut self, stmt: &HirStmt) {
+        match stmt {
+            HirStmt::VariableDef {
+                value,
+                else_branch,
+                ..
+            } => {
+                if let Some(v) = value {
+                    self.scan_expr(v);
+                }
+                if let Some(eb) = else_branch {
+                    self.scan_stmts(eb);
+                }
+            }
+            HirStmt::Expression(e) => self.scan_expr(e),
+            HirStmt::Assign {
+                target, value, ..
+            } => {
+                self.scan_expr_perm(target, ViewPerm::Mut);
+                self.scan_expr(value);
+            }
+            HirStmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    self.scan_expr(v);
+                }
+            }
+            HirStmt::If {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            }
+            | HirStmt::IfLet {
+                scrutinee: cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.scan_expr(cond);
+                self.scan_stmts(then_branch);
+                if let Some(eb) = else_branch {
+                    self.scan_stmts(eb);
+                }
+            }
+            HirStmt::While {
+                cond,
+                body,
+                invariant,
+                decreases,
+                ..
+            }
+            | HirStmt::WhileLet {
+                scrutinee: cond,
+                body,
+                invariant,
+                decreases,
+                ..
+            } => {
+                self.scan_expr(cond);
+                if let Some(i) = invariant {
+                    self.scan_expr(i);
+                }
+                if let Some(d) = decreases {
+                    self.scan_expr(d);
+                }
+                self.scan_stmts(body);
+            }
+            HirStmt::For {
+                iterable,
+                body,
+                invariant,
+                decreases,
+                ..
+            } => {
+                self.scan_expr(iterable);
+                if let Some(i) = invariant {
+                    self.scan_expr(i);
+                }
+                if let Some(d) = decreases {
+                    self.scan_expr(d);
+                }
+                self.scan_stmts(body);
+            }
+            HirStmt::Loop { body, .. }
+            | HirStmt::Unsafe { body, .. }
+            | HirStmt::Isolate { body, .. }
+            | HirStmt::ComptimeBlock { body, .. } => self.scan_stmts(body),
+            HirStmt::ScopeCleanup {
+                when_condition,
+                body,
+                ..
+            } => {
+                if let Some(c) = when_condition {
+                    self.scan_expr(c);
+                }
+                self.scan_stmts(body);
+            }
+            HirStmt::GhostVariableDef { inner, .. } => self.scan_stmt(inner),
+            HirStmt::Const { value, .. } => self.scan_expr(value),
+            HirStmt::Static { value, .. } => {
+                if let Some(v) = value {
+                    self.scan_expr(v);
+                }
+            }
+            HirStmt::Leave { .. }
+            | HirStmt::Continue { .. }
+            | HirStmt::Trigger { .. }
+            | HirStmt::LayoutDef { .. }
+            | HirStmt::Error => {}
+            _ => self.whole = true,
+        }
+    }
+}
+
+/// Derive the view type of a direct reference parameter (or method
+/// receiver) over the current registry snapshots.  The registry is read for
+/// cross-call propagation; the caller iterates to a fixpoint.
+pub fn derive_view_type(
+    body: &[HirStmt],
+    target: Symbol,
+    param_ty: TypeId,
+    ctx: &crate::hir::types::TypeContext,
+    registry: &[(Symbol, bool, Option<TypeId>, Vec<usize>, SignatureFacts)],
+) -> Option<ViewType> {
+    let start_ty = match ctx.get(ctx.resolve_binding(param_ty)) {
+        TypeData::Ref { ty, .. } => ctx.resolve_binding(*ty),
+        _ => return None,
+    };
+    let def_id = match ctx.get(start_ty) {
+        TypeData::Adt { def_id, .. } => *def_id,
+        _ => return None,
+    };
+    let def = ctx.adt_def(def_id)?;
+    if def.field_names.len() != def.fields.len() || def.field_names.is_empty() {
+        return None;
+    }
+    let mut scanner = ViewScanner {
+        ctx,
+        registry,
+        target,
+        start_ty,
+        paths: ViewType::default(),
+        whole: false,
+    };
+    scanner.scan_stmts(body);
+    if scanner.whole {
+        scanner.paths.record_any_suffix(Vec::new(), ViewPerm::Mut);
+    }
+    Some(scanner.paths)
+}
+
+/// Projection-carrying borrow signature constructor: `entries` are already
+/// filtered reference positions (direct or nested), `(param_name, mutable,
+/// lifetime, field_path)`.
+pub fn extract_borrow_signature_projected(
+    entries: &[(Symbol, bool, Option<Symbol>, Vec<Symbol>)],
+    return_refs: usize,
+) -> BorrowSignature {
+    let mut sig = BorrowSignature::default();
+    for (name, mutable, lifetime, path) in entries {
+        sig.input_borrows.push((*name, *mutable));
+        sig.input_lifetimes.push(*lifetime);
+        sig.input_paths.push(path.clone());
+    }
+    for k in 0..return_refs {
+        sig.output_borrows
+            .push(Symbol::intern(&format!("__ret{k}")));
+    }
+    sig
+}
+
 pub fn extract_borrow_signature(
     params: &[(Symbol, bool, bool, Option<Symbol>)],
     return_refs: usize,
@@ -316,6 +1355,7 @@ pub fn extract_borrow_signature(
         if *is_ref {
             sig.input_borrows.push((*name, *mutable));
             sig.input_lifetimes.push(*lifetime);
+            sig.input_paths.push(Vec::new());
         }
     }
     // Multi-output: every reference position in the return type gets its
@@ -351,8 +1391,36 @@ pub fn extract_borrow_signature(
 /// facts (unit tests), which keeps the per-symbol fallback.
 #[derive(Debug, Clone, Default)]
 pub struct BindingFacts {
-    pub uses: Vec<(crate::ast::Span, Symbol, crate::hir::types::BindingId)>,
+    pub uses: Vec<(crate::ast::Span, Symbol, BindingId)>,
     pub defs: Vec<(crate::ast::Span, Symbol, crate::hir::types::BindingId)>,
+    /// Bare-identifier assignment targets `(target_span, symbol, binding_id)`.
+    /// A write redefines the binding for Polonius liveness (`var_defined_at`)
+    /// and must use the same BindingId atom as the binding's uses.
+    pub assigns: Vec<(crate::ast::Span, Symbol, BindingId)>,
+    /// Names whose resolved binding type is non-Copy, captured while the
+    /// body's inference variables were still live. Phase B's TypeContext has
+    /// already undone those bindings, so this is the borrow checker's source
+    /// of truth for distinguishing a destructive `move` from a Copy copy.
+    pub non_copy_roots: Vec<Symbol>,
+    /// BindingId-resolved non-Copy bindings corresponding to the span-exact
+    /// definitions in `non_copy_roots` (shadowing-safe).
+    pub non_copy_bindings: Vec<crate::hir::types::BindingId>,
+    /// BindingId → variance direction of the binding's resolved type,
+    /// captured in Phase A while the body inference bindings are live.
+    pub binding_variances: Vec<(crate::hir::types::BindingId, RegionVariance)>,
+    /// Borrow-expression span → variance of the resolved reference
+    /// expression type, used for temporary/unbound loan origins.
+    pub borrow_expr_variances: Vec<(crate::ast::Span, RegionVariance)>,
+}
+
+/// Disjoint range for binding-identity variable atoms: symbols occupy low
+/// numbers and temporary loans start at 1_000_000, so the high half is a
+/// collision-free BindingId space.
+const BINDING_VAR_BASE: u32 = 1 << 31;
+
+#[inline]
+fn binding_var_atom(id: BindingId) -> u32 {
+    BINDING_VAR_BASE.wrapping_add(id.0)
 }
 
 pub fn extract_cross_function<'input>(
@@ -373,8 +1441,58 @@ pub fn extract_cross_function_with<'input>(
     ctx: &crate::hir::types::TypeContext<'input>,
     binding_facts: &BindingFacts,
 ) -> Result<(PoloniusFacts, Vec<LoanInfo>), String> {
-    let (mut facts, infos, _events) =
+    extract_cross_function_with_events(cfg, body, finally, registry, ctx, binding_facts)
+        .map(|(facts, infos, _events)| (facts, infos))
+}
+
+pub fn extract_cross_function_with_events<'input>(
+    cfg: &CfgGraph<'input>,
+    body: &[HirStmt<'input>],
+    finally: &[HirStmt<'input>],
+    registry: &[(Symbol, bool, Option<TypeId>, Vec<usize>, SignatureFacts)],
+    ctx: &crate::hir::types::TypeContext<'input>,
+    binding_facts: &BindingFacts,
+) -> Result<
+    (
+        PoloniusFacts,
+        Vec<LoanInfo>,
+        Vec<(FrozenPlace, Point, bool, crate::ast::Span)>,
+    ),
+    String,
+> {
+    let (mut facts, mut infos, events) =
         extract_facts_with(cfg, body, finally, registry, ctx, binding_facts)?;
+    let max_body_origin = infos
+        .iter()
+        .map(|i| i.origin.saturating_add(1))
+        .max()
+        .unwrap_or(0)
+        .max(
+            facts
+                .universal_region
+                .iter()
+                .map(|o| o.saturating_add(1))
+                .max()
+                .unwrap_or(0),
+        )
+        .max(
+            facts
+                .known_placeholder_subset
+                .iter()
+                .flat_map(|&(a, b)| [a.saturating_add(1), b.saturating_add(1)])
+                .max()
+                .unwrap_or(0),
+        );
+    let body_infos_len = infos.len();
+    let next_loan_id = infos.len() as u32;
+    let mut state = CallSiteState {
+        facts: &mut facts,
+        infos: &mut infos,
+        binding_facts,
+        next_loan_id,
+        next_origin_id: max_body_origin,
+        output_binding: None,
+    };
     // The call-site integration: for each statement, walk the expressions
     // for the calls to the known-signature functions.
     for (bi, blk) in cfg.blocks().iter().enumerate() {
@@ -384,7 +1502,7 @@ pub fn extract_cross_function_with<'input>(
                 stmt: si,
                 expr: 0,
             })?;
-            collect_call_sites(stmt, pt, registry, &mut facts, infos.len() as u32);
+            collect_call_sites(stmt, pt, registry, &mut state);
         }
         if let Some(Terminator::Branch { cond, .. }) = &blk.terminator {
             let pt = point_id(Point {
@@ -392,10 +1510,203 @@ pub fn extract_cross_function_with<'input>(
                 stmt: blk.stmts.len(),
                 expr: 0,
             })?;
-            walk_call_expr(cond, pt, registry, &mut facts, infos.len() as u32);
+            walk_call_expr(cond, pt, registry, &mut state);
         }
     }
-    Ok((facts, infos))
+    drop(state);
+    // Injected call-site loans are appended after the body extraction's
+    // mutation-event pass.  Resolve their places through the reborrow chain
+    // and run the same write-event invalidation/kill semantics over them so
+    // R8/E110 and kill facts see them like concrete body loans.
+    if infos.len() > body_infos_len {
+        let resolve_index = EventResolveIndex::new(&infos, &facts.cfg_edge)?;
+        let mut updates = Vec::new();
+        for idx in body_infos_len..infos.len() {
+            let info = &infos[idx];
+            if let Ok((resolved, _, rewritten)) =
+                resolve_index.resolve(&info.place, &info.point)
+                && rewritten
+                && resolved != info.place
+            {
+                updates.push((idx, resolved));
+            }
+        }
+        for (idx, resolved) in updates {
+            infos[idx].place = resolved;
+        }
+        let event_index = EventResolveIndex::new(&infos, &facts.cfg_edge)?;
+        let injected_ids: HashSet<u32> = infos
+            .iter()
+            .skip(body_infos_len)
+            .map(|info| info.id)
+            .collect();
+        let reborrow_sources = facts.reborrow_sources.clone();
+        let push_invalidated = |facts: &mut PoloniusFacts, loan: u32, point: u64| {
+            if !facts
+                .loan_invalidated_at
+                .contains(&(loan, point))
+            {
+                facts.loan_invalidated_at.push((loan, point));
+            }
+        };
+        let push_killed = |facts: &mut PoloniusFacts, loan: u32, point: u64| {
+            if !facts.loan_killed_at.contains(&(loan, point)) {
+                facts.loan_killed_at.push((loan, point));
+            }
+        };
+        for (place, pt, is_read, _span) in &events {
+            if *is_read {
+                continue;
+            }
+            let pt_id = point_id(*pt)?;
+            if let FrozenPlace::Root(root) = place {
+                for info in infos.iter().skip(body_infos_len) {
+                    if info.borrow_var == Some(*root)
+                        && point_id(info.point)? < pt_id
+                        && !(info.point.block == pt.block && info.point.stmt == pt.stmt)
+                    {
+                        push_killed(&mut facts, info.id, pt_id);
+                    }
+                }
+            }
+            let (eplace, oroot, rewritten) = event_index.resolve(place, pt)?;
+            let through_reborrow_child = |ancestor: u32, root: Symbol| -> bool {
+                let mut stack: Vec<u32> = infos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, info)| info.borrow_var == Some(root) && info.id != ancestor)
+                    .map(|(k, _)| k as u32)
+                    .collect();
+                let mut seen = HashSet::new();
+                while let Some(child) = stack.pop() {
+                    if !seen.insert(child) {
+                        continue;
+                    }
+                    for &(parent, c) in &reborrow_sources {
+                        if c == child {
+                            if parent == ancestor {
+                                return true;
+                            }
+                            stack.push(parent);
+                        }
+                    }
+                }
+                false
+            };
+            for info in infos.iter().skip(body_infos_len) {
+                if !injected_ids.contains(&info.id) {
+                    continue;
+                }
+                if rewritten
+                    && (oroot == info.borrow_var
+                        || oroot.is_some_and(|root| through_reborrow_child(info.id, root)))
+                {
+                    continue;
+                }
+                let strict_prefix =
+                    place_is_prefix_of(&eplace, &info.place) && eplace != info.place;
+                if !strict_prefix && !place_is_prefix_of(&info.place, &eplace) {
+                    continue;
+                }
+                if strict_prefix {
+                    if !matches!(
+                        &info.place,
+                        FrozenPlace::Field(..)
+                            | FrozenPlace::Index(..)
+                            | FrozenPlace::ConstIndex(..)
+                    ) {
+                        push_killed(&mut facts, info.id, pt_id);
+                    } else {
+                        push_invalidated(&mut facts, info.id, pt_id);
+                    }
+                } else {
+                    push_invalidated(&mut facts, info.id, pt_id);
+                }
+            }
+        }
+    }
+    Ok((facts, infos, events))
+}
+
+struct CallSiteState<'a> {
+    facts: &'a mut PoloniusFacts,
+    infos: &'a mut Vec<LoanInfo>,
+    binding_facts: &'a BindingFacts,
+    next_loan_id: u32,
+    next_origin_id: u32,
+    output_binding: Option<(Symbol, Option<u32>)>,
+}
+
+fn binding_atom_from_facts(
+    binding_facts: &BindingFacts,
+    sym: Symbol,
+    span: crate::ast::Span,
+    assignment: bool,
+) -> Option<u32> {
+    let entries = if assignment {
+        &binding_facts.assigns
+    } else {
+        &binding_facts.defs
+    };
+    let exact = entries
+        .iter()
+        .find(|(sp, s, _)| *s == sym && sp.file == span.file && sp.start == span.start && sp.end == span.end);
+    let id = exact.map(|(_, _, id)| *id).or_else(|| {
+        entries
+            .iter()
+            .filter(|(sp, s, _)| {
+                *s == sym
+                    && sp.file == span.file
+                    && sp.start <= span.start
+                    && span.end <= sp.end
+            })
+            .min_by_key(|(sp, _, _)| sp.end.saturating_sub(sp.start))
+            .map(|(_, _, id)| *id)
+    })?;
+    Some(binding_var_atom(id))
+}
+
+fn stmt_output_binding(
+    stmt: &HirStmt<'_>,
+    binding_facts: &BindingFacts,
+) -> Option<(Symbol, Option<u32>)> {
+    match stmt {
+        HirStmt::VariableDef {
+            name: Some(name),
+            span,
+            ..
+        } => Some((
+            *name,
+            binding_atom_from_facts(binding_facts, *name, *span, false),
+        )),
+        HirStmt::Assign { target, .. } => match target.as_ref() {
+            HirExpr::Ident(name, _, span) => Some((
+                *name,
+                binding_atom_from_facts(binding_facts, *name, *span, true),
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn call_arg_place<'input>(arg: &HirExpr<'input>) -> Option<FrozenPlace> {
+    match arg {
+        HirExpr::UnaryOp {
+            op: UnaryOp::RefMut | UnaryOp::Ro | UnaryOp::Ref,
+            expr,
+            ..
+        } => crate::hir::cfg_graph::hir_expr_place(expr),
+        _ => crate::hir::cfg_graph::hir_expr_place(arg),
+    }
+}
+
+fn decode_point(pt: u64) -> Point {
+    Point {
+        block: BlockId((pt >> 36) as usize),
+        stmt: ((pt >> 16) & ((1 << 20) - 1)) as usize,
+        expr: (pt & 0xffff) as usize,
+    }
 }
 
 /// Walk a statement's expressions for the calls to the known-signature
@@ -405,8 +1716,7 @@ fn collect_call_sites<'input>(
     stmt: &HirStmt<'input>,
     pt: u64,
     registry: &[(Symbol, bool, Option<TypeId>, Vec<usize>, SignatureFacts)],
-    facts: &mut PoloniusFacts,
-    base: u32,
+    state: &mut CallSiteState<'_>,
 ) {
     let exprs: Vec<&HirExpr<'input>> = match stmt {
         HirStmt::VariableDef { value: Some(v), .. } => vec![v],
@@ -415,28 +1725,30 @@ fn collect_call_sites<'input>(
         HirStmt::Expression(e) => vec![e],
         _ => Vec::new(),
     };
+    let output = stmt_output_binding(stmt, state.binding_facts);
+    let previous = std::mem::replace(&mut state.output_binding, output);
     for e in exprs {
-        walk_call_expr(e, pt, registry, facts, base);
+        walk_call_expr(e, pt, registry, state);
     }
+    state.output_binding = previous;
 }
 
 fn collect_nested_stmt_calls<'input>(
     stmt: &HirStmt<'input>,
     pt: u64,
     registry: &[(Symbol, bool, Option<TypeId>, Vec<usize>, SignatureFacts)],
-    facts: &mut PoloniusFacts,
-    base: u32,
+    state: &mut CallSiteState<'_>,
 ) {
     match stmt {
-        HirStmt::Expression(e) => walk_call_expr(e, pt, registry, facts, base),
+        HirStmt::Expression(e) => walk_call_expr(e, pt, registry, state),
         HirStmt::VariableDef { value: Some(v), .. } => {
-            walk_call_expr(v, pt, registry, facts, base)
+            walk_call_expr(v, pt, registry, state)
         }
         HirStmt::Assign { target, value, .. } => {
-            walk_call_expr(target, pt, registry, facts, base);
-            walk_call_expr(value, pt, registry, facts, base);
+            walk_call_expr(target, pt, registry, state);
+            walk_call_expr(value, pt, registry, state);
         }
-        HirStmt::Return { value: Some(v), .. } => walk_call_expr(v, pt, registry, facts, base),
+        HirStmt::Return { value: Some(v), .. } => walk_call_expr(v, pt, registry, state),
         HirStmt::If {
             cond,
             then_branch,
@@ -449,13 +1761,13 @@ fn collect_nested_stmt_calls<'input>(
             else_branch,
             ..
         } => {
-            walk_call_expr(cond, pt, registry, facts, base);
+            walk_call_expr(cond, pt, registry, state);
             for s in then_branch {
-                collect_nested_stmt_calls(s, pt, registry, facts, base);
+                collect_nested_stmt_calls(s, pt, registry, state);
             }
             if let Some(eb) = else_branch {
                 for s in eb {
-                    collect_nested_stmt_calls(s, pt, registry, facts, base);
+                    collect_nested_stmt_calls(s, pt, registry, state);
                 }
             }
         }
@@ -465,15 +1777,15 @@ fn collect_nested_stmt_calls<'input>(
             body,
             ..
         } => {
-            walk_call_expr(cond, pt, registry, facts, base);
+            walk_call_expr(cond, pt, registry, state);
             for s in body {
-                collect_nested_stmt_calls(s, pt, registry, facts, base);
+                collect_nested_stmt_calls(s, pt, registry, state);
             }
         }
         HirStmt::For { iterable, body, .. } => {
-            walk_call_expr(iterable, pt, registry, facts, base);
+            walk_call_expr(iterable, pt, registry, state);
             for s in body {
-                collect_nested_stmt_calls(s, pt, registry, facts, base);
+                collect_nested_stmt_calls(s, pt, registry, state);
             }
         }
         HirStmt::Loop { body, .. }
@@ -481,7 +1793,7 @@ fn collect_nested_stmt_calls<'input>(
         | HirStmt::Isolate { body, .. }
         | HirStmt::ComptimeBlock { body, .. } => {
             for s in body {
-                collect_nested_stmt_calls(s, pt, registry, facts, base);
+                collect_nested_stmt_calls(s, pt, registry, state);
             }
         }
         HirStmt::ScopeCleanup {
@@ -490,19 +1802,19 @@ fn collect_nested_stmt_calls<'input>(
             ..
         } => {
             if let Some(cond) = when_condition {
-                walk_call_expr(cond, pt, registry, facts, base);
+                walk_call_expr(cond, pt, registry, state);
             }
             for s in body {
-                collect_nested_stmt_calls(s, pt, registry, facts, base);
+                collect_nested_stmt_calls(s, pt, registry, state);
             }
         }
         HirStmt::GhostVariableDef { inner, .. } => {
-            collect_nested_stmt_calls(inner, pt, registry, facts, base);
+            collect_nested_stmt_calls(inner, pt, registry, state);
         }
-        HirStmt::Const { value, .. } => walk_call_expr(value, pt, registry, facts, base),
+        HirStmt::Const { value, .. } => walk_call_expr(value, pt, registry, state),
         HirStmt::Static { value, .. } => {
             if let Some(value) = value {
-                walk_call_expr(value, pt, registry, facts, base);
+                walk_call_expr(value, pt, registry, state);
             }
         }
         _ => {}
@@ -513,8 +1825,7 @@ fn walk_call_expr<'input>(
     e: &HirExpr<'input>,
     pt: u64,
     registry: &[(Symbol, bool, Option<TypeId>, Vec<usize>, SignatureFacts)],
-    facts: &mut PoloniusFacts,
-    base: u32,
+    state: &mut CallSiteState<'_>,
 ) {
     match e {
         HirExpr::Call { callee, args, .. } => {
@@ -524,44 +1835,182 @@ fn walk_call_expr<'input>(
                     .iter()
                     .find(|(n, is_m, _, _, _)| n == name && !is_m)
                 {
-                    let (loans, subset) = call_site_facts(
-                        positions,
-                        pt,
-                        &sig.known_placeholder_subset,
-                        // the call-site loan/origin base — the body's
-                        // loan count, so the injected facts do not collide
-                        // with the body's 0..K ID space.
-                        base,
-                    );
-                    facts.loan_issued_at.extend(loans);
-                    facts.subset_base.extend(subset);
-                    // The callee's signature origins are shifted INTO the
-                    // caller's region space ABOVE the body's 0..K loan
-                    // origins (the same `base` offset as the injected
-                    // loans) — WITHOUT the shift, the signature's
-                    // placeholder origins (0..m) collide with the body
-                    // loans' own origin ids (0..K), making an UNUSED
-                    // returned-borrow loan accidentally universal: it
-                    // stays live forever and a later mutation of the
-                    // source is rejected (rustc accepts —
-                    // `set r = get(&mut a); a = 5;` with `r` never used).
-                    // The shifted universe also keeps the injected loans
-                    // (base+i) disjoint from the universals' unshifted
-                    // value space.
-                    facts
+                    let sig_span = sig
                         .universal_region
-                        .extend(sig.universal_region.iter().map(|o| o + base));
-                    facts.known_placeholder_subset.extend(
+                        .iter()
+                        .copied()
+                        .chain(
+                            sig.known_placeholder_subset
+                                .iter()
+                                .flat_map(|&(a, b)| [a, b]),
+                        )
+                        .map(|o| o.saturating_add(1))
+                        .max()
+                        .unwrap_or(0);
+                    let origin_span = sig_span.max(positions.len() as u32).max(1);
+                    let origin_base = state.next_origin_id;
+                    state.next_origin_id = origin_base.saturating_add(origin_span);
+                    let mut seen_subset = HashSet::new();
+                    for &(ai, ao) in &sig.known_placeholder_subset {
+                        let input_origin = origin_base.saturating_add(ai);
+                        let output_origin = origin_base.saturating_add(ao);
+                        if seen_subset.insert((input_origin, output_origin)) {
+                            state
+                                .facts
+                                .subset_base
+                                .push((input_origin, output_origin, pt));
+                        }
+                    }
+                    // Shift the callee's placeholder origins by this call's
+                    // unique origin block so multiple calls cannot alias.
+                    state.facts.universal_region.extend(
+                        sig.universal_region
+                            .iter()
+                            .map(|o| o.saturating_add(origin_base)),
+                    );
+                    state.facts.known_placeholder_subset.extend(
                         sig.known_placeholder_subset
                             .iter()
-                            .map(|&(i, o)| (i + base, o + base)),
+                            .map(|&(i, o)| {
+                                (i.saturating_add(origin_base), o.saturating_add(origin_base))
+                            }),
                     );
+                    state.facts.origin_variance.extend(
+                        sig.origin_variance
+                            .iter()
+                            .map(|&(o, variance)| (o.saturating_add(origin_base), variance)),
+                    );
+                    let point = decode_point(pt);
+                    let call_span = callee.span();
+                    let output = state.output_binding;
+                    let borrow_var = output.map(|(sym, _)| sym);
+                    let last_use = output
+                        .and_then(|(_, atom)| atom)
+                        .and_then(|atom| {
+                            state
+                                .facts
+                                .var_used_at
+                                .iter()
+                                .filter(|(v, _)| *v == atom)
+                                .map(|(_, p)| *p)
+                                .max()
+                        });
+                    let n_inputs = sig.input_borrow_mutable.len();
+                    let mut derived_inputs: Vec<usize> = Vec::new();
+                    for &(input_origin, _) in &sig.known_placeholder_subset {
+                        for idx in 0..n_inputs {
+                            if sig.universal_region.get(idx).copied() == Some(input_origin)
+                                && !derived_inputs.contains(&idx)
+                            {
+                                derived_inputs.push(idx);
+                            }
+                        }
+                    }
+                    for i in derived_inputs {
+                        let Some(&pos) = positions.get(i) else {
+                            continue;
+                        };
+                        let arg = args.get(pos);
+                        let whole_place = arg
+                            .and_then(call_arg_place)
+                            .unwrap_or_else(|| FrozenPlace::Root(Symbol::intern("<call>")));
+                        let span = arg.map(|a| a.span()).unwrap_or(call_span);
+                        let kind = if sig
+                            .input_borrow_mutable
+                            .get(i)
+                            .copied()
+                            .unwrap_or(false)
+                        {
+                            LoanKind::Exclusive
+                        } else {
+                            LoanKind::ReadOnly
+                        };
+                        let fallback_kind = if sig
+                            .input_borrow_mutable
+                            .get(i)
+                            .copied()
+                            .unwrap_or(false)
+                        {
+                            LoanKind::Exclusive
+                        } else {
+                            LoanKind::ReadOnly
+                        };
+                        let places = crate::hir::cfg_graph::refine_pb_places(
+                            whole_place,
+                            sig.input_partial_paths
+                                .get(i)
+                                .and_then(|v| v.as_ref()),
+                            fallback_kind,
+                        );
+                        if places.is_empty() {
+                            continue;
+                        }
+                        let local_origin = state.next_origin_id;
+                        state.next_origin_id = state.next_origin_id.saturating_add(1);
+                        let local_variance = output
+                            .and_then(|(_, atom)| atom)
+                            .and_then(|atom| atom.checked_sub(BINDING_VAR_BASE))
+                            .map(BindingId)
+                            .and_then(|binding_id| {
+                                state
+                                    .binding_facts
+                                    .binding_variances
+                                    .iter()
+                                    .find(|(id, _)| *id == binding_id)
+                                    .map(|(_, variance)| *variance)
+                            })
+                            .or_else(|| {
+                                state
+                                    .binding_facts
+                                    .borrow_expr_variances
+                                    .iter()
+                                    .find(|(sp, _)| {
+                                        sp.file == span.file
+                                            && sp.start == span.start
+                                            && sp.end == span.end
+                                    })
+                                    .map(|(_, variance)| *variance)
+                            });
+                        if let Some(variance) = local_variance {
+                            state.facts.origin_variance.push((local_origin, variance));
+                        }
+                        if let Some(atom) = output.and_then(|(_, atom)| atom) {
+                            state
+                                .facts
+                                .use_of_var_derefs_origin
+                                .push((atom, local_origin));
+                        }
+                        for (place, place_kind) in places {
+                            let _ = kind;
+                            let loan_id = state.next_loan_id;
+                            let kind = place_kind;
+                            state.next_loan_id = state.next_loan_id.saturating_add(1);
+                            let origin = local_origin;
+                            state.facts.loan_issued_at.push((loan_id, origin, pt));
+                            state.infos.push(LoanInfo {
+                                id: loan_id,
+                                origin,
+                                place,
+                                borrow_var,
+                                kind,
+                                point,
+                                span,
+                                two_phase: TwoPhaseState::Active,
+                            });
+                            let kill_point = last_use.unwrap_or(pt);
+                            state.facts.loan_killed_at.push((loan_id, kill_point));
+                        }
+                    }
                 }
             }
-            // Recurse into the arguments for nested calls.
+            // Recurse into the arguments for nested calls without inheriting
+            // the outer call's output binding (the inner result is consumed
+            // by the outer call, not stored in the outer binding).
+            let outer_binding = state.output_binding.take();
             for a in args {
-                walk_call_expr(a, pt, registry, facts, base);
+                walk_call_expr(a, pt, registry, state);
             }
+            state.output_binding = outer_binding;
         }
         // Aggregates / composite expressions — recurse so a cross-function
         // call nested
@@ -570,36 +2019,36 @@ fn walk_call_expr<'input>(
         // call.  This keeps issuance and invalidation walks in sync.
         HirExpr::Tuple(elems, _, _) | HirExpr::Array(elems, _, _) => {
             for el in elems {
-                walk_call_expr(el, pt, registry, facts, base);
+                walk_call_expr(el, pt, registry, state);
             }
         }
         HirExpr::StructLit { fields, .. } => {
             for (_, v) in fields {
-                walk_call_expr(v, pt, registry, facts, base);
+                walk_call_expr(v, pt, registry, state);
             }
         }
         HirExpr::BinaryOp { left, right, .. } => {
-            walk_call_expr(left, pt, registry, facts, base);
-            walk_call_expr(right, pt, registry, facts, base);
+            walk_call_expr(left, pt, registry, state);
+            walk_call_expr(right, pt, registry, state);
         }
         HirExpr::Index {
             base: ib, index, ..
         } => {
-            walk_call_expr(ib, pt, registry, facts, base);
-            walk_call_expr(index, pt, registry, facts, base);
+            walk_call_expr(ib, pt, registry, state);
+            walk_call_expr(index, pt, registry, state);
         }
         HirExpr::Move(inner, _, _) => {
-            walk_call_expr(inner, pt, registry, facts, base);
+            walk_call_expr(inner, pt, registry, state);
         }
         HirExpr::UnaryOp { expr, .. } => {
-            walk_call_expr(expr, pt, registry, facts, base);
+            walk_call_expr(expr, pt, registry, state);
         }
         HirExpr::FieldAccess { base: inner, .. } | HirExpr::AttrAccess { base: inner, .. } => {
-            walk_call_expr(inner, pt, registry, facts, base);
+            walk_call_expr(inner, pt, registry, state);
         }
         HirExpr::EnumLit { payload, .. } => {
             if let Some(p) = payload {
-                walk_call_expr(p, pt, registry, facts, base);
+                walk_call_expr(p, pt, registry, state);
             }
         }
         HirExpr::If {
@@ -614,40 +2063,40 @@ fn walk_call_expr<'input>(
             else_branch,
             ..
         } => {
-            walk_call_expr(cond, pt, registry, facts, base);
+            walk_call_expr(cond, pt, registry, state);
             for s in then_branch {
-                collect_nested_stmt_calls(s, pt, registry, facts, base);
+                collect_nested_stmt_calls(s, pt, registry, state);
             }
             if let Some(eb) = else_branch {
                 for s in eb {
-                    collect_nested_stmt_calls(s, pt, registry, facts, base);
+                    collect_nested_stmt_calls(s, pt, registry, state);
                 }
             }
         }
         HirExpr::Match { scrutinee, arms, .. } => {
-            walk_call_expr(scrutinee, pt, registry, facts, base);
+            walk_call_expr(scrutinee, pt, registry, state);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    walk_call_expr(g, pt, registry, facts, base);
+                    walk_call_expr(g, pt, registry, state);
                 }
-                walk_call_expr(&arm.body, pt, registry, facts, base);
+                walk_call_expr(&arm.body, pt, registry, state);
             }
         }
         HirExpr::Block(stmts, _, _) | HirExpr::UnsafeBlock { body: stmts, .. } => {
             for s in stmts {
-                collect_nested_stmt_calls(s, pt, registry, facts, base);
+                collect_nested_stmt_calls(s, pt, registry, state);
             }
         }
         HirExpr::Closure { body, .. } | HirExpr::Task { block: body, .. } => {
             for s in body {
-                collect_nested_stmt_calls(s, pt, registry, facts, base);
+                collect_nested_stmt_calls(s, pt, registry, state);
             }
         }
         HirExpr::Catch { expr, branches, .. } => {
-            walk_call_expr(expr, pt, registry, facts, base);
+            walk_call_expr(expr, pt, registry, state);
             for b in branches {
                 for s in &b.body {
-                    collect_nested_stmt_calls(s, pt, registry, facts, base);
+                    collect_nested_stmt_calls(s, pt, registry, state);
                 }
             }
         }
@@ -660,53 +2109,57 @@ fn walk_call_expr<'input>(
         | HirExpr::PolyBox { expr, .. }
         | HirExpr::PolyUnbox { expr, .. }
         | HirExpr::Old { expr, .. } => {
-            walk_call_expr(expr, pt, registry, facts, base);
+            walk_call_expr(expr, pt, registry, state);
         }
         HirExpr::Range { start, end, .. } => {
             if let Some(s) = start {
-                walk_call_expr(s, pt, registry, facts, base);
+                walk_call_expr(s, pt, registry, state);
             }
             if let Some(e) = end {
-                walk_call_expr(e, pt, registry, facts, base);
+                walk_call_expr(e, pt, registry, state);
             }
         }
         HirExpr::Quantified { range, body, .. } => {
-            walk_call_expr(range, pt, registry, facts, base);
-            walk_call_expr(body, pt, registry, facts, base);
+            walk_call_expr(range, pt, registry, state);
+            walk_call_expr(body, pt, registry, state);
         }
         _ => {}
     }
 }
 
-/// Returns the `(loan_issued_at, subset_base)` additions.
+/// Returns the `(loan_issued_at, subset_base)` additions using distinct
+/// loan and origin blocks (so multiple calls in one body cannot collide).
+pub fn call_site_facts_with_bases(
+    input_positions: &[usize],
+    call_point: u64,
+    arho: &[(u32, u32)],
+    loan_base: u32,
+    origin_base: u32,
+) -> (Vec<(u32, u32, u64)>, Vec<(u32, u32, u64)>) {
+    let mut loans = Vec::new();
+    let mut subset = Vec::new();
+    for (i, _pos) in input_positions.iter().enumerate() {
+        let loan = loan_base.saturating_add(i as u32);
+        let input_origin = origin_base.saturating_add(i as u32);
+        loans.push((loan, input_origin, call_point));
+        for &(ai, ao) in arho {
+            if ai == i as u32 {
+                subset.push((input_origin, ao.saturating_add(origin_base), call_point));
+            }
+        }
+    }
+    (loans, subset)
+}
+
+/// Backwards-compatible single-base wrapper used by unit tests and callers
+/// that have only one namespace offset.
 pub fn call_site_facts(
     input_positions: &[usize],
     call_point: u64,
     arho: &[(u32, u32)],
     base: u32,
 ) -> (Vec<(u32, u32, u64)>, Vec<(u32, u32, u64)>) {
-    let mut loans = Vec::new();
-    let mut subset = Vec::new();
-    for (i, _pos) in input_positions.iter().enumerate() {
-        // the call-site loans/origins are offset by `base` (the
-        // body's loan count) — previously the parameter position was
-        // used directly as the loan/origin ID, colliding with the
-        // body's 0..K space (rules_to_borrow_errors attributed the
-        // wrong loan to the wrong place/span).
-        let input_origin = base + i as u32;
-        loans.push((base + i as u32, input_origin, call_point));
-        // The A(ρ) instantiation: subset_base(input, output, call_point).
-        // The output origin is the callee's signature origin, shifted by
-        // the same `base` as the caller-side universal extension (see
-        // `walk_call_expr`) — keeping the subset's endpoints in the
-        // shifted placeholder space.
-        for &(ai, ao) in arho {
-            if ai == i as u32 {
-                subset.push((input_origin, ao + base, call_point));
-            }
-        }
-    }
-    (loans, subset)
+    call_site_facts_with_bases(input_positions, call_point, arho, base, base)
 }
 
 /// The root symbol of a place chain (`x`, `x.f`, `*x`, `&mut *x.f`).
@@ -746,6 +2199,501 @@ pub fn derive_output_origins<'input>(body: &[HirStmt<'input>], params: &[Symbol]
     let mut deriving = Vec::new();
     collect_returns(body, params, &alias_map, &mut deriving);
     deriving
+}
+
+/// Per-output derivation for tuple returns. For every `return` expression
+/// whose type is a tuple of references, each tuple element is mapped to its
+/// own output position; any unanalyzable return shape conservatively reuses
+/// the flat union for every output (never under-constrains).
+pub fn derive_output_origins_per_output<'input>(
+    body: &[HirStmt<'input>],
+    params: &[Symbol],
+    return_ty: TypeId,
+    ctx: &crate::hir::types::TypeContext<'input>,
+) -> Vec<Vec<usize>> {
+    let total = count_return_refs(ctx, return_ty);
+    if total == 0 {
+        return Vec::new();
+    }
+    let alias_map = collect_param_alias_map(body, params);
+    let mut returns = Vec::new();
+    collect_return_exprs(body, &mut returns);
+    let mut acc: Vec<Vec<usize>> = vec![Vec::new(); total];
+    let mut fallback = false;
+    for expr in returns {
+        match tuple_derivs_for_expr(expr, return_ty, ctx, params, &alias_map) {
+            Some(per) if per.len() == total => {
+                for (dst, src) in acc.iter_mut().zip(per) {
+                    for i in src {
+                        if !dst.contains(&i) {
+                            dst.push(i);
+                        }
+                    }
+                }
+            }
+            _ => {
+                fallback = true;
+                break;
+            }
+        }
+    }
+    if fallback {
+        let flat = derive_output_origins(body, params);
+        return vec![flat; total];
+    }
+    acc
+}
+
+/// Root variable + field path of a place expression: `p.a.b` →
+/// `(p, [a, b])`; reference/deref/cast wrappers are transparent.
+fn place_root_path(e: &HirExpr) -> Option<(Symbol, Vec<Symbol>)> {
+    match e {
+        HirExpr::Ident(name, _, _) => Some((*name, Vec::new())),
+        HirExpr::FieldAccess { base, field, .. } => {
+            let (root, mut path) = place_root_path(base)?;
+            path.push(*field);
+            Some((root, path))
+        }
+        HirExpr::UnaryOp { op, expr, .. }
+            if matches!(
+                op,
+                UnaryOp::Deref | UnaryOp::Ref | UnaryOp::RefMut | UnaryOp::Ro
+            ) =>
+        {
+            place_root_path(expr)
+        }
+        HirExpr::TypeAnnotated { expr, .. }
+        | HirExpr::Cast { expr, .. }
+        | HirExpr::Move(expr, _, _) => place_root_path(expr),
+        _ => None,
+    }
+}
+
+fn collect_return_paths_stmts(
+    stmts: &[HirStmt],
+    params: &[Symbol],
+    alias_map: &HashMap<Symbol, usize>,
+    out: &mut Vec<(usize, Vec<Symbol>)>,
+) {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Return { value: Some(v), .. } => {
+                if let Some((root, path)) = place_root_path(v) {
+                    let idx = params
+                        .iter()
+                        .position(|p| *p == root)
+                        .or_else(|| alias_map.get(&root).copied());
+                    if let Some(i) = idx {
+                        let entry = (i, path);
+                        if !out.contains(&entry) {
+                            out.push(entry);
+                        }
+                    }
+                } else {
+                    collect_return_paths_expr(v, params, alias_map, out);
+                }
+            }
+            HirStmt::If {
+                then_branch,
+                else_branch,
+                ..
+            }
+            | HirStmt::IfLet {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_return_paths_stmts(then_branch, params, alias_map, out);
+                if let Some(e) = else_branch {
+                    collect_return_paths_stmts(e, params, alias_map, out);
+                }
+            }
+            HirStmt::While { body, .. }
+            | HirStmt::WhileLet { body, .. }
+            | HirStmt::For { body, .. }
+            | HirStmt::Loop { body, .. } => {
+                collect_return_paths_stmts(body, params, alias_map, out);
+            }
+            HirStmt::Expression(e) => collect_return_paths_expr(e, params, alias_map, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_return_paths_expr(
+    e: &HirExpr,
+    params: &[Symbol],
+    alias_map: &HashMap<Symbol, usize>,
+    out: &mut Vec<(usize, Vec<Symbol>)>,
+) {
+    if let Some((root, path)) = place_root_path(e) {
+        let idx = params
+            .iter()
+            .position(|p| *p == root)
+            .or_else(|| alias_map.get(&root).copied());
+        if let Some(i) = idx {
+            let entry = (i, path);
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+        return;
+    }
+    match e {
+        HirExpr::If {
+            then_branch,
+            else_branch,
+            ..
+        }
+        | HirExpr::IfLet {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_return_paths_stmts(then_branch, params, alias_map, out);
+            if let Some(eb) = else_branch {
+                collect_return_paths_stmts(eb, params, alias_map, out);
+            }
+        }
+        HirExpr::Match { arms, .. } => {
+            for arm in arms {
+                collect_return_paths_expr(&arm.body, params, alias_map, out);
+            }
+        }
+        HirExpr::Block(stmts, _, _) => {
+            collect_return_paths_stmts(stmts, params, alias_map, out);
+        }
+        HirExpr::Tuple(elems, _, _) | HirExpr::Array(elems, _, _) => {
+            for el in elems {
+                collect_return_paths_expr(el, params, alias_map, out);
+            }
+        }
+        HirExpr::StructLit { fields, .. } => {
+            for (_, val) in fields {
+                collect_return_paths_expr(val, params, alias_map, out);
+            }
+        }
+        HirExpr::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_return_paths_expr(p, params, alias_map, out);
+            }
+        }
+        HirExpr::Cast { expr, .. }
+        | HirExpr::TypeAnnotated { expr, .. }
+        | HirExpr::Try { expr, .. }
+        | HirExpr::Await { expr, .. }
+        | HirExpr::Old { expr, .. }
+        | HirExpr::PolyBox { expr, .. }
+        | HirExpr::PolyUnbox { expr, .. } => {
+            collect_return_paths_expr(expr, params, alias_map, out);
+        }
+        _ => {}
+    }
+}
+
+fn block_tail_expr<'a, 'input>(
+    stmts: &'a [HirStmt<'input>],
+) -> Option<&'a HirExpr<'input>> {
+    match stmts.last()? {
+        HirStmt::Expression(e) => Some(e.as_ref()),
+        _ => None,
+    }
+}
+
+fn merge_output_paths(
+    acc: &mut Vec<Vec<(usize, Vec<Symbol>)>>,
+    part: Vec<Vec<(usize, Vec<Symbol>)>>,
+) -> Option<()> {
+    if acc.len() != part.len() {
+        return None;
+    }
+    for (dst, src) in acc.iter_mut().zip(part) {
+        for entry in src {
+            if !dst.contains(&entry) {
+                dst.push(entry);
+            }
+        }
+    }
+    Some(())
+}
+
+fn output_paths_for_expr(
+    expr: &HirExpr,
+    ty: TypeId,
+    ctx: &crate::hir::types::TypeContext,
+    params: &[Symbol],
+    alias_map: &HashMap<Symbol, usize>,
+) -> Option<Vec<Vec<(usize, Vec<Symbol>)>>> {
+    let expr = match expr {
+        HirExpr::TypeAnnotated { expr, .. } => expr.as_ref(),
+        other => other,
+    };
+    // PCG-style path-sensitive join: branch/match/block results are joined
+    // per output position, preserving which branch supplies which output
+    // borrow instead of falling back to the flat cross-output union.
+    match expr {
+        HirExpr::If {
+            then_branch,
+            else_branch,
+            ..
+        }
+        | HirExpr::IfLet {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let then_expr = block_tail_expr(then_branch)?;
+            let mut acc = output_paths_for_expr(then_expr, ty, ctx, params, alias_map)?;
+            if let Some(else_branch) = else_branch {
+                let else_expr = block_tail_expr(else_branch)?;
+                let part = output_paths_for_expr(else_expr, ty, ctx, params, alias_map)?;
+                merge_output_paths(&mut acc, part)?;
+            }
+            return Some(acc);
+        }
+        HirExpr::Match { arms, .. } => {
+            let mut iter = arms.iter();
+            let first = iter.next()?;
+            let mut acc =
+                output_paths_for_expr(&first.body, ty, ctx, params, alias_map)?;
+            for arm in iter {
+                let part =
+                    output_paths_for_expr(&arm.body, ty, ctx, params, alias_map)?;
+                merge_output_paths(&mut acc, part)?;
+            }
+            return Some(acc);
+        }
+        HirExpr::Block(stmts, _, _) | HirExpr::UnsafeBlock { body: stmts, .. } => {
+            let tail = block_tail_expr(stmts)?;
+            return output_paths_for_expr(tail, ty, ctx, params, alias_map);
+        }
+        _ => {}
+    }
+    let resolved = ctx.resolve_binding(ty);
+    match ctx.get(resolved) {
+        TypeData::Ref { .. } => {
+            let mut refs = Vec::new();
+            collect_return_paths_expr(expr, params, alias_map, &mut refs);
+            Some(vec![refs])
+        }
+        TypeData::Tuple { elems } => {
+            if let HirExpr::Tuple(items, _, _) = expr
+                && items.len() == elems.len()
+            {
+                let mut out = Vec::new();
+                for (item, elem_ty) in items.iter().zip(elems.iter()) {
+                    out.extend(output_paths_for_expr(item, *elem_ty, ctx, params, alias_map)?);
+                }
+                Some(out)
+            } else {
+                None
+            }
+        }
+        TypeData::Adt { def_id, args, .. } => {
+            if count_return_refs(ctx, resolved) == 0 {
+                return Some(Vec::new());
+            }
+            let def = ctx.adt_def(*def_id)?;
+            if def.field_names.len() != def.fields.len() {
+                return None;
+            }
+            let HirExpr::StructLit { fields, .. } = expr else {
+                return None;
+            };
+            let mut out = Vec::new();
+            for (name, field_ty) in def.field_names.iter().zip(def.fields.iter()) {
+                let Some((_, value)) = fields.iter().find(|(field_name, _)| field_name == name)
+                else {
+                    return None;
+                };
+                let field_ty = adt_field_type(ctx, *field_ty, args);
+                out.extend(output_paths_for_expr(value, field_ty, ctx, params, alias_map)?);
+            }
+            Some(out)
+        }
+        _ => {
+            if count_return_refs(ctx, resolved) == 0 {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Derive per-output input-projection indices for a function: each output
+/// borrow maps to the exact nested input projection path it flows from
+/// (`p.a` → the input projection `[a]` of parameter `p`). Unanalyzable
+/// shapes fall back to every input projection of the deriving parameter
+/// (sound over-approximation, never under-constrains).
+pub fn derive_output_input_indices_per_output(
+    body: &[HirStmt],
+    params: &[Symbol],
+    return_ty: TypeId,
+    ctx: &crate::hir::types::TypeContext,
+    sig: &BorrowSignature,
+    input_positions: &[usize],
+) -> Vec<Vec<usize>> {
+    let total = count_return_refs(ctx, return_ty);
+    if total == 0 {
+        return Vec::new();
+    }
+    let alias_map = collect_param_alias_map(body, params);
+    let mut returns = Vec::new();
+    collect_return_exprs(body, &mut returns);
+    let mut acc: Vec<Vec<(usize, Vec<Symbol>)>> = vec![Vec::new(); total];
+    let mut fallback = false;
+    for expr in returns {
+        match output_paths_for_expr(expr, return_ty, ctx, params, &alias_map) {
+            Some(per) if per.len() == total => {
+                for (dst, src) in acc.iter_mut().zip(per) {
+                    for entry in src {
+                        if !dst.contains(&entry) {
+                            dst.push(entry);
+                        }
+                    }
+                }
+            }
+            _ => {
+                fallback = true;
+                break;
+            }
+        }
+    }
+    let map_params_to_inputs = |param_indices: &[usize]| -> Vec<usize> {
+        let mut out = Vec::new();
+        for i in 0..sig.input_borrows.len() {
+            if param_indices.contains(&input_positions[i]) {
+                out.push(i);
+            }
+        }
+        out
+    };
+    if fallback {
+        let flat = map_params_to_inputs(&derive_output_origins(body, params));
+        return vec![flat; total];
+    }
+    acc.into_iter()
+        .map(|entries| {
+            let mut inputs = Vec::new();
+            for (param_idx, path) in entries {
+                let exact = (0..sig.input_borrows.len()).find(|&i| {
+                    input_positions[i] == param_idx
+                        && sig.input_paths.get(i).is_some_and(|p| *p == path)
+                });
+                if let Some(i) = exact {
+                    if !inputs.contains(&i) {
+                        inputs.push(i);
+                    }
+                } else {
+                    for i in map_params_to_inputs(&[param_idx]) {
+                        if !inputs.contains(&i) {
+                            inputs.push(i);
+                        }
+                    }
+                }
+            }
+            inputs
+        })
+        .collect()
+}
+
+fn tuple_derivs_for_expr<'input>(
+    expr: &HirExpr<'input>,
+    ty: TypeId,
+    ctx: &crate::hir::types::TypeContext<'input>,
+    params: &[Symbol],
+    alias_map: &HashMap<Symbol, usize>,
+) -> Option<Vec<Vec<usize>>> {
+    let expr = match expr {
+        HirExpr::TypeAnnotated { expr, .. } => expr.as_ref(),
+        other => other,
+    };
+    let resolved = ctx.resolve_binding(ty);
+    match ctx.get(resolved) {
+        TypeData::Ref { .. } => {
+            let mut roots = Vec::new();
+            collect_returns_in_expr(expr, params, alias_map, &mut roots);
+            Some(vec![roots])
+        }
+        TypeData::Tuple { elems } => {
+            if let HirExpr::Tuple(items, _, _) = expr
+                && items.len() == elems.len()
+            {
+                let mut out = Vec::new();
+                for (item, elem_ty) in items.iter().zip(elems.iter()) {
+                    out.extend(tuple_derivs_for_expr(
+                        item, *elem_ty, ctx, params, alias_map,
+                    )?);
+                }
+                Some(out)
+            } else {
+                None
+            }
+        }
+        TypeData::Adt { def_id, args, .. } => {
+            if count_return_refs(ctx, resolved) == 0 {
+                return Some(Vec::new());
+            }
+            let def = ctx.adt_def(*def_id)?;
+            if def.field_names.len() != def.fields.len() {
+                return None;
+            }
+            let HirExpr::StructLit { fields, .. } = expr else {
+                return None;
+            };
+            let mut out = Vec::new();
+            for (name, field_ty) in def.field_names.iter().zip(def.fields.iter()) {
+                let Some((_, value)) = fields.iter().find(|(field_name, _)| field_name == name)
+                else {
+                    return None;
+                };
+                let field_ty = adt_field_type(ctx, *field_ty, args);
+                out.extend(tuple_derivs_for_expr(
+                    value, field_ty, ctx, params, alias_map,
+                )?);
+            }
+            Some(out)
+        }
+        _ => {
+            if count_return_refs(ctx, resolved) == 0 {
+                Some(Vec::new())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn collect_return_exprs<'a, 'input>(
+    stmts: &'a [HirStmt<'input>],
+    out: &mut Vec<&'a HirExpr<'input>>,
+) {
+    for stmt in stmts {
+        match stmt {
+            HirStmt::Return { value: Some(v), .. } => out.push(v.as_ref()),
+            HirStmt::If {
+                then_branch,
+                else_branch,
+                ..
+            }
+            | HirStmt::IfLet {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                collect_return_exprs(then_branch, out);
+                if let Some(e) = else_branch {
+                    collect_return_exprs(e, out);
+                }
+            }
+            HirStmt::While { body, .. }
+            | HirStmt::WhileLet { body, .. }
+            | HirStmt::For { body, .. }
+            | HirStmt::Loop { body, .. } => collect_return_exprs(body, out),
+            _ => {}
+        }
+    }
 }
 
 /// The local → input mapping: every local variable whose value derives
@@ -1051,6 +2999,37 @@ fn collect_returns_in_expr<'input>(
             }
         }
         HirExpr::Block(stmts, _, _) => collect_returns(stmts, params, alias_map, out),
+        // Aggregates can carry a returned borrow position-by-position:
+        // `return (x, y)` / `return Wrap { r: x }` must derive from every
+        // contributing parameter, not be dropped by a wildcard arm. The
+        // signature model currently uses a flat input set for all output
+        // origins; keeping the union is conservative across outputs but
+        // sound (the old wildcard under-approximated and accepted mutation
+        // of a returned source).
+        HirExpr::Tuple(elems, _, _) | HirExpr::Array(elems, _, _) => {
+            for el in elems {
+                collect_returns_in_expr(el, params, alias_map, out);
+            }
+        }
+        HirExpr::StructLit { fields, .. } => {
+            for (_, val) in fields {
+                collect_returns_in_expr(val, params, alias_map, out);
+            }
+        }
+        HirExpr::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_returns_in_expr(p, params, alias_map, out);
+            }
+        }
+        HirExpr::Cast { expr, .. }
+        | HirExpr::TypeAnnotated { expr, .. }
+        | HirExpr::Try { expr, .. }
+        | HirExpr::Await { expr, .. }
+        | HirExpr::Old { expr, .. }
+        | HirExpr::PolyBox { expr, .. }
+        | HirExpr::PolyUnbox { expr, .. } => {
+            collect_returns_in_expr(expr, params, alias_map, out);
+        }
         _ => {}
     }
 }
@@ -1078,32 +3057,147 @@ fn place_root_var(p: &FrozenPlace) -> Option<Symbol> {
 /// exemption; a plain ROOT read while an exclusive loan on the same
 /// root is live is a genuine conflict — the E0502-family freeze, which
 /// the TPB reservation window alone exempts).
+/// Resolve every `Deref(Root(v))` projection embedded anywhere in a place
+/// through the current loan of `v` (PCG-style place projection/lifetime
+/// aliasing).  The previous resolver only handled a top-level `*r`; nested
+/// places such as `(*r).field` or `arr[*r]` kept the deref unrewritten and
+/// missed the referent's borrows.  `parents` collects the parent loan ids
+/// used so the caller can record reborrow/subset relations.
+fn resolve_place_through_loans<F>(
+    place: &FrozenPlace,
+    lookup: &F,
+    parents: &mut Vec<u32>,
+) -> (FrozenPlace, bool)
+where
+    F: Fn(Symbol) -> Option<(u32, FrozenPlace)>,
+{
+    match place {
+        FrozenPlace::Root(v) => (FrozenPlace::Root(*v), false),
+        FrozenPlace::Field(base, field) => {
+            let (base, rewritten) = resolve_place_through_loans(base, lookup, parents);
+            (FrozenPlace::Field(Box::new(base), *field), rewritten)
+        }
+        FrozenPlace::Index(base) => {
+            let (base, rewritten) = resolve_place_through_loans(base, lookup, parents);
+            (FrozenPlace::Index(Box::new(base)), rewritten)
+        }
+        FrozenPlace::ConstIndex(base, idx) => {
+            let (base, rewritten) = resolve_place_through_loans(base, lookup, parents);
+            (FrozenPlace::ConstIndex(Box::new(base), *idx), rewritten)
+        }
+        FrozenPlace::Deref(base) => {
+            let (base, rewritten) = resolve_place_through_loans(base, lookup, parents);
+            if let FrozenPlace::Root(v) = base {
+                if let Some((parent, place)) = lookup(v) {
+                    parents.push(parent);
+                    return (place, true);
+                }
+            }
+            (FrozenPlace::Deref(Box::new(base)), rewritten)
+        }
+    }
+}
+
+struct EventResolveIndex<'a> {
+    infos: &'a [LoanInfo],
+    by_var: FxHashMap<Symbol, Vec<(u64, u32)>>,
+    succ: FxHashMap<u64, Vec<u64>>,
+    reach_cache: std::cell::RefCell<FxHashMap<u64, HashSet<u64>>>,
+}
+
+impl<'a> EventResolveIndex<'a> {
+    fn new(infos: &'a [LoanInfo], cfg_edges: &[(u64, u64)]) -> Result<Self, String> {
+        let mut by_var: FxHashMap<Symbol, Vec<(u64, u32)>> = FxHashMap::default();
+        for (i, info) in infos.iter().enumerate() {
+            if let Some(var) = info.borrow_var {
+                by_var
+                    .entry(var)
+                    .or_default()
+                    .push((point_id(info.point)?, i as u32));
+            }
+        }
+        for entries in by_var.values_mut() {
+            entries.sort_unstable();
+            entries.dedup();
+        }
+        let mut succ: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+        for &(from, to) in cfg_edges {
+            succ.entry(from).or_default().push(to);
+        }
+        Ok(Self {
+            infos,
+            by_var,
+            succ,
+            reach_cache: std::cell::RefCell::new(FxHashMap::default()),
+        })
+    }
+
+    fn reachable(&self, from: u64, to: u64) -> bool {
+        if from == to {
+            return true;
+        }
+        if self.succ.is_empty() {
+            // Synthetic/unit facts without a CFG keep the legacy ordering.
+            return true;
+        }
+        if let Some(reached) = self.reach_cache.borrow().get(&from) {
+            return reached.contains(&to);
+        }
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut stack = vec![from];
+        seen.insert(from);
+        while let Some(p) = stack.pop() {
+            if let Some(nexts) = self.succ.get(&p) {
+                for &n in nexts {
+                    if seen.insert(n) {
+                        stack.push(n);
+                    }
+                }
+            }
+        }
+        let found = seen.contains(&to);
+        self.reach_cache.borrow_mut().insert(from, seen);
+        found
+    }
+
+    fn resolve(
+        &self,
+        place: &FrozenPlace,
+        pt: &Point,
+    ) -> Result<(FrozenPlace, Option<Symbol>, bool), String> {
+        let root = place_root_var(place);
+        let ip = point_id(*pt)?;
+        let lookup = |v: Symbol| -> Option<(u32, FrozenPlace)> {
+            let entries = self.by_var.get(&v)?;
+            for &(jid, idx) in entries.iter().rev() {
+                if jid != ip && self.reachable(jid, ip) {
+                    return Some((idx, self.infos[idx as usize].place.clone()));
+                }
+            }
+            None
+        };
+        let mut parents = Vec::new();
+        let (resolved, rewritten) = resolve_place_through_loans(place, &lookup, &mut parents);
+        Ok((resolved, root, rewritten))
+    }
+}
+
 fn resolve_event_place(
     place: &FrozenPlace,
     pt: &Point,
     infos: &[LoanInfo],
 ) -> Result<(FrozenPlace, Option<Symbol>, bool), String> {
-    let root = place_root_var(place);
-    let FrozenPlace::Deref(base) = place else {
-        return Ok((place.clone(), root, false));
-    };
-    let FrozenPlace::Root(v) = base.as_ref() else {
-        return Ok((place.clone(), root, false));
-    };
-    let ip = point_id(*pt)?;
-    // Precompute the issuance ids ONCE (fail-closed: any overflow aborts
-    // via `?` instead of silently degrading to point 0 — the closures
-    // cannot use `?`).
-    let mut candidates: Vec<(usize, u64)> = Vec::new();
-    for (i, info) in infos.iter().enumerate() {
-        if info.borrow_var == Some(*v) && point_id(info.point)? < ip {
-            candidates.push((i, point_id(info.point)?));
-        }
-    }
-    match candidates.into_iter().max_by_key(|(_, id)| *id) {
-        Some((i, _)) => Ok((infos[i].place.clone(), root, true)),
-        None => Ok((place.clone(), root, false)),
-    }
+    resolve_event_place_with_edges(place, pt, infos, &[])
+}
+
+fn resolve_event_place_with_edges(
+    place: &FrozenPlace,
+    pt: &Point,
+    infos: &[LoanInfo],
+    cfg_edges: &[(u64, u64)],
+) -> Result<(FrozenPlace, Option<Symbol>, bool), String> {
+    let index = EventResolveIndex::new(infos, cfg_edges)?;
+    index.resolve(place, pt)
 }
 
 /// Extract the Polonius facts from a function body.
@@ -1113,31 +3207,245 @@ fn collect_method_receiver_places<'input>(
     stmts: &[HirStmt<'input>],
     out: &mut HashSet<FrozenPlace>,
 ) {
+    let mut spans = HashSet::new();
+    collect_method_receiver_places_with_spans(stmts, out, &mut spans);
+}
+
+fn collect_method_receiver_places_with_spans<'input>(
+    stmts: &[HirStmt<'input>],
+    out: &mut HashSet<FrozenPlace>,
+    spans: &mut HashSet<(crate::ast::FileId, u32, u32)>,
+) {
     for s in stmts {
-        match s {
-            HirStmt::VariableDef { value: Some(v), .. } => collect_expr_receiver(v, out),
-            HirStmt::Assign { value, .. } => collect_expr_receiver(value, out),
-            HirStmt::Expression(e) => collect_expr_receiver(e, out),
-            HirStmt::Return { value: Some(v), .. } => collect_expr_receiver(v, out),
-            _ => {}
-        }
+        collect_stmt_receiver(s, out, spans);
     }
 }
 
-fn collect_expr_receiver<'input>(e: &HirExpr<'input>, out: &mut HashSet<FrozenPlace>) {
+fn collect_stmt_receiver<'input>(
+    s: &HirStmt<'input>,
+    out: &mut HashSet<FrozenPlace>,
+    spans: &mut HashSet<(crate::ast::FileId, u32, u32)>,
+) {
+    match s {
+        HirStmt::VariableDef {
+            value, else_branch, ..
+        } => {
+            if let Some(v) = value {
+                collect_expr_receiver(v, out, spans);
+            }
+            if let Some(eb) = else_branch {
+                collect_method_receiver_places_with_spans(eb, out, spans);
+            }
+        }
+        HirStmt::Assign {
+            target, value, ..
+        } => {
+            collect_expr_receiver(target, out, spans);
+            collect_expr_receiver(value, out, spans);
+        }
+        HirStmt::Expression(e) => collect_expr_receiver(e, out, spans),
+        HirStmt::Return { value: Some(v), .. } => collect_expr_receiver(v, out, spans),
+        HirStmt::Return { value: None, .. } => {}
+        HirStmt::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        }
+        | HirStmt::IfLet {
+            scrutinee: cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_expr_receiver(cond, out, spans);
+            collect_method_receiver_places_with_spans(then_branch, out, spans);
+            if let Some(eb) = else_branch {
+                collect_method_receiver_places_with_spans(eb, out, spans);
+            }
+        }
+        HirStmt::While {
+            cond,
+            body,
+            invariant,
+            decreases,
+            ..
+        }
+        | HirStmt::WhileLet {
+            scrutinee: cond,
+            body,
+            invariant,
+            decreases,
+            ..
+        } => {
+            collect_expr_receiver(cond, out, spans);
+            if let Some(i) = invariant {
+                collect_expr_receiver(i, out, spans);
+            }
+            if let Some(d) = decreases {
+                collect_expr_receiver(d, out, spans);
+            }
+            collect_method_receiver_places_with_spans(body, out, spans);
+        }
+        HirStmt::For {
+            iterable,
+            body,
+            invariant,
+            decreases,
+            ..
+        } => {
+            collect_expr_receiver(iterable, out, spans);
+            if let Some(i) = invariant {
+                collect_expr_receiver(i, out, spans);
+            }
+            if let Some(d) = decreases {
+                collect_expr_receiver(d, out, spans);
+            }
+            collect_method_receiver_places_with_spans(body, out, spans);
+        }
+        HirStmt::Loop { body, .. }
+        | HirStmt::Unsafe { body, .. }
+        | HirStmt::Isolate { body, .. }
+        | HirStmt::ComptimeBlock { body, .. } => {
+            collect_method_receiver_places_with_spans(body, out, spans);
+        }
+        HirStmt::ScopeCleanup {
+            when_condition,
+            body,
+            ..
+        } => {
+            if let Some(c) = when_condition {
+                collect_expr_receiver(c, out, spans);
+            }
+            collect_method_receiver_places_with_spans(body, out, spans);
+        }
+        HirStmt::GhostVariableDef { inner, .. } => collect_stmt_receiver(inner, out, spans),
+        HirStmt::Const { value, .. } => collect_expr_receiver(value, out, spans),
+        HirStmt::Static { value: Some(v), .. } => collect_expr_receiver(v, out, spans),
+        _ => {}
+    }
+}
+
+fn collect_expr_receiver<'input>(
+    e: &HirExpr<'input>,
+    out: &mut HashSet<FrozenPlace>,
+    spans: &mut HashSet<(crate::ast::FileId, u32, u32)>,
+) {
     match e {
         HirExpr::Call { callee, args, .. } => {
             if let HirExpr::FieldAccess { base, .. } = callee.as_ref()
                 && let Some(p) = crate::hir::cfg_graph::hir_expr_place(base)
             {
                 out.insert(p);
+                let span = callee.span();
+                spans.insert((span.file, span.start, span.end));
             }
-            collect_expr_receiver(callee, out);
+            collect_expr_receiver(callee, out, spans);
             for a in args {
-                collect_expr_receiver(a, out);
+                collect_expr_receiver(a, out, spans);
             }
         }
-        _ => {}
+        HirExpr::BinaryOp { left, right, .. } => {
+            collect_expr_receiver(left, out, spans);
+            collect_expr_receiver(right, out, spans);
+        }
+        HirExpr::UnaryOp { expr, .. }
+        | HirExpr::TypeAnnotated { expr, .. }
+        | HirExpr::Cast { expr, .. }
+        | HirExpr::Move(expr, _, _)
+        | HirExpr::Try { expr, .. }
+        | HirExpr::LeaveWith { expr, .. }
+        | HirExpr::Return { value: expr, .. }
+        | HirExpr::Await { expr, .. }
+        | HirExpr::PolyBox { expr, .. }
+        | HirExpr::PolyUnbox { expr, .. }
+        | HirExpr::Old { expr, .. } => collect_expr_receiver(expr, out, spans),
+        HirExpr::Index { base, index, .. } => {
+            collect_expr_receiver(base, out, spans);
+            collect_expr_receiver(index, out, spans);
+        }
+        HirExpr::FieldAccess { base, .. } => collect_expr_receiver(base, out, spans),
+        HirExpr::AttrAccess { base, .. } => collect_expr_receiver(base, out, spans),
+        HirExpr::Range { start, end, .. } => {
+            if let Some(s) = start {
+                collect_expr_receiver(s, out, spans);
+            }
+            if let Some(e) = end {
+                collect_expr_receiver(e, out, spans);
+            }
+        }
+        HirExpr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_expr_receiver(v, out, spans);
+            }
+        }
+        HirExpr::EnumLit { payload, .. } => {
+            if let Some(p) = payload {
+                collect_expr_receiver(p, out, spans);
+            }
+        }
+        HirExpr::Tuple(elems, ..) | HirExpr::Array(elems, ..) => {
+            for el in elems {
+                collect_expr_receiver(el, out, spans);
+            }
+        }
+        HirExpr::UnsafeBlock { body, .. } => {
+            collect_method_receiver_places_with_spans(body, out, spans);
+        }
+        HirExpr::Catch { expr, branches, .. } => {
+            collect_expr_receiver(expr, out, spans);
+            for b in branches {
+                collect_method_receiver_places_with_spans(&b.body, out, spans);
+            }
+        }
+        HirExpr::If {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        }
+        | HirExpr::IfLet {
+            scrutinee: cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_expr_receiver(cond, out, spans);
+            collect_method_receiver_places_with_spans(then_branch, out, spans);
+            if let Some(eb) = else_branch {
+                collect_method_receiver_places_with_spans(eb, out, spans);
+            }
+        }
+        HirExpr::Match {
+            scrutinee, arms, ..
+        } => {
+            collect_expr_receiver(scrutinee, out, spans);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_expr_receiver(g, out, spans);
+                }
+                collect_expr_receiver(&arm.body, out, spans);
+            }
+        }
+        HirExpr::Block(stmts, ..) => {
+            collect_method_receiver_places_with_spans(stmts, out, spans);
+        }
+        HirExpr::Quantified { range, body, .. } => {
+            collect_expr_receiver(range, out, spans);
+            collect_expr_receiver(body, out, spans);
+        }
+        HirExpr::Closure { body, .. } => {
+            collect_method_receiver_places_with_spans(body, out, spans);
+        }
+        HirExpr::Task { block, .. } => {
+            collect_method_receiver_places_with_spans(block, out, spans);
+        }
+        HirExpr::Literal(..)
+        | HirExpr::Ident(..)
+        | HirExpr::TypeInfo(..)
+        | HirExpr::LayoutOf(..)
+        | HirExpr::CompileError(..)
+        | HirExpr::Error(..) => {}
     }
 }
 
@@ -1173,8 +3481,152 @@ pub fn extract_facts_with<'input>(
     ),
     String,
 > {
-    let live = cfg.compute_point_liveness();
-    let (loans, events, kills, counts) = collect_borrow_data(cfg, registry, ctx);
+    let mut live_cache: Option<crate::hir::cfg_graph::PointLiveness> = None;
+    let (loans, events, kills, counts) = collect_borrow_data_with_facts(
+        cfg,
+        registry,
+        ctx,
+        &binding_facts.non_copy_roots,
+        binding_facts,
+    );
+    // ── BindingId-keyed variable atoms ──
+    // `Symbol` aliases under shadowing; the checker-captured BindingFacts
+    // carry per-binding use/def/assign identities while its inference frame
+    // is alive. Map their spans onto CFG statement points so facts use the
+    // same unique atom for a binding's uses, definitions, and loans.
+    let def_binding_by_span: HashMap<(crate::ast::FileId, u32, u32, Symbol), BindingId> =
+        binding_facts
+            .defs
+            .iter()
+            .map(|&(sp, sym, id)| ((sp.file, sp.start, sp.end, sym), id))
+            .collect();
+    let assign_binding_by_span: HashMap<(crate::ast::FileId, u32, u32, Symbol), BindingId> =
+        binding_facts
+            .assigns
+            .iter()
+            .map(|&(sp, sym, id)| ((sp.file, sp.start, sp.end, sym), id))
+            .collect();
+    let def_binding_for = |sym: Symbol, span: crate::ast::Span| -> Option<BindingId> {
+        if let Some(&id) = def_binding_by_span.get(&(span.file, span.start, span.end, sym)) {
+            return Some(id);
+        }
+        binding_facts
+            .defs
+            .iter()
+            .filter(|(ds, dsym, _)| {
+                *dsym == sym
+                    && ds.file == span.file
+                    && ds.start <= span.start
+                    && span.end <= ds.end
+            })
+            .min_by_key(|(ds, _, _)| ds.end.saturating_sub(ds.start))
+            .map(|(_, _, id)| *id)
+    };
+    let assign_binding_for = |sym: Symbol, span: crate::ast::Span| -> Option<BindingId> {
+        if let Some(&id) = assign_binding_by_span.get(&(span.file, span.start, span.end, sym)) {
+            return Some(id);
+        }
+        def_binding_for(sym, span)
+    };
+    let resolve_loan_binding = |var: Symbol,
+                                span: crate::ast::Span,
+                                pt: Point|
+     -> Option<BindingId> {
+        def_binding_for(var, span).or_else(|| {
+            cfg.blocks()
+                .get(pt.block.0)
+                .and_then(|blk| blk.stmts.get(pt.stmt))
+                .and_then(|stmt| match stmt {
+                    HirStmt::VariableDef {
+                        name: Some(n),
+                        span,
+                        ..
+                    } if *n == var => def_binding_for(*n, *span),
+                    HirStmt::Assign { target, .. } => match target.as_ref() {
+                        HirExpr::Ident(n, _, sp) if *n == var => assign_binding_for(*n, *sp),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+        })
+    };
+    // Statement/terminator regions map BindingFacts identifier spans to the
+    // final expression point of the containing CFG statement (the same point
+    // the old symbol-keyed extractor used for var_used_at).
+    let mut stmt_regions: Vec<(crate::ast::Span, u64)> = Vec::new();
+    let mut write_only_spans: HashSet<(crate::ast::FileId, u32, u32, Symbol)> = HashSet::new();
+    for (bi, blk) in cfg.blocks().iter().enumerate() {
+        let block = BlockId(bi);
+        for (si, stmt) in blk.stmts.iter().enumerate() {
+            let e = *counts.get(&(bi, si)).unwrap_or(&1);
+            stmt_regions.push((
+                stmt.span(),
+                point_id(Point {
+                    block,
+                    stmt: si,
+                    expr: e.saturating_sub(1),
+                })?,
+            ));
+            if let HirStmt::Assign { target, op, .. } = stmt
+                && op.is_none()
+                && let HirExpr::Ident(sym, _, span) = target.as_ref()
+            {
+                write_only_spans.insert((span.file, span.start, span.end, *sym));
+            }
+        }
+        if let Some(Terminator::Branch { cond, .. }) = &blk.terminator {
+            let n = blk.stmts.len();
+            let e = *counts.get(&(bi, n)).unwrap_or(&1);
+            stmt_regions.push((
+                cond.span(),
+                point_id(Point {
+                    block,
+                    stmt: n,
+                    expr: e.saturating_sub(1),
+                })?,
+            ));
+        }
+    }
+    let mut binding_use_points: FxHashMap<BindingId, Vec<u64>> = FxHashMap::default();
+    for (sp, sym, id) in &binding_facts.uses {
+        if write_only_spans.contains(&(sp.file, sp.start, sp.end, *sym)) {
+            continue;
+        }
+        let mut best_len: Option<u32> = None;
+        let mut best_pts: Vec<u64> = Vec::new();
+        for (region, pt) in &stmt_regions {
+            if region.file == sp.file
+                && region.start <= sp.start
+                && sp.end <= region.end
+            {
+                let len = region.end.saturating_sub(region.start);
+                match best_len {
+                    None => {
+                        best_len = Some(len);
+                        best_pts.clear();
+                        best_pts.push(*pt);
+                    }
+                    Some(existing) if len < existing => {
+                        best_len = Some(len);
+                        best_pts.clear();
+                        best_pts.push(*pt);
+                    }
+                    Some(existing) if len == existing && !best_pts.contains(pt) => {
+                        best_pts.push(*pt);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !best_pts.is_empty() {
+            let entry = binding_use_points.entry(*id).or_default();
+            for pt in best_pts {
+                if !entry.contains(&pt) {
+                    entry.push(pt);
+                }
+            }
+        }
+    }
     let mut facts = PoloniusFacts::default();
     // cfg_edge: the EXPRESSION-LEVEL chains — within each statement the
     // head (expr 0) → first expression → ... → the last expression
@@ -1257,8 +3709,67 @@ pub fn extract_facts_with<'input>(
     // marked `two_phase` so their reserved-phase reads are exempt (the
     // E109 exemption in `rules_to_borrow_errors`).
     let mut receiver_places: HashSet<FrozenPlace> = HashSet::new();
-    collect_method_receiver_places(body, &mut receiver_places);
+    let mut receiver_spans: HashSet<(crate::ast::FileId, u32, u32)> = HashSet::new();
+    collect_method_receiver_places_with_spans(body, &mut receiver_places, &mut receiver_spans);
+    collect_method_receiver_places_with_spans(
+        finally,
+        &mut receiver_places,
+        &mut receiver_spans,
+    );
     let mut reborrow_sources: Vec<(u32, u32)> = Vec::new();
+    let loan_bindings: Vec<Option<BindingId>> = loans
+        .iter()
+        .map(|(_, var, _, pt, span, _, _)| {
+            var.and_then(|v| resolve_loan_binding(v, *span, *pt))
+        })
+        .collect();
+    let binding_variance_map: HashMap<BindingId, RegionVariance> = binding_facts
+        .binding_variances
+        .iter()
+        .copied()
+        .collect();
+    let borrow_span_variance: HashMap<(crate::ast::FileId, u32, u32), RegionVariance> =
+        binding_facts
+            .borrow_expr_variances
+            .iter()
+            .map(|(span, variance)| ((span.file, span.start, span.end), *variance))
+            .collect();
+    let mut cfg_adj: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
+    for &(a, b) in &facts.cfg_edge {
+        cfg_adj.entry(a).or_default().push(b);
+    }
+    let reach_cache: std::cell::RefCell<FxHashMap<u64, HashSet<u64>>> =
+        std::cell::RefCell::new(FxHashMap::default());
+    let cfg_reachable = |from: u64, to: u64| -> bool {
+        if from == to {
+            return true;
+        }
+        if cfg_adj.is_empty() {
+            return true;
+        }
+        if let Some(reached) = reach_cache.borrow().get(&from) {
+            return reached.contains(&to);
+        }
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut stack = vec![from];
+        seen.insert(from);
+        while let Some(p) = stack.pop() {
+            if let Some(nexts) = cfg_adj.get(&p) {
+                for &n in nexts {
+                    if seen.insert(n) {
+                        stack.push(n);
+                    }
+                }
+            }
+        }
+        let found = seen.contains(&to);
+        reach_cache.borrow_mut().insert(from, seen);
+        found
+    };
+    let loan_point_ids: Vec<u64> = loans
+        .iter()
+        .map(|(_, _, _, pt, _, _, _)| point_id(*pt))
+        .collect::<Result<Vec<_>, _>>()?;
     // REBORROW PLACE RESOLUTION (the referent aliasing): a `&mut *r`
     // borrow — and the cross-function call-return loan of a bare-reference
     // argument (`set r3 = get2(r)`, wrapped as `Deref(Root(r))` by the
@@ -1278,141 +3789,111 @@ pub fn extract_facts_with<'input>(
     // borrow), and the (parent, child) pair is recorded in
     // `reborrow_sources` so the E112 exclusivity check exempts it.
     let mut resolved_places: Vec<FrozenPlace> = Vec::with_capacity(loans.len());
-    for (i, (place, _var, _kind, pt, _span, _is_pb, _is_ro)) in loans.iter().enumerate() {
-        let resolved = match place {
-            FrozenPlace::Deref(base) => match base.as_ref() {
-                FrozenPlace::Root(v) => {
-                    // The current loan of `v` at `pt`: the LATEST loan
-                    // bound to `v` issued strictly before `pt` (a loan
-                    // cannot reborrow its own issuance point; the
-                    // same-statement temporary loans are bound to `None`
-                    // and never match).
-                    let ip = point_id(*pt)?;
-                    // Precompute the prior loan points ONCE (fail-closed:
-                    // any overflow aborts the extraction via `?` instead
-                    // of silently degrading to point 0).
-                    let mut prior: Vec<(usize, Option<Symbol>, u64)> = Vec::with_capacity(i);
-                    for (j, (_, var, _, jpt, _, _, _)) in loans[..i].iter().enumerate() {
-                        prior.push((j, *var, point_id(*jpt)?));
-                    }
-                    match prior
-                        .iter()
-                        .filter(|(_, var, jid)| *var == Some(*v) && *jid < ip)
-                        .max_by_key(|(j, _, _)| *j)
-                    {
-                        Some((j, _, _)) => {
-                            // A reborrow RESOLVES through the parent loan
-                            // but does NOT terminate it (rustc
-                            // `loan_kills.rs` kills loans only on
-                            // `StorageDead` and on assignment — never at a
-                            // reborrow; SoundBorrowChecking.md:173-176 —
-                            // ℓ0 survives ℓ1, it must be ended
-                            // separately).  The parent stays live until
-                            // its own borrow variable's last use (the
-                            // last-use kill vector below), so a write to
-                            // the referent while the parent borrow var is
-                            // still used afterwards is frozen (E0506).
-                            // `reborrow_sources` keeps the E112 exemption
-                            // between the parent/child pair.
-                            reborrow_sources.push((*j as u32, i as u32));
-                            resolved_places[*j].clone()
-                        }
-                        None => place.clone(),
-                    }
+    for (i, (place, _var, _kind, _pt, span, _is_pb, _is_ro)) in loans.iter().enumerate() {
+        let ip = loan_point_ids[i];
+        let lookup = |v: Symbol| -> Option<(u32, FrozenPlace)> {
+            let base_binding = binding_facts
+                .uses
+                .iter()
+                .find(|(usp, usym, _)| {
+                    *usym == v
+                        && usp.file == span.file
+                        && span.start <= usp.start
+                        && span.end <= usp.end
+                })
+                .map(|(_, _, id)| *id);
+            let mut chosen: Option<(usize, u64)> = None;
+            for j in 0..i {
+                if loans[j].1 != Some(v) {
+                    continue;
                 }
-                _ => place.clone(),
-            },
-            _ => place.clone(),
+                let jid = loan_point_ids[j];
+                if jid == ip {
+                    continue;
+                }
+                if let (Some(b), Some(pb)) = (base_binding, loan_bindings[j])
+                    && b != pb
+                {
+                    continue;
+                }
+                if !cfg_reachable(jid, ip) {
+                    continue;
+                }
+                if chosen.map_or(true, |(cj, cjid)| (jid, j) > (cjid, cj)) {
+                    chosen = Some((j, jid));
+                }
+            }
+            chosen.map(|(j, _)| (j as u32, resolved_places[j].clone()))
         };
+        let mut parents = Vec::new();
+        let (resolved, _rewritten) = resolve_place_through_loans(place, &lookup, &mut parents);
+        parents.sort_unstable();
+        parents.dedup();
+        for parent in parents {
+            // A reborrow RESOLVES through the parent loan but does NOT
+            // terminate it (rustc `loan_kills.rs` kills loans only on
+            // `StorageDead` and on assignment — never at a reborrow;
+            // SoundBorrowChecking.md:173-176 — ℓ0 survives ℓ1, it must be
+            // ended separately).  The parent stays live until its own
+            // borrow variable's last use (the last-use kill vector below),
+            // so a write to the referent while the parent borrow var is
+            // still used afterwards is frozen (E0506).  `reborrow_sources`
+            // keeps the E112 exemption between the parent/child pair. The
+            // parent reference's lifetime outlives the reborrow:
+            // `subset_base(parent, child)` is the explicit Polonius region
+            // relation ('r: 's), so parent loans propagate into the child
+            // origin only while the child is live.
+            reborrow_sources.push((parent, i as u32));
+            facts.subset_base.push((parent, i as u32, ip));
+        }
         resolved_places.push(resolved);
     }
-    for (i, (place, var, kind, pt, span, _two_phase, is_ro)) in loans.iter().enumerate() {
+    for (i, (place, var, kind, pt, span, _two_phase, _is_ro)) in loans.iter().enumerate() {
         let id = i as u32;
         let origin = i as u32;
         match var {
             Some(v) => {
+                let binding = resolve_loan_binding(*v, *span, *pt);
+                let var_atom = binding
+                    .map(binding_var_atom)
+                    .unwrap_or_else(|| v.to_u32());
                 // The borrow variable's per-point uses → var_used_at —
                 // at the STATEMENT's FINAL expression point (the use
                 // covers the whole statement: the backward liveness
                 // closure reaches every expression of the statement and
                 // the preceding ones).
-                let mut has_use = false;
-                for (bi, blk_uses) in live.var_uses().iter().enumerate() {
-                    for (si, used) in blk_uses.iter().enumerate() {
-                        if used.contains(v) {
-                            has_use = true;
-                            let e = *counts.get(&(bi, si)).unwrap_or(&1);
-                            facts.var_used_at.push((
-                                v.to_u32(),
-                                point_id(Point {
-                                    block: BlockId(bi),
-                                    stmt: si,
-                                    expr: e - 1,
-                                })?,
-                            ));
+                if let Some(binding) = binding {
+                    if let Some(points) = binding_use_points.get(&binding) {
+                        for &pt in points {
+                            facts.var_used_at.push((var_atom, pt));
+                        }
+                    }
+                } else {
+                    // Fallback for callers without BindingFacts (unit tests):
+                    // preserve the old symbol-keyed extraction.
+                    let live = live_cache.get_or_insert_with(|| cfg.compute_point_liveness());
+                    for (bi, blk_uses) in live.var_uses().iter().enumerate() {
+                        for (si, used) in blk_uses.iter().enumerate() {
+                            if used.contains(v) {
+                                let e = *counts.get(&(bi, si)).unwrap_or(&1);
+                                facts.var_used_at.push((
+                                    var_atom,
+                                    point_id(Point {
+                                        block: BlockId(bi),
+                                        stmt: si,
+                                        expr: e - 1,
+                                    })?,
+                                ));
+                            }
                         }
                     }
                 }
-                // Binding identity (the Polonius `variable` atom): the
-                // liveness channel is keyed by `Symbol`, so a shadowing
-                // binding's use can mask an unused `&ro`.  With
-                // checker-supplied facts the `&ro` binding is the innermost
-                // definition containing the loan's span, and only a use that
-                // resolves to THAT binding counts as a use.
-                let ro_id = binding_facts
-                    .defs
-                    .iter()
-                    .filter(|(ds, dsym, _)| {
-                        dsym == v && ds.start <= span.start && span.end <= ds.end
-                    })
-                    .min_by_key(|(ds, _, _)| ds.end - ds.start)
-                    .map(|(_, _, id)| *id);
-                if let Some(ro_id) = ro_id {
-                    has_use = binding_facts
-                        .uses
-                        .iter()
-                        .any(|(_, usym, id)| usym == v && *id == ro_id);
-                }
-                // `&ro` freezes the referent for the binding's LEXICAL scope
-                // when the binding is NEVER USED — the borrow is a
-                // compile-time mutability surrender (SYNTAX.md §Explicit
-                // Read-Only Borrow), so an UNUSED `let s = &ro (h.r)` still
-                // freezes `h.r` through the rest of its scope.  A USED
-                // binding follows point-level NLL and releases the referent
-                // at its last use (the release pin).  `is_ro` distinguishes
-                // `&ro` from a plain `&` (both are ReadOnly), so `&(*r)` is
-                // not over-frozen.
-                //
-                // Known limitation: `has_use` is per-SYMBOL (text interning),
-                // so a same-named binding elsewhere can both mask an unused
-                // `&ro` and — if the symbol were treated as shadowed — freeze
-                // a genuinely used one.  There is no binding identity at this
-                // layer, so the per-symbol rule is kept (a shadowed-name
-                // freeze would reject valid NLL releases; cf. the release
-                // pin).  Closing this needs binding-id-keyed liveness.
-                //
-                // The CFG carries no lexical block boundaries, so the
-                // synthetic use is anchored at the terminator of EVERY block:
-                // the origin then stays live through successor blocks
-                // (if/match bodies, loops, finally) instead of only the
-                // borrow's own block, which is the conservative reading of
-                // "lexical scope" available here.
-                if *is_ro && !has_use {
-                    for b in 0..cfg.blocks().len() {
-                        let blk = BlockId(b);
-                        let n = cfg.block(blk).stmts.len();
-                        let e = *counts.get(&(b, n)).unwrap_or(&1);
-                        facts.var_used_at.push((
-                            v.to_u32(),
-                            point_id(Point {
-                                block: blk,
-                                stmt: n,
-                                expr: e - 1,
-                            })?,
-                        ));
-                    }
-                }
-                facts.use_of_var_derefs_origin.push((v.to_u32(), origin));
+                // SYNTAX.md point-level `&ro` semantics: the freeze lasts
+                // until the borrow variable's last use (statement
+                // granularity); an unused borrow does not freeze at all.
+                // No synthetic whole-CFG uses are injected — liveness below
+                // is the single source of the loan's live range.
+                facts.use_of_var_derefs_origin.push((var_atom, origin));
                 // Every loan dies at its borrow variable's last use
                 // (matching rust's NLL/Polonius: a loan flows along the
                 // origin's liveness and stops at its last use), so a
@@ -1427,7 +3908,7 @@ pub fn extract_facts_with<'input>(
                 if let Some(&(_, last_pt)) = facts
                     .var_used_at
                     .iter()
-                    .filter(|(vv, _)| *vv == v.to_u32())
+                    .filter(|(vv, _)| *vv == var_atom)
                     .max_by_key(|(_, p)| *p)
                     && !matches!(
                         place,
@@ -1480,6 +3961,20 @@ pub fn extract_facts_with<'input>(
             }
         }
         facts.loan_issued_at.push((id, origin, point_id(*pt)?));
+        let variance = loan_bindings
+            .get(i)
+            .and_then(|binding| binding.as_ref())
+            .and_then(|binding| binding_variance_map.get(binding).copied())
+            .or_else(|| {
+                borrow_span_variance
+                    .get(&(span.file, span.start, span.end))
+                    .copied()
+            });
+        if let Some(variance) = variance
+            && !facts.origin_variance.iter().any(|(o, _)| *o == origin)
+        {
+            facts.origin_variance.push((origin, variance));
+        }
         infos.push(LoanInfo {
             id,
             origin,
@@ -1488,8 +3983,20 @@ pub fn extract_facts_with<'input>(
             kind: *kind,
             point: *pt,
             span: *span,
-            two_phase: receiver_places.contains(place)
-                || receiver_places.contains(&resolved_places[i]),
+            two_phase: if receiver_spans.contains(&(span.file, span.start, span.end)) {
+                let activation_expr = counts
+                    .get(&(pt.block.0, pt.stmt))
+                    .copied()
+                    .unwrap_or(pt.expr.saturating_add(1));
+                let activation = Point {
+                    block: pt.block,
+                    stmt: pt.stmt,
+                    expr: activation_expr,
+                };
+                TwoPhaseState::reserved_until(*pt, activation)
+            } else {
+                TwoPhaseState::Active
+            },
         });
     }
     // The reborrow-KILLS case: an assignment to the
@@ -1562,34 +4069,108 @@ pub fn extract_facts_with<'input>(
                 expr: 0,
             })?;
             match stmt {
-                HirStmt::VariableDef { name: Some(n), .. } => {
-                    facts.var_defined_at.push((n.to_u32(), pt));
+                HirStmt::VariableDef {
+                    name: Some(n),
+                    span,
+                    ..
+                } => {
+                    let atom = def_binding_for(*n, *span)
+                        .map(binding_var_atom)
+                        .unwrap_or_else(|| n.to_u32());
+                    facts.var_defined_at.push((atom, pt));
                 }
                 HirStmt::Assign { target, .. } => {
-                    if let HirExpr::Ident(n, _, _) = target.as_ref() {
-                        facts.var_dropped_at.push((n.to_u32(), pt));
-                        facts.var_defined_at.push((n.to_u32(), pt));
+                    if let HirExpr::Ident(n, _, span) = target.as_ref() {
+                        // A bare-identifier assignment is an overwrite of the
+                        // variable, not a drop of a value: `a = 5` while a
+                        // borrow of `a` is live is the mutation-freeze E110
+                        // path. Emitting `var_dropped_at` here fabricated a
+                        // second, spurious E116 ("cannot drop a value while
+                        // its borrow is still live") for every ordinary
+                        // reassignment of a borrowed source.  The definition
+                        // point is AFTER the RHS expression (the synthetic
+                        // write point), not the statement head, so a use of
+                        // the variable inside `a = a + 1` still contributes
+                        // backward liveness.
+                        let atom = assign_binding_for(*n, *span)
+                            .map(binding_var_atom)
+                            .unwrap_or_else(|| n.to_u32());
+                        facts.var_defined_at.push((atom, pt));
                     }
                 }
                 _ => {}
             }
         }
     }
-    // The the drop-side derefs — the loan SOURCE variable (the borrowed
+    // Real drop-liveness: a non-Copy whole-root `move` is a drop of the
+    // moved value. If a borrow of that root is live at the move point, the
+    // E116 rule reports move-out-while-borrowed (rustc E0505). Move spans are
+    // matched against the collected write-event spans; projected moves keep
+    // normal write events instead and are not root drops.
+    let mut move_spans: HashSet<(FileId, u32, u32)> = HashSet::new();
+    {
+        struct MoveSpans<'a> {
+            spans: &'a mut HashSet<(FileId, u32, u32)>,
+        }
+        impl<'hir> crate::hir::visit::HirVisitor<'hir> for MoveSpans<'_> {
+            fn visit_hir_expr(&mut self, expr: &HirExpr<'hir>) {
+                if let HirExpr::Move(_, _, span) = expr {
+                    self.spans.insert((span.file, span.start, span.end));
+                }
+                crate::hir::visit::walk_hir_expr(self, expr);
+            }
+        }
+        let mut collector = MoveSpans {
+            spans: &mut move_spans,
+        };
+        for stmt in body {
+            crate::hir::visit::walk_hir_stmt(&mut collector, stmt);
+        }
+        for stmt in finally {
+            crate::hir::visit::walk_hir_stmt(&mut collector, stmt);
+        }
+    }
+    let atom_at_use = |sym: Symbol, span: crate::ast::Span| -> u32 {
+        binding_facts
+            .uses
+            .iter()
+            .find(|(usp, usym, _)| {
+                *usym == sym
+                    && usp.file == span.file
+                    && span.start <= usp.start
+                    && usp.end <= span.end
+            })
+            .map(|(_, _, id)| binding_var_atom(*id))
+            .unwrap_or_else(|| sym.to_u32())
+    };
+    let mut move_drop_points: HashSet<(u32, u64)> = HashSet::new();
+    for (place, pt, is_read, span) in &events {
+        if *is_read
+            || !move_spans.contains(&(span.file, span.start, span.end))
+            || !matches!(place, FrozenPlace::Root(_))
+        {
+            continue;
+        }
+        let Some(root) = place_root_var(place) else {
+            continue;
+        };
+        let atom = atom_at_use(root, *span);
+        let point = point_id(*pt)?;
+        if move_drop_points.insert((atom, point)) {
+            facts.var_dropped_at.push((atom, point));
+        }
+    }
+    // The drop-side derefs — the loan SOURCE variable (the borrowed
     // place's root) dropped while the loan is live.  The borrow
     // VARIABLE's reassignment (`r = r2`) is a reborrow-KILL, NOT a drop
     // of the source — it must not fire the drop-while-borrowed error
     // (the previous borrow_var-based extraction misfired on it).
-    for (i, (place, _, _, _, _, _, _)) in loans.iter().enumerate() {
-        if let Some(source_var) = place_root_var(place)
-            && facts
-                .var_dropped_at
-                .iter()
-                .any(|(v2, _)| *v2 == source_var.to_u32())
-        {
-            facts
-                .drop_of_var_derefs_origin
-                .push((source_var.to_u32(), i as u32));
+    for (i, (place, _, _, _, span, _, _)) in loans.iter().enumerate() {
+        if let Some(source_var) = place_root_var(place) {
+            let atom = atom_at_use(source_var, *span);
+            if facts.var_dropped_at.iter().any(|(v2, _)| *v2 == atom) {
+                facts.drop_of_var_derefs_origin.push((atom, i as u32));
+            }
         }
     }
     // child_path / path_is_var — the path-level facts (the DIRECT
@@ -1636,6 +4217,10 @@ pub fn extract_facts_with<'input>(
     // loan (the reborrow-kill — "mutations to the path that was borrowed
     // no longer invalidate the loan"); a mutation OF the borrowed content
     // (the loan's place is a prefix of the target) invalidates it.
+    // One index for all mutation events: borrow-variable lookup lists are
+    // sorted once, and candidate loans are filtered by CFG dominance/
+    // reachability rather than numeric point order.
+    let event_index = EventResolveIndex::new(&infos, &facts.cfg_edge)?;
     for (place, pt, is_read, _) in &events {
         if *is_read {
             continue;
@@ -1670,9 +4255,35 @@ pub fn extract_facts_with<'input>(
         // borrow's intended use (rustc allows it); a write through
         // ANOTHER variable (`*r = 5` while the r2 reborrow is live —
         // the referent frozen) invalidates the reborrow's loan.
-        let (eplace, oroot, rewritten) = resolve_event_place(place, pt, &infos)?;
+        let (eplace, oroot, rewritten) = event_index.resolve(place, pt)?;;
+        let through_reborrow_child = |ancestor: u32, root: Symbol| -> bool {
+            let mut stack: Vec<u32> = infos
+                .iter()
+                .enumerate()
+                .filter(|(_, info)| info.borrow_var == Some(root) && info.id != ancestor)
+                .map(|(k, _)| k as u32)
+                .collect();
+            let mut seen: HashSet<u32> = HashSet::new();
+            while let Some(child) = stack.pop() {
+                if !seen.insert(child) {
+                    continue;
+                }
+                for &(parent, c) in &reborrow_sources {
+                    if c == child {
+                        if parent == ancestor {
+                            return true;
+                        }
+                        stack.push(parent);
+                    }
+                }
+            }
+            false
+        };
         for info in &infos {
-            if rewritten && oroot == info.borrow_var {
+            if rewritten
+                && (oroot == info.borrow_var
+                    || oroot.is_some_and(|root| through_reborrow_child(info.id, root)))
+            {
                 continue;
             }
             let strict_prefix = place_is_prefix_of(&eplace, &info.place) && eplace != info.place;
@@ -1766,11 +4377,20 @@ fn origin_liveness(facts: &PoloniusFacts, index: &CfgIndex) -> HashSet<(u32, u64
     // (liveness flows backward against the edges, from the uses).
     //
     // Worklist: each pair is expanded once, walking its PREDECESSORS.
+    //
+    // Official Polonius liveness (`polonius-engine/src/output/liveness.rs`):
+    //   var_live_on_entry(V, P1) :-
+    //       var_live_on_entry(V, P2), cfg_edge(P1, P2),
+    //       !var_defined_at(V, P1).
+    // A definition kills backward liveness across the incoming edge; without
+    // this anti-join a later use of a shadowed/redefined name keeps an old
+    // loan alive through the redefinition, rejecting programs Rust accepts.
+    let defined_at: HashSet<(u32, u64)> = facts.var_defined_at.iter().cloned().collect();
     let mut var_live: HashSet<(u32, u64)> = facts.var_used_at.iter().cloned().collect();
     let mut stack: Vec<(u32, u64)> = facts.var_used_at.clone();
     while let Some((v, p)) = stack.pop() {
         for &e1 in index.preds(p) {
-            if var_live.insert((v, e1)) {
+            if !defined_at.contains(&(v, e1)) && var_live.insert((v, e1)) {
                 stack.push((v, e1));
             }
         }
@@ -1822,6 +4442,94 @@ fn origin_liveness(facts: &PoloniusFacts, index: &CfgIndex) -> HashSet<(u32, u64
 /// edges could MISS such errors.  The unpruned closure is correct and
 /// small (the `subset_base` facts are empty until the region-abstraction
 /// call-site integration feeds them).
+/// Polonius Alpha unified (region, point) graph: outlives/subset edges at
+/// the same point (driven by `subset_base`) and variance-directed liveness
+/// edges between points.  Liveness edges are created only at points where
+/// the region is live (the Alpha rule: `p -> q` gives `r@p -> r@q` when
+/// `r` is live at `q`, and the variance may reverse or bidirect this).
+/// Propagation closures traverse this graph without re-checking liveness at
+/// each step; the liveness gate is applied where the graph edges are built
+/// and at the final `loan_live` join.
+struct UnifiedGraph {
+    /// Same-origin CFG liveness neighbours, variance-directed.
+    cfg_adj: FxHashMap<(u32, u64), Vec<u64>>,
+    /// Subset/outlives adjacency at a fixed point: (origin, point) ->
+    /// supersets (the direction `contains` propagates along).
+    subset_adj: FxHashMap<(u32, u64), Vec<u32>>,
+}
+
+impl UnifiedGraph {
+    fn new(
+        facts: &PoloniusFacts,
+        index: &CfgIndex,
+        origin_live: &HashSet<(u32, u64)>,
+        subset_from: &FxHashMap<(u32, u64), Vec<u32>>,
+    ) -> Self {
+        let variance_of = |origin: u32| -> RegionVariance {
+            facts
+                .origin_variance
+                .iter()
+                .rev()
+                .find(|(o, _)| *o == origin)
+                .map(|(_, v)| *v)
+                .unwrap_or(RegionVariance::Covariant)
+        };
+        let mut cfg_adj: FxHashMap<(u32, u64), Vec<u64>> = FxHashMap::default();
+        let mut add_edge = |from: (u32, u64), to: u64| {
+            let entry = cfg_adj.entry(from).or_default();
+            if !entry.contains(&to) {
+                entry.push(to);
+            }
+        };
+        // Build edges from live-region occurrences.  Each live (region, q)
+        // contributes incoming edges p -> q for its predecessors (forward /
+        // covariant), or outgoing reverse edges q -> p for contravariant,
+        // and both for invariant regions.
+        for &(origin, point) in origin_live {
+            match variance_of(origin) {
+                RegionVariance::Covariant => {
+                    for &p in index.preds(point) {
+                        add_edge((origin, p), point);
+                    }
+                }
+                RegionVariance::Contravariant => {
+                    for &q in index.succs(point) {
+                        add_edge((origin, q), point);
+                    }
+                }
+                RegionVariance::Invariant => {
+                    for &p in index.preds(point) {
+                        add_edge((origin, p), point);
+                    }
+                    for &q in index.succs(point) {
+                        add_edge((origin, q), point);
+                    }
+                }
+            }
+        }
+        let mut subset_adj = subset_from.clone();
+        for &(from, to, point) in &facts.subset_base {
+            let entry = subset_adj.entry((from, point)).or_default();
+            if !entry.contains(&to) {
+                entry.push(to);
+            }
+        }
+        UnifiedGraph { cfg_adj, subset_adj }
+    }
+
+    fn cfg_neighbors(&self, origin: u32, point: u64) -> &[u64] {
+        self.cfg_adj
+            .get(&(origin, point))
+            .map_or(&[], |v| v.as_slice())
+    }
+
+    fn subset_neighbors(&self, origin: u32, point: u64) -> &[u32] {
+        self.subset_adj
+            .get(&(origin, point))
+            .map_or(&[], |v| v.as_slice())
+    }
+}
+
 fn subset_closure(
     facts: &PoloniusFacts,
     index: &CfgIndex,
@@ -1869,13 +4577,65 @@ fn subset_closure(
                 }
             }
         }
-        // R3: the cfg-edge propagation, both origins live at the target.
-        for &p2 in index.succs(p1) {
-            if origin_live.contains(&(a, p2))
-                && origin_live.contains(&(b, p2))
-                && !subset.contains(&(a, b, p2))
-            {
-                derived.push((a, b, p2));
+        // R3 (Polonius Alpha unified-graph propagation): both origins must
+        // have a variance-directed liveness edge from p1 to p2.  The edge
+        // set already encodes the liveness precondition (built from
+        // origin_liveness); this closure only traverses the graph.
+        let variance_of = |origin: u32| -> RegionVariance {
+            facts
+                .origin_variance
+                .iter()
+                .rev()
+                .find(|(o, _)| *o == origin)
+                .map(|(_, v)| *v)
+                .unwrap_or(RegionVariance::Covariant)
+        };
+        let steps = |origin: u32| -> Vec<u64> {
+            let mut out = Vec::new();
+            match variance_of(origin) {
+                RegionVariance::Covariant => {
+                    if origin_live.contains(&(origin, p1)) {
+                        // Liveness edge p1 -> p2 exists when origin is live
+                        // at p2 (forward direction).
+                        for &p2 in index.succs(p1) {
+                            if origin_live.contains(&(origin, p2)) {
+                                out.push(p2);
+                            }
+                        }
+                    }
+                }
+                RegionVariance::Contravariant => {
+                    // Backward liveness edge p2 -> p1 exists when the
+                    // origin is live at p2; traversing from p1 follows its
+                    // reverse direction to p2.
+                    for &p2 in index.preds(p1) {
+                        if origin_live.contains(&(origin, p2)) {
+                            out.push(p2);
+                        }
+                    }
+                }
+                RegionVariance::Invariant => {
+                    for &p2 in index.succs(p1) {
+                        if origin_live.contains(&(origin, p2)) {
+                            out.push(p2);
+                        }
+                    }
+                    for &p2 in index.preds(p1) {
+                        if origin_live.contains(&(origin, p2)) {
+                            out.push(p2);
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let succs_a = steps(a);
+        if !succs_a.is_empty() {
+            let succs_b = steps(b);
+            for p2 in succs_a {
+                if succs_b.contains(&p2) && !subset.contains(&(a, b, p2)) {
+                    derived.push((a, b, p2));
+                }
             }
         }
         for f @ (x, y, p) in derived {
@@ -1914,9 +4674,7 @@ fn subset_closure(
 /// at a non-invalidated point would have had to extend.
 fn contains_closure(
     facts: &PoloniusFacts,
-    index: &CfgIndex,
-    origin_live: &HashSet<(u32, u64)>,
-    subset_from: &FxHashMap<(u32, u64), Vec<u32>>,
+    unified: &UnifiedGraph,
 ) -> HashSet<(u32, u32, u64)> {
     let killed: HashSet<(u32, u64)> = facts.loan_killed_at.iter().cloned().collect();
     let mut contains: HashSet<(u32, u32, u64)> = HashSet::new();
@@ -1927,21 +4685,20 @@ fn contains_closure(
         }
     }
     while let Some((loan, origin, p1)) = stack.pop() {
-        // R5: `contains(L, O, P2) :- contains(L, O, P1), !killed(L, P1),
-        // cfg_edge(P1, P2), origin_live(O, P2)`.
+        // R5 (Alpha unified graph): traverse variance-directed liveness
+        // edges; the graph already encodes the liveness gate, so this
+        // propagation step is pure reachability.
         if !killed.contains(&(loan, p1)) {
-            for &p2 in index.succs(p1) {
-                if origin_live.contains(&(origin, p2)) && contains.insert((loan, origin, p2)) {
+            for &p2 in unified.cfg_neighbors(origin, p1) {
+                if contains.insert((loan, origin, p2)) {
                     stack.push((loan, origin, p2));
                 }
             }
         }
         // R4: `contains(L, O2, P) :- contains(L, O1, P), subset(O1, O2, P)`.
-        if let Some(supersets) = subset_from.get(&(origin, p1)) {
-            for &o2 in supersets {
-                if contains.insert((loan, o2, p1)) {
-                    stack.push((loan, o2, p1));
-                }
+        for &o2 in unified.subset_neighbors(origin, p1) {
+            if contains.insert((loan, o2, p1)) {
+                stack.push((loan, o2, p1));
             }
         }
     }
@@ -1973,7 +4730,8 @@ impl Analysis {
         let index = CfgIndex::new(facts);
         let origin_live = origin_liveness(facts, &index);
         let (subset, subset_from) = subset_closure(facts, &index, &origin_live);
-        let contains = contains_closure(facts, &index, &origin_live, &subset_from);
+        let unified = UnifiedGraph::new(facts, &index, &origin_live, &subset_from);
+        let contains = contains_closure(facts, &unified);
         let mut loan_live: HashSet<(u32, u64)> = HashSet::new();
         for &(loan, origin, point) in &contains {
             if origin_live.contains(&(origin, point)) {
@@ -2046,6 +4804,7 @@ impl Analysis {
         for &(l, o, _) in &facts.loan_issued_at {
             loan_origin.insert(l, o);
         }
+        let killed_at: HashSet<(u32, u64)> = facts.loan_killed_at.iter().copied().collect();
         let mut errs = Vec::new();
         for (v, origin) in &facts.drop_of_var_derefs_origin {
             for &(dv, point) in &facts.var_dropped_at {
@@ -2056,7 +4815,9 @@ impl Analysis {
                     continue;
                 };
                 for &loan in loans {
-                    if loan_origin.get(&loan) == Some(origin) {
+                    if loan_origin.get(&loan) == Some(origin)
+                        && !killed_at.contains(&(loan, point))
+                    {
                         errs.push((loan, point));
                     }
                 }
@@ -2094,6 +4855,540 @@ pub fn evaluate_rules(facts: &PoloniusFacts) -> Vec<(u32, u64)> {
 #[allow(dead_code)]
 pub fn evaluate_drop_errors(facts: &PoloniusFacts) -> Vec<(u32, u64)> {
     Analysis::new(facts).drop_errors(facts)
+}
+
+/// A node in the PCG loop-invariant abstraction graph (Algorithm 1-3).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LoopInvariantNode {
+    Place(FrozenPlace),
+    /// Lifetime projection `place ↓ origin` (the non-future node).
+    Lifetime { place: FrozenPlace, origin: u32 },
+    /// The future projection `place ↓ origin at FUT` (Algorithm 3).
+    LifetimeFuture { place: FrozenPlace, origin: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopInvariantEdgeKind {
+    /// Borrow edge inserted by Algorithm 3 step 2.
+    Borrow,
+    /// Abstraction/flow edge inserted between lifetime projections.
+    Abstraction,
+    /// Future-projection flow edge.
+    FutureFlow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoopInvariantEdge {
+    pub from: LoopInvariantNode,
+    pub to: LoopInvariantNode,
+    pub kind: LoopInvariantEdgeKind,
+}
+
+/// The summarized loop-invariant graph replacing the cut subgraph at a
+/// loop head (PCG Algorithm 1 `ConstructLoopInvariant`).
+#[derive(Clone, Debug, Default)]
+pub struct LoopInvariantGraph {
+    pub loop_head: Option<BlockId>,
+    pub loop_places: Vec<FrozenPlace>,
+    pub blockers: Vec<FrozenPlace>,
+    pub blocked: Vec<FrozenPlace>,
+    pub loop_borrow_roots: Vec<FrozenPlace>,
+    pub nodes: Vec<LoopInvariantNode>,
+    pub edges: Vec<LoopInvariantEdge>,
+    /// Pre-loop graph edges identified for extraction (`Gpre`).
+    pub pre_state_edges: Vec<LoopInvariantEdge>,
+    /// The subgraph removed by `ExtractSubgraph` (`Gcut`).
+    pub cut_edges: Vec<LoopInvariantEdge>,
+    /// `(Gpre \ Gcut) ∪ A`.
+    pub replacement_edges: Vec<LoopInvariantEdge>,
+}
+
+fn loop_place_root(mut p: &FrozenPlace) -> FrozenPlace {
+    loop {
+        match p {
+            FrozenPlace::Field(base, _)
+            | FrozenPlace::Index(base)
+            | FrozenPlace::ConstIndex(base, _)
+            | FrozenPlace::Deref(base) => p = base,
+            FrozenPlace::Root(_) => return p.clone(),
+        }
+    }
+}
+
+fn loop_place_overlaps(a: &FrozenPlace, b: &FrozenPlace) -> bool {
+    crate::hir::place::place_is_prefix_of(a, b)
+        || crate::hir::place::place_is_prefix_of(b, a)
+}
+
+fn loop_place_root_symbol(p: &FrozenPlace) -> Option<Symbol> {
+    match loop_place_root(p) {
+        FrozenPlace::Root(s) => Some(s),
+        _ => None,
+    }
+}
+
+fn outlives_origin(facts: &PoloniusFacts, a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    if facts.known_placeholder_subset.contains(&(a, b)) {
+        return true;
+    }
+    facts.subset_base.iter().any(|&(x, y, _)| x == a && y == b)
+}
+
+fn origins_for_loop_place(infos: &[LoanInfo], place: &FrozenPlace) -> Vec<u32> {
+    let mut out = Vec::new();
+    for info in infos {
+        if loop_place_overlaps(place, &info.place) && !out.contains(&info.origin) {
+            out.push(info.origin);
+        }
+    }
+    out
+}
+
+/// Algorithm 3 `Connect(A, psrc, ptgt)`: insert the borrow edge and the
+/// lifetime-projection abstraction/future edges for a blocker/blocked pair.
+const LOOP_SENTINEL_ORIGIN: u32 = u32::MAX;
+
+/// Connect(A, psrc, ptgt) placeholder sentinel for a blocker with no
+/// materialized target loan; distinct from real loan origin 0.
+fn connect_loop_invariant(
+    graph: &mut LoopInvariantGraph,
+    psrc: &FrozenPlace,
+    ptgt: &FrozenPlace,
+    facts: &PoloniusFacts,
+    infos: &[LoanInfo],
+) {
+    let target_origins = the_target_origins(ptgt, infos);
+    if target_origins.is_empty() {
+        // Still record the blocking borrow edge with a synthetic origin 0
+        // when no loan origin is materialized yet; the shape is what the
+        // loop-head abstraction must preserve.
+        graph.edges.push(LoopInvariantEdge {
+            from: LoopInvariantNode::Place(psrc.clone()),
+            to: LoopInvariantNode::Lifetime {
+                place: ptgt.clone(),
+                origin: LOOP_SENTINEL_ORIGIN,
+            },
+            kind: LoopInvariantEdgeKind::Borrow,
+        });
+        return;
+    }
+    let src_origins = origins_for_loop_place(infos, psrc);
+    for &r in &target_origins {
+        let target_node = LoopInvariantNode::Lifetime {
+            place: ptgt.clone(),
+            origin: r,
+        };
+        graph.edges.push(LoopInvariantEdge {
+            from: LoopInvariantNode::Place(psrc.clone()),
+            to: target_node.clone(),
+            kind: LoopInvariantEdgeKind::Borrow,
+        });
+        for sr in &src_origins {
+            let rp_mut: Vec<u32> = target_origins
+                .iter()
+                .copied()
+                .filter(|&r2| outlives_origin(facts, *sr, r2) && outlives_origin(facts, r2, *sr))
+                .collect();
+            let rp_flow: Vec<u32> = target_origins
+                .iter()
+                .copied()
+                .filter(|&r2| outlives_origin(facts, *sr, r2) && !rp_mut.contains(&r2))
+                .collect();
+            let current = LoopInvariantNode::Lifetime {
+                place: psrc.clone(),
+                origin: *sr,
+            };
+            if !rp_mut.is_empty() {
+                let future = LoopInvariantNode::LifetimeFuture {
+                    place: psrc.clone(),
+                    origin: *sr,
+                };
+                graph.edges.push(LoopInvariantEdge {
+                    from: current.clone(),
+                    to: future.clone(),
+                    kind: LoopInvariantEdgeKind::FutureFlow,
+                });
+                for r2 in rp_mut {
+                    let lp = LoopInvariantNode::Lifetime {
+                        place: ptgt.clone(),
+                        origin: r2,
+                    };
+                    graph.edges.push(LoopInvariantEdge {
+                        from: current.clone(),
+                        to: lp.clone(),
+                        kind: LoopInvariantEdgeKind::Abstraction,
+                    });
+                    graph.edges.push(LoopInvariantEdge {
+                        from: lp,
+                        to: future.clone(),
+                        kind: LoopInvariantEdgeKind::Abstraction,
+                    });
+                }
+            }
+            for r2 in rp_flow {
+                let lp = LoopInvariantNode::Lifetime {
+                    place: ptgt.clone(),
+                    origin: r2,
+                };
+                graph.edges.push(LoopInvariantEdge {
+                    from: current.clone(),
+                    to: lp,
+                    kind: LoopInvariantEdgeKind::Abstraction,
+                });
+            }
+        }
+    }
+}
+
+fn the_target_origins(ptgt: &FrozenPlace, infos: &[LoanInfo]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for info in infos {
+        let holder_match = info
+            .borrow_var
+            .is_some_and(|s| loop_place_root_symbol(ptgt) == Some(s));
+        let place_match = loop_place_overlaps(ptgt, &info.place);
+        if (holder_match || place_match) && !out.contains(&info.origin) {
+            out.push(info.origin);
+        }
+    }
+    out
+}
+
+/// PCG Algorithm 1 `ConstructLoopInvariant` + Algorithm 2
+/// `MakeInvariantGraph`: for every natural loop in the CFG, compute the
+/// loop places/blockers/blocked/roots, build the invariant graph, and
+/// compute `(Gpre \ Gcut) ∪ A`.
+pub fn construct_loop_invariant_graphs(
+    cfg: &CfgGraph,
+    facts: &PoloniusFacts,
+    infos: &[LoanInfo],
+    events: &[(FrozenPlace, Point, bool, crate::ast::Span)],
+    loan_live: &HashSet<(u32, u64)>,
+) -> Vec<LoopInvariantGraph> {
+    let mut result = Vec::new();
+    let mut seen_heads: Vec<BlockId> = Vec::new();
+    for &(_, head) in cfg.back_edges() {
+        if seen_heads.contains(&head) {
+            continue;
+        }
+        seen_heads.push(head);
+        // Natural loop: head plus all nodes reaching ANY back-edge latch
+        // for this head without traversing through the head.  Multiple
+        // latches (e.g. a `continue` inside a nested `if`) must be unioned;
+        // keeping only the first latch silently drops part of the loop.
+        let latches: Vec<BlockId> = cfg
+            .back_edges()
+            .iter()
+            .filter(|(_, h)| *h == head)
+            .map(|(from, _)| *from)
+            .collect();
+        let mut loop_blocks: HashSet<usize> = HashSet::new();
+        loop_blocks.insert(head.0);
+        let mut stack = latches;
+        while let Some(b) = stack.pop() {
+            if b == head {
+                continue;
+            }
+            if loop_blocks.insert(b.0) {
+                for &pred in cfg.predecessors(b) {
+                    stack.push(pred);
+                }
+            }
+        }
+        let head_point = point_id(Point {
+            block: head,
+            stmt: 0,
+            expr: 0,
+        })
+        .unwrap_or(0);
+        let in_loop = |p: Point| loop_blocks.contains(&p.block.0);
+
+        // Precompute the loans relevant to this loop head once: repeated
+        // blocker × blocked × infos scans otherwise re-query the liveness
+        // hash set O(|B|·|C|·|I|) times.
+        let live_at_head_ids: HashSet<u32> = infos
+            .iter()
+            .filter(|info| loan_live.contains(&(info.id, head_point)))
+            .map(|i| i.id)
+            .collect();
+        let loop_infos: Vec<&LoanInfo> = infos
+            .iter()
+            .filter(|info| live_at_head_ids.contains(&info.id) || in_loop(info.point))
+            .collect();
+        let mut blockers: Vec<FrozenPlace> = Vec::new();
+        let mut blocked: Vec<FrozenPlace> = Vec::new();
+        // Blockers: roots of places touched inside the loop (live loop
+        // places whose type allows storing borrows in this model).
+        for (place, point, _, _) in events {
+            if in_loop(*point) {
+                let root = loop_place_root(place);
+                if !blockers.contains(&root) {
+                    blockers.push(root);
+                }
+            }
+        }
+        // Blocked: borrow targets of loans live at the loop head or issued
+        // in the loop (the borrows that can become blocked in the loop).
+        for info in &loop_infos {
+            if !blocked.contains(&info.place) {
+                blocked.push(info.place.clone());
+            }
+            if let Some(var) = info.borrow_var {
+                let holder = FrozenPlace::Root(var);
+                if !blockers.contains(&holder) {
+                    blockers.push(holder);
+                }
+            }
+        }
+        // Algorithm 1 step 1: Ploop = Pblocked ∪ Pblockers.
+        let mut loop_places: Vec<FrozenPlace> = Vec::new();
+        for p in blockers.iter().chain(blocked.iter()) {
+            if !loop_places.contains(p) {
+                loop_places.push(p.clone());
+            }
+        }
+        // Algorithm 1 step 2: add loop borrow roots of every loop place
+        // to Pblocked.
+        let mut loop_borrow_roots: Vec<FrozenPlace> = Vec::new();
+        for p in &loop_places {
+            let root = loop_place_root(p);
+            if !blocked.contains(&root) {
+                blocked.push(root.clone());
+            }
+            if !loop_borrow_roots.contains(&root) {
+                loop_borrow_roots.push(root);
+            }
+        }
+        // Algorithm 2: for each blocker/blocked pair, check whether the
+        // blocker blocks the blocked place at the loop head.
+        let mut graph = LoopInvariantGraph {
+            loop_head: Some(head),
+            loop_places,
+            blockers: blockers.clone(),
+            blocked: blocked.clone(),
+            loop_borrow_roots,
+            ..LoopInvariantGraph::default()
+        };
+        for blocker in &blockers {
+            for blocked_p in &blocked {
+                let mut blocks = false;
+                for info in &loop_infos {
+                    // PCG Algorithm 2's `p_blocker blocks p_blocked at l_h`
+                    // uses the head-live loans; a loan issued inside the loop
+                    // and still relevant to the loop body is included as a
+                    // conservative loop-local approximation.
+                    if !live_at_head_ids.contains(&info.id) && !in_loop(info.point) {
+                        continue;
+                    }
+                    if !loop_place_overlaps(blocked_p, &info.place) {
+                        continue;
+                    }
+                    let holder = info.borrow_var.map(FrozenPlace::Root);
+                    if holder
+                        .as_ref()
+                        .is_some_and(|h| h == blocker || loop_place_overlaps(h, blocker))
+                    {
+                        blocks = true;
+                        break;
+                    }
+                }
+                if blocks {
+                    // Algorithm 2 calls Connect(A, p_blocked, p_blocker);
+                    // Algorithm 3 inserts the borrow edge from the blocked
+                    // place to the blocker's lifetime projection.
+                    connect_loop_invariant(&mut graph, blocked_p, blocker, facts, infos);
+                }
+            }
+        }
+        // Collect nodes referenced by edges.
+        for e in &graph.edges {
+            for node in [&e.from, &e.to] {
+                if !graph.nodes.contains(node) {
+                    graph.nodes.push(node.clone());
+                }
+            }
+        }
+        // Algorithm 1 steps 4-5: Gpre is the pre-head borrow graph; cut the
+        // edges touching loop-relevant places, then replace with A.
+        for info in infos {
+            if !live_at_head_ids.contains(&info.id) {
+                continue;
+            }
+            if let Some(var) = info.borrow_var {
+                graph.pre_state_edges.push(LoopInvariantEdge {
+                    from: LoopInvariantNode::Place(FrozenPlace::Root(var)),
+                    to: LoopInvariantNode::Lifetime {
+                        place: info.place.clone(),
+                        origin: info.origin,
+                    },
+                    kind: LoopInvariantEdgeKind::Borrow,
+                });
+            }
+        }
+        let relevant = |p: &FrozenPlace| {
+            graph
+                .loop_places
+                .iter()
+                .any(|lp| loop_place_overlaps(lp, p))
+        };
+        for edge in &graph.pre_state_edges {
+            let from_relevant = match &edge.from {
+                LoopInvariantNode::Place(p) => relevant(p),
+                LoopInvariantNode::Lifetime { place, .. }
+                | LoopInvariantNode::LifetimeFuture { place, .. } => relevant(place),
+            };
+            let to_relevant = match &edge.to {
+                LoopInvariantNode::Place(p) => relevant(p),
+                LoopInvariantNode::Lifetime { place, .. }
+                | LoopInvariantNode::LifetimeFuture { place, .. } => relevant(place),
+            };
+            if from_relevant || to_relevant {
+                graph.cut_edges.push(edge.clone());
+            }
+        }
+        let cut: Vec<LoopInvariantEdge> = graph.cut_edges.clone();
+        graph.replacement_edges = graph
+            .pre_state_edges
+            .iter()
+            .filter(|e| !cut.contains(e))
+            .cloned()
+            .chain(graph.edges.iter().cloned())
+            .collect();
+        result.push(graph);
+    }
+    result
+}
+
+fn add_loop_subset(
+    facts: &mut PoloniusFacts,
+    from: u32,
+    to: u32,
+    point: u64,
+) -> bool {
+    if from == to {
+        return false;
+    }
+    if facts.universal_region.contains(&from)
+        && facts.universal_region.contains(&to)
+        && !facts.known_placeholder_subset.contains(&(from, to))
+    {
+        return false;
+    }
+    if !facts.subset_base.contains(&(from, to, point)) {
+        facts.subset_base.push((from, to, point));
+        true
+    } else {
+        false
+    }
+}
+
+/// Consumer for the complete PCG Algorithm 1-3 replacement graph:
+/// `(Gpre \ Gcut) ∪ A` contributes Borrow, FutureFlow, and Abstraction
+/// edges.  Borrow edges connect blocker places to target origins; future
+/// nodes receive synthetic origin ids so future-flow edges survive the
+/// loop-head abstraction; Abstraction edges become loop-head subset facts.
+pub fn apply_loop_invariant_facts(
+    facts: &mut PoloniusFacts,
+    infos: &[LoanInfo],
+    graphs: &[LoopInvariantGraph],
+) -> usize {
+    let mut added = 0usize;
+    let mut next_origin = facts
+        .universal_region
+        .iter()
+        .copied()
+        .chain(facts.known_placeholder_subset.iter().flat_map(|&(a, b)| [a, b]))
+        .chain(facts.loan_issued_at.iter().map(|&(_, o, _)| o))
+        .chain(facts.subset_base.iter().flat_map(|&(a, b, _)| [a, b]))
+        .chain(infos.iter().map(|info| info.origin))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut future_origins: FxHashMap<(FrozenPlace, u32), u32> = FxHashMap::default();
+    for graph in graphs {
+        for edge in &graph.replacement_edges {
+            for node in [&edge.from, &edge.to] {
+                if let LoopInvariantNode::LifetimeFuture { place, origin } = node {
+                    future_origins
+                        .entry((place.clone(), *origin))
+                        .or_insert_with(|| {
+                            let id = next_origin;
+                            next_origin = next_origin.saturating_add(1);
+                            id
+                        });
+                }
+            }
+        }
+    }
+    let node_origin = |node: &LoopInvariantNode,
+                       future_origins: &FxHashMap<(FrozenPlace, u32), u32>|
+     -> Option<u32> {
+        match node {
+            LoopInvariantNode::Lifetime { origin, .. } => Some(*origin),
+            LoopInvariantNode::LifetimeFuture { place, origin } => {
+                future_origins.get(&(place.clone(), *origin)).copied()
+            }
+            LoopInvariantNode::Place(_) => None,
+        }
+    };
+    for graph in graphs {
+        let Some(head) = graph.loop_head else { continue };
+        let Ok(head_point) = point_id(Point {
+            block: head,
+            stmt: 0,
+            expr: 0,
+        }) else {
+            continue;
+        };
+        for edge in &graph.replacement_edges {
+            match edge.kind {
+                LoopInvariantEdgeKind::Abstraction => {
+                    if let (
+                        Some(from_origin),
+                        Some(to_origin),
+                    ) = (
+                        node_origin(&edge.from, &future_origins),
+                        node_origin(&edge.to, &future_origins),
+                    ) && add_loop_subset(facts, from_origin, to_origin, head_point)
+                    {
+                        added += 1;
+                    }
+                }
+                LoopInvariantEdgeKind::FutureFlow => {
+                    if let (
+                        LoopInvariantNode::Lifetime {
+                            origin: from_origin, ..
+                        },
+                        LoopInvariantNode::LifetimeFuture { place, origin },
+                    ) = (&edge.from, &edge.to)
+                        && let Some(&future_origin) =
+                            future_origins.get(&(place.clone(), *origin))
+                        && add_loop_subset(facts, *from_origin, future_origin, head_point)
+                    {
+                        added += 1;
+                    }
+                }
+                LoopInvariantEdgeKind::Borrow => {
+                    if let (
+                        LoopInvariantNode::Place(source_place),
+                        LoopInvariantNode::Lifetime { origin, .. },
+                    ) = (&edge.from, &edge.to)
+                        && *origin != LOOP_SENTINEL_ORIGIN
+                    {
+                        for source_origin in origins_for_loop_place(infos, source_place) {
+                            if add_loop_subset(facts, source_origin, *origin, head_point) {
+                                added += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    added
 }
 
 /// The FULL `loan_live_at(loan, point)` relation (R4-R7, not restricted
@@ -2148,7 +5443,8 @@ pub fn borrow_check_function_with<'input>(
     // `test_engine_switch_equivalence` (same accept/reject + error
     // categories).
     let cfg = CfgGraph::build_function(body, finally);
-    let (facts, infos) = match extract_cross_function_with(&cfg, body, finally, registry, ctx, binding_facts) {
+    let (mut facts, infos, events) =
+        match extract_cross_function_with_events(&cfg, body, finally, registry, ctx, binding_facts) {
         Ok(x) => x,
         Err(e) => {
             // The raw stderr trace is a DEBUGGING aid only — it bypasses
@@ -2172,15 +5468,41 @@ pub fn borrow_check_function_with<'input>(
             }];
         }
     };
-    let (loans, events, _, _) = collect_borrow_data(&cfg, registry, ctx);
+    // PCG Algorithm 1-3: summarize each natural loop's borrow graph at its
+    // head (blockers/blocked/loop borrow roots -> invariant edges and
+    // (Gpre \ Gcut) ∪ A replacement).  The extraction stage's events are
+    // reused here instead of walking the CFG a second time.
+    let mut analysis = Analysis::new(&facts);
+    let loop_invariants = construct_loop_invariant_graphs(
+        &cfg,
+        &facts,
+        &infos,
+        &events,
+        &analysis.loan_live,
+    );
+    let loop_facts_added = apply_loop_invariant_facts(&mut facts, &infos, &loop_invariants);
+    if loop_facts_added > 0 {
+        analysis = Analysis::new(&facts);
+    }
     // Structured troubleshooting output (PONENT_TRACE=1): the CFG + the
     // collected loans/events — the anya module (debug builds only).
     #[cfg(debug_assertions)]
     if crate::hir::anya::tracing_enabled() {
         crate::hir::anya::log_cfg(&cfg);
-        crate::hir::anya::log_borrow_data(&loans, &events);
+        let (loans, trace_events, _, _) = collect_borrow_data_with_facts(
+            &cfg,
+            registry,
+            ctx,
+            &binding_facts.non_copy_roots,
+            binding_facts,
+        );
+        crate::hir::anya::log_borrow_data(&loans, &trace_events);
+        eprintln!(
+            "loop invariant graphs: {} (+{loop_facts_added} loop facts)",
+            loop_invariants.len()
+        );
     }
-    match rules_to_borrow_errors(&facts, &infos, &events) {
+    match rules_to_borrow_errors_with_analysis(&facts, &infos, &events, &analysis) {
         Ok(errs) => errs,
         Err(e) => {
             // Fail-closed (E113): the mapping layer degraded silently on
@@ -2215,9 +5537,18 @@ pub fn borrow_check_function_with<'input>(
 /// engine replace the handwritten pass's diagnostics.
 pub fn rules_to_borrow_errors(
     facts: &PoloniusFacts,
-
     infos: &[LoanInfo],
     events: &[(FrozenPlace, Point, bool, crate::ast::Span)],
+) -> Result<Vec<crate::hir::cfg_graph::BorrowError>, String> {
+    let analysis = Analysis::new(facts);
+    rules_to_borrow_errors_with_analysis(facts, infos, events, &analysis)
+}
+
+fn rules_to_borrow_errors_with_analysis(
+    facts: &PoloniusFacts,
+    infos: &[LoanInfo],
+    events: &[(FrozenPlace, Point, bool, crate::ast::Span)],
+    analysis: &Analysis,
 ) -> Result<Vec<crate::hir::cfg_graph::BorrowError>, String> {
     let mut out = Vec::new();
     // ONE analysis for the whole mapping layer: the loan-liveness
@@ -2225,20 +5556,26 @@ pub fn rules_to_borrow_errors(
     // all read the same closures.  Building them four times (once per
     // `pub fn` above) was four closures per body, which dominated a
     // borrow-check on any body with a few dozen loans.
-    let analysis = Analysis::new(facts);
     let loan_live = &analysis.loan_live;
-    // The loan-ISSUANCE points: an invalidation AT a loan-issuance point
-    // is a BORROW of the place (a second `&mut` argument), not a
-    // mutation — the E112 exclusivity diagnostic reports it, and the
-    // E110 mutation-freeze would duplicate it (rustc reports E0499 for
-    // `f(&mut a, &mut a)`, not E0506).
-    let issued_points: HashSet<u64> = facts.loan_issued_at.iter().map(|(_, _, p)| *p).collect();
-    // E110: the mutation-freeze (invalidated + live).
+    // E110: the mutation-freeze (invalidated + live).  An invalidation at
+    // another loan's issuance point is the E112 exclusivity shape (e.g.
+    // `f(&mut a, &mut a)`): suppress only when that issued loan actually
+    // conflicts with this loan's place, not for every loan at the same
+    // point.
     for (loan, point) in analysis.errors(facts) {
         let Some(info) = infos.get(loan as usize) else {
             continue;
         };
-        if issued_points.contains(&point) {
+        let issued_conflict = facts.loan_issued_at.iter().any(|&(other, _, p)| {
+            p == point
+                && other != loan
+                && infos.get(other as usize).is_some_and(|o| {
+                    (o.kind == LoanKind::Exclusive || info.kind == LoanKind::Exclusive)
+                        && (place_is_prefix_of(&o.place, &info.place)
+                            || place_is_prefix_of(&info.place, &o.place))
+                })
+        });
+        if issued_conflict {
             continue;
         }
         out.push(crate::hir::cfg_graph::BorrowError {
@@ -2251,8 +5588,36 @@ pub fn rules_to_borrow_errors(
             span: info.span,
         });
     }
+    // A reborrow descendant access: reading through the child borrow
+    // variable is the reborrow's intended use and must not conflict with
+    // the parent loan (the parent loan is kept live by subset_base(parent,
+    // child) while the child origin is live).
+    let through_reborrow_descendant = |ancestor: u32, root: Symbol| -> bool {
+        let mut stack: Vec<u32> = infos
+            .iter()
+            .enumerate()
+            .filter(|(_, info)| info.borrow_var == Some(root) && info.id != ancestor)
+            .map(|(k, _)| k as u32)
+            .collect();
+        let mut seen: HashSet<u32> = HashSet::new();
+        while let Some(child) = stack.pop() {
+            if !seen.insert(child) {
+                continue;
+            }
+            for &(parent, c) in &facts.reborrow_sources {
+                if c == child {
+                    if parent == ancestor {
+                        return true;
+                    }
+                    stack.push(parent);
+                }
+            }
+        }
+        false
+    };
     // E109: a READ event at a point where an overlapping EXCLUSIVE loan
     // is live (`&mut` freezes reads — the read-side freeze).
+    let event_resolve_index = EventResolveIndex::new(infos, &facts.cfg_edge)?;
     for (place, pt, is_read, span) in events {
         if !is_read {
             continue;
@@ -2264,12 +5629,17 @@ pub fn rules_to_borrow_errors(
         // while the r2 loan is live) is exempt; reading through ANOTHER
         // variable (`*r` after the reborrow) is a conflicting access
         // (rustc E0503).
-        let (eplace, oroot, rewritten) = resolve_event_place(place, pt, infos)?;
+        let (eplace, oroot, rewritten) = event_resolve_index.resolve(place, pt)?;
         for (i, info) in infos.iter().enumerate() {
             if info.kind != LoanKind::Exclusive {
                 continue;
             }
-            if rewritten && oroot == info.borrow_var {
+            if rewritten
+                && (oroot == info.borrow_var
+                    || oroot.is_some_and(|root| {
+                        through_reborrow_descendant(i as u32, root)
+                    }))
+            {
                 continue;
             }
             // TWO-PHASE BORROW (reserved): a method-call receiver loan
@@ -2280,11 +5650,7 @@ pub fn rules_to_borrow_errors(
             // (`v.len()` reads `v` legally during the reservation).
             // Mirrors Polonius' `Reservation` access kind for
             // `TwoPhaseBorrow`.
-            if info.two_phase
-                && pt.block == info.point.block
-                && pt.stmt == info.point.stmt
-                && pt.expr >= info.point.expr
-            {
+            if info.two_phase.is_reserved_at(*pt) {
                 continue;
             }
             let overlaps = place_is_prefix_of(&eplace, &info.place)
@@ -2304,6 +5670,45 @@ pub fn rules_to_borrow_errors(
     }
     // E112: two overlapping loans, one live at the other's issuance
     // point (the exclusivity conflict — dual-position diagnostics).
+    let mut alias_group: Vec<u32> = vec![0; infos.len()];
+    let mut reborrow_groups: HashSet<(u32, u32)> = HashSet::new();
+    if !facts.reborrow_sources.is_empty() {
+        let mut group_of: FxHashMap<
+            (
+                FrozenPlace,
+                crate::ast::FileId,
+                u32,
+                u32,
+                u8,
+            ),
+            u32,
+        > = FxHashMap::default();
+        for (idx, info) in infos.iter().enumerate() {
+            let kind_tag = match info.kind {
+                LoanKind::Exclusive => 1u8,
+                LoanKind::ReadOnly => 0u8,
+            };
+            let key = (
+                info.place.clone(),
+                info.span.file,
+                info.span.start,
+                info.span.end,
+                kind_tag,
+            );
+            let next = group_of.len() as u32;
+            let gid = *group_of.entry(key).or_insert(next);
+            alias_group[idx] = gid;
+        }
+        for &(parent, child) in &facts.reborrow_sources {
+            if let (Some(&gp), Some(&gc)) = (
+                alias_group.get(parent as usize),
+                alias_group.get(child as usize),
+            ) {
+                reborrow_groups.insert((gp, gc));
+                reborrow_groups.insert((gc, gp));
+            }
+        }
+    }
     for i in 0..infos.len() {
         for j in (i + 1)..infos.len() {
             let a = &infos[i];
@@ -2311,6 +5716,13 @@ pub fn rules_to_borrow_errors(
             let overlaps =
                 place_is_prefix_of(&a.place, &b.place) || place_is_prefix_of(&b.place, &a.place);
             if !overlaps {
+                continue;
+            }
+            // Two shared/read-only loans on the same place are legal:
+            // aliasing `&T` borrows are the core of Rust's aliasing model
+            // (Polonius rule: a conflict requires at least one exclusive
+            // loan).  Only pairs involving an `Exclusive` loan may fire E112.
+            if a.kind == LoanKind::ReadOnly && b.kind == LoanKind::ReadOnly {
                 continue;
             }
             // Same-SPAN loans (`a.span == b.span`) come from the SAME
@@ -2340,21 +5752,22 @@ pub fn rules_to_borrow_errors(
             // the nested `obj.get()` receiver of `obj.put(obj.get())`)
             // does not conflict with it.  rustc accepts the shape; the
             // activation at the statement's end is what matters.
-            let a_reserved = a.two_phase
-                && b.point.block == a.point.block
-                && b.point.stmt == a.point.stmt
-                && b.point.expr >= a.point.expr;
-            let b_reserved = b.two_phase
-                && a.point.block == b.point.block
-                && a.point.stmt == b.point.stmt
-                && a.point.expr >= b.point.expr;
+            let a_reserved = a.two_phase.is_reserved_at(b.point) && b.kind == LoanKind::ReadOnly;
+            let b_reserved = b.two_phase.is_reserved_at(a.point) && a.kind == LoanKind::ReadOnly;
             // The REBORROW parent/child pair (the referent resolution
             // pre-pass): the child loan derives FROM the parent (the
             // parent is killed at the child's issuance) — they cannot
             // conflict, and the parent's liveness must not trip the
             // exclusivity check (rustc accepts `let r2 = &mut *r;` — the
             // reborrow takes over the referent's borrow).
-            if facts.reborrow_sources.contains(&(i as u32, j as u32)) {
+            // Call-site injected loans duplicate a concrete argument loan
+            // (same place/span/kind); an injected loan must inherit its
+            // concrete alias's reborrow parent/child exemption.  Groups are
+            // precomputed once above.
+            if !reborrow_groups.is_empty()
+                && (reborrow_groups.contains(&(alias_group[i], alias_group[j]))
+                    || reborrow_groups.contains(&(alias_group[j], alias_group[i])))
+            {
                 continue;
             }
             let b_pt = point_id(b.point)?;
@@ -2458,15 +5871,18 @@ pub fn rules_to_borrow_errors(
     // their first-loan span; the spans are keyed as (start, end) —
     // `Span`/`LoanKind` have no `Hash` impl, so the kind is keyed by
     // name).
-    let mut seen: HashSet<(
-        FrozenPlace,
-        bool,
-        bool,
-        Option<&'static str>,
-        Option<(u64, u64)>,
-        (u64, u64),
-    )> = HashSet::default();
-    let mut deduped = Vec::with_capacity(out.len());
+    let mut seen: HashMap<
+        (
+            FrozenPlace,
+            bool,
+            bool,
+            Option<&'static str>,
+            Option<(u64, u64)>,
+            (u64, u64),
+        ),
+        usize,
+    > = HashMap::default();
+    let mut deduped: Vec<crate::hir::cfg_graph::BorrowError> = Vec::with_capacity(out.len());
     for e in out {
         let key = (
             e.place.clone(),
@@ -2476,7 +5892,15 @@ pub fn rules_to_borrow_errors(
             e.span1.map(|s| (s.start as u64, s.end as u64)),
             (e.span.start as u64, e.span.end as u64),
         );
-        if seen.insert(key) {
+        if let Some(&idx) = seen.get(&key) {
+            // A move that is both a write-invalidation (E110) and a root
+            // drop (E116) has one diagnostic identity: keep the specific
+            // move-drop category so E116 is what surfaces.
+            if e.is_drop && !deduped[idx].is_drop {
+                deduped[idx] = e;
+            }
+        } else {
+            seen.insert(key, deduped.len());
             deduped.push(e);
         }
     }
@@ -2716,9 +6140,17 @@ mod tests {
                 None,
                 vec![0],
                 SignatureFacts {
+                    def_key: 0,
                     universal_region: vec![0],
                     known_placeholder_subset: vec![(0, 1)],
                     input_borrow_mutable: vec![true],
+                    input_paths: vec![vec![]],
+                    receiver_partial_paths: None,
+                    input_partial_paths: vec![],
+                    output_partial_paths: vec![],
+                    param_count: 1,
+                    return_type: None,
+                    origin_variance: vec![],
                 },
             )];
             let (facts, _infos) = extract_cross_function(
@@ -2849,6 +6281,7 @@ mod tests {
             &BorrowSignature {
                 input_borrows: vec![(Symbol::intern("x"), false)],
                 input_lifetimes: vec![None],
+                input_paths: vec![],
                 output_borrows: vec![Symbol::intern("__ret")],
             },
             &[0],
@@ -2905,6 +6338,7 @@ mod tests {
             &BorrowSignature {
                 input_borrows: vec![(Symbol::intern("x"), false)],
                 input_lifetimes: vec![None],
+                input_paths: vec![],
                 output_borrows: vec![Symbol::intern("__ret")],
             },
             &[0],
@@ -3371,7 +6805,7 @@ mod tests {
         )
         .expect("the facts extraction must succeed");
         let (_, events, _, _) =
-            collect_borrow_data(&cfg, &[], &crate::hir::types::TypeContext::new());
+            collect_borrow_data(&cfg, &[], &crate::hir::types::TypeContext::new(), &[]);
         let errs = rules_to_borrow_errors(&facts, &infos, &events)
             .expect("the mapping must succeed (the facts are pre-validated)");
         assert!(
@@ -3409,8 +6843,12 @@ mod tests {
             &crate::hir::types::TypeContext::new(),
         )
         .expect("facts extraction");
-        let (_, events, _, _) =
-            collect_borrow_data(&cfg, registry, &crate::hir::types::TypeContext::new());
+        let (_, events, _, _) = collect_borrow_data(
+            &cfg,
+            registry,
+            &crate::hir::types::TypeContext::new(),
+            &[],
+        );
         rules_to_borrow_errors(&facts, &infos, &events)
             .expect("the mapping must succeed (the facts are pre-validated)")
     }
@@ -3509,7 +6947,7 @@ mod tests {
                  return *r;
              }",
         ];
-        for src in cases {
+        for (case_idx, src) in cases.iter().enumerate() {
             let (prog, _) = crate::hir::checker::tests::check_source_keep_hir(src);
             let Some(item) = prog.items.iter().find(|i| {
                 matches!(i, HirStmt::FunctionDef { name, .. } if name == &Symbol::intern("main"))
@@ -3535,7 +6973,50 @@ mod tests {
                 err_signature(&engine),
                 "error-category mismatch on {src:?}"
             );
+            let expected_accept = [
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false),
+                None,
+            ][case_idx];
+            if let Some(expected_accept) = expected_accept {
+                assert_eq!(
+                    hand.is_empty(),
+                    expected_accept,
+                    "explicit semantic expectation mismatch on case {case_idx}: {src:?}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn two_phase_state_uses_explicit_activation_point() {
+        use crate::hir::cfg_graph::{BlockId, Point};
+        let issued = Point {
+            block: BlockId(0),
+            stmt: 1,
+            expr: 1,
+        };
+        let activation = Point {
+            block: BlockId(0),
+            stmt: 1,
+            expr: 3,
+        };
+        let state = TwoPhaseState::reserved_until(issued, activation);
+        assert_eq!(state.activation_point(), Some(activation));
+        assert!(state.is_reserved_at(Point { expr: 1, ..issued }));
+        assert!(state.is_reserved_at(Point { expr: 2, ..issued }));
+        assert!(state.is_active_at(Point { expr: 3, ..issued }));
+        assert!(state.is_active_at(Point {
+            block: BlockId(0),
+            stmt: 2,
+            expr: 0,
+        }));
     }
 
     #[test]
@@ -3564,7 +7045,7 @@ mod tests {
         )
         .expect("the facts extraction must succeed");
         let (_, events, _, _) =
-            collect_borrow_data(&cfg, &[], &crate::hir::types::TypeContext::new());
+            collect_borrow_data(&cfg, &[], &crate::hir::types::TypeContext::new(), &[]);
         let errs = rules_to_borrow_errors(&facts, &infos, &events)
             .expect("the mapping must succeed (the facts are pre-validated)");
         assert!(
@@ -3602,7 +7083,7 @@ mod tests {
         )
         .expect("the facts extraction must succeed");
         let (_, events, _, _) =
-            collect_borrow_data(&cfg, &[], &crate::hir::types::TypeContext::new());
+            collect_borrow_data(&cfg, &[], &crate::hir::types::TypeContext::new(), &[]);
         let errs = rules_to_borrow_errors(&facts, &infos, &events)
             .expect("the mapping must succeed (the facts are pre-validated)");
         assert!(
@@ -3675,6 +7156,7 @@ mod tests {
         let sig = BorrowSignature {
             input_borrows: vec![(Symbol::intern("x"), false)],
             input_lifetimes: vec![None],
+            input_paths: vec![],
             output_borrows: vec![Symbol::intern("__ret")],
         };
         let facts = signature_facts(&sig, &[0]);
@@ -3707,6 +7189,7 @@ mod tests {
         let sig = BorrowSignature {
             input_borrows: vec![(Symbol::intern("x"), false), (Symbol::intern("y"), true)],
             input_lifetimes: vec![None, None],
+            input_paths: vec![],
             output_borrows: vec![Symbol::intern("__ret")],
         };
         // The output derives from x (position 0) only.
@@ -3720,6 +7203,22 @@ mod tests {
             facts.known_placeholder_subset,
             vec![(0, 2)],
             "only the DERIVING input x constrains the output — y is free"
+        );
+    }
+
+    #[test]
+    fn test_signature_facts_per_output_does_not_cross_freeze_inputs() {
+        let sig = BorrowSignature {
+            input_borrows: vec![(Symbol::intern("x"), true), (Symbol::intern("y"), true)],
+            input_lifetimes: vec![None, None],
+            input_paths: vec![],
+            output_borrows: vec![Symbol::intern("__ret0"), Symbol::intern("__ret1")],
+        };
+        let facts = signature_facts_per_output(&sig, &[vec![0], vec![1]]);
+        assert_eq!(facts.known_placeholder_subset, vec![(0, 2), (1, 3)]);
+        assert!(
+            !facts.known_placeholder_subset.contains(&(0, 3)),
+            "output 1 must not constrain input 0"
         );
     }
 
@@ -3841,6 +7340,7 @@ mod tests {
         let sig = BorrowSignature {
             input_borrows: vec![(Symbol::intern("x"), true), (Symbol::intern("y"), false)],
             input_lifetimes: vec![Some(a), Some(a)],
+            input_paths: vec![],
             output_borrows: vec![Symbol::intern("__ret0")],
         };
         let facts = signature_facts(&sig, &[0, 1]);
@@ -3874,6 +7374,7 @@ mod tests {
         });
         let s_def = crate::hir::types::AdtDef {
             fields: vec![t_param],
+            field_names: vec![],
             has_drop: false,
         };
         let ref_id = ctx.alloc(crate::hir::types::TypeData::Ref {
@@ -3885,12 +7386,153 @@ mod tests {
             kind: crate::hir::types::AdtKind::Struct,
             def_id: crate::hir::types::DefId(1),
             args: smallvec![ref_id],
+            lifetimes: Default::default(),
         });
         ctx.register_adt(crate::hir::types::DefId(1), s_def);
         assert_eq!(
             count_return_refs(&ctx, s_id),
             1,
             "the generic field T substituted with a &mut T must count 1"
+        );
+    }
+
+    // PCG-style lifetime projections for composite returns: a struct with
+    // two reference fields must derive each output origin from ONLY the
+    // input stored in that field, not from the flat union of all inputs.
+    #[test]
+    fn test_struct_return_per_field_output_derivation() {
+        use crate::ast::Span;
+        let mut ctx = crate::hir::types::TypeContext::new();
+        let int_ty = ctx.int(32, true);
+        let ref_mut = ctx.reference(int_ty, true);
+        let x = Symbol::intern("x");
+        let y = Symbol::intern("y");
+        let def_id = crate::hir::types::DefId(9);
+        ctx.register_adt(
+            def_id,
+            crate::hir::types::AdtDef {
+                fields: vec![ref_mut, ref_mut],
+                field_names: vec![x, y],
+                has_drop: false,
+            },
+        );
+        let s_ty = ctx.struct_ty(def_id, smallvec::smallvec![]);
+        let p = Symbol::intern("p");
+        let q = Symbol::intern("q");
+        let span = Span::new(FileId::DUMMY, 0, 1);
+        // Put the literal fields out of declaration order to prove the
+        // derivation maps by field NAME, not source order.
+        let expr = HirExpr::StructLit {
+            path: vec![],
+            fields: vec![
+                (y, Box::new(HirExpr::Ident(q, ref_mut, span))),
+                (x, Box::new(HirExpr::Ident(p, ref_mut, span))),
+            ],
+            ty: s_ty,
+            span,
+        };
+        let body = vec![HirStmt::Return {
+            value: Some(Box::new(expr)),
+            labels: vec![],
+            span,
+        }];
+        let per = derive_output_origins_per_output(&body, &[p, q], s_ty, &ctx);
+        assert_eq!(
+            per,
+            vec![vec![0], vec![1]],
+            "struct field x must derive only from p and y only from q: {per:?}"
+        );
+        let sig = extract_borrow_signature(
+            &[(p, true, true, None), (q, true, true, None)],
+            2,
+        );
+        let facts = signature_facts_per_output(&sig, &per);
+        assert!(facts.known_placeholder_subset.contains(&(0, 2)));
+        assert!(facts.known_placeholder_subset.contains(&(1, 3)));
+        assert!(
+            !facts.known_placeholder_subset.contains(&(0, 3))
+                && !facts.known_placeholder_subset.contains(&(1, 2)),
+            "the flat cross-field union must be gone: {:?}",
+            facts.known_placeholder_subset
+        );
+    }
+
+    /// PCG-style path-sensitive join: a branch returning different struct
+    /// field sources must join per output instead of flattening every input
+    /// into every output.
+    #[test]
+    fn test_branch_join_keeps_per_output_derivation() {
+        use crate::ast::Span;
+        let mut ctx = crate::hir::types::TypeContext::new();
+        let int_ty = ctx.int(32, true);
+        let ref_mut = ctx.reference(int_ty, true);
+        let x = Symbol::intern("x");
+        let y = Symbol::intern("y");
+        let def_id = crate::hir::types::DefId(11);
+        ctx.register_adt(
+            def_id,
+            crate::hir::types::AdtDef {
+                fields: vec![ref_mut, ref_mut],
+                field_names: vec![x, y],
+                has_drop: false,
+            },
+        );
+        let pair_ty = ctx.struct_ty(def_id, smallvec::smallvec![]);
+        let p = Symbol::intern("p");
+        let q = Symbol::intern("q");
+        let r = Symbol::intern("r");
+        let span = Span::new(FileId::DUMMY, 0, 1);
+        let make_pair = |first: Symbol| HirExpr::StructLit {
+            path: vec![],
+            fields: vec![
+                (x, Box::new(HirExpr::Ident(first, ref_mut, span))),
+                (y, Box::new(HirExpr::Ident(q, ref_mut, span))),
+            ],
+            ty: pair_ty,
+            span,
+        };
+        let expr = HirExpr::If {
+            cond: Box::new(HirExpr::Literal(
+                crate::ast::Literal::Bool(true),
+                ctx.bool(),
+                span,
+            )),
+            then_branch: vec![HirStmt::Expression(Box::new(make_pair(p)))],
+            else_branch: Some(vec![HirStmt::Expression(Box::new(make_pair(r)))]),
+            is_expression: true,
+            ty: pair_ty,
+            span,
+        };
+        let body = vec![HirStmt::Return {
+            value: Some(Box::new(expr)),
+            labels: vec![],
+            span,
+        }];
+        let inputs = collect_param_borrow_projections(
+            &ctx,
+            &[(p, ref_mut), (q, ref_mut), (r, ref_mut)],
+        );
+        let input_positions: Vec<usize> = inputs.iter().map(|(pi, ..)| *pi).collect();
+        let entries: Vec<(Symbol, bool, Option<Symbol>, Vec<Symbol>)> = inputs
+            .iter()
+            .zip([p, q, r])
+            .map(|((_, mutable, lifetime, path), name)| {
+                (name, *mutable, *lifetime, path.clone())
+            })
+            .collect();
+        let sig = extract_borrow_signature_projected(&entries, 2);
+        let per = derive_output_input_indices_per_output(
+            &body,
+            &[p, q, r],
+            pair_ty,
+            &ctx,
+            &sig,
+            &input_positions,
+        );
+        assert_eq!(
+            per,
+            vec![vec![0, 2], vec![1]],
+            "field x derives from p or r, field y only from q: {per:?}"
         );
     }
 
@@ -3941,6 +7583,649 @@ mod tests {
         );
     }
 
+    #[test]
+    fn loop_invariant_graph_summarizes_loop_head_borrows() {
+        let (prog, _) = crate::hir::checker::tests::check_source_keep_hir(
+            "def main() -> Int<32> {
+                 set mut a = 1;
+                 set mut b = 2;
+                 set mut r: &mut Int<32> = &mut a;
+                 set mut i = 0;
+                 while i < 2 {
+                     r = &mut b;
+                     *r = *r + 1;
+                     i = i + 1;
+                 }
+                 return 0;
+             }",
+        );
+        let body = prog
+            .items
+            .iter()
+            .find_map(|item| match item {
+                HirStmt::FunctionDef { name, body, .. } if name == &Symbol::intern("main") => {
+                    body.clone()
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let cfg = CfgGraph::build_function(&body, &[]);
+        assert!(!cfg.back_edges().is_empty(), "the while loop has a back edge");
+        let (facts, infos, events) =
+            extract_facts(&cfg, &body, &[], &[], &crate::hir::types::TypeContext::new())
+                .expect("facts extraction");
+        let live = loan_live_at(&facts);
+        let graphs = construct_loop_invariant_graphs(&cfg, &facts, &infos, &events, &live);
+        assert_eq!(graphs.len(), 1, "one natural loop must be summarized: {graphs:?}");
+        let graph = &graphs[0];
+        assert_eq!(graph.loop_head, Some(cfg.back_edges()[0].1));
+        assert!(
+            !graph.blockers.is_empty() && !graph.blocked.is_empty(),
+            "the loop must identify blockers and blocked places: {graph:?}"
+        );
+        assert!(
+            !graph.loop_borrow_roots.is_empty(),
+            "Algorithm 1 must add loop borrow roots: {graph:?}"
+        );
+        assert!(
+            graph
+                .edges
+                .iter()
+                .any(|e| e.kind == LoopInvariantEdgeKind::Borrow),
+            "Algorithm 3 must insert at least one borrow edge: {graph:?}"
+        );
+        assert!(
+            !graph.replacement_edges.is_empty(),
+            "(Gpre \\ Gcut) ∪ A must contain the invariant graph: {graph:?}"
+        );
+        let mut applied = facts;
+        let added = apply_loop_invariant_facts(&mut applied, &infos, &graphs);
+        assert!(
+            added > 0,
+            "the loop invariant replacement graph must contribute solving facts"
+        );
+    }
+
+    #[test]
+    fn loop_invariant_facts_consume_all_replacement_edge_kinds() {
+        let mut facts = PoloniusFacts::default();
+        facts.universal_region = vec![5];
+        let a = FrozenPlace::Root(Symbol::intern("a"));
+        let b = FrozenPlace::Root(Symbol::intern("b"));
+        let infos = vec![LoanInfo {
+            id: 0,
+            origin: 0,
+            place: a.clone(),
+            borrow_var: None,
+            kind: LoanKind::ReadOnly,
+            point: Point {
+                block: BlockId(0),
+                stmt: 0,
+                expr: 0,
+            },
+            span: crate::ast::Span::new(FileId::DUMMY, 0, 0),
+            two_phase: TwoPhaseState::Active,
+        }];
+        let graph = LoopInvariantGraph {
+            loop_head: Some(BlockId(0)),
+            replacement_edges: vec![
+                LoopInvariantEdge {
+                    from: LoopInvariantNode::Lifetime {
+                        place: a.clone(),
+                        origin: 0,
+                    },
+                    to: LoopInvariantNode::LifetimeFuture {
+                        place: a.clone(),
+                        origin: 0,
+                    },
+                    kind: LoopInvariantEdgeKind::FutureFlow,
+                },
+                LoopInvariantEdge {
+                    from: LoopInvariantNode::Lifetime {
+                        place: a.clone(),
+                        origin: 0,
+                    },
+                    to: LoopInvariantNode::Lifetime {
+                        place: b.clone(),
+                        origin: 1,
+                    },
+                    kind: LoopInvariantEdgeKind::Abstraction,
+                },
+                LoopInvariantEdge {
+                    from: LoopInvariantNode::Place(a),
+                    to: LoopInvariantNode::Lifetime {
+                        place: b,
+                        origin: 2,
+                    },
+                    kind: LoopInvariantEdgeKind::Borrow,
+                },
+            ],
+            ..LoopInvariantGraph::default()
+        };
+        let added = apply_loop_invariant_facts(&mut facts, &infos, &[graph]);
+        assert!(
+            added >= 3,
+            "Borrow/FutureFlow/Abstraction replacement edges must all produce loop facts: {:?}",
+            facts.subset_base
+        );
+        assert!(
+            facts
+                .subset_base
+                .iter()
+                .any(|&(from, to, _)| from == 0 && to == 1),
+            "Abstraction edge 0 -> 1 must be translated: {:?}",
+            facts.subset_base
+        );
+        assert!(
+            facts
+                .subset_base
+                .iter()
+                .any(|&(from, to, _)| from == 0 && to == 2),
+            "Borrow edge must translate its source loan origin: {:?}",
+            facts.subset_base
+        );
+        assert!(
+            facts
+                .subset_base
+                .iter()
+                .any(|&(from, to, _)| from == 0 && to >= 3),
+            "FutureFlow edge must reach its synthetic future origin: {:?}",
+            facts.subset_base
+        );
+    }
+
+    #[test]
+    fn loop_invariant_borrow_edge_to_real_origin_zero_is_applied() {
+        let mut facts = PoloniusFacts::default();
+        let a = FrozenPlace::Root(Symbol::intern("a"));
+        let b = FrozenPlace::Root(Symbol::intern("b"));
+        let infos = vec![
+            LoanInfo {
+                id: 0,
+                origin: 0,
+                place: a.clone(),
+                borrow_var: None,
+                kind: LoanKind::ReadOnly,
+                point: Point {
+                    block: BlockId(0),
+                    stmt: 0,
+                    expr: 0,
+                },
+                span: crate::ast::Span::new(FileId::DUMMY, 0, 0),
+                two_phase: TwoPhaseState::Active,
+            },
+            LoanInfo {
+                id: 1,
+                origin: 1,
+                place: b.clone(),
+                borrow_var: None,
+                kind: LoanKind::ReadOnly,
+                point: Point {
+                    block: BlockId(0),
+                    stmt: 1,
+                    expr: 0,
+                },
+                span: crate::ast::Span::new(FileId::DUMMY, 0, 0),
+                two_phase: TwoPhaseState::Active,
+            },
+        ];
+        let graph = LoopInvariantGraph {
+            loop_head: Some(BlockId(0)),
+            replacement_edges: vec![LoopInvariantEdge {
+                from: LoopInvariantNode::Place(b),
+                to: LoopInvariantNode::Lifetime { place: a, origin: 0 },
+                kind: LoopInvariantEdgeKind::Borrow,
+            }],
+            ..LoopInvariantGraph::default()
+        };
+        let added = apply_loop_invariant_facts(&mut facts, &infos, &[graph]);
+        assert!(
+            added >= 1,
+            "Borrow edge to real origin 0 must be translated: {:?}",
+            facts.subset_base
+        );
+        assert!(facts.subset_base.iter().any(|&(f, t, _)| f == 1 && t == 0));
+    }
+
+    #[test]
+    fn real_move_drop_of_borrowed_source_emits_e116() {
+        let (prog, _) = crate::hir::checker::tests::check_source_keep_hir(
+            "type Token = struct { id: Int<32> }
+             impl Drop for Token { def drop(&mut self) {} }
+             def main() -> Int<32> {
+                 set a = Token { id = 1 };
+                 let r: &Token = &a;
+                 let b = move a;
+                 return r.id;
+             }",
+        );
+        let body = prog
+            .items
+            .iter()
+            .find_map(|item| match item {
+                HirStmt::FunctionDef { name, body, .. } if name == &Symbol::intern("main") => {
+                    body.clone()
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let cfg = CfgGraph::build_function(&body, &[]);
+        let facts_binding = BindingFacts {
+            non_copy_roots: vec![Symbol::intern("a")],
+            ..BindingFacts::default()
+        };
+        let (facts, _infos, _events) = extract_facts_with(
+            &cfg,
+            &body,
+            &[],
+            &[],
+            &crate::hir::types::TypeContext::new(),
+            &facts_binding,
+        )
+        .expect("extract");
+        assert!(
+            !facts.var_dropped_at.is_empty(),
+            "the non-Copy root move must produce a real drop fact: {:?}",
+            facts.var_dropped_at
+        );
+        assert!(
+            !analysis_drop_errors_for_test(&facts).is_empty(),
+            "the live shared borrowing must be diagnosed as drop-while-borrowed"
+        );
+    }
+
+    fn analysis_drop_errors_for_test(facts: &PoloniusFacts) -> Vec<(u32, u64)> {
+        Analysis::new(facts).drop_errors(facts)
+    }
+
+    #[test]
+    fn flow_sensitive_subset_propagates_only_while_both_origins_live() {
+        // Origin 0 is live only at point 0, origin 1 only at point 2: the
+        // subset (0 -> 1) issued at point 0 must not propagate to point 1
+        // (both must be live at the target per R3).
+        let facts = PoloniusFacts {
+            cfg_edge: vec![(0, 1), (1, 2)],
+            subset_base: vec![(0, 1, 0)],
+            var_used_at: vec![(10, 0), (20, 2)],
+            use_of_var_derefs_origin: vec![(10, 0), (20, 1)],
+            ..Default::default()
+        };
+        let index = CfgIndex::new(&facts);
+        let live = origin_liveness(&facts, &index);
+        let (subset, _) = subset_closure(&facts, &index, &live);
+        assert!(subset.contains(&(0, 1, 0)));
+        assert!(
+            !subset.contains(&(0, 1, 1)),
+            "subset must not propagate to a point where both origins are not live"
+        );
+    }
+
+    #[test]
+    fn nested_mixed_permission_emits_ancestor_shared_and_descendant_mut_loans() {
+        use crate::hir::types::{ViewPerm, ViewStep, ViewType};
+        let a = Symbol::intern("a");
+        let b = Symbol::intern("b");
+        let s = Symbol::intern("s");
+        let mut view = ViewType::default();
+        view.record(vec![ViewStep::Field(a)], ViewPerm::Shared);
+        view.record(vec![ViewStep::Field(a), ViewStep::Field(b)], ViewPerm::Mut);
+        let base = FrozenPlace::Root(s);
+        let loans = crate::hir::cfg_graph::refine_pb_places(
+            base,
+            Some(&view),
+            LoanKind::ReadOnly,
+        );
+        let a_place = FrozenPlace::Field(Box::new(FrozenPlace::Root(s)), a);
+        let ab_place = FrozenPlace::Field(Box::new(a_place.clone()), b);
+        assert!(
+            loans.contains(&(a_place, LoanKind::ReadOnly)),
+            "ancestor Shared entry must emit ReadOnly loan: {loans:?}"
+        );
+        assert!(
+            loans.contains(&(ab_place, LoanKind::Exclusive)),
+            "descendant Mut entry must emit Exclusive loan: {loans:?}"
+        );
+    }
+
+    #[test]
+    fn region_variance_of_type_classifies_refs_and_wrappers() {
+        use crate::hir::types::TypeContext;
+        let mut ctx = TypeContext::new();
+        let unit = ctx.unit();
+        let inner = ctx.reference(unit, false);
+        assert_eq!(
+            region_variance_of_type(&ctx, inner),
+            RegionVariance::Covariant
+        );
+        let mutable_outer = ctx.reference(inner, true);
+        assert_eq!(
+            region_variance_of_type(&ctx, mutable_outer),
+            RegionVariance::Invariant,
+            "&mut &T places the inner reference at an invariant position"
+        );
+        let immutable_outer = ctx.reference(inner, false);
+        assert_eq!(
+            region_variance_of_type(&ctx, immutable_outer),
+            RegionVariance::Covariant
+        );
+        let params: crate::hir::types::SmallVec<[TypeId; 4]> =
+            vec![inner].into_iter().collect();
+        let fn_ty = ctx.function(params, unit);
+        assert_eq!(
+            region_variance_of_type(&ctx, fn_ty),
+            RegionVariance::Contravariant,
+            "fn(&T) places its argument reference contravariantly"
+        );
+    }
+
+    #[test]
+    fn extraction_populates_origin_variance_from_binding_facts() {
+        use crate::hir::types::BindingId;
+        let (prog, _) = crate::hir::checker::tests::check_source_keep_hir(
+            "def main() -> Int<32> {
+                 set mut a = 1;
+                 let r = &mut a;
+                 return *r;
+             }",
+        );
+        let body = prog
+            .items
+            .iter()
+            .find_map(|item| match item {
+                HirStmt::FunctionDef { name, body, .. } if name == &Symbol::intern("main") => {
+                    body.clone()
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let r_span = body
+            .iter()
+            .find_map(|stmt| match stmt {
+                HirStmt::VariableDef {
+                    name: Some(n), span, ..
+                } if *n == Symbol::intern("r") => Some(*span),
+                _ => None,
+            })
+            .expect("r binding");
+        let r_id = BindingId(7);
+        let binding = BindingFacts {
+            defs: vec![(r_span, Symbol::intern("r"), r_id)],
+            binding_variances: vec![(r_id, RegionVariance::Contravariant)],
+            ..BindingFacts::default()
+        };
+        let cfg = CfgGraph::build_function(&body, &[]);
+        let (facts, _infos, _events) = extract_facts_with(
+            &cfg,
+            &body,
+            &[],
+            &[],
+            &crate::hir::types::TypeContext::new(),
+            &binding,
+        )
+        .expect("extract");
+        assert!(
+            !facts.origin_variance.is_empty(),
+            "the loan bound to r must receive its captured type variance: {:?}",
+            facts.origin_variance
+        );
+        assert!(
+            facts
+                .origin_variance
+                .iter()
+                .all(|(_, v)| *v == RegionVariance::Contravariant),
+            "captured binding variance must flow to the loan origin: {:?}",
+            facts.origin_variance
+        );
+    }
+
+    #[test]
+    fn extraction_uses_borrow_expression_type_variance_when_unbound() {
+        struct FindBorrowSpan(Option<crate::ast::Span>);
+        impl<'h> crate::hir::visit::HirVisitor<'h> for FindBorrowSpan {
+            fn visit_hir_expr(&mut self, expr: &HirExpr<'h>) {
+                if self.0.is_none()
+                    && let HirExpr::UnaryOp {
+                        op:
+                            crate::ast::UnaryOp::Ref
+                            | crate::ast::UnaryOp::RefMut
+                            | crate::ast::UnaryOp::Ro,
+                        span,
+                        ..
+                    } = expr
+                {
+                    self.0 = Some(*span);
+                }
+                crate::hir::visit::walk_hir_expr(self, expr);
+            }
+        }
+        let (prog, _) = crate::hir::checker::tests::check_source_keep_hir(
+            "def main() -> Int<32> {
+                 set mut a = 1;
+                 let r = &mut a;
+                 return *r;
+             }",
+        );
+        let body = prog
+            .items
+            .iter()
+            .find_map(|item| match item {
+                HirStmt::FunctionDef { name, body, .. } if name == &Symbol::intern("main") => {
+                    body.clone()
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut finder = FindBorrowSpan(None);
+        for stmt in &body {
+            crate::hir::visit::HirVisitor::visit_hir_stmt(&mut finder, stmt);
+        }
+        let borrow_span = finder.0.expect("borrow expression");
+        let binding = BindingFacts {
+            borrow_expr_variances: vec![(borrow_span, RegionVariance::Contravariant)],
+            ..BindingFacts::default()
+        };
+        let cfg = CfgGraph::build_function(&body, &[]);
+        let (facts, _infos, _events) = extract_facts_with(
+            &cfg,
+            &body,
+            &[],
+            &[],
+            &crate::hir::types::TypeContext::new(),
+            &binding,
+        )
+        .expect("extract");
+        assert!(
+            !facts.origin_variance.is_empty(),
+            "unbound temporary loan origin must use the borrow-expression type variance"
+        );
+        assert!(
+            facts
+                .origin_variance
+                .iter()
+                .all(|(_, v)| *v == RegionVariance::Contravariant)
+        );
+    }
+
+    #[test]
+    fn cross_function_shifts_signature_origin_variance() {
+        let (prog, _) = crate::hir::checker::tests::check_source_keep_hir(
+            "def get(x: &mut Int<32>) -> &mut Int<32> { return x; }
+             def main() -> Int<32> {
+                 set mut a = 1;
+                 let r = get(&mut a);
+                 return *r;
+             }",
+        );
+        let body = prog
+            .items
+            .iter()
+            .find_map(|item| match item {
+                HirStmt::FunctionDef { name, body, .. } if name == &Symbol::intern("main") => {
+                    body.clone()
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let registry = vec![(
+            Symbol::intern("get"),
+            false,
+            None,
+            vec![0],
+            SignatureFacts {
+                universal_region: vec![0, 1],
+                known_placeholder_subset: vec![(0, 1)],
+                input_borrow_mutable: vec![true],
+                input_paths: vec![vec![]],
+                input_partial_paths: vec![Some(crate::hir::types::ViewType::default())],
+                output_partial_paths: vec![(1, Some(crate::hir::types::ViewType::default()))],
+                param_count: 1,
+                origin_variance: vec![
+                    (0, RegionVariance::Contravariant),
+                    (1, RegionVariance::Invariant),
+                ],
+                ..SignatureFacts::default()
+            },
+        )];
+        let cfg = CfgGraph::build_function(&body, &[]);
+        let (facts, _infos) = extract_cross_function(
+            &cfg,
+            &body,
+            &[],
+            &registry,
+            &crate::hir::types::TypeContext::new(),
+        )
+        .expect("cross-function extraction");
+        assert!(
+            facts
+                .origin_variance
+                .iter()
+                .any(|(_, v)| *v == RegionVariance::Contravariant),
+            "shifted input placeholder variance must be present: {:?}",
+            facts.origin_variance
+        );
+        assert!(
+            facts
+                .origin_variance
+                .iter()
+                .any(|(_, v)| *v == RegionVariance::Invariant),
+            "shifted output placeholder variance must be present: {:?}",
+            facts.origin_variance
+        );
+    }
+
+    #[test]
+    fn alpha_contravariant_liveness_edge_propagates_backward_only() {
+        let base = || PoloniusFacts {
+            cfg_edge: vec![(0, 1)],
+            loan_issued_at: vec![(0, 0, 1)],
+            loan_invalidated_at: vec![(0, 0)],
+            var_used_at: vec![(10, 0)],
+            use_of_var_derefs_origin: vec![(10, 0)],
+            origin_variance: vec![(0, RegionVariance::Contravariant)],
+            ..Default::default()
+        };
+        let contravariant = base();
+        assert!(
+            evaluate_rules(&contravariant).contains(&(0, 0)),
+            "contravariant origin must propagate a loan backward 1 -> 0"
+        );
+        let mut covariant = base();
+        covariant.origin_variance = vec![(0, RegionVariance::Covariant)];
+        assert!(
+            evaluate_rules(&covariant).is_empty(),
+            "covariant origin must not propagate backward"
+        );
+    }
+
+    #[test]
+    fn alpha_invariant_origin_propagates_both_directions() {
+        let mut facts = PoloniusFacts {
+            cfg_edge: vec![(0, 1)],
+            loan_issued_at: vec![(0, 0, 1), (1, 1, 0)],
+            loan_invalidated_at: vec![(0, 0), (1, 1)],
+            var_used_at: vec![(10, 0), (10, 1)],
+            use_of_var_derefs_origin: vec![(10, 0), (10, 1)],
+            origin_variance: vec![
+                (0, RegionVariance::Invariant),
+                (1, RegionVariance::Invariant),
+            ],
+            ..Default::default()
+        };
+        let errs = evaluate_rules(&facts);
+        assert!(
+            errs.contains(&(0, 0)),
+            "invariant origin must propagate 1 -> 0: {errs:?}"
+        );
+        assert!(
+            errs.contains(&(1, 1)),
+            "invariant origin must propagate 0 -> 1: {errs:?}"
+        );
+        facts.loan_invalidated_at.clear();
+        assert!(evaluate_rules(&facts).is_empty());
+    }
+
+    #[test]
+    fn alpha_liveness_gate_is_applied_when_building_edges_and_at_loan_live_join() {
+        // The origin is live only at the target point 1 (not at source 0):
+        // the forward liveness edge 0 -> 1 must still exist because the
+        // Alpha rule gates on liveness at the target, not at the source.
+        let facts = PoloniusFacts {
+            cfg_edge: vec![(0, 1)],
+            loan_issued_at: vec![(0, 0, 0)],
+            loan_invalidated_at: vec![(0, 1)],
+            var_used_at: vec![(10, 1)],
+            use_of_var_derefs_origin: vec![(10, 0)],
+            ..Default::default()
+        };
+        assert!(
+            evaluate_rules(&facts).contains(&(0, 1)),
+            "target-only liveness must allow the graph edge and loan_live join at point 1"
+        );
+        // Without any liveness at point 1, the graph has no edge 0 -> 1 and
+        // the final join cannot mark the loan live there.
+        let dead_target = PoloniusFacts {
+            cfg_edge: vec![(0, 1)],
+            loan_issued_at: vec![(0, 0, 0)],
+            loan_invalidated_at: vec![(0, 1)],
+            ..Default::default()
+        };
+        assert!(evaluate_rules(&dead_target).is_empty());
+    }
+
+    #[test]
+    fn two_phase_state_reserves_through_issuance_statement_only() {
+        use crate::hir::cfg_graph::{BlockId, Point};
+        let issued = Point {
+            block: BlockId(0),
+            stmt: 1,
+            expr: 2,
+        };
+        let state = TwoPhaseState::reserved(issued);
+        let same_stmt_later = Point {
+            block: BlockId(0),
+            stmt: 1,
+            expr: 3,
+        };
+        let next_stmt = Point {
+            block: BlockId(0),
+            stmt: 2,
+            expr: 0,
+        };
+        let other_block = Point {
+            block: BlockId(1),
+            stmt: 1,
+            expr: 3,
+        };
+        assert!(state.is_reserved_at(issued));
+        assert!(state.is_reserved_at(same_stmt_later));
+        assert!(!state.is_reserved_at(next_stmt));
+        assert!(!state.is_reserved_at(other_block));
+        assert_eq!(state.state_at(next_stmt), TwoPhaseState::Active);
+        assert_eq!(TwoPhaseState::Active.state_at(issued), TwoPhaseState::Active);
+        assert!(!state.is_active_at(same_stmt_later));
+        assert!(state.is_active_at(next_stmt));
+    }
+
     // TPB (Two-Phase Borrow) unit: a method-call receiver loan marked
     // `two_phase` must NOT freeze a READ at its own issuance point — the
     // argument evaluation (`v.push(v.len())` reads `v` during the
@@ -3970,7 +8255,7 @@ mod tests {
             kind: LoanKind::Exclusive,
             point: pt0,
             span,
-            two_phase: true,
+            two_phase: TwoPhaseState::reserved(pt0),
         }];
         // A READ of `v` AT the loan's issuance point (the reserved phase).
         let events = vec![(place, pt0, true, span)];
@@ -3983,7 +8268,7 @@ mod tests {
         );
         // Without the TPB flag the same read fires E109.
         let mut plain = infos.clone();
-        plain[0].two_phase = false;
+        plain[0].two_phase = TwoPhaseState::Active;
         let errs_plain = rules_to_borrow_errors(&facts, &plain, &events)
             .expect("the mapping must succeed (the facts are pre-validated)");
         assert!(
@@ -4104,6 +8389,7 @@ mod tests {
             child_path: vec![],
             path_is_var: vec![],
             reborrow_sources: vec![],
+            origin_variance: vec![],
         };
         let errs = evaluate_rules(&facts);
         assert!(
@@ -4192,7 +8478,7 @@ mod tests {
                 expr: 16,
             },
             span: crate::ast::Span::new(FileId::DUMMY, 10, 20),
-            two_phase: false,
+            two_phase: TwoPhaseState::Active,
         }];
         let errs = rules_to_borrow_errors(&facts, &infos, &[])
             .expect("the mapping must succeed (the facts are pre-validated)");
@@ -4234,7 +8520,7 @@ mod tests {
                 expr: 16,
             },
             span: crate::ast::Span::new(FileId::DUMMY, 10, 20),
-            two_phase: false,
+            two_phase: TwoPhaseState::Active,
         }];
         let errs = rules_to_borrow_errors(&facts, &infos, &[])
             .expect("the mapping must succeed (the facts are pre-validated)");
@@ -4306,6 +8592,7 @@ mod tests {
             &BorrowSignature {
                 input_borrows: vec![(Symbol::intern("x"), false)],
                 input_lifetimes: vec![None],
+                input_paths: vec![],
                 output_borrows: vec![Symbol::intern("__ret")],
             },
             &[0],

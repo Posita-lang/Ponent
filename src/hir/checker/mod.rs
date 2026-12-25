@@ -5,7 +5,7 @@ use crate::ast::{
 };
 use crate::diagnostics::ErrCode;
 use crate::diagnostics::{
-    Applicability, ComptimeReason, DiagCtxt, Diagnostic, DiagnosticKind, DisplayArg, Label,
+    Applicability, ComptimeReason, DiagCtxt, Diagnostic, DiagnosticKind, Label,
     Suggestion, SuggestionStyle, TypeCtx,
 };
 use crate::hir::comptime::value::ComptimeValue;
@@ -436,6 +436,19 @@ pub(crate) struct PendingGadtConstruct {
 /// Sharing this behind an `Arc` is what lets a rayon worker build its own
 /// `TypeChecker` (its own `TypeContext`, its own `TraitEnv`, its own
 /// diagnostics) over the same cross-function tables.
+/// One function/method body input for the view-type summary fixpoint.
+/// Kept alongside the signature registry so cross-call propagation is
+/// order-independent (all bodies and signatures are known after Phase A).
+pub(crate) struct ViewSummaryTask<'input> {
+    pub def_key: u64,
+    pub name: Symbol,
+    pub is_method: bool,
+    pub receiver_ty: Option<crate::hir::types::TypeId>,
+    pub receiver_param: Option<(Symbol, crate::hir::types::TypeId)>,
+    pub input_params: Vec<Option<(Symbol, crate::hir::types::TypeId)>>,
+    pub body: Vec<HirStmt<'input>>,
+}
+
 pub struct SharedCheckState<'input> {
     /// The per-function borrow signature data — (name, is_method,
     /// receiver type, input-borrow parameter positions, the A(ρ) facts).
@@ -478,6 +491,9 @@ pub struct SharedCheckState<'input> {
     /// checks, which run after this set is populated for any function
     /// whose access they can observe — see the isolate check).
     pub functions_accessing_mutables: crate::sync::RwLock<HashSet<DefId>>,
+    /// Cross-method view-summary fixpoint inputs, populated during Phase A
+    /// and consumed before Phase B.
+    pub view_summary_tasks: crate::sync::RwLock<Vec<ViewSummaryTask<'input>>>,
 }
 
 impl<'input> Default for SharedCheckState<'input> {
@@ -489,6 +505,7 @@ impl<'input> Default for SharedCheckState<'input> {
             mutable_globals: crate::sync::RwLock::new(HashSet::new()),
             comptime_fn_registry: crate::sync::RwLock::new(HashMap::new()),
             functions_accessing_mutables: crate::sync::RwLock::new(HashSet::new()),
+            view_summary_tasks: crate::sync::RwLock::new(Vec::new()),
         }
     }
 }
@@ -621,6 +638,15 @@ pub struct TypeChecker<'a, 'src, 'input> {
     /// analysis so the `&ro` freeze keys by identity, not by text.
     binding_uses: Vec<(crate::ast::Span, Symbol, crate::hir::types::BindingId)>,
     binding_defs: Vec<(crate::ast::Span, Symbol, crate::hir::types::BindingId)>,
+    /// Bare-identifier assignment target identities: same shape as
+    /// `binding_defs`, consumed for BindingId-keyed Polonius liveness.
+    binding_assigns: Vec<(crate::ast::Span, Symbol, crate::hir::types::BindingId)>,
+    /// BindingId → reference-region variance of the binding's resolved type,
+    /// captured while the body's inference bindings are live.
+    binding_variances: Vec<(
+        crate::hir::types::BindingId,
+        crate::hir::polonius::RegionVariance,
+    )>,
     /// Concrete `TypeId`s of checked bindings whose values require Drop
     /// elaboration; consumed into `HirProgram::drop_type_ids`.
     drop_type_ids: Vec<TypeId>,
@@ -874,8 +900,9 @@ pub struct TypeChecker<'a, 'src, 'input> {
     /// before the `trait_obligations` drain site.
     residual_trait_obligations: Vec<(Span, TraitPredicate)>,
     /// Whether the compiler is running in strict mode.
-    /// In strict mode, all `@trusted` functions must have `@link_proof` or
-    /// `@comptime_test` evidence; otherwise, compilation fails.
+    /// In strict mode, all `@trusted` functions must be discharged by
+    /// `@link_proof` or an internal machine-checked proof; `@comptime_test`
+    /// is supplementary evidence only and does not satisfy this obligation.
     strict_mode: bool,
     /// Whether experimental features are enabled.
     /// When false, items marked @experimental cause a compile error.
@@ -1145,6 +1172,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             pending_runtime_checks: Vec::new(),
             binding_uses: Vec::new(),
             binding_defs: Vec::new(),
+            binding_assigns: Vec::new(),
+            binding_variances: Vec::new(),
             drop_type_ids: Vec::new(),
             drop_fields: Vec::new(),
             function_finally: BTreeMap::new(),
@@ -1390,42 +1419,15 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     match eval_result {
                         Ok(_) => Ok(()),
                         Err(e) => {
-                            let msg = if traceback.is_empty() {
-                                crate::diagnostics::i18n::fluent::comptime_error(DisplayArg(&e))
-                            } else {
-                                let tb_str: Vec<String> = traceback
-                                    .iter()
-                                    .map(|(reason, span)| {
-                                        let r = reason.as_str();
-                                        if let Some(span) = span {
-                                            format!("  · {r} at offset {}", span.start)
-                                        } else {
-                                            format!("  · {r}")
-                                        }
-                                    })
-                                    .collect();
-                                format!(
-                                    "comptime error: {}\ncomptime call stack (most recent first):\n{}",
-                                    e,
-                                    tb_str.join("\n"),
-                                )
-                                .into()
-                            };
-                            // Push once; adorn_with_span will add span/source.
-                            // Dispatch the error code by the cause: a
-                            // comptime sandbox violation (e.g. calling
-                            // @trusted/@io, or an item declaration inside a
-                            // comptime block) is E081 ("comptime sandbox
-                            // violation"); other evaluation errors are E080.
-                            let code = if matches!(
-                                e,
-                                crate::hir::comptime::error::ComptimeError::SandboxViolation(_)
-                            ) {
-                                "E081"
-                            } else {
-                                "E080"
-                            };
-                            Err(ctxt.push(Diagnostic::error(msg).with_code_str(code)).into())
+                            let tb: crate::diagnostics::kind::Traceback =
+                                traceback.iter().copied().collect();
+                            let diag = Diagnostic::error_kind(DiagnosticKind::Comptime {
+                                kind: e.kind(),
+                                span,
+                                traceback: tb,
+                            })
+                            .with_code_str(e.code());
+                            Err(ctxt.push(diag).into())
                         }
                     }
                 },
@@ -1829,6 +1831,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 // deferred during inference are validated now that the
                 // type arguments are concrete.
                 self.validate_pending_gadt_constructs();
+                self.finalize_view_summaries();
                 // ── Phase B: flow-sensitive borrow/move post-passes ──
                 // All function bodies were type-checked to HIR and their
                 // A(ρ) signature facts finalized (Phase A).  Run the
@@ -1854,6 +1857,33 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 // Results are collected in body order and the diagnostics
                 // are pushed in a second, serial loop, so a program's
                 // diagnostics come out in the same order as before.
+                let phase_b_bc_sigs: HashMap<
+                    Symbol,
+                    (
+                        &[crate::hir::hir::HirParam<'input>],
+                        Option<TypeId>,
+                        Option<&crate::ast::WhereClause<'input>>,
+                    ),
+                > = items
+                    .iter()
+                    .filter_map(|item| match item {
+                        HirStmt::FunctionDef {
+                            name,
+                            params,
+                            return_type,
+                            where_clause,
+                            ..
+                        } => Some((
+                            *name,
+                            (
+                                params.as_slice(),
+                                *return_type,
+                                where_clause.as_ref(),
+                            ),
+                        )),
+                        _ => None,
+                    })
+                    .collect();
                 let phase_b: Vec<(Vec<crate::hir::cfg_graph::BorrowError>, Vec<String>)> = {
                     use rayon::prelude::*;
                     self.pending_runtime_checks
@@ -1863,7 +1893,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                                 .function_finally
                                 .get(name)
                                 .map_or(&[][..], |v| v.as_slice());
-                            let borrow_errors =
+                            let mut borrow_errors =
                                 crate::hir::polonius::borrow_check_function_with(
                                     body_stmts,
                                     finally,
@@ -1877,6 +1907,38 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                                 non_copy_roots,
                                 binding_facts,
                             );
+                            // Borrow Calculus fallback: Polonius is the default;
+                            // when it rejects, a complete BC evaluation of the
+                            // function may accept previously-unsupported patterns
+                            // (lazy branch lifetime unification, nested borrow
+                            // overwrite).  Unsupported/Rejected leaves the
+                            // diagnostics untouched.
+                            if (!borrow_errors.is_empty()
+                                || crate::hir::bc_fallback::force_fallback_enabled())
+                                && !borrow_errors.iter().any(|e| {
+                                    matches!(
+                                        &e.place,
+                                        crate::hir::types::FrozenPlace::Root(n)
+                                            if n.eq_str("<internal>") || n.eq_str("<region>")
+                                    )
+                                })
+                                && let Some((params, return_ty, where_clause)) =
+                                    phase_b_bc_sigs.get(name)
+                            {
+                                if matches!(
+                                    crate::hir::bc_fallback::check_function(
+                                        &self.ctx,
+                                        params,
+                                        *return_ty,
+                                        *where_clause,
+                                        body_stmts,
+                                        finally,
+                                    ),
+                                    crate::hir::bc_fallback::BcFallback::Accepted
+                                ) {
+                                    borrow_errors.clear();
+                                }
+                            }
                             (borrow_errors, move_errors)
                         })
                         .collect()
@@ -2338,6 +2400,9 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             None => (&vars, &init, &instrs, &bit_widths, &signed, &[]),
         };
         let mut verify_counterexample = false;
+        // Whether the emitted template is only an any-time partial invariant
+        // (sound/inductive but optimality unproven) rather than a proven BII.
+        let mut synthesis_partial = false;
         // Extract the postcondition from the ensures clause (computed
         // outside the closure to avoid borrow conflicts). Pass a
         // field-scoped `&self.guarantee_chain` rather than a method call:
@@ -2373,7 +2438,15 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 &problem.saturates,
             )
             .max(512);
-            let tpl = crate::hir::bii::synthesize_problem_bii(smt, &problem, budget, use_bv)?;
+            let outcome =
+                crate::hir::bii::synthesize_problem_bii(smt, &problem, budget, use_bv)?;
+            let tpl = match outcome {
+                crate::hir::bii::BiiOutcome::Proven(tpl) => tpl,
+                crate::hir::bii::BiiOutcome::Partial(tpl) => {
+                    synthesis_partial = true;
+                    tpl
+                }
+            };
             smt.set_timeout(crate::hir::smt::VERIFY_TIMEOUT_MS);
             let outcome =
                 crate::hir::bii::verify_template_against_problem(smt, &problem, &tpl, use_bv);
@@ -2411,6 +2484,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 // old path, so fall straight back to DBM (an empty
                 // candidate set would make the decreases query range over
                 // states the loop can never reach and falsely reject).
+                synthesis_partial = false;
                 crate::hir::loop_infer::infer_loop_invariant_exprs(
                     arena,
                     &vars,
@@ -2421,47 +2495,68 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     Some(&type_bounds),
                 )
             }
-            None => match crate::hir::bii::synthesize_bitwise_bii(
-                smt,
-                &vars,
-                &init,
-                &instrs,
-                &bit_widths,
-                &signed,
-                crate::hir::bii::query_budget_floor(vars.len(), &bit_widths, &signed, &[]).max(512),
-                use_bv,
-            ) {
-                Some(tpl) => {
-                    let rows = crate::hir::bii::template_to_invariant_exprs(arena, &tpl, &vars);
-                    if rows.is_empty() {
-                        crate::hir::loop_infer::infer_loop_invariant_exprs(
-                            arena,
-                            &vars,
-                            &init,
-                            &instrs,
-                            100,
-                            2,
-                            Some(&type_bounds),
-                        )
-                    } else {
-                        rows
-                    }
-                }
-                None => crate::hir::loop_infer::infer_loop_invariant_exprs(
-                    arena,
+            None => {
+                // The problem path did not supply candidates (it failed,
+                // was inconclusive, or its template had no rows); any
+                // Partial flag from that attempt no longer applies.
+                synthesis_partial = false;
+                match crate::hir::bii::synthesize_bitwise_bii(
+                    smt,
                     &vars,
                     &init,
                     &instrs,
-                    100,
-                    2,
-                    Some(&type_bounds),
-                ),
-            },
+                    &bit_widths,
+                    &signed,
+                    crate::hir::bii::query_budget_floor(vars.len(), &bit_widths, &signed, &[])
+                        .max(512),
+                    use_bv,
+                ) {
+                    Some(outcome) => {
+                        let (tpl, partial) = match outcome {
+                            crate::hir::bii::BiiOutcome::Proven(tpl) => (tpl, false),
+                            crate::hir::bii::BiiOutcome::Partial(tpl) => (tpl, true),
+                        };
+                        let rows =
+                            crate::hir::bii::template_to_invariant_exprs(arena, &tpl, &vars);
+                        if rows.is_empty() {
+                            crate::hir::loop_infer::infer_loop_invariant_exprs(
+                                arena,
+                                &vars,
+                                &init,
+                                &instrs,
+                                100,
+                                2,
+                                Some(&type_bounds),
+                            )
+                        } else {
+                            synthesis_partial = partial;
+                            rows
+                        }
+                    }
+                    None => crate::hir::loop_infer::infer_loop_invariant_exprs(
+                        arena,
+                        &vars,
+                        &init,
+                        &instrs,
+                        100,
+                        2,
+                        Some(&type_bounds),
+                    ),
+                }
+            }
         };
         if !candidates.is_empty() && smt.check_hints(&candidates) {
-            let msgs: Vec<String> = candidates.iter().map(|e| format!("{:?}", e)).collect();
+            let msgs: Vec<String> = candidates
+                .iter()
+                .map(|e| crate::ast::ast_expr_display(e))
+                .collect();
+            let note_text = if synthesis_partial {
+                "inferred loop invariant (partial hint candidate; optimality unproven)"
+            } else {
+                "inferred loop invariant (hint candidate)"
+            };
             self.diagnostics.push(
-                crate::diagnostics::Diagnostic::note("inferred loop invariant (hint candidate)")
+                crate::diagnostics::Diagnostic::note(note_text)
                     .with_span(span)
                     .with_label(span, msgs.join(" and ")),
             );
@@ -2517,7 +2612,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         "inferred loop decreases (hint candidate)",
                     )
                     .with_span(span)
-                    .with_label(span, format!("{:?}", dec)),
+                    .with_label(span, crate::ast::ast_expr_display(dec)),
                 );
             }
         }
@@ -2712,7 +2807,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 .with_span(span)
                 .with_label(
                     span,
-                    format!("hint `{:?}` is not provable from the loop body", hint),
+                    format!(
+                        "hint `{}` is not provable from the loop body",
+                        crate::ast::ast_expr_display(hint)
+                    ),
                 ),
             );
         }
@@ -2730,7 +2828,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 .with_span(span)
                 .with_label(
                     span,
-                    format!("invariant `{:?}` is not provable from the loop body", inv),
+                    format!(
+                        "invariant `{}` is not provable from the loop body",
+                        crate::ast::ast_expr_display(inv)
+                    ),
                 ),
         );
     }
@@ -2921,48 +3022,59 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         match strict_outcome {
             crate::hir::smt::RawQueryOutcome::Unsat => { /* strictly decreasing — verified */ }
             crate::hir::smt::RawQueryOutcome::Sat(m) => {
-                eprintln!(
-                    "[verify_loop_decreases] SAT witness found — decreases `{:?}` unprovable: {}",
+                let witness = &m[..m.len().min(512)];
+                self.reject_unverified_decreases_with_reason(
                     dec,
-                    &m[..m.len().min(512)]
+                    span,
+                    &format!(
+                        "SMT found a counterexample to strict decrease: decreases `{}` is not smaller after one iteration (witness: {witness})",
+                        crate::ast::ast_expr_display(dec)
+                    ),
                 );
-                self.reject_unverified_decreases(dec, span);
                 return;
             }
             crate::hir::smt::RawQueryOutcome::Unknown => {
-                eprintln!(
-                    "[verify_loop_decreases] z3 returned unknown — decreases `{:?}` inconclusive (fail closed)",
-                    dec
+                self.reject_unverified_decreases_with_reason(
+                    dec,
+                    span,
+                    "SMT solver returned unknown for the strict-decrease obligation; check that z3 is available and the obligation is within the supported fragment",
                 );
-                self.reject_unverified_decreases(dec, span);
                 return;
             }
             crate::hir::smt::RawQueryOutcome::Error(e) => {
-                eprintln!("[verify_loop_decreases] SMT error: {}", e);
-                self.reject_unverified_decreases(dec, span);
+                self.reject_unverified_decreases_with_reason(
+                    dec,
+                    span,
+                    &format!("SMT solver error while checking strict decrease: {e}"),
+                );
                 return;
             }
         }
         match nonneg_outcome {
             None | Some(crate::hir::smt::RawQueryOutcome::Unsat) => {}
             Some(crate::hir::smt::RawQueryOutcome::Sat(m)) => {
-                eprintln!(
-                    "[verify_loop_decreases] SAT witness found — decreases `{:?}` may be negative: {}",
+                let witness = &m[..m.len().min(512)];
+                self.reject_unverified_decreases_with_reason(
                     dec,
-                    &m[..m.len().min(512)]
+                    span,
+                    &format!(
+                        "SMT found a state where the decreases measure may be negative (witness: {witness})"
+                    ),
                 );
-                self.reject_unverified_decreases(dec, span);
             }
             Some(crate::hir::smt::RawQueryOutcome::Unknown) => {
-                eprintln!(
-                    "[verify_loop_decreases] z3 returned unknown — decreases `{:?}` non-negativity inconclusive (fail closed)",
-                    dec
+                self.reject_unverified_decreases_with_reason(
+                    dec,
+                    span,
+                    "SMT solver returned unknown for the non-negativity obligation; check that z3 is available and the obligation is within the supported fragment",
                 );
-                self.reject_unverified_decreases(dec, span);
             }
             Some(crate::hir::smt::RawQueryOutcome::Error(e)) => {
-                eprintln!("[verify_loop_decreases] SMT error (non-negativity): {}", e);
-                self.reject_unverified_decreases(dec, span);
+                self.reject_unverified_decreases_with_reason(
+                    dec,
+                    span,
+                    &format!("SMT solver error while checking non-negativity: {e}"),
+                );
             }
         }
     }
@@ -2974,16 +3086,30 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         dec: &crate::ast::Expr<'input>,
         span: crate::ast::Span,
     ) {
+        self.reject_unverified_decreases_with_reason(
+            dec,
+            span,
+            "the loop transition could not be encoded for SMT verification",
+        );
+    }
+
+    fn reject_unverified_decreases_with_reason(
+        &mut self,
+        dec: &crate::ast::Expr<'input>,
+        span: crate::ast::Span,
+        reason: &str,
+    ) {
         self.diagnostics.push(
             crate::diagnostics::Diagnostic::error("declared loop decreases could not be verified")
                 .with_span(span)
                 .with_label(
                     span,
                     format!(
-                        "decreases `{:?}` is not provably strictly decreasing per iteration",
-                        dec
+                        "decreases `{}` is not provably strictly decreasing per iteration",
+                        crate::ast::ast_expr_display(dec)
                     ),
-                ),
+                )
+                .with_help(reason.to_owned()),
         );
     }
 
@@ -3006,6 +3132,28 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             return fc.scrut_app_is_rigid(callee, args);
         }
         false
+    }
+
+    fn hir_block_diverges(&self, stmts: &[HirStmt<'input>]) -> bool {
+        stmts.iter().any(|s| self.hir_stmt_diverges(s))
+    }
+
+    fn hir_stmt_diverges(&self, s: &HirStmt<'input>) -> bool {
+        match s {
+            HirStmt::Return { .. } | HirStmt::Leave { .. } | HirStmt::Continue { .. } => true,
+            HirStmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.hir_block_diverges(then_branch)
+                    && else_branch
+                        .as_ref()
+                        .is_some_and(|eb| self.hir_block_diverges(eb))
+            }
+            HirStmt::Expression(e) => self.ctx.is_never(e.ty()),
+            _ => false,
+        }
     }
 
     fn check_stmt(&mut self, stmt: &Stmt<'input>) -> Result<HirStmt<'input>, Diagnostic<'src>> {
@@ -3038,26 +3186,47 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         Diagnostic::error("if condition must be boolean")
                             .with_code_str(ErrCode::E004)
                             .with_span(*span)
-                            .with_label(cond.span(), format!("got {:?}", self.ctx.get(cond_ty))),
+                            .with_label(
+                                cond.span(),
+                                self.ctx
+                                    .get(cond_ty)
+                                    .display_with(self.ctx, Some(self.symbols)),
+                            ),
                     );
                 }
                 // Each branch is checked under what the condition proves *on that path*; the join keeps
                 // only what both paths prove, hulled. Same discipline as the expression form — a statement
                 // `if` must justify the same accesses an expression `if` does.
+                let entry_lifetimes = self.ctx.lifetime_snapshot();
                 let entry_facts = self.facts_snapshot();
                 self.refine_facts_from(cond, true);
                 let then_hir = self.check_block(then_branch)?;
+                let then_lifetimes = self.ctx.lifetime_snapshot();
                 let then_facts = self.facts_snapshot();
+                let then_diverges = self.hir_block_diverges(&then_hir);
                 self.facts_restore(entry_facts);
+                self.ctx.lifetime_restore(entry_lifetimes);
                 self.refine_facts_from(cond, false);
                 let else_hir = if let Some(else_branch) = else_branch {
                     Some(self.check_block(else_branch)?)
                 } else {
                     None
                 };
+                let else_lifetimes = self.ctx.lifetime_snapshot();
                 let else_facts = self.facts_snapshot();
+                let else_diverges = else_hir
+                    .as_ref()
+                    .is_some_and(|h| self.hir_block_diverges(h));
                 self.facts_restore(then_facts);
                 self.facts_join(&else_facts);
+                match (then_diverges, else_diverges) {
+                    (false, false) | (true, true) => {
+                        self.ctx
+                            .lifetime_join_branches(&then_lifetimes, &else_lifetimes)
+                    }
+                    (true, false) => self.ctx.lifetime_restore(else_lifetimes),
+                    (false, true) => self.ctx.lifetime_restore(then_lifetimes),
+                }
                 Ok(HirStmt::If {
                     cond: Box::new(cond_hir),
                     then_branch: then_hir,
@@ -3073,6 +3242,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 span,
             } => {
                 let (scrut_hir, scrut_ty) = self.infer_expr(scrutinee, None)?;
+                let entry_lifetimes = self.ctx.lifetime_snapshot();
                 // Shared GADT arm lifecycle (enter/pop/region-restore
                 // encapsulated in `with_gadt_arm` — same sequence as the
                 // other three pattern-matching sites).
@@ -3082,11 +3252,25 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         let ty = ck.block_type(&block);
                         Ok((block, ty))
                     })?;
+                let then_lifetimes = self.ctx.lifetime_snapshot();
+                let then_diverges = self.hir_block_diverges(&then_hir);
+                self.ctx.lifetime_restore(entry_lifetimes);
                 let else_hir = if let Some(else_branch) = else_branch {
                     Some(self.check_block(else_branch)?)
                 } else {
                     None
                 };
+                let else_lifetimes = self.ctx.lifetime_snapshot();
+                let else_diverges = else_hir
+                    .as_ref()
+                    .is_some_and(|h| self.hir_block_diverges(h));
+                match (then_diverges, else_diverges) {
+                    (false, false) | (true, true) => self
+                        .ctx
+                        .lifetime_join_branches(&then_lifetimes, &else_lifetimes),
+                    (true, false) => self.ctx.lifetime_restore(else_lifetimes),
+                    (false, true) => self.ctx.lifetime_restore(then_lifetimes),
+                }
                 Ok(HirStmt::IfLet {
                     pattern: pattern_hir,
                     scrutinee: Box::new(scrut_hir),
@@ -3111,7 +3295,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     self.diagnostics.push(
                         Diagnostic::error("while condition must be boolean")
                             .with_span(*span)
-                            .with_label(cond.span(), format!("got {:?}", self.ctx.get(cond_ty))),
+                            .with_label(
+                                cond.span(),
+                                self.ctx
+                                    .get(cond_ty)
+                                    .display_with(self.ctx, Some(self.symbols)),
+                            ),
                     );
                 }
                 let inv_hir = invariant
@@ -3122,6 +3311,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     .as_ref()
                     .map(|dec| self.infer_expr(dec, None).map(|(h, _)| h))
                     .transpose()?;
+                let entry_lifetimes = self.ctx.lifetime_snapshot();
                 let entry_facts = self.facts_snapshot();
                 // What the analysis already proves about the invariant at loop entry, and a marker so the
                 // body's writes can be compared with the invariant's variables.
@@ -3141,6 +3331,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     self.refine_facts_from(invariant, true);
                 }
                 let body_hir = self.check_block(body)?;
+                let body_lifetimes = self.ctx.lifetime_snapshot();
                 let body_facts = self.facts_snapshot();
                 // The *inductive step*: what holds after one iteration must entail the invariant again. The
                 // body-end environment already reflects the writes (a write kills or replaces the fact), so
@@ -3169,6 +3360,15 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     *decreases,
                 );
                 self.invariant_discharged_by_facts = false;
+                if !self
+                    .ctx
+                    .lifetime_finish_loop(&entry_lifetimes, &body_lifetimes)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error("loop lifetime obligations conflict across iterations")
+                            .with_span(*span),
+                    );
+                }
                 Ok(HirStmt::While {
                     label: *label,
                     cond: Box::new(cond_hir),
@@ -3188,6 +3388,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 span,
             } => {
                 let (scrut_hir, scrut_ty) = self.infer_expr(scrutinee, None)?;
+                let entry_lifetimes = self.ctx.lifetime_snapshot();
                 // Same discipline as `while`: the body may run zero times, so only facts already true
                 // before the loop may survive it.
                 let entry_facts = self.facts_snapshot();
@@ -3218,7 +3419,17 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     let ty = ck.block_type(&body_hir);
                     Ok(((inv_hir, dec_hir, body_hir), ty))
                 })?;
+                let body_lifetimes = self.ctx.lifetime_snapshot();
                 self.facts_restrict_to(&entry_facts);
+                if !self
+                    .ctx
+                    .lifetime_finish_loop(&entry_lifetimes, &body_lifetimes)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error("loop lifetime obligations conflict across iterations")
+                            .with_span(*span),
+                    );
+                }
                 Ok(HirStmt::WhileLet {
                     label: *label,
                     pattern: pattern_hir,
@@ -3368,6 +3579,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         }),
                 };
                 let entry_facts = self.facts_snapshot();
+                let entry_lifetimes = self.ctx.lifetime_snapshot();
                 let _scope = self.enter_var_scope();
                 let pattern_hir = self.check_pattern(pattern, elem_ty)?;
                 let inv_hir = invariant
@@ -3402,6 +3614,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     }
                 }
                 let body_hir = self.check_block(body)?;
+                let body_lifetimes = self.ctx.lifetime_snapshot();
                 let body_facts = self.facts_snapshot();
                 self.pop_ctx();
                 // Same survivor rule as `while`: the body may run zero times.
@@ -3409,6 +3622,15 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 self.facts_restrict_to(&entry_facts);
                 if let Some(invariant) = invariant {
                     self.refine_facts_from(invariant, true);
+                }
+                if !self
+                    .ctx
+                    .lifetime_finish_loop(&entry_lifetimes, &body_lifetimes)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error("loop lifetime obligations conflict across iterations")
+                            .with_span(*span),
+                    );
                 }
                 // scope drops here — removes pattern + block bindings
                 if protocol_elem.is_some() {
@@ -3429,6 +3651,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                             .lookup_type_by_path(&[Symbol::intern("Option")])
                             .unwrap_or(crate::hir::types::DefId(0)),
                         args: smallvec::smallvec![elem_ty],
+                        lifetimes: Default::default(),
                     });
                     let receiver = self.ctx.reference(iter_ty, true);
                     let next_ty = self.ctx.alloc(TypeData::Fn {
@@ -3445,6 +3668,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         args: Vec::new(),
                         ty: option_ty,
                         comptime: false,
+                        call_kind: crate::hir::hir::CallKind::Method,
                         span: *span,
                     };
                     let arms = vec![
@@ -3517,16 +3741,27 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             }
             Stmt::Loop { label, body, span } => {
                 let entry_facts = self.facts_snapshot();
+                let entry_lifetimes = self.ctx.lifetime_snapshot();
                 self.push_ctx(
                     CtxKind::Loop,
                     *span,
                     label.as_ref().map(|l| l.as_str().to_string()),
                 );
                 let body_hir = self.check_block(body)?;
+                let body_lifetimes = self.ctx.lifetime_snapshot();
                 let body_facts = self.facts_snapshot();
                 self.pop_ctx();
                 self.facts_restore(body_facts);
                 self.facts_restrict_to(&entry_facts);
+                if !self
+                    .ctx
+                    .lifetime_finish_loop(&entry_lifetimes, &body_lifetimes)
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error("loop lifetime obligations conflict across iterations")
+                            .with_span(*span),
+                    );
+                }
                 Ok(HirStmt::Loop {
                     label: *label,
                     body: body_hir,
@@ -3919,7 +4154,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // A write invalidates what was proved about the target; a constant right-hand side establishes
         // an exact interval instead. A compound assignment (`+=`) never produces a fact, since the
         // result depends on the previous value.
-        if let Expr::Ident(name, _) = target.expr() {
+        if let Expr::Ident(name, ident_span) = target.expr() {
+            if let Some(id) = self.local_variable_types.binding_id(*name) {
+                self.binding_assigns.push((*ident_span, *name, id));
+            }
             self.mutated_names.push(*name);
             match op {
                 // A plain assignment replaces the fact; a constant right-hand side makes it exact.
@@ -4363,6 +4601,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                             .collect();
                         format_comptime_traceback_inner(&frames, self.source)
                     };
+                    let diag_tb: crate::diagnostics::kind::Traceback =
+                        outer_tb.iter().copied().collect();
                     let mut eval = crate::hir::comptime::ComptimeEvalContext::new_with_source(
                         self.ctx,
                         self.symbols,
@@ -4386,9 +4626,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     }
                     if let Err(e) = eval.eval_block(&hir) {
                         self.diagnostics.push(
-                            Diagnostic::error(format!("comptime error: {}", e))
-                                .with_code_str(ErrCode::E080)
-                                .with_span(*span),
+                            Diagnostic::error_kind(DiagnosticKind::Comptime {
+                                kind: e.kind(),
+                                span: *span,
+                                traceback: diag_tb,
+                            })
+                            .with_code_str(e.code()),
                         );
                     }
                 }
@@ -4526,6 +4769,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 let declared = {
                     let mut declared = Vec::new();
                     for method in methods.iter() {
+                        let vm_saved = self.push_type_param_scope(
+                            &method.type_params,
+                            type_params.len() + 1,
+                        );
                         let ret = match self.resolve_type(&method.return_type) {
                             Ok(ty) => ty,
                             Err(err) => {
@@ -4549,9 +4796,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                             param_tys.push(ty);
                             param_names.push(param.name);
                         }
+                        self.restore_type_param_scope(vm_saved);
                         declared.push(crate::hir::traits::MethodInfo {
                             def_id: crate::hir::types::alloc_def_id(),
                             name: method.name,
+                            type_params: method.type_params.clone(),
+                            method_param_base: type_params.len() + 1,
                             param_names: param_names.into_iter().collect(),
                             param_tys: param_tys.into_iter().collect(),
                             ret_ty: ret,
@@ -4600,6 +4850,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                             declared.push(crate::hir::traits::MethodInfo {
                                 def_id: crate::hir::types::alloc_def_id(),
                                 name: *name,
+                                type_params: signature.type_params.clone(),
+                                method_param_base: super_binding.type_params.len() + 1,
                                 param_names: signature.params.iter().map(|p| p.name).collect(),
                                 param_tys,
                                 ret_ty,
@@ -4627,6 +4879,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     let Some(body) = method.body else {
                         continue;
                     };
+                    let vm_saved = self.push_type_param_scope(
+                        &method.type_params,
+                        type_params.len() + 1,
+                    );
                     let ret_ty = match self.resolve_type(&method.return_type) {
                         Ok(ty) => ty,
                         Err(err) => {
@@ -4652,12 +4908,16 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         self.local_variable_types
                             .insert_with_mut(param.name, ty, true);
                         self.span_insert(param.name, param.span);
+                        if let Some(ident) = self.local_variable_types.binding_id(param.name) {
+                            self.binding_defs.push((param.span, param.name, ident));
+                        }
                     }
                     if let Err(err) = self.check_block(body) {
                         self.diagnostics.push(err);
                     }
                     self.leave_return_type(prev_return_ty);
                     self.pop_ctx();
+                    self.restore_type_param_scope(vm_saved);
                 }
                 for (name, previous) in saved_trait_param_bindings {
                     match previous {
@@ -5359,14 +5619,18 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // `Stmt::FunctionDef` arm's const-param handling.
         let const_param_names: Vec<Symbol> = type_params
             .iter()
-            .filter(|tp| matches!(tp.kind, crate::ast::TypeParamKind::Const { .. }))
+            .filter(|tp| matches!(
+                tp.kind,
+                crate::ast::TypeParamKind::Const { .. } | crate::ast::TypeParamKind::Ghost { .. }
+            ))
             .map(|tp| tp.name)
             .collect();
         // Publish them for `resolve_type`: `[T; N]` needs to know that `N` is a `const` parameter.
         self.const_param_names = const_param_names.clone();
         let mut const_param_value_types: FxSmallMap<16, Symbol, TypeId> = FxSmallMap::new();
         for tp in type_params.iter() {
-            if let crate::ast::TypeParamKind::Const { ty, .. } = &tp.kind {
+            if let crate::ast::TypeParamKind::Const { ty, .. }
+                | crate::ast::TypeParamKind::Ghost { ty } = &tp.kind {
                 if let Ok(value_ty) = self.resolve_type(ty) {
                     const_param_value_types.insert(tp.name, value_ty);
                 }
@@ -5549,23 +5813,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             // Resolve method param/return types and register the impl
             let mut method_infos = Vec::new();
             for m in *methods {
-                let mut param_tys: SmallVec<[TypeId; 4]> = SmallVec::new();
-                for p in m.params {
-                    let ty = if let Some(ty) = &p.ty {
-                        let resolved = self.resolve_self_ty(ty, self_ty);
-                        self.resolve_type(&resolved)?
-                    } else {
-                        // Bare `self`, `&self`, `&mut self` params: resolve to `for_ty`
-                        for_ty
-                    };
-                    param_tys.push(ty);
-                }
-                let ret_ty = {
-                    let resolved = self.resolve_self_ty(&m.return_type, self_ty);
-                    self.resolve_type(&resolved)?
-                };
-
-                // Signature compatibility: compare against trait declaration
+                let method_params_saved =
+                    self.push_type_param_scope(&m.type_params, type_params.len());
+                let signature_result =
+                    self.resolve_method_signature_types(m, self_ty, for_ty);
+                self.restore_type_param_scope(method_params_saved);
+                let (param_tys, ret_ty) = signature_result?;
                 if let Some((_, trait_sig)) =
                     trait_binding.methods.iter().find(|(n, _)| n == &m.name)
                     && m.params.len() != trait_sig.params.len()
@@ -5597,6 +5850,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         })
                         .unwrap_or_else(crate::hir::types::alloc_def_id),
                     name: m.name,
+                    type_params: m.type_params.clone(),
+                    method_param_base: type_params.len(),
                     param_names: m.params.iter().map(|param| param.name).collect(),
                     param_tys,
                     ret_ty,
@@ -5647,6 +5902,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         })
                         .unwrap_or_else(crate::hir::types::alloc_def_id),
                     name: *trait_method_name,
+                    type_params: trait_sig.type_params.clone(),
+                    method_param_base: trait_binding.type_params.len() + 1,
                     param_names: callable.iter().map(|param| param.name).collect(),
                     param_tys: substituted_param_tys,
                     ret_ty: substituted_ret_ty,
@@ -5837,6 +6094,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 }
                 impl_methods.push(crate::ast::ImplMethod {
                     name: default.name,
+                    type_params: default.type_params.clone(),
                     attributes: Vec::new(),
                     params: default.params,
                     return_type: default.return_type.clone(),
@@ -5875,21 +6133,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             let auto_deref = attributes.iter().any(|a| a.name.eq_str("auto_deref"));
             let mut method_infos = Vec::new();
             for m in *methods {
-                let mut param_tys: SmallVec<[TypeId; 4]> = SmallVec::new();
-                for p in m.params {
-                    let ty = if let Some(ty) = &p.ty {
-                        let resolved = self.resolve_self_ty(ty, self_ty);
-                        self.resolve_type(&resolved)?
-                    } else {
-                        // Bare `self`, `&self`, `&mut self` params: resolve to `for_ty`
-                        for_ty
-                    };
-                    param_tys.push(ty);
-                }
-                let ret_ty = {
-                    let resolved = self.resolve_self_ty(&m.return_type, self_ty);
-                    self.resolve_type(&resolved)?
-                };
+                let method_params_saved =
+                    self.push_type_param_scope(&m.type_params, type_params.len());
+                let signature_result =
+                    self.resolve_method_signature_types(m, self_ty, for_ty);
+                self.restore_type_param_scope(method_params_saved);
+                let (param_tys, ret_ty) = signature_result?;
                 method_infos.push(crate::hir::traits::MethodInfo {
                     // The method's OWN DefId — allocated by the
                     // resolver and registered under (receiver DefId,
@@ -5902,6 +6151,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         .lookup_method_def_id(for_def_id, m.name)
                         .unwrap_or_else(crate::hir::types::alloc_def_id),
                     name: m.name,
+                    type_params: m.type_params.clone(),
+                    method_param_base: type_params.len(),
                     param_names: m.params.iter().map(|param| param.name).collect(),
                     param_tys,
                     ret_ty,
@@ -6115,7 +6366,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // names must be published before any type — including a parameter's own type — is resolved.
         self.const_param_names = type_params
             .iter()
-            .filter(|tp| matches!(tp.kind, crate::ast::TypeParamKind::Const { .. }))
+            .filter(|tp| matches!(
+                tp.kind,
+                crate::ast::TypeParamKind::Const { .. } | crate::ast::TypeParamKind::Ghost { .. }
+            ))
             .map(|tp| tp.name)
             .collect();
         // ── Bound facts from `requires` ─────────────────────────────
@@ -6254,7 +6508,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // so each instantiation is checked separately.
         let const_param_names: Vec<Symbol> = type_params
             .iter()
-            .filter(|tp| matches!(tp.kind, crate::ast::TypeParamKind::Const { .. }))
+            .filter(|tp| matches!(
+                tp.kind,
+                crate::ast::TypeParamKind::Const { .. } | crate::ast::TypeParamKind::Ghost { .. }
+            ))
             .map(|tp| tp.name)
             .collect();
         // Register the type params into the binder scope FIRST, so a
@@ -6271,7 +6528,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // concrete type (e.g. N := Bool) is a generality violation.
         let mut const_param_value_types: FxSmallMap<16, Symbol, TypeId> = FxSmallMap::new();
         for tp in type_params.iter() {
-            if let crate::ast::TypeParamKind::Const { ty, .. } = &tp.kind {
+            if let crate::ast::TypeParamKind::Const { ty, .. }
+                | crate::ast::TypeParamKind::Ghost { ty } = &tp.kind {
                 if let Ok(value_ty) = self.resolve_type(ty) {
                     const_param_value_types.insert(tp.name, value_ty);
                 }
@@ -6384,22 +6642,22 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         guard.checker.generic_method_bounds.extend(function_bounds);
 
         // ── Proof obligation check (strict mode) ────────────────
-        // In strict mode, all @trusted functions must have @link_proof
-        // or @comptime_test evidence.  This ensures that trust
-        // boundaries are backed by formal proofs or test coverage.
+        // In strict mode, every @trusted function must be discharged by
+        // @link_proof or an internal machine-checked proof.  @comptime_test
+        // is supplementary evidence (a refutation gate), not a verifier: a
+        // passing test cannot discharge a universally quantified obligation.
         if guard.checker.current_function_trusted && guard.checker.strict_mode {
             let has_link_proof = attributes.iter().any(|a| a.name.eq_str("link_proof"));
-            let has_comptime_test = attributes.iter().any(|a| a.name.eq_str("comptime_test"));
-            if !has_link_proof && !has_comptime_test {
+            if !has_link_proof {
                 guard.checker.diagnostics.push(
                             Diagnostic::error(format!(
-                                "@trusted function `{}` must have @link_proof or @comptime_test evidence in strict mode",
+                                "@trusted function `{}` must have @link_proof or an internal machine-checked proof in strict mode",
                                 name,
                             ))
                             .with_code_str(ErrCode::E091)
                             .with_span(*span)
-                            .with_help("add `@link_proof(path, hash)` referencing an external proof, or `@comptime_test` to validate at compile time")
-                            .with_suggestion("add `@link_proof(\"path/to/proof.coq\", \"sha256:...\")` or `@comptime_test` above this function"),
+                            .with_help("@comptime_test is supplementary evidence only and does not discharge the @trusted obligation; add `@link_proof(path, hash)` or an internal machine-checked proof")
+                            .with_suggestion("add `@link_proof(\"path/to/proof.coq\", \"sha256:...\")` above this function"),
                         );
             }
         }
@@ -6493,6 +6751,25 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 }
             }
         }
+        // Implied well-formedness bounds for nested references in the
+        // signature: `&'a mut &'b mut T` implies `'b: 'a`.  These are GIVEN
+        // edges (available to prove body-collected subtype requirements),
+        // matching Rust's implied bounds and BC's explicit nested
+        // constraints (Borrow Calculus arXiv:2612.35978).
+        let mut nested_outlives = Vec::new();
+        for p in &hir_params {
+            collect_nested_lifetime_outlives(
+                p.ty,
+                &guard.checker.ctx,
+                &mut nested_outlives,
+            );
+        }
+        collect_nested_lifetime_outlives(
+            return_ty,
+            &guard.checker.ctx,
+            &mut nested_outlives,
+        );
+        guard.checker.region_outlives.extend(nested_outlives);
         for uncovered in
             solve_region_outlives(&param_regions, &ret_regions, &guard.checker.region_outlives)
         {
@@ -6601,6 +6878,13 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     true,
                 );
             guard.checker.span_insert(p.name, p.span);
+            if let Some(ident) = guard
+                .checker
+                .local_variable_types
+                .binding_id(p.name)
+            {
+                guard.checker.binding_defs.push((p.span, p.name, ident));
+            }
         }
         guard
             .checker
@@ -6767,6 +7051,9 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                                         }
                                         GenericArg::Const(_) => {
                                             // Const generic args: currently no resolution needed
+                                        }
+                                        GenericArg::NamedConst(..) => {
+                                            // Named const args are not associated type bindings.
                                         }
                                     }
                                 }
@@ -7098,6 +7385,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 body_stmts,
                 false,
                 None,
+                *span,
             );
             // Two-phase refactor: the flow-sensitive borrow
             // check + move check are NOT run here — they run in
@@ -7114,9 +7402,39 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             // variables (they are undone when the guard commits and the
             // solver rewrites the chains, so phase B cannot recompute them).
             collect_non_copy_roots(body_stmts, &guard.checker.ctx, &mut non_copy_roots);
+            extend_non_copy_roots_with_params(&hir_params, &guard.checker.ctx, &mut non_copy_roots);
+            let mut non_copy_bindings = Vec::new();
+            collect_non_copy_binding_ids(
+                body_stmts,
+                &hir_params,
+                &guard.checker.ctx,
+                &guard.checker.binding_defs,
+                &mut non_copy_roots,
+                &mut non_copy_bindings,
+            );
+            let mut binding_variances = Vec::new();
+            collect_binding_variances(
+                body_stmts,
+                &hir_params,
+                &guard.checker.ctx,
+                &guard.checker.binding_defs,
+                &mut binding_variances,
+            );
+            guard.checker.binding_variances = binding_variances;
+            let mut borrow_expr_variances = Vec::new();
+            collect_borrow_expr_variances(
+                body_stmts,
+                &guard.checker.ctx,
+                &mut borrow_expr_variances,
+            );
             let binding_facts = crate::hir::polonius::BindingFacts {
                 uses: std::mem::take(&mut guard.checker.binding_uses),
                 defs: std::mem::take(&mut guard.checker.binding_defs),
+                assigns: std::mem::take(&mut guard.checker.binding_assigns),
+                non_copy_roots: non_copy_roots.clone(),
+                non_copy_bindings,
+                binding_variances: std::mem::take(&mut guard.checker.binding_variances),
+                borrow_expr_variances,
             };
             guard.checker.pending_runtime_checks.push((
                 *name,
@@ -7446,7 +7764,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // real run-time value, which this compiler does not materialise.
         let const_param_scope = self.enter_var_scope();
         for tp in type_params.iter() {
-            if let crate::ast::TypeParamKind::Const { ty, .. } = &tp.kind
+            if let crate::ast::TypeParamKind::Const { ty, .. }
+                | crate::ast::TypeParamKind::Ghost { ty } = &tp.kind
                 && let Ok(value_ty) = self.resolve_type(ty)
             {
                 self.local_variable_types.insert_with_rigidity(
@@ -7479,7 +7798,15 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                             Diagnostic::error("contract condition must be boolean")
                                 .with_code_str(ErrCode::E020)
                                 .with_span(*cspan)
-                                .with_label(expr.span(), format!("got {:?}", self.ctx.get(ty))),
+                                .with_label(
+                                    expr.span(),
+                                    format!(
+                                        "got {}",
+                                        self.ctx
+                                            .get(ty)
+                                            .display_with(self.ctx, Some(self.symbols))
+                                    ),
+                                ),
                         );
                     }
                 }
@@ -7528,7 +7855,15 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                             Diagnostic::error("ensures clause must be boolean")
                                 .with_code_str(ErrCode::E020)
                                 .with_span(*cspan)
-                                .with_label(expr.span(), format!("got {:?}", self.ctx.get(ty))),
+                                .with_label(
+                                    expr.span(),
+                                    format!(
+                                        "got {}",
+                                        self.ctx
+                                            .get(ty)
+                                            .display_with(self.ctx, Some(self.symbols))
+                                    ),
+                                ),
                         );
                     }
                 }
@@ -7539,7 +7874,15 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                             Diagnostic::error("decreases/terminates expression must be an integer")
                                 .with_code_str(ErrCode::E021)
                                 .with_span(*cspan)
-                                .with_label(expr.span(), format!("got {:?}", self.ctx.get(ty))),
+                                .with_label(
+                                    expr.span(),
+                                    format!(
+                                        "got {}",
+                                        self.ctx
+                                            .get(ty)
+                                            .display_with(self.ctx, Some(self.symbols))
+                                    ),
+                                ),
                         );
                     }
                 }
@@ -7738,6 +8081,52 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         } else {
             None
         };
+
+        if let Some(finally_stmts) = &finally_hir
+            && body_hir.is_some()
+            && !*is_comptime
+        {
+            let extra_uses = std::mem::take(&mut self.binding_uses);
+            let extra_defs = std::mem::take(&mut self.binding_defs);
+            let extra_assigns = std::mem::take(&mut self.binding_assigns);
+            let mut extra_roots = Vec::new();
+            let mut extra_bindings = Vec::new();
+            collect_non_copy_binding_ids(
+                finally_stmts,
+                &[],
+                &self.ctx,
+                &extra_defs,
+                &mut extra_roots,
+                &mut extra_bindings,
+            );
+            if let Some((_, _, roots, facts)) = self
+                .pending_runtime_checks
+                .iter_mut()
+                .rev()
+                .find(|(n, _, _, _)| n == name)
+            {
+                facts.uses.extend(extra_uses);
+                facts.defs.extend(extra_defs);
+                facts.assigns.extend(extra_assigns);
+                for root in extra_roots {
+                    if !roots.contains(&root) {
+                        roots.push(root);
+                    }
+                }
+                for binding in extra_bindings {
+                    if !facts.non_copy_bindings.contains(&binding) {
+                        facts.non_copy_bindings.push(binding);
+                    }
+                }
+            }
+            let mut tasks = self.shared.view_summary_tasks.write();
+            if let Some(task) = tasks
+                .iter_mut()
+                .find(|t| t.name == *name && !t.is_method && t.receiver_ty.is_none())
+            {
+                task.body.extend(finally_stmts.iter().cloned());
+            }
+        }
 
         // ── Generality check ─────────────────────────
         // A generic parameter must not be solved to a concrete
@@ -8168,6 +8557,53 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         })
     }
 
+    fn push_type_param_scope(
+        &mut self,
+        params: &[crate::ast::TypeParam<'input>],
+        base: usize,
+    ) -> Vec<(Symbol, Option<TypeId>)> {
+        let mut saved = Vec::with_capacity(params.len());
+        for (i, tp) in params.iter().enumerate() {
+            let generic_id = self.ctx.generic_param(base + i, tp.name);
+            saved.push((tp.name, self.local_type_param_cache.insert(tp.name, generic_id)));
+        }
+        saved
+    }
+
+    fn restore_type_param_scope(&mut self, saved: Vec<(Symbol, Option<TypeId>)>) {
+        for (name, previous) in saved {
+            match previous {
+                Some(previous) => {
+                    self.local_type_param_cache.insert(name, previous);
+                }
+                None => {
+                    self.local_type_param_cache.remove(&name);
+                }
+            }
+        }
+    }
+
+    fn resolve_method_signature_types(
+        &mut self,
+        m: &crate::ast::ImplMethod<'input>,
+        self_ty: &crate::ast::Type<'input>,
+        for_ty: TypeId,
+    ) -> Result<(SmallVec<[TypeId; 4]>, TypeId), Diagnostic<'src>> {
+        let mut param_tys: SmallVec<[TypeId; 4]> = SmallVec::new();
+        for p in m.params {
+            let ty = if let Some(ty) = &p.ty {
+                let resolved = self.resolve_self_ty(ty, self_ty);
+                self.resolve_type(&resolved)?
+            } else {
+                for_ty
+            };
+            param_tys.push(ty);
+        }
+        let resolved = self.resolve_self_ty(&m.return_type, self_ty);
+        let ret_ty = self.resolve_type(&resolved)?;
+        Ok((param_tys, ret_ty))
+    }
+
     /// Type-check an impl method's body — methods are functions, so they
     /// get the same `@auto_ro`/`@auto_coerce` gating (incl. the
     /// `@trusted`/Strict Mode rejection) and body checking as a function
@@ -8188,6 +8624,8 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         let projection_bounds_len = self.generic_projection_bounds.len();
         self.generic_projection_bounds
             .extend_from_slice(method_projection_bounds);
+        let method_params_saved =
+            self.push_type_param_scope(&m.type_params, impl_param_names.len());
         let result = self.check_method_body_inner(
             m,
             self_ty,
@@ -8195,6 +8633,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             const_param_names,
             const_param_value_types,
         );
+        self.restore_type_param_scope(method_params_saved);
         self.generic_projection_bounds.truncate(projection_bounds_len);
         self.generic_method_bounds.truncate(method_bounds_len);
         result
@@ -8236,6 +8675,9 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             // field writes depend on this.
             self.local_variable_types.insert_with_mut(p.name, ty, true);
             self.span_insert(p.name, p.span);
+            if let Some(ident) = self.local_variable_types.binding_id(p.name) {
+                self.binding_defs.push((p.span, p.name, ident));
+            }
         }
         let ret_ty = {
             let resolved = self.resolve_self_ty(&m.return_type, self_ty);
@@ -8324,9 +8766,35 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         if let Ok(ref body_stmts) = result {
             let mut non_copy_roots: Vec<Symbol> = Vec::new();
             collect_non_copy_roots(body_stmts, &self.ctx, &mut non_copy_roots);
+            extend_non_copy_roots_with_params(&hir_params, &self.ctx, &mut non_copy_roots);
+            let mut non_copy_bindings = Vec::new();
+            collect_non_copy_binding_ids(
+                body_stmts,
+                &hir_params,
+                &self.ctx,
+                &self.binding_defs,
+                &mut non_copy_roots,
+                &mut non_copy_bindings,
+            );
+            let mut binding_variances = Vec::new();
+            collect_binding_variances(
+                body_stmts,
+                &hir_params,
+                &self.ctx,
+                &self.binding_defs,
+                &mut binding_variances,
+            );
+            self.binding_variances = binding_variances;
+            let mut borrow_expr_variances = Vec::new();
+            collect_borrow_expr_variances(body_stmts, &self.ctx, &mut borrow_expr_variances);
             let binding_facts = crate::hir::polonius::BindingFacts {
                 uses: std::mem::take(&mut self.binding_uses),
                 defs: std::mem::take(&mut self.binding_defs),
+                assigns: std::mem::take(&mut self.binding_assigns),
+                non_copy_roots: non_copy_roots.clone(),
+                non_copy_bindings,
+                binding_variances: std::mem::take(&mut self.binding_variances),
+                borrow_expr_variances,
             };
             self.pending_runtime_checks.push((
                 m.name,
@@ -8345,6 +8813,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 body_stmts,
                 true,
                 receiver_ty,
+                m.span,
             );
         }
         self.current_function = prev_function;
@@ -8438,6 +8907,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             HirExpr::Call {
                 callee,
                 args,
+                call_kind,
                 ty,
                 span,
                 ..
@@ -8445,6 +8915,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 callee,
                 args,
                 comptime: true,
+                call_kind,
                 ty,
                 span,
             },
@@ -9408,6 +9879,15 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                                 span: ac.span,
                             })
                         }
+                        GenericArg::NamedConst(n, ac) => {
+                            GenericArg::NamedConst(
+                                *n,
+                                crate::ast::AnonConst {
+                                    value: ac.value,
+                                    span: ac.span,
+                                },
+                            )
+                        }
                     })
                     .collect();
                 let arena = self
@@ -9518,16 +9998,39 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 kind: _,
                 def_id,
                 args,
+                ..
             } => Ok((*def_id, args.clone())),
             TypeData::Error => Err(Diagnostic::error("type error").with_span(span)),
             _ => Err(Diagnostic::error("expected struct or enum type").with_span(span)),
         }
     }
 
+    /// Rewrite a workspace module-qualified path `alias::item` to the
+    /// injected declaration symbol recorded by the linker.
+    pub(crate) fn map_module_path(&self, path: &[Symbol]) -> Option<Vec<Symbol>> {
+        if path.len() < 2 {
+            return None;
+        }
+        let local = *self.resolution_map.module_aliases.get(&path[0])?.get(&path[1])?;
+        let mut mapped = Vec::with_capacity(path.len() - 1);
+        mapped.push(local);
+        mapped.extend_from_slice(&path[2..]);
+        Some(mapped)
+    }
+
     fn resolve_def_id(&self, path: &[Symbol]) -> Result<DefId, Diagnostic<'src>> {
         if path.is_empty() {
             return Err(Diagnostic::error("empty path").with_span(Span::new(FileId::DUMMY, 0, 0)));
         }
+        let mapped = self.map_module_path(path);
+        if mapped.is_none()
+            && path.len() == 1
+            && self.resolution_map.hidden_imports.contains(&path[0])
+        {
+            return Err(Diagnostic::error(format!("'{}' not found", path[0].as_str()))
+                .with_span(Span::new(FileId::DUMMY, 0, 0)));
+        }
+        let path = mapped.as_deref().unwrap_or(path);
         // Check the resolution map first (populated by NameResolver)
         if path.len() == 1
             && let Some(&def_id) = self.resolution_map.type_def_ids.get(&path[0])
@@ -9649,8 +10152,14 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             .map_err(|_err| {
                 let reason = self.type_mismatch_reason(expected, actual);
                 let mut diag = Diagnostic::error_kind(DiagnosticKind::TypeMismatch {
-                    expected: format!("{:?}", self.ctx.get(expected)).into(),
-                    found: format!("{:?}", self.ctx.get(actual)).into(),
+                    expected: self
+                        .ctx
+                        .get(expected)
+                        .display_with(self.ctx, Some(self.symbols)),
+                    found: self
+                        .ctx
+                        .get(actual)
+                        .display_with(self.ctx, Some(self.symbols)),
                     span,
                     found_span: None,
                     reason,
@@ -10152,6 +10661,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             kind: _,
             def_id: did,
             args,
+            ..
         } = self.ctx.get(ty)
             && let Some(result_id) = self.known_def_id(Symbol::intern("Result"))
             && *did == result_id
@@ -10179,6 +10689,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             kind: _,
             def_id: did,
             args,
+            ..
         } = self.ctx.get(ty)
             && let Some(result_id) = self.known_def_id(Symbol::intern("Result"))
             && *did == result_id
@@ -10263,9 +10774,15 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         checker: &TypeChecker<'a, 'src, 'input>,
     ) -> Diagnostic<'src> {
         Diagnostic::error(format!(
-            "no `From` conversion from error type {:?} to {:?}",
-            checker.ctx.get(source),
-            checker.ctx.get(target)
+            "no `From` conversion from error type {} to {}",
+            checker
+                .ctx
+                .get(source)
+                .display_with(checker.ctx, Some(checker.symbols)),
+            checker
+                .ctx
+                .get(target)
+                .display_with(checker.ctx, Some(checker.symbols))
         ))
         .with_span(span)
         .with_help("implement `From<SourceError> for TargetError` or propagate to the same error type")
@@ -10363,6 +10880,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             },
             _ => return None,
         };
+        if let Some(mapped) = self.map_module_path(path) {
+            return self.symbols.lookup_trait_by_path(&mapped);
+        }
+        if path.len() == 1 && self.resolution_map.hidden_imports.contains(&path[0]) {
+            return None;
+        }
         self.symbols.lookup_trait_by_path(path)
     }
 
@@ -10390,7 +10913,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         }
                     }
                     // Named arguments are associated-type bindings.
-                    GenericArg::Named(..) => {}
+                    GenericArg::Named(..) | GenericArg::NamedConst(..) => {}
                 }
             }
         }
@@ -10959,11 +11482,17 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             }
             _ => {}
         }
+        let call_kind = if matches!(callee_hir, HirExpr::FieldAccess { .. }) {
+            crate::hir::hir::CallKind::Method
+        } else {
+            crate::hir::hir::CallKind::Direct
+        };
         Ok(Some((
             HirExpr::Call {
                 callee: Box::new(callee_hir.clone()),
                 args: hir_args,
                 comptime,
+                call_kind,
                 ty: final_ret,
                 span,
             },
@@ -11241,7 +11770,10 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         }
 
         // Build an informative error message
-        let type_name = format!("{:?}", self.ctx.get(ty)).into();
+        let type_name = self
+            .ctx
+            .get(ty)
+            .display_with(self.ctx, Some(self.symbols));
         let mut diag = Diagnostic::error_kind(DiagnosticKind::NoSuchField {
             field_name: name.to_string().into(),
             type_name,
@@ -11275,6 +11807,32 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
     /// autoderef chain and the per-type method scan are recomputed only on
     /// a miss.  The cache is cleared whenever inherent methods/impls are
     /// registered.
+    fn find_method_info_by_def_id(
+        &self,
+        ty: TypeId,
+        def_id: DefId,
+    ) -> Option<crate::hir::traits::MethodInfo<'input>> {
+        if let Some(method) = self
+            .trait_env
+            .lookup_inherent_methods(ty, &self.ctx)
+            .iter()
+            .find(|m| m.def_id == def_id)
+        {
+            return Some(method.clone());
+        }
+        for cand in self.trait_env.lookup_impls_for_type(ty) {
+            if let Some(method) = cand.resolved_methods.iter().find(|m| m.def_id == def_id) {
+                return Some(method.clone());
+            }
+        }
+        for cand in self.trait_env.all_impls() {
+            if let Some(method) = cand.resolved_methods.iter().find(|m| m.def_id == def_id) {
+                return Some(method.clone());
+            }
+        }
+        None
+    }
+
     fn lookup_method(
         &mut self,
         ty: TypeId,
@@ -11290,6 +11848,43 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
             return cached.clone();
         }
         let result = self.lookup_method_uncached(ty, name);
+        if let Some((param_tys, ret_ty, def_id)) = &result
+            && let Some(info) = {
+                let chain: SmallVec<[TypeId; 4]> = self.autoderef_chain(ty).collect();
+                chain
+                    .iter()
+                    .find_map(|&dty| self.find_method_info_by_def_id(dty, *def_id))
+            }
+            && !info.type_params.is_empty()
+        {
+            let mut subst = Subst::new();
+            for i in 0..info.type_params.len() {
+                let var = self.new_infer_var(
+                    TypeVariableKind::Any,
+                    crate::hir::infer::VarOrigin::Expression(None),
+                );
+                subst.insert(info.method_param_base + i, var);
+            }
+            let instantiated_params: SmallVec<[TypeId; 4]> =
+                param_tys.iter().map(|&t| self.ctx.subst(t, &subst)).collect();
+            let instantiated_ret = self.ctx.subst(*ret_ty, &subst);
+            let lifetime_params: Vec<Symbol> = info
+                .type_params
+                .iter()
+                .filter(|p| matches!(p.kind, crate::ast::TypeParamKind::Lifetime))
+                .map(|p| {
+                    let raw = p.name.as_str();
+                    Symbol::intern(raw.strip_prefix('\'').unwrap_or(raw))
+                })
+                .collect();
+            let instantiated_ret = if lifetime_params.is_empty() {
+                instantiated_ret
+            } else {
+                self.ctx
+                    .elide_adt_lifetimes_for_params(instantiated_ret, &lifetime_params)
+            };
+            return Some((instantiated_params, instantiated_ret, *def_id));
+        }
         self.method_cache.insert((ty, name), result.clone());
         result
     }
@@ -11450,6 +12045,7 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     kind: crate::hir::types::AdtKind::Enum,
                     def_id: option_def_id,
                     args: smallvec![elem],
+                    lifetimes: Default::default(),
                 });
                 // `fn next(&mut self) -> Option<T>`: the protocol consumes the iterator by *mutable
                 // reference*, which is what lets a loop call `next` once per iteration without moving the
@@ -12767,15 +13363,18 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                     kind: ka,
                     def_id: da,
                     args: aa,
+                    lifetimes: la,
                 },
                 TypeData::Adt {
                     kind: kb,
                     def_id: db,
                     args: ab,
+                    lifetimes: lb,
                 },
             ) => {
                 ka == kb
                     && da == db
+                    && crate::hir::types::adt_lifetimes_compatible(la, lb)
                     && aa.len() == ab.len()
                     && aa.iter().zip(ab.iter()).all(|(&x, &y)| {
                         let da = self.ctx.get(x).clone();
@@ -13325,13 +13924,21 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         crate::ast::GenericArg::Const(ac) => {
                             self.resolve_type(&Type::Expr(ac.value, ac.span)).ok()
                         }
+                        crate::ast::GenericArg::NamedConst(_, ac) => {
+                            self.resolve_type_with_skolems(
+                                &Type::Expr(ac.value, ac.span),
+                                exist_params,
+                                skolems,
+                            )
+                        }
                     })
                     .collect::<Option<_>>()?;
-                if let TypeData::Adt { kind, def_id, .. } = self.ctx.get(base_id).clone() {
+                if let TypeData::Adt { kind, def_id, lifetimes, .. } = self.ctx.get(base_id).clone() {
                     Some(self.ctx.alloc(TypeData::Adt {
                         kind,
                         def_id,
                         args: resolved_args,
+                        lifetimes,
                     }))
                 } else {
                     // The base is a built-in generic type (e.g. `Int<32>`
@@ -13431,6 +14038,13 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                         crate::ast::GenericArg::Const(ac) => {
                             format!(
                                 "const {}",
+                                Self::type_to_string(&crate::ast::Type::Expr(ac.value, ac.span))
+                            )
+                        }
+                        crate::ast::GenericArg::NamedConst(n, ac) => {
+                            format!(
+                                "{} = {}",
+                                n,
                                 Self::type_to_string(&crate::ast::Type::Expr(ac.value, ac.span))
                             )
                         }
@@ -13534,6 +14148,199 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         }
     }
 
+    /// Converge the view-type summaries across all checked bodies.  The
+    /// analysis is monotone over the finite field-path space (bounded depth),
+    /// so iterating the call-composing summary transfer function to a
+    /// fixpoint gives order-independent cross-method propagation.
+    fn finalize_view_summaries(&mut self) {
+        let mut tasks = std::mem::take(&mut *self.shared.view_summary_tasks.write());
+        if tasks.is_empty() {
+            return;
+        }
+        let mut unique: Vec<ViewSummaryTask<'input>> = Vec::new();
+        for task in tasks.drain(..) {
+            if let Some(pos) = unique.iter().position(|t| {
+                if t.def_key != 0 && task.def_key != 0 {
+                    t.def_key == task.def_key
+                } else {
+                    t.name == task.name
+                        && t.is_method == task.is_method
+                        && t.receiver_ty == task.receiver_ty
+                }
+            }) {
+                unique[pos] = task;
+            } else {
+                unique.push(task);
+            }
+        }
+        #[derive(Clone)]
+        enum ViewState {
+            Unknown,
+            Partial(crate::hir::types::ViewType),
+            Whole,
+        }
+        fn join_view_state(
+            current: &mut ViewState,
+            candidate: Option<crate::hir::types::ViewType>,
+        ) -> bool {
+            match current {
+                ViewState::Unknown => {
+                    *current = match candidate {
+                        Some(view) => ViewState::Partial(view),
+                        None => ViewState::Whole,
+                    };
+                    true
+                }
+                ViewState::Whole => false,
+                ViewState::Partial(cur) => match candidate {
+                    None => {
+                        *current = ViewState::Whole;
+                        true
+                    }
+                    Some(cand) => {
+                        let before = cur.clone();
+                        cur.merge_from(&cand);
+                        *cur != before
+                    }
+                },
+            }
+        }
+        fn state_to_opt(state: &ViewState) -> Option<crate::hir::types::ViewType> {
+            match state {
+                ViewState::Unknown => Some(crate::hir::types::ViewType::default()),
+                ViewState::Partial(view) => Some(view.clone()),
+                ViewState::Whole => None,
+            }
+        }
+        struct CallNameCollector {
+            names: HashSet<Symbol>,
+        }
+        impl<'hir> crate::hir::visit::HirVisitor<'hir> for CallNameCollector {
+            fn visit_hir_expr(&mut self, expr: &crate::hir::hir::HirExpr<'hir>) {
+                if let crate::hir::hir::HirExpr::Call { callee, .. } = expr {
+                    match callee.as_ref() {
+                        crate::hir::hir::HirExpr::Ident(name, _, _) => {
+                            self.names.insert(*name);
+                        }
+                        crate::hir::hir::HirExpr::FieldAccess { field, .. } => {
+                            self.names.insert(*field);
+                        }
+                        _ => {}
+                    }
+                }
+                crate::hir::visit::walk_hir_expr(self, expr);
+            }
+        }
+        let mut callers_by_name: HashMap<Symbol, Vec<usize>> = HashMap::new();
+        for (idx, task) in unique.iter().enumerate() {
+            let mut collector = CallNameCollector {
+                names: HashSet::new(),
+            };
+            for stmt in &task.body {
+                crate::hir::visit::HirVisitor::visit_hir_stmt(&mut collector, stmt);
+            }
+            for name in collector.names {
+                let callers = callers_by_name.entry(name).or_default();
+                if !callers.contains(&idx) {
+                    callers.push(idx);
+                }
+            }
+        }
+        let mut registry = self.shared.signature_facts.read().clone();
+        let mut receiver_states: Vec<ViewState> =
+            vec![ViewState::Unknown; unique.len()];
+        let mut input_states: Vec<Vec<ViewState>> = unique
+            .iter()
+            .map(|task| vec![ViewState::Unknown; task.input_params.len()])
+            .collect();
+        for (task_idx, task) in unique.iter().enumerate() {
+            if let Some(entry) = registry.iter_mut().find(|(nm, is_m, rcv, _, entry_facts)| {
+                if entry_facts.def_key != 0 && task.def_key != 0 {
+                    entry_facts.def_key == task.def_key
+                } else {
+                    *nm == task.name
+                        && *is_m == task.is_method
+                        && *rcv == task.receiver_ty
+                }
+            }) {
+                if task.receiver_param.is_some() {
+                    entry.4.receiver_partial_paths =
+                        Some(crate::hir::types::ViewType::default());
+                }
+                entry.4.input_partial_paths = vec![
+                    Some(crate::hir::types::ViewType::default());
+                    input_states[task_idx].len()
+                ];
+            }
+        }
+        let mut queue: std::collections::VecDeque<usize> =
+            (0..unique.len()).collect();
+        let mut in_queue = vec![true; unique.len()];
+        while let Some(task_idx) = queue.pop_front() {
+            in_queue[task_idx] = false;
+            let task = &unique[task_idx];
+            let receiver_view = task.receiver_param.and_then(|(name, ty)| {
+                crate::hir::polonius::derive_view_type(
+                    &task.body, name, ty, &self.ctx, &registry,
+                )
+            });
+            let input_views: Vec<Option<crate::hir::types::ViewType>> = task
+                .input_params
+                .iter()
+                .map(|param| {
+                    param.and_then(|(name, ty)| {
+                        crate::hir::polonius::derive_view_type(
+                            &task.body, name, ty, &self.ctx, &registry,
+                        )
+                    })
+                })
+                .collect();
+            let mut changed =
+                join_view_state(&mut receiver_states[task_idx], receiver_view);
+            for (slot, cand) in input_states[task_idx]
+                .iter_mut()
+                .zip(input_views.into_iter())
+            {
+                changed |= join_view_state(slot, cand);
+            }
+            if changed {
+                if let Some(entry) = registry.iter_mut().find(|(nm, is_m, rcv, _, entry_facts)| {
+                    if entry_facts.def_key != 0 && task.def_key != 0 {
+                        entry_facts.def_key == task.def_key
+                    } else {
+                        *nm == task.name
+                            && *is_m == task.is_method
+                            && *rcv == task.receiver_ty
+                    }
+                }) {
+                    if task.receiver_param.is_some() {
+                        entry.4.receiver_partial_paths =
+                            state_to_opt(&receiver_states[task_idx]);
+                    }
+                    for (slot, state) in entry
+                        .4
+                        .input_partial_paths
+                        .iter_mut()
+                        .zip(input_states[task_idx].iter())
+                    {
+                        *slot = state_to_opt(state);
+                    }
+                }
+                if let Some(callers) = callers_by_name.get(&task.name) {
+                    for &caller in callers {
+                        if !in_queue[caller] {
+                            in_queue[caller] = true;
+                            queue.push_back(caller);
+                        }
+                    }
+                }
+            }
+        }
+        // Trie children are BTreeMap-ordered and permission joins are
+        // canonical, so summaries are already deterministic without a sort.
+        *self.shared.signature_facts.write() = registry;
+    }
+
     /// Record a comptime-known value for `name` in the current scope.
     /// Pushes onto the per-variable value stack and records `name` in
     /// the current scope frame so `pop_literal_scope` can undo it.
@@ -13574,23 +14381,205 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         body: &[HirStmt<'input>],
         is_method: bool,
         receiver_ty: Option<TypeId>,
+        definition_span: crate::ast::Span,
     ) {
-        let param_refs: Vec<(Symbol, bool, bool, Option<Symbol>)> = params
+        let param_names: Vec<Symbol> = params.iter().map(|p| p.name).collect();
+        let param_types: Vec<(Symbol, TypeId)> =
+            params.iter().map(|p| (p.name, p.ty)).collect();
+        let projections =
+            crate::hir::polonius::collect_param_borrow_projections(&self.ctx, &param_types);
+        let input_positions: Vec<usize> = projections.iter().map(|(pi, ..)| *pi).collect();
+        let projected_entries: Vec<(Symbol, bool, Option<Symbol>, Vec<Symbol>)> = projections
             .iter()
-            .map(|p| match self.ctx.get(p.ty) {
-                TypeData::Ref {
-                    mutable, lifetime, ..
-                } => (p.name, true, *mutable, *lifetime),
-                _ => (p.name, false, false, None),
+            .map(|(pi, mutable, lifetime, path)| {
+                (params[*pi].name, *mutable, *lifetime, path.clone())
             })
             .collect();
         let return_refs = return_type
             .map(|t| crate::hir::polonius::count_return_refs(&self.ctx, t))
             .unwrap_or(0);
-        let sig = crate::hir::polonius::extract_borrow_signature(&param_refs, return_refs);
-        let param_names: Vec<Symbol> = params.iter().map(|p| p.name).collect();
+        let sig = crate::hir::polonius::extract_borrow_signature_projected(
+            &projected_entries,
+            return_refs,
+        );
         let deriving = crate::hir::polonius::derive_output_origins(body, &param_names);
-        let facts = crate::hir::polonius::signature_facts(&sig, &deriving);
+        let flat_inputs: Vec<usize> = {
+            let mut out = Vec::new();
+            for i in 0..sig.input_borrows.len() {
+                if deriving.contains(&input_positions[i]) {
+                    out.push(i);
+                }
+            }
+            out
+        };
+        let mut facts = if let Some(ret_ty) = return_type {
+            let per = crate::hir::polonius::derive_output_input_indices_per_output(
+                body,
+                &param_names,
+                ret_ty,
+                &self.ctx,
+                &sig,
+                &input_positions,
+            );
+            if per.len() == sig.output_borrows.len() {
+                crate::hir::polonius::signature_facts_per_output(&sig, &per)
+            } else {
+                crate::hir::polonius::signature_facts(&sig, &flat_inputs)
+            }
+        } else {
+            crate::hir::polonius::signature_facts(&sig, &flat_inputs)
+        };
+        facts.param_count = params.len();
+        facts.return_type = return_type;
+        {
+            let mut variances: std::collections::BTreeMap<
+                u32,
+                crate::hir::polonius::RegionVariance,
+            > = std::collections::BTreeMap::new();
+            let n_inputs = facts.input_borrow_mutable.len();
+            for (i, (pi, _, _, _)) in projections.iter().enumerate().take(n_inputs) {
+                let Some(&origin) = facts.universal_region.get(i) else {
+                    continue;
+                };
+                let variance = crate::hir::polonius::region_variance_of_type(
+                    &self.ctx,
+                    params[*pi].ty,
+                );
+                variances
+                    .entry(origin)
+                    .and_modify(|existing| *existing = existing.join(variance))
+                    .or_insert(variance);
+            }
+            let ret_variance = return_type.map_or(
+                crate::hir::polonius::RegionVariance::Covariant,
+                |ty| crate::hir::polonius::region_variance_of_type(&self.ctx, ty),
+            );
+            for &origin in facts.universal_region.iter().skip(n_inputs) {
+                variances
+                    .entry(origin)
+                    .and_modify(|existing| *existing = existing.join(ret_variance))
+                    .or_insert(ret_variance);
+            }
+            facts.origin_variance = variances.into_iter().collect();
+        }
+        facts.def_key = crate::hir::types::SignatureFacts::definition_key(definition_span);
+        if is_method
+            && let Some(receiver) = params.first()
+        {
+            facts.receiver_partial_paths = crate::hir::polonius::derive_view_type(
+                body,
+                receiver.name,
+                receiver.ty,
+                &self.ctx,
+                &[],
+            );
+        }
+        facts.input_partial_paths = projections
+            .iter()
+            .map(|(pi, _, _, path)| {
+                if !path.is_empty() {
+                    return None;
+                }
+                let param = &params[*pi];
+                crate::hir::polonius::derive_view_type(
+                    body,
+                    param.name,
+                    param.ty,
+                    &self.ctx,
+                    &[],
+                )
+            })
+            .collect();
+        facts.output_partial_paths = {
+            let mut out_origins: Vec<u32> = facts
+                .known_placeholder_subset
+                .iter()
+                .map(|&(_, out)| out)
+                .collect();
+            out_origins.sort_unstable();
+            out_origins.dedup();
+            out_origins
+                .into_iter()
+                .map(|out_origin| {
+                    let mut derived: Option<crate::hir::types::ViewType> = None;
+                    let mut whole = false;
+                    let mut any = false;
+                    let n_inputs = facts.input_partial_paths.len();
+                    for &(input_origin, out) in &facts.known_placeholder_subset {
+                        if out != out_origin {
+                            continue;
+                        }
+                        any = true;
+                        let mut matched = false;
+                        for idx in 0..n_inputs {
+                            if facts.universal_region.get(idx).copied() != Some(input_origin) {
+                                continue;
+                            }
+                            matched = true;
+                            let input_view = facts
+                                .input_partial_paths
+                                .get(idx)
+                                .cloned()
+                                .flatten();
+                            match input_view {
+                                None => whole = true,
+                                Some(view) => match derived.as_mut() {
+                                    None => derived = Some(view),
+                                    Some(cur) => {
+                                        cur.merge_from(&view);
+                                    }
+                                },
+                            }
+                        }
+                        if !matched {
+                            let input_view = facts
+                                .input_partial_paths
+                                .get(input_origin as usize)
+                                .cloned()
+                                .flatten();
+                            match input_view {
+                                None => whole = true,
+                                Some(view) => match derived.as_mut() {
+                                    None => derived = Some(view),
+                                    Some(cur) => {
+                                        cur.merge_from(&view);
+                                    }
+                                },
+                            }
+                        }
+                    }
+                    let view = if whole || !any { None } else { derived };
+                    (out_origin, view)
+                })
+                .collect()
+        };
+        let receiver_param = if is_method {
+            params.first().map(|p| (p.name, p.ty))
+        } else {
+            None
+        };
+        let input_params = projections
+            .iter()
+            .map(|(pi, _, _, path)| {
+                if path.is_empty() {
+                    Some((params[*pi].name, params[*pi].ty))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.shared
+            .view_summary_tasks
+            .write()
+            .push(ViewSummaryTask {
+                def_key: facts.def_key,
+                name,
+                is_method,
+                receiver_ty,
+                receiver_param,
+                input_params,
+                body: body.to_vec(),
+            });
         // rustc's dangling-reference rejection: a REFERENCE return
         // that references a LOCAL (non-parameter) place would dangle
         // after the function returns.
@@ -13604,14 +14593,6 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
                 );
             }
         }
-        // The input-borrow POSITIONS (the reference-param indices) — for
-        // the extractor's call-site mapping.
-        let input_positions: Vec<usize> = params
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| matches!(self.ctx.get(p.ty), TypeData::Ref { .. }))
-            .map(|(i, _)| i)
-            .collect();
         // `pre_register_signatures` (AST-level) pushes first,
         // and the consumer `find`-s the FIRST match — so the more precise
         // HIR-level facts would be shadowed by the AST-level entry.  Remove
@@ -13622,8 +14603,12 @@ impl<'a, 'src, 'input: 'a> TypeChecker<'a, 'src, 'input> {
         // to drop the method's A(ρ) facts (the order-dependent
         // cross-function freeze).
         let mut facts_vec = self.shared.signature_facts.write();
-        facts_vec.retain(|(nm, mi, receiver, _, _)| {
-            !(*nm == name && *mi == is_method && *receiver == receiver_ty)
+        facts_vec.retain(|(nm, mi, receiver, _, old_facts)| {
+            if old_facts.def_key != 0 && facts.def_key != 0 {
+                old_facts.def_key != facts.def_key
+            } else {
+                !(*nm == name && *mi == is_method && *receiver == receiver_ty)
+            }
         });
         facts_vec.push((name, is_method, receiver_ty, input_positions, facts));
     }
@@ -14738,6 +15723,19 @@ fn ast_expr_to_scalar(
             Some(ScalarExpr::Sub(Box::new(l), Box::new(r), ArithSem::Wrap))
         }
 
+        // Multiplication: a * b (constant or general; the Bii SMT encoder
+        // handles both NIA and BV, while affine-only fast paths fail closed).
+        crate::ast::Expr::BinaryOp {
+            left,
+            op: crate::ast::BinOp::Mul,
+            right,
+            ..
+        } => {
+            let l = ast_expr_to_scalar(left, vars)?;
+            let r = ast_expr_to_scalar(right, vars)?;
+            Some(ScalarExpr::Mul(Box::new(l), Box::new(r), ArithSem::Wrap))
+        }
+
         // ── Unary negation: -x → 0 - x ──────────────────────────
         // The loop IR has no unary neg node; encode as Sub(0, x).
         crate::ast::Expr::UnaryOp {
@@ -14768,7 +15766,8 @@ fn scalar_uses_signed(e: &crate::hir::loop_ir::ScalarExpr, signed: &[bool]) -> b
         crate::hir::loop_ir::ScalarExpr::Var(i) => signed.get(*i).copied().unwrap_or(false),
         crate::hir::loop_ir::ScalarExpr::Const(_) => false,
         crate::hir::loop_ir::ScalarExpr::Add(l, r, _)
-        | crate::hir::loop_ir::ScalarExpr::Sub(l, r, _) => {
+        | crate::hir::loop_ir::ScalarExpr::Sub(l, r, _)
+        | crate::hir::loop_ir::ScalarExpr::Mul(l, r, _) => {
             scalar_uses_signed(l, signed) || scalar_uses_signed(r, signed)
         }
         crate::hir::loop_ir::ScalarExpr::Ite(_, t, f) => {
@@ -14812,6 +15811,219 @@ fn type_verdict_is_unknown(ctx: &TypeContext<'_>, ty: crate::hir::types::TypeId)
 /// solver defaults it to a Copy primitive, and fail-closing on it would
 /// reject valid aggregates of numeric literals.  Skolem/generic types are
 /// definite (no `Copy` bound) and ARE recorded.
+pub(crate) fn collect_non_copy_binding_ids<'input>(
+    stmts: &[HirStmt<'input>],
+    params: &[HirParam<'input>],
+    ctx: &TypeContext<'input>,
+    defs: &[(crate::ast::Span, Symbol, crate::hir::types::BindingId)],
+    roots: &mut Vec<Symbol>,
+    out: &mut Vec<crate::hir::types::BindingId>,
+) {
+    struct Collector<'a, 'input> {
+        ctx: &'a TypeContext<'input>,
+        found: Vec<(Symbol, crate::ast::Span)>,
+    }
+    impl<'a, 'input> crate::hir::visit::HirVisitor<'input> for Collector<'a, 'input> {
+        fn visit_hir_stmt(&mut self, stmt: &HirStmt<'input>) {
+            if let HirStmt::VariableDef {
+                name: Some(n),
+                ty,
+                span,
+                ..
+            } = stmt
+                && !n.as_str().starts_with('$')
+                && !self.ctx.type_is_copy(*ty)
+                && !type_verdict_is_unknown(self.ctx, *ty)
+            {
+                self.found.push((*n, *span));
+            }
+            crate::hir::visit::walk_hir_stmt(self, stmt);
+        }
+        fn visit_hir_pattern(&mut self, pat: &HirPattern<'input>) {
+            if let HirPattern::Ident(n, ty, span) = pat
+                && !n.as_str().starts_with('$')
+                && !self.ctx.type_is_copy(*ty)
+                && !type_verdict_is_unknown(self.ctx, *ty)
+            {
+                self.found.push((*n, *span));
+            }
+            crate::hir::visit::walk_hir_pattern(self, pat);
+        }
+    }
+    let mut collector = Collector {
+        ctx,
+        found: Vec::new(),
+    };
+    for stmt in stmts {
+        crate::hir::visit::HirVisitor::visit_hir_stmt(&mut collector, stmt);
+    }
+    for param in params {
+        let resolved = ctx.resolve_binding(param.ty);
+        let is_reference = matches!(ctx.get(resolved), TypeData::Ref { .. });
+        if !is_reference
+            && !param.name.as_str().starts_with('$')
+            && !ctx.type_is_copy(param.ty)
+            && !type_verdict_is_unknown(ctx, param.ty)
+        {
+            collector.found.push((param.name, param.span));
+        }
+    }
+    for (sym, span) in collector.found {
+        if !roots.contains(&sym) {
+            roots.push(sym);
+        }
+        let id = defs
+            .iter()
+            .find(|(s, n, _)| {
+                *n == sym
+                    && s.file == span.file
+                    && s.start == span.start
+                    && s.end == span.end
+            })
+            .or_else(|| {
+                defs.iter().find(|(s, n, _)| {
+                    *n == sym
+                        && s.file == span.file
+                        && span.start <= s.start
+                        && s.end <= span.end
+                })
+            });
+        if let Some((_, _, id)) = id
+            && !out.contains(id)
+        {
+            out.push(*id);
+        }
+    }
+}
+
+pub(crate) fn collect_binding_variances<'input>(
+    stmts: &[HirStmt<'input>],
+    params: &[HirParam<'input>],
+    ctx: &TypeContext<'input>,
+    defs: &[(crate::ast::Span, Symbol, crate::hir::types::BindingId)],
+    out: &mut Vec<(
+        crate::hir::types::BindingId,
+        crate::hir::polonius::RegionVariance,
+    )>,
+) {
+    struct Collector {
+        found: Vec<(Symbol, crate::ast::Span, TypeId)>,
+    }
+    impl<'hir> crate::hir::visit::HirVisitor<'hir> for Collector {
+        fn visit_hir_stmt(&mut self, stmt: &HirStmt<'hir>) {
+            if let HirStmt::VariableDef {
+                name: Some(n),
+                ty,
+                span,
+                ..
+            } = stmt
+                && !n.as_str().starts_with('$')
+            {
+                self.found.push((*n, *span, *ty));
+            }
+            crate::hir::visit::walk_hir_stmt(self, stmt);
+        }
+        fn visit_hir_pattern(&mut self, pat: &HirPattern<'hir>) {
+            if let HirPattern::Ident(n, ty, span) = pat
+                && !n.as_str().starts_with('$')
+            {
+                self.found.push((*n, *span, *ty));
+            }
+            crate::hir::visit::walk_hir_pattern(self, pat);
+        }
+    }
+    let mut collector = Collector { found: Vec::new() };
+    for stmt in stmts {
+        crate::hir::visit::HirVisitor::visit_hir_stmt(&mut collector, stmt);
+    }
+    for param in params {
+        if !param.name.as_str().starts_with('$') {
+            collector.found.push((param.name, param.span, param.ty));
+        }
+    }
+    for (sym, span, ty) in collector.found {
+        let id = defs
+            .iter()
+            .find(|(s, n, _)| {
+                *n == sym
+                    && s.file == span.file
+                    && s.start == span.start
+                    && s.end == span.end
+            })
+            .or_else(|| {
+                defs.iter().find(|(s, n, _)| {
+                    *n == sym
+                        && s.file == span.file
+                        && span.start <= s.start
+                        && s.end <= span.end
+                })
+            });
+        if let Some((_, _, id)) = id
+            && !out.iter().any(|(existing, _)| existing == id)
+        {
+            out.push((
+                *id,
+                crate::hir::polonius::region_variance_of_type(ctx, ty),
+            ));
+        }
+    }
+}
+
+/// Collect `(borrow-expression span, variance)` for `&`/`&mut`/`&ro`
+/// expressions while the Phase-A inference bindings are still live.
+pub(crate) fn collect_borrow_expr_variances<'input>(
+    stmts: &[HirStmt<'input>],
+    ctx: &TypeContext<'input>,
+    out: &mut Vec<(crate::ast::Span, crate::hir::polonius::RegionVariance)>,
+) {
+    struct Collector<'a, 'input> {
+        ctx: &'a TypeContext<'input>,
+        out: &'a mut Vec<(crate::ast::Span, crate::hir::polonius::RegionVariance)>,
+    }
+    impl<'a, 'input> crate::hir::visit::HirVisitor<'input> for Collector<'a, 'input> {
+        fn visit_hir_expr(&mut self, expr: &HirExpr<'input>) {
+            if let HirExpr::UnaryOp {
+                op: crate::ast::UnaryOp::Ref
+                | crate::ast::UnaryOp::RefMut
+                | crate::ast::UnaryOp::Ro,
+                ty,
+                span,
+                ..
+            } = expr
+            {
+                self.out.push((
+                    *span,
+                    crate::hir::polonius::region_variance_of_type(self.ctx, *ty),
+                ));
+            }
+            crate::hir::visit::walk_hir_expr(self, expr);
+        }
+    }
+    let mut collector = Collector { ctx, out };
+    for stmt in stmts {
+        crate::hir::visit::HirVisitor::visit_hir_stmt(&mut collector, stmt);
+    }
+}
+
+pub(crate) fn extend_non_copy_roots_with_params<'input>(
+    params: &[HirParam<'input>],
+    ctx: &TypeContext<'input>,
+    out: &mut Vec<Symbol>,
+) {
+    for param in params {
+        let resolved = ctx.resolve_binding(param.ty);
+        let is_reference = matches!(ctx.get(resolved), TypeData::Ref { .. });
+        if !is_reference
+            && !param.name.as_str().starts_with('$')
+            && !ctx.type_is_copy(param.ty)
+            && !type_verdict_is_unknown(ctx, param.ty)
+            && !out.contains(&param.name)
+        {
+            out.push(param.name);
+        }
+    }
+}
+
 pub(crate) fn collect_non_copy_roots<'input>(
     stmts: &[HirStmt<'input>],
     ctx: &TypeContext<'input>,
@@ -14936,6 +16148,7 @@ pub(crate) fn pre_register_signatures<'src, 'input, 'a>(
     /// One registry slot, before its facts have been computed.
     struct Slot {
         key: FnId,
+        def_key: u64,
         name: Symbol,
         is_method: bool,
         receiver: Option<crate::hir::types::TypeId>,
@@ -14948,6 +16161,7 @@ pub(crate) fn pre_register_signatures<'src, 'input, 'a>(
         match item {
             crate::ast::Item::FunctionDef {
                 name,
+                span,
                 // The comptime functions are compile-time — they never
                 // exist at runtime (SYNTAX.md §const — "never exist at
                 // runtime"), so they do NOT participate in the runtime
@@ -14960,6 +16174,7 @@ pub(crate) fn pre_register_signatures<'src, 'input, 'a>(
                     item: i,
                     method: None,
                 },
+                def_key: crate::hir::types::SignatureFacts::definition_key(*span),
                 name: *name,
                 is_method: false,
                 receiver: None,
@@ -14981,6 +16196,7 @@ pub(crate) fn pre_register_signatures<'src, 'input, 'a>(
                             item: i,
                             method: Some(j),
                         },
+                        def_key: crate::hir::types::SignatureFacts::definition_key(m.span),
                         name: m.name,
                         is_method: true,
                         receiver: receiver_ty,
@@ -15046,12 +16262,14 @@ pub(crate) fn pre_register_signatures<'src, 'input, 'a>(
             // owns its entries, so publish clones of the borrowed fields.
             // This is the one explicit clone the arena conversion adds —
             // the cache hit path itself is a bare pointer copy.
+            let mut registry_facts = f.facts.clone();
+            registry_facts.def_key = slot.def_key;
             checker.shared.signature_facts.write().push((
                 slot.name,
                 slot.is_method,
                 slot.receiver,
                 f.input_positions.clone(),
-                f.facts.clone(),
+                registry_facts,
             ));
         }
     }
@@ -15120,6 +16338,59 @@ fn collect_ref_lifetimes(ty: TypeId, ctx: &crate::hir::types::TypeContext) -> Ve
         _ => {}
     }
     out
+}
+
+/// Collect implicit nested-reference outlives bounds from a type
+/// (`&'a &'b T` implies `'b: 'a` — the inner reference must outlive the
+/// enclosing borrow; Borrow Calculus, arXiv:2612.35978 §2/§3).  These are
+/// well-formedness/implied bounds, so they join the signature `where`
+/// graph as GIVEN edges (they are not body-collected obligations).
+fn collect_nested_lifetime_outlives(
+    ty: TypeId,
+    ctx: &crate::hir::types::TypeContext,
+    out: &mut Vec<(Symbol, Symbol)>,
+) {
+    use crate::hir::types::TypeData;
+    fn walk(
+        ty: TypeId,
+        ctx: &crate::hir::types::TypeContext,
+        enclosing: Option<Symbol>,
+        out: &mut Vec<(Symbol, Symbol)>,
+        seen: &mut Vec<TypeId>,
+        depth: usize,
+    ) {
+        if depth > 32 {
+            return;
+        }
+        let resolved = ctx.resolve_binding(ty);
+        if seen.contains(&resolved) {
+            return;
+        }
+        seen.push(resolved);
+        match ctx.get(resolved) {
+            TypeData::Ref { lifetime, ty: inner, .. } => {
+                if let (Some(inner_lt), Some(outer_lt)) = (*lifetime, enclosing) {
+                    if inner_lt != outer_lt {
+                        out.push((inner_lt, outer_lt));
+                    }
+                }
+                let next = lifetime.or(enclosing);
+                walk(*inner, ctx, next, out, seen, depth + 1);
+            }
+            // Function-pointer parameter lifetimes are contravariant and
+            // not data containment; do not synthesize an outlives bound
+            // from a function type nested inside a reference.
+            TypeData::Fn { .. } => {}
+            _ => {
+                crate::hir::types::visit_type_children(resolved, ctx, &mut |child| {
+                    walk(child, ctx, enclosing, out, seen, depth + 1);
+                });
+            }
+        }
+        seen.pop();
+    }
+    let mut seen = Vec::new();
+    walk(ty, ctx, None, out, &mut seen, 0);
 }
 
 /// Reachability in the GIVEN outlives graph: does `a` provably outlive

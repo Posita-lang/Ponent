@@ -12,7 +12,7 @@ use crate::lexer::literal::{
 use crate::symbol::Symbol;
 use smallvec::smallvec;
 
-impl<'src, 'input> Parser<'src, 'input> {
+impl<'src, 'input, A: ParseArenaSource<'input>> Parser<'src, 'input, A> {
     // -------------------------------------------------------------------------
     // Expression entry
     // -------------------------------------------------------------------------
@@ -90,7 +90,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E006)
                 .with_help("the parser reached its recursion limit — the type/structure may be deeply nested or self-referential")
                 .with_suggestion("try breaking up deeply nested structures, or use less complex type expressions")
-                .with_span(self.span()));
+                .with_span(self.current_span()));
         }
         let result = self.parse_expr_bp_inner(min_bp, bump);
         self.recursion_depth -= 1;
@@ -206,7 +206,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Expr<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         match self.peek() {
             Some(Token::IntLiteral(_))
             | Some(Token::HexLiteral(_))
@@ -222,7 +222,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 if matches!(self.peek(), Some(Token::Colon)) {
                     self.advance();
                     let ty = self.parse_type(bump)?;
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     Ok(Expr::TypeAnnotated {
                         expr: Self::alloc_shared(bump, expr),
                         ty: Self::alloc_shared(bump, ty),
@@ -237,7 +237,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.advance();
                 if matches!(self.peek(), Some(Token::RParen)) {
                     self.advance();
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     return Ok(Expr::Tuple(
                         Self::alloc_slice(bump, &[]),
                         Span::new(self.file_id, start, end),
@@ -248,7 +248,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     self.advance();
                     let ty = self.parse_type(bump)?;
                     self.expect(Token::RParen)?;
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     Ok(Expr::TypeAnnotated {
                         expr: Self::alloc_shared(bump, expr),
                         ty: Self::alloc_shared(bump, ty),
@@ -269,7 +269,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         }
                     }
                     self.expect(Token::RParen)?;
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     Ok(Expr::Tuple(
                         exprs.into_bump_slice(),
                         Span::new(self.file_id, start, end),
@@ -295,7 +295,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         break;
                     }
                 }
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::Array(
                     exprs.into_bump_slice(),
                     Span::new(self.file_id, start, end),
@@ -326,7 +326,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         Token::Percent => Symbol::intern("%"),
                         _ => unreachable!(),
                     };
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     Ok(Expr::Ident(op_name, Span::new(self.file_id, start, end)))
                 } else {
                     match self.advance().ok_or_else(|| Diagnostic::error("unexpected token")
@@ -339,29 +339,29 @@ impl<'src, 'input> Parser<'src, 'input> {
                             // `-rect.width` = `-(rect.width)`, `-x[0]` =
                             // `-(x[0])` — the same rule the `&` arm states.
                             let expr = self.parse_expr_bp(18, bump)?;
-                            let end = self.span().end;
+                            let end = self.last_span().end;
                             Ok(Expr::UnaryOp { op: UnaryOp::Neg, expr: Self::alloc_shared(bump, expr), span: Span::new(self.file_id, start, end) })
                         }
                         Token::Star => {
                             let expr = self.parse_expr_bp(18, bump)?;
-                            let end = self.span().end;
+                            let end = self.last_span().end;
                             Ok(Expr::UnaryOp { op: UnaryOp::Deref, expr: Self::alloc_shared(bump, expr), span: Span::new(self.file_id, start, end) })
                         }
                         _ => Err(Diagnostic::error("unexpected operator in expression")
                             .with_code_str(ErrCode::E007)
                             .with_help("this operator is not valid at this position — check for missing operands or extra operators")
-                            .with_span(self.span())),
+                            .with_span(self.current_span())),
                     }
                 }
             }
             Some(Token::If) => self.parse_if_expr(bump),
             Some(Token::Task) => {
-                let start = self.span().start;
+                let start = self.current_span().start;
                 self.advance();
                 self.expect(Token::LBrace)?;
                 let body = self.parse_block(bump)?;
                 self.expect(Token::RBrace)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::Task {
                     body,
                     span: Span::new(self.file_id, start, end),
@@ -372,7 +372,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.advance();
                 self.expect(Token::With)?;
                 let expr = self.parse_expr(bump)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::LeaveWith {
                     expr: Self::alloc_shared(bump, expr),
                     is_return: false,
@@ -393,7 +393,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 } else {
                     None
                 };
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::LeaveWith {
                     expr: value.unwrap_or_else(|| {
                         Self::alloc_shared(
@@ -411,7 +411,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             Some(Token::Await) => {
                 self.advance();
                 let expr = self.parse_expr(bump)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::Await {
                     expr: Self::alloc_shared(bump, expr),
                     span: Span::new(self.file_id, start, end),
@@ -422,7 +422,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.expect(Token::LParen)?;
                 let expr = self.parse_expr(bump)?;
                 self.expect(Token::RParen)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::PolyBox {
                     expr: Self::alloc_shared(bump, expr),
                     scheme: None,
@@ -434,7 +434,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.expect(Token::LParen)?;
                 let expr = self.parse_expr(bump)?;
                 self.expect(Token::RParen)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::PolyUnbox {
                     expr: Self::alloc_shared(bump, expr),
                     scheme: None,
@@ -446,7 +446,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.expect(Token::LParen)?;
                 let expr = self.parse_expr(bump)?;
                 self.expect(Token::RParen)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::Old(
                     Self::alloc_shared(bump, expr),
                     Span::new(self.file_id, start, end),
@@ -457,7 +457,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             // expression; the checker binds that symbol to the return type.
             Some(Token::Codomain) => {
                 self.advance();
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::Ident(
                     crate::symbol::Symbol::intern("codomain"),
                     Span::new(self.file_id, start, end),
@@ -470,7 +470,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 // stops before range/catch (lbp 1): `not a or b` is
                 // `not (a or b)`, `not a .. b` is `(not a) .. b`.
                 let expr = self.parse_expr_bp(2, bump)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::UnaryOp {
                     op: UnaryOp::Not,
                     expr: Self::alloc_shared(bump, expr),
@@ -481,7 +481,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.advance();
                 // Same postfix-inclusive operand as `&`, `-` and `*`.
                 let expr = self.parse_expr_bp(18, bump)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::UnaryOp {
                     op: UnaryOp::BitNot,
                     expr: Self::alloc_shared(bump, expr),
@@ -511,7 +511,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 // borrow wraps the whole index/field/call — mirroring
                 // rustc's `parse_expr_borrow` → `parse_expr_prefix`.
                 let expr = self.parse_expr_bp(18, bump)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::UnaryOp {
                     op: if read_only {
                         UnaryOp::Ro
@@ -528,7 +528,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.advance();
                 // `move x.f` moves `x.f`, not `(move x).f`.
                 let expr = self.parse_expr_bp(18, bump)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::Move(
                     Self::alloc_shared(bump, expr),
                     Span::new(self.file_id, start, end),
@@ -539,7 +539,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.expect(Token::LBrace)?;
                 let body = self.parse_block(bump)?;
                 self.expect(Token::RBrace)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::UnsafeBlock {
                     body,
                     span: Span::new(self.file_id, start, end),
@@ -556,7 +556,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     self.expect(Token::RBrace)?;
                     Ok(Expr::Block(
                         body,
-                        Span::new(self.file_id, start, self.span().end),
+                        Span::new(self.file_id, start, self.last_span().end),
                     ))
                 } else {
                     self.parse_struct_lit(vec![], Vec::new(), start, bump)
@@ -596,7 +596,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             quantifier
                         ))
                         .with_suggestion("try `forall i in 0..n: arr[i] > 0`")
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                     }
                     None => {
                         return Err(Diagnostic::error(format!(
@@ -605,14 +605,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                         ))
                         .with_code_str(ErrCode::E002)
                         .with_help("quantified expression is incomplete")
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                     }
                 };
                 self.expect(Token::In)?;
                 let range = self.parse_expr(bump)?;
                 self.expect(Token::Colon)?;
                 let body = self.parse_expr(bump)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::Quantified {
                     quantifier,
                     binder,
@@ -630,11 +630,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                             "expected built-in name after `@`, found {:?}",
                             tok
                         ))
-                        .with_span(self.span()));
+                        .with_span(self.current_span()));
                     }
                     None => {
                         return Err(Diagnostic::error("unexpected end of input after `@`")
-                            .with_span(self.span()));
+                            .with_span(self.current_span()));
                     }
                 };
                 if name.eq_str("typeInfo") {
@@ -642,7 +642,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     self.expect(Token::LParen)?;
                     let ty = self.parse_type(bump)?;
                     self.expect(Token::RParen)?;
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     Ok(Expr::TypeInfo(
                         Self::alloc_shared(bump, ty),
                         Span::new(self.file_id, start, end),
@@ -662,20 +662,20 @@ impl<'src, 'input> Parser<'src, 'input> {
                                     "@compile_error expects a string literal argument, e.g. `@compile_error(\"message\")` — {}",
                                     e
                                 ))
-                                .with_span(self.span()))
+                                .with_span(self.current_span()))
                             }
                         },
                         _ => return Err(Diagnostic::error("@compile_error expects a string literal argument, e.g. `@compile_error(\"message\")`")
-                            .with_span(self.span())),
+                            .with_span(self.current_span())),
                     };
                     self.expect(Token::RParen)?;
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     Ok(Expr::CompileError(
                         bump.alloc_str(&msg),
                         Span::new(self.file_id, start, end),
                     ))
                 } else {
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     Ok(Expr::Ident(
                         Symbol::intern_prefixed('@', name.as_str()),
                         Span::new(self.file_id, start, end),
@@ -685,7 +685,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             _ => {
                 let mut diag = Diagnostic::error("expected expression")
                     .with_code_str(ErrCode::E007)
-                    .with_span(self.span());
+                    .with_span(self.current_span());
                 if let Some(Token::Semicolon) = self.peek() {
                     diag = diag
                         .with_help("remove this extra semicolon")
@@ -718,7 +718,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         bump: &'input bumpalo::Bump,
     ) -> Result<Expr<'input>, Diagnostic<'src>> {
         self.advance();
-        let end = self.span().end;
+        let end = self.last_span().end;
         let span = Span::new(self.file_id, start, end);
         // Radix from the token's prefix.  The regexes pin lowercase
         // `0x`/`0b` for the hex/bin variants; the uppercase arms are
@@ -772,7 +772,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             // must satisfy both `Int<32>` and `T`.
             self.advance();
             let outer_ty = self.parse_type(bump)?;
-            let end = self.span().end;
+            let end = self.last_span().end;
             Ok(Expr::TypeAnnotated {
                 expr: Self::alloc_shared(bump, annotated),
                 ty: Self::alloc_shared(bump, outer_ty),
@@ -810,14 +810,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_suggestion(
                     "use a valid identifier like `x`, `acc`, or `item` for the closure parameter",
                 )
-                .with_span(self.span())),
+                .with_span(self.current_span())),
                 None => return Err(Diagnostic::error("unexpected end of file in closure")
                     .with_code_str(ErrCode::E002)
                     .with_help("closure definition is incomplete — expected `| ... | { ... }`")
                     .with_suggestion(
                         "close the closure with `| { body }` or add parameters: `|x, y| { ... }`",
                     )
-                    .with_span(self.span())),
+                    .with_span(self.current_span())),
             };
             let ty = if matches!(self.peek(), Some(Token::Colon)) {
                 self.advance();
@@ -829,7 +829,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 name,
                 ty,
                 default: None,
-                span: self.span(),
+                span: self.last_span(),
             });
             if matches!(self.peek(), Some(Token::Comma)) {
                 self.advance();
@@ -858,7 +858,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 &[&*bump.alloc(Stmt::Expression(Self::alloc_shared(bump, expr)))],
             )
         };
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Expr::Closure {
             params: params.into_bump_slice(),
             // A closure is rare; keeping its return type inline widened every expression node.
@@ -886,11 +886,18 @@ impl<'src, 'input> Parser<'src, 'input> {
         path.push(name);
         let mut generic_args: Option<Vec<GenericArg<'input>>> = None;
         if matches!(self.peek(), Some(Token::Lt)) {
+            let generic_lt_adjacent = {
+                let name_span = self.last_span();
+                let lt_span = self.current_span();
+                name_span.end == lt_span.start
+            };
             let cp = self.checkpoint();
             self.advance();
             match self.parse_generic_arg_list(bump) {
                 Ok(args)
-                    if matches!(self.peek(), Some(Token::ColonColon) | Some(Token::LBrace)) =>
+                    if matches!(self.peek(), Some(Token::ColonColon) | Some(Token::LBrace))
+                        || (matches!(self.peek(), Some(Token::LParen))
+                            && generic_lt_adjacent) =>
                 {
                     generic_args = Some(args);
                 }
@@ -908,7 +915,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             "`::` must be followed by an identifier — e.g. `std::collections::HashMap`",
                         )
                         .with_suggestion("add an identifier after `::`, e.g. `MyModule::MyType`")
-                        .with_span(self.span())),
+                        .with_span(self.current_span())),
                 },
                 None => return Err(Diagnostic::error("expected identifier after '::'")
                     .with_code_str(ErrCode::E004)
@@ -916,7 +923,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         "`::` must be followed by an identifier — e.g. `std::collections::HashMap`",
                     )
                     .with_suggestion("add an identifier after `::`, e.g. `MyModule::MyType`")
-                    .with_span(self.span())),
+                    .with_span(self.current_span())),
             }
         }
         let restrict = self
@@ -933,7 +940,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     "`layout_of` requires `!` suffix — use `layout_of!(Type)`",
                 )
                 .with_code_str(ErrCode::E001)
-                .with_span(Span::new(self.file_id, start, self.span().end))
+                .with_span(Span::new(self.file_id, start, self.last_span().end))
                 .with_help(format!(
                     "`layout_of` is a comptime intrinsic; add `!` before `(` (found `{}`)",
                     found
@@ -944,7 +951,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             self.expect(Token::LParen)?;
             let ty = self.parse_type(bump)?;
             self.expect(Token::RParen)?;
-            let end = self.span().end;
+            let end = self.last_span().end;
             return Ok(Expr::LayoutOf(
                 Self::alloc_shared(bump, ty),
                 Span::new(self.file_id, start, end),
@@ -957,7 +964,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
             Some(Token::LParen) => {
                 if let Some(args) = generic_args {
-                    let span = Span::new(self.file_id, start, self.span().end);
+                    let span = Span::new(self.file_id, start, self.last_span().end);
                     let callee = Expr::GenericPath(
                         bump.alloc_slice_clone(&path),
                         bump.alloc_slice_clone(&args),
@@ -969,7 +976,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     let enum_path = vec![path[0]];
                     self.parse_enum_lit(enum_path, variant, start, bump)
                 } else if path.len() >= 2 {
-                    let span = Span::new(self.file_id, start, self.span().end);
+                    let span = Span::new(self.file_id, start, self.last_span().end);
                     let callee = Expr::Path(bump.alloc_slice_clone(&path), span);
                     self.parse_call(callee, start, bump)
                 } else {
@@ -978,7 +985,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             path.into_iter()
                                 .next()
                                 .expect("expected at least one path segment"),
-                            Span::new(self.file_id, start, self.span().start),
+                            Span::new(self.file_id, start, self.current_span().start),
                         ),
                         start,
                         bump,
@@ -987,7 +994,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
             _ => {
                 if let Some(args) = generic_args {
-                    let span = Span::new(self.file_id, start, self.span().end);
+                    let span = Span::new(self.file_id, start, self.last_span().end);
                     Ok(Expr::GenericPath(
                         bump.alloc_slice_clone(&path),
                         bump.alloc_slice_clone(&args),
@@ -995,7 +1002,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     ))
                 } else if path.len() >= 2 {
                     let variant = path.pop().expect("Enum pattern must have a variant");
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     Ok(Expr::EnumLit {
                         path: bump.alloc_slice_clone(&path),
                         variant,
@@ -1007,7 +1014,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         path.into_iter()
                             .next()
                             .expect("expected at least one path segment"),
-                        Span::new(self.file_id, start, self.span().end),
+                        Span::new(self.file_id, start, self.last_span().end),
                     ))
                 }
             }
@@ -1037,7 +1044,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E004)
                 .with_help("struct literal fields must have a name — e.g. `Point { x = 1, y = 2 }`")
                 .with_suggestion("add a field name followed by `= <value>`, e.g. `field = value`")
-                .with_span(self.span())),
+                .with_span(self.current_span())),
                 None => {
                     return Err(
                         Diagnostic::error("unexpected end of file in struct literal")
@@ -1046,7 +1053,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 "struct literal is incomplete — expected a field name or `}`",
                             )
                             .with_suggestion("close the struct with `}` or add more fields")
-                            .with_span(self.span()),
+                            .with_span(self.current_span()),
                     );
                 }
             };
@@ -1060,7 +1067,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 break;
             }
         }
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Expr::StructLit {
             path: bump.alloc_slice_clone(&path),
             args: bump.alloc_slice_clone(&generic_args),
@@ -1079,7 +1086,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         self.expect(Token::LParen)?;
         if matches!(self.peek(), Some(Token::RParen)) {
             self.advance();
-            let end = self.span().end;
+            let end = self.last_span().end;
             return Ok(Expr::EnumLit {
                 path: bump.alloc_slice_clone(&path),
                 variant,
@@ -1103,7 +1110,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 }
             }
             self.expect(Token::RParen)?;
-            let end = self.span().end;
+            let end = self.last_span().end;
             // The callee is the **whole** path: `A::B(x, y)` used to build
             // `Call { callee: Path([A]) }`, silently dropping `B` and pointing the checker at the
             // wrong symbol.  `path` here is every segment before the variant.
@@ -1122,7 +1129,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             });
         }
         self.expect(Token::RParen)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Expr::EnumLit {
             path: bump.alloc_slice_clone(&path),
             variant,
@@ -1155,7 +1162,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             }
         }
         self.expect(Token::RParen)?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Expr::Call {
             callee: Self::alloc_shared(bump, callee),
             args: args.into_bump_slice(),
@@ -1172,14 +1179,14 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Expr<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         let token = self.advance().ok_or_else(|| {
             Diagnostic::error("unexpected token")
                 .with_code_str(ErrCode::E003)
                 .with_help("expected a literal value (number, string, char, bool, or byte string)")
                 .with_span(Span::new(self.file_id, 0, 0))
         })?;
-        let end = self.span().end;
+        let end = self.last_span().end;
         let span = Span::new(self.file_id, start, end);
         // The token carries the raw source slice; parsing happens HERE, at
         // consumption time.  A malformed literal surfaces exactly where (and
@@ -1290,7 +1297,9 @@ impl<'src, 'input> Parser<'src, 'input> {
         bp: u8,
         bump: &'input bumpalo::Bump,
     ) -> Result<Expr<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        // Every infix/postfix form extends the existing lhs; using the
+        // operator lookahead here would drop the left operand from the span.
+        let start = lhs.span().start;
         match self.peek() {
             Some(Token::Bang) => {
                 if matches!(lhs, Expr::Ident(..) | Expr::Path(..))
@@ -1314,19 +1323,19 @@ impl<'src, 'input> Parser<'src, 'input> {
                         callee: Self::alloc_shared(bump, lhs),
                         args: args.into_bump_slice(),
                         comptime: true,
-                        span: Span::new(self.file_id, start, self.span().end),
+                        span: Span::new(self.file_id, start, self.last_span().end),
                     })
                 } else {
                     Err(Diagnostic::error("unexpected !")
                         .with_code_str(ErrCode::E007)
                         .with_help("`!` as a postfix operator is only used for comptime calls — e.g. `func!()`")
                         .with_suggestion("use `func!()` for comptime calls, or remove the `!`")
-                        .with_span(self.span()))
+                        .with_span(self.current_span()))
                 }
             }
             Some(Token::Question) => {
                 self.advance();
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::Try {
                     expr: Self::alloc_shared(bump, lhs),
                     span: Span::new(self.file_id, start, end),
@@ -1361,7 +1370,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     }
                     _ => None,
                 };
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Expr::Cast {
                     expr: Self::alloc_shared(bump, lhs),
                     ty: Self::alloc_shared(bump, ty),
@@ -1495,7 +1504,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     start: Some(Self::alloc_shared(bump, lhs)),
                     end,
                     inclusive: false,
-                    span: Span::new(self.file_id, start, self.span().end),
+                    span: Span::new(self.file_id, start, self.last_span().end),
                 })
             }
             Some(Token::DotDotEq) => {
@@ -1505,7 +1514,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     start: Some(Self::alloc_shared(bump, lhs)),
                     end: Some(Self::alloc_shared(bump, end)),
                     inclusive: true,
-                    span: Span::new(self.file_id, start, self.span().end),
+                    span: Span::new(self.file_id, start, self.last_span().end),
                 })
             }
             Some(Token::LParen) => {
@@ -1526,7 +1535,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     callee: Self::alloc_shared(bump, lhs),
                     args: args.into_bump_slice(),
                     comptime: false,
-                    span: Span::new(self.file_id, start, self.span().end),
+                    span: Span::new(self.file_id, start, self.last_span().end),
                 })
             }
             Some(Token::LBracket) => {
@@ -1536,7 +1545,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 Ok(Expr::Index {
                     base: Self::alloc_shared(bump, lhs),
                     index: Self::alloc_shared(bump, index),
-                    span: Span::new(self.file_id, start, self.span().end),
+                    span: Span::new(self.file_id, start, self.last_span().end),
                 })
             }
             Some(Token::Dot) => {
@@ -1552,13 +1561,13 @@ impl<'src, 'input> Parser<'src, 'input> {
                         Ok(Expr::UnaryOp {
                             op: crate::ast::UnaryOp::Ro,
                             expr: Self::alloc_shared(bump, lhs),
-                            span: Span::new(self.file_id, start, self.span().end),
+                            span: Span::new(self.file_id, start, self.last_span().end),
                         })
                     } else {
                         Ok(Expr::FieldAccess {
                             base: Self::alloc_shared(bump, lhs),
                             field,
-                            span: Span::new(self.file_id, start, self.span().end),
+                            span: Span::new(self.file_id, start, self.last_span().end),
                         })
                     }
                 } else {
@@ -1566,7 +1575,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_code_str(ErrCode::E004)
                         .with_help("`.` must be followed by a field name — e.g. `object.field`")
                         .with_suggestion("add a field name after `.`, or remove the `.`")
-                        .with_span(self.span()))
+                        .with_span(self.current_span()))
                 }
             }
             Some(Token::Apostrophe) => {
@@ -1575,14 +1584,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                     Ok(Expr::AttrAccess {
                         base: Self::alloc_shared(bump, lhs),
                         attr,
-                        span: Span::new(self.file_id, start, self.span().end),
+                        span: Span::new(self.file_id, start, self.last_span().end),
                     })
                 } else {
                     Err(Diagnostic::error("expected attribute name after '''")
                         .with_code_str(ErrCode::E004)
                         .with_help("`'` must be followed by an attribute name — e.g. `object'attr`")
                         .with_suggestion("add an attribute name after `'`, or remove the `'`")
-                        .with_span(self.span()))
+                        .with_span(self.current_span()))
                 }
             }
             Some(Token::Catch) => {
@@ -1594,7 +1603,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         self.advance();
                         break;
                     }
-                    let branch_start = self.span().start;
+                    let branch_start = self.current_span().start;
                     self.expect(Token::Pipe)?;
                     let pattern = self.parse_pattern(bump)?;
                     let bind = if matches!(self.peek(), Some(Token::As)) {
@@ -1605,7 +1614,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 .with_code_str(ErrCode::E004)
                                 .with_help("`as` in a catch pattern must be followed by a binding name — e.g. `|NetworkError as e|`")
                                 .with_suggestion("add a capture variable name after `as`, like `|Pattern as var_name|`")
-                                .with_span(self.span())),
+                                .with_span(self.current_span())),
                         }
                     } else {
                         None
@@ -1631,13 +1640,13 @@ impl<'src, 'input> Parser<'src, 'input> {
                         pattern,
                         bind,
                         body,
-                        span: Span::new(self.file_id, branch_start, self.span().end),
+                        span: Span::new(self.file_id, branch_start, self.last_span().end),
                     });
                 }
                 Ok(Expr::Catch {
                     expr: Self::alloc_shared(bump, lhs),
                     branches: branches.into_bump_slice(),
-                    span: Span::new(self.file_id, start, self.span().end),
+                    span: Span::new(self.file_id, start, self.last_span().end),
                 })
             }
             _ => unreachable!(),
@@ -1657,7 +1666,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             left: Self::alloc_shared(bump, lhs),
             op,
             right: Self::alloc_shared(bump, rhs),
-            span: Span::new(self.file_id, start, self.span().end),
+            span: Span::new(self.file_id, start, self.last_span().end),
         })
     }
 
@@ -1688,7 +1697,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         let mut links: Vec<Link<'input>> = Vec::new();
         let mut else_block: Option<&'input [&'input Stmt<'input>]> = None;
         loop {
-            let span_start = self.span().start;
+            let span_start = self.current_span().start;
             self.advance(); // consume `if`
             if matches!(self.peek(), Some(Token::Let)) {
                 self.advance();
@@ -1740,7 +1749,7 @@ impl<'src, 'input> Parser<'src, 'input> {
             break;
         }
 
-        let overall_end = self.span().end;
+        let overall_end = self.last_span().end;
         let mut tail = else_block;
         let mut result: Option<Expr<'input>> = None;
         for (index, link) in links.into_iter().enumerate().rev() {
@@ -1798,7 +1807,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Expr<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         self.advance();
         let scrutinee = self.with_restrictions(ParseRestrictions::NO_STRUCT_LITERAL, |this| {
             this.parse_expr(bump)
@@ -1810,7 +1819,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 self.advance();
                 break;
             }
-            let arm_start = self.span().start;
+            let arm_start = self.current_span().start;
             let pattern = self.parse_or_pattern(bump)?;
             let guard = if matches!(self.peek(), Some(Token::If)) {
                 self.advance();
@@ -1827,7 +1836,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 pattern,
                 guard,
                 body,
-                span: Span::new(self.file_id, arm_start, self.span().end),
+                span: Span::new(self.file_id, arm_start, self.last_span().end),
             });
             if matches!(self.peek(), Some(Token::Comma)) {
                 self.advance();
@@ -1837,7 +1846,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 break;
             }
         }
-        let end = self.span().end;
+        let end = self.last_span().end;
         Ok(Expr::Match {
             scrutinee: Self::alloc_shared(bump, scrutinee),
             arms: arms.into_bump_slice(),

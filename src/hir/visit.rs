@@ -594,6 +594,7 @@ mod smoke_tests {
             ty: ty0,
             span: crate::ast::DUMMY_SPAN,
             comptime: false,
+            call_kind: crate::hir::hir::CallKind::Direct,
         };
 
         let mut counter = ExprCounter {

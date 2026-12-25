@@ -7,6 +7,8 @@ impl<'input> TypeContext<'input> {
     pub fn begin_transaction(&mut self) {
         self.transaction_stack.push(Vec::new());
         self.opaque_hidden_undo.push(Vec::new());
+        self.lifetime_transaction_stack
+            .push(self.lifetime_constraints.clone());
     }
 
     /// Return the current transaction nesting depth.
@@ -34,6 +36,7 @@ impl<'input> TypeContext<'input> {
         {
             parent_log.extend(committed_opaque_log);
         }
+        let _ = self.lifetime_transaction_stack.pop();
         // κ cache and type_flags may be invalidated by binding changes
         // across transaction boundaries.
         self.kappa_cache.clear();
@@ -78,6 +81,9 @@ impl<'input> TypeContext<'input> {
                     None => opaque.remove(&key),
                 };
             }
+        }
+        if let Some(snapshot) = self.lifetime_transaction_stack.pop() {
+            self.lifetime_constraints = snapshot;
         }
         self.unify_seen.clear();
         self.kappa_cache.clear();

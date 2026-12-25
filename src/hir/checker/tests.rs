@@ -417,6 +417,37 @@ fn test_dangling_return_rejected() {
     );
 }
 
+/// Nested-reference well-formedness implies `'b: 'a` for
+/// `&'a &'b T`: returning the inner reference as `&'a` must be accepted
+/// without a redundant `where 'b: 'a` bound.  This is the data-containment
+/// rule formalized by Borrow Calculus (arXiv:2612.35978).
+#[test]
+fn test_lifetime_nested_ref_implied_outlives_accepts() {
+    let result = check_source(
+        "def nested<'a, 'b>(x: &'a &'b Int<32>) -> &'a Int<32> {
+             return *x;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "nested &'a &'b implies 'b: 'a and must accept returning *x as &'a: {:?}",
+        result.err()
+    );
+    // Control: the implied edge is `'b: 'a` (inner outlives outer), NOT
+    // `'a: 'b`.  A body that requires the reverse direction must remain
+    // rejected even though the nested parameter is well-formed.
+    let reverse = check_source(
+        "def nested_rev<'a, 'b>(x: &'a Int<32>, y: &'a &'b Int<32>) -> &'b Int<32> {
+             return x;
+         }",
+    );
+    assert!(
+        reverse.is_err(),
+        "only 'b: 'a is implied for &'a &'b T; returning an outer ref as &'b must be rejected: {:?}",
+        reverse
+    );
+}
+
 /// mapping.
 #[test]
 fn test_explicit_lifetime_end_to_end() {
@@ -4181,6 +4212,48 @@ mod test_regex {
         );
     }
 
+    #[test]
+    fn test_strict_mode_rejects_comptime_test_as_trust_proof() {
+        // SYNTAX.md trust-boundary update: @comptime_test is supplementary
+        // evidence (a refutation gate), never a verifier.  It must not
+        // discharge the strict-mode @trusted proof obligation.
+        let result = check_strict(
+            "@trusted
+             @comptime_test
+             def trusted_tested() -> ()
+                 requires true
+                 ensures true
+             { }
+             def main() -> Int<32> { return 0; }",
+        );
+        let errors = result.expect_err(
+            "@comptime_test must not discharge the strict @trusted proof obligation",
+        );
+        assert!(
+            errors.iter().any(|m| m.contains("@link_proof")),
+            "the rejection must require @link_proof or an internal proof: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_strict_mode_accepts_link_proof_trusted() {
+        // Control: @link_proof plus contracts still satisfies strict mode.
+        let result = check_strict(
+            "@link_proof(\"proof.coq\", \"sha256:deadbeef\")
+             @trusted
+             def trusted_proven() -> Int<32>
+                 requires true
+                 ensures true
+             { return 1; }
+             def main() -> Int<32> { return 0; }",
+        );
+        assert!(
+            result.is_ok(),
+            "strict mode must accept @trusted with @link_proof and contracts: {:?}",
+            result.err()
+        );
+    }
+
     /// `dyn Trait` is rejected in STRICT mode outside
     /// `@trusted` code (SYNTAX.md §Dynamic Dispatch) — the fail-closed
     /// gate in the DynTrait resolution.
@@ -7507,7 +7580,1137 @@ def main() -> Int<32> { return 0; }",
         );
     }
 
-    /// An explicit `move` inside a packed value CONSUMES the place:
+    /// Moving a non-Copy place while a shared borrow is live is a
+    /// conflicting access (Polonius loan invalidation on move; Rust E0505
+    /// parity). Previously `Move` was lowered as an ordinary read, which
+    /// only checked exclusive loans and let this shape through.
+    #[test]
+    fn test_move_of_shared_borrowed_place_rejected() {
+        let (_, msgs) = check_source_keep_hir(
+            "type Token = struct { id: Int<32> }
+             impl Drop for Token { def drop(&mut self) {} }
+             def main() -> Int<32> {
+                 set a = Token { id = 1 };
+                 let r: &Token = &a;
+                 let b = move a;
+                 return r.id;
+             }",
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| m.contains("cannot drop a value while its borrow is still live")),
+            "moving a borrowed source must surface the E116 move/drop diagnostic: {msgs:?}"
+        );
+    }
+
+    /// `move` of a Copy place is a copy (SYNTAX.md §Copy): it must not
+    /// invalidate a live loan on the source.
+    #[test]
+    fn test_move_of_copy_value_does_not_invalidate_loan() {
+        let result = check_source(
+            "def main() -> Int<32> {
+                 set mut a = 42;
+                 let r: &Int<32> = &a;
+                 let b = move a;
+                 return *r + b;
+             }",
+        );
+        assert!(
+            result.is_ok(),
+            "a Copy `move` is a copy and leaves the borrow valid: {:?}",
+            result
+        );
+    }
+
+    /// Flow-sensitive outlives: a borrow used only on one branch must not
+    /// freeze the source on a sibling branch that never uses it. This is the
+    /// per-point subset/liveness behavior (Polonius R1-R3), matching the
+    /// Alpha direction that NLL's flow-insensitive outlives would over-freeze.
+    #[test]
+    fn test_flow_sensitive_borrow_not_live_on_sibling_branch() {
+        let result = check_source(
+            "def id(x: &mut Int<32>) -> &mut Int<32> { return x; }
+             def main() -> Int<32> {
+                 set mut a = 1;
+                 set r = id(&mut a);
+                 if 1 > 0 {
+                     a = 5;
+                     return 0;
+                 }
+                 return *r;
+             }",
+        );
+        assert!(
+            result.is_ok(),
+            "a borrow not live on the mutation's branch must not freeze it: {:?}",
+            result
+        );
+    }
+
+    /// PCG-style nested projection resolution: a reborrow through a field of
+    /// a dereferenced reference (`&mut (*r).x`) resolves to the ultimate
+    /// field place, so mutating that field while the child borrow is live is
+    /// rejected even though the borrow's syntactic place contains `*r`.
+    #[test]
+    fn test_nested_projection_reborrow_field_mutation_rejected() {
+        let errs = check_source(
+            "type Pair = struct { x: Int<32>, y: Int<32> }
+             def main() -> Int<32> {
+                 set mut p = Pair { x = 1, y = 2 };
+                 set r: &mut Pair = &mut p;
+                 set s: &mut Int<32> = &mut (*r).x;
+                 p.x = 9;
+                 return *s;
+             }",
+        )
+        .expect_err("the nested reborrow `&mut (*r).x` must freeze `p.x`");
+        assert!(
+            errs.iter().any(|m| m.contains("mutate") || m.contains("frozen")),
+            "the rejection must be the borrow error, not a parse error: {errs:?}"
+        );
+    }
+
+    /// The nested reborrow's own write through its child reference is its
+    /// intended use and must stay accepted after the projection resolution.
+    #[test]
+    fn test_nested_projection_reborrow_own_write_accepted() {
+        let result = check_source(
+            "type Pair = struct { x: Int<32>, y: Int<32> }
+             def main() -> Int<32> {
+                 set mut p = Pair { x = 1, y = 2 };
+                 set r: &mut Pair = &mut p;
+                 set s: &mut Int<32> = &mut (*r).x;
+                 *s = 9;
+                 return *s;
+             }",
+        );
+        assert!(
+            result.is_ok(),
+            "writing through the nested reborrow's own reference must be accepted: {:?}",
+            result
+        );
+    }
+
+    /// An unrelated field after the parent reference's last use is not
+    /// frozen by the child reborrow on `p.x`.
+    #[test]
+    fn test_nested_projection_reborrow_distinct_field_allowed() {
+        let result = check_source(
+            "type Pair = struct { x: Int<32>, y: Int<32> }
+             def main() -> Int<32> {
+                 set mut p = Pair { x = 1, y = 2 };
+                 set r: &mut Pair = &mut p;
+                 set s: &mut Int<32> = &mut (*r).x;
+                 p.y = 9;
+                 return *s;
+             }",
+        );
+        assert!(
+            result.is_ok(),
+            "the distinct field `p.y` must not be frozen by `&mut (*r).x`: {:?}",
+            result
+        );
+    }
+
+    /// Per-output A(ρ): returning a tuple of borrows must not make one
+    /// output's liveness freeze the other input. Mutating `b` after
+    /// dropping the borrow from `a` is accepted (rustc parity).
+    #[test]
+    fn test_tuple_return_borrow_per_output_precision() {
+        let result = check_source(
+            "def split(x: &mut Int<32>, y: &mut Int<32>) -> (&mut Int<32>, &mut Int<32>) {
+                 return (x, y);
+             }
+             def main() -> Int<32> {
+                 set mut a = 1;
+                 set mut b = 2;
+                 let (r0, _) = split(&mut a, &mut b);
+                 b = 5;
+                 return *r0;
+             }",
+        );
+        assert!(
+            result.is_ok(),
+            "only the used output's input should be frozen: {:?}",
+            result
+        );
+    }
+
+    /// Binding identity: a shadowing borrow variable's later use must not
+    /// keep an older loan on the same name alive. Under symbol-keyed liveness
+    /// the inner `r` use at `return` kept the outer loan on `a` live across
+    /// `a = 5`, rejecting this Rust-accepted program.
+    #[test]
+    fn test_shadowed_borrow_binding_does_not_keep_old_loan_live() {
+        let result = check_source(
+            "def main() -> Int<32> {
+                 set mut a = 1;
+                 set mut b = 2;
+                 let r: &mut Int<32> = &mut a;
+                 let x = *r;
+                 if 1 > 0 {
+                     let r: &mut Int<32> = &mut b;
+                     a = 5;
+                     return *r + x;
+                 }
+                 return x;
+             }",
+        );
+        assert!(
+            result.is_ok(),
+            "a shadowing binding's use must not extend the old loan's liveness: {:?}",
+            result
+        );
+    }
+
+    /// A cross-function returned borrow carried inside a struct/tuple
+    /// aggregate must derive from its contributing inputs, so mutating the
+    /// source while the aggregate result is live is rejected. The old
+    /// wildcard arm in output-derivation ignored `StructLit`/`Tuple` and
+    /// emitted no A(ρ) constraint at all.
+    #[test]
+    fn test_cross_function_struct_return_freezes_source() {
+        let result = check_source(
+            "type Pair = struct { a: &mut Int<32>, b: &mut Int<32> }
+             def split(x: &mut Int<32>, y: &mut Int<32>) -> Pair {
+                 return Pair { a = x, b = y };
+             }
+             def main() -> Int<32> {
+                 set mut a = 1;
+                 set mut b = 2;
+                 let p = split(&mut a, &mut b);
+                 a = 5;
+                 return *p.a + *p.b;
+             }",
+        );
+        assert!(
+            result.is_err(),
+            "an aggregate returned borrow must freeze its source while live: {:?}",
+            result
+        );
+    }
+
+    /// PCG-style lifetime projections in composite operands: a function
+    /// taking a by-value struct that stores a mutable borrow and returning
+    /// that field borrow must connect the returned borrow to the borrow
+    /// stored in the composite argument's field, so the caller's source
+    /// stays frozen while the returned reference is live.
+    #[test]
+    fn test_structured_param_field_return_freezes_nested_source() {
+        let result = check_source(
+            "type Pair = struct { a: &mut Int<32>, b: &mut Int<32> }
+             def first(p: Pair) -> &mut Int<32> { return p.a; }
+             def main() -> Int<32> {
+                 set mut a = 1;
+                 set mut b = 2;
+                 let p = Pair { a = &mut a, b = &mut b };
+                 let r = first(move p);
+                 a = 5;
+                 return *r;
+             }",
+        );
+        assert!(
+            result.is_err(),
+            "a borrow returned from a composite parameter field must freeze its source: {:?}",
+            result
+        );
+    }
+
+    /// HIR signature-facts collection must populate placeholder origin
+/// variance metadata from the resolved parameter/return types.
+#[test]
+fn signature_facts_populate_origin_variance_metadata() {
+    let source = "def f(x: &mut Int<32>) -> &mut Int<32> { return x; }
+                  def main() -> Int<32> {
+                      set mut a = 1;
+                      let r = f(&mut a);
+                      return *r;
+                  }";
+    let bump: &'static mut bumpalo::Bump = Box::leak(Box::new(bumpalo::Bump::new()));
+    let arena: &'static crate::arena::SyncArena<'static> =
+        Box::leak(Box::new(crate::arena::SyncArena::new(bump)));
+    let mut parser = Parser::new(source, FileId::DUMMY, arena);
+    let program = parser.parse_program().expect("parse");
+    let mut ctx = TypeContext::new();
+    ctx.arena = Some(arena);
+    let local_crate_id = CrateId(DefId(0));
+    let mut resolver = NameResolver::new(&mut ctx, local_crate_id, None, false);
+    let (mut symbols, mut trait_env, res_diags, resolution_map) =
+        resolver.resolve_program(&program);
+    assert!(!res_diags.has_errors(), "resolve diagnostics: {res_diags:?}");
+    let mut checker = make_checker(&mut ctx, &symbols, &mut trait_env, resolution_map);
+    let _ = checker.check_program(&program);
+    let registry = checker.shared.signature_facts.read();
+    let entry = registry
+        .iter()
+        .find(|(name, ..)| *name == Symbol::intern("f"))
+        .expect("f facts");
+    assert!(
+        !entry.4.origin_variance.is_empty(),
+        "signature facts must carry placeholder origin variance: {:?}",
+        entry.4.origin_variance
+    );
+    for &(origin, _) in &entry.4.origin_variance {
+        assert!(
+            entry.4.universal_region.contains(&origin),
+            "variance origin {origin} must be a placeholder origin: {:?}",
+            entry.4.universal_region
+        );
+    }
+}
+
+/// End-to-end `any_suffix` source coverage: indexing into an array field
+/// makes the suffix `.x` unresolvable from the referent type, so the
+/// inferred view records a wildcard under `arr` instead of collapsing the
+/// whole receiver.  A sibling field `extra` must remain borrowable.
+#[test]
+fn test_view_type_any_suffix_source_preserves_sibling_field() {
+    let source = "type Inner = struct { x: Int<32>, y: Int<32> }
+         type Holder = struct { arr: [Inner; 2], other: Int<32>, extra: Int<32> }
+         impl for Holder {
+             def touch(&mut self) -> Int<32> {
+                 self.arr[0].x = 1;
+                 return self.other;
+             }
+         }
+         def main() -> Int<32> {
+             set mut h = Holder {
+                 arr = [Inner { x = 0, y = 0 }, Inner { x = 0, y = 0 }],
+                 other = 2,
+                 extra = 3,
+             };
+             let r = &mut h.extra;
+             let x = h.touch();
+             return *r + x;
+         }";
+    let result = check_source(source);
+    assert!(
+        result.is_ok(),
+        "any_suffix under arr must not freeze sibling field extra: {:?}",
+        result.err()
+    );
+    let conflict_source: &'static str =
+        Box::leak(source.replace("let r = &mut h.extra;", "let r = &mut h.arr;").into_boxed_str());
+    let conflict = check_source(conflict_source);
+    assert!(
+        conflict.is_err(),
+        "the wildcard under arr must still conflict with a borrow of arr: {:?}",
+        conflict
+    );
+}
+
+/// The inferred view representation is a prefix-free trie with an
+/// `any_suffix` wildcard below unresolved prefixes; disjoint paths retain
+/// independent per-field permissions.
+#[test]
+fn test_view_type_trie_any_suffix_and_permissions() {
+    use crate::hir::types::{ViewPerm, ViewStep, ViewType};
+    let a = Symbol::intern("a");
+    let b = Symbol::intern("b");
+    let mut v = ViewType::default();
+    assert!(v.is_empty());
+    v.record(vec![ViewStep::Field(a)], ViewPerm::Shared);
+    v.record_any_suffix(vec![ViewStep::Field(b)], ViewPerm::Mut);
+    assert_eq!(
+        v.entries(),
+        vec![
+            (vec![ViewStep::Field(a)], ViewPerm::Shared),
+            (vec![ViewStep::Field(b)], ViewPerm::Mut),
+        ]
+    );
+    assert_eq!(v.entries_with_wildcard()[1].2, true);
+    // Merging permissions joins Mut wins on the same path.
+    let mut w = ViewType::default();
+    w.record(vec![ViewStep::Field(a)], ViewPerm::Mut);
+    v.merge_from(&w);
+    assert_eq!(v.entries()[0].1, ViewPerm::Mut);
+    // An ancestor Mut entry absorbs a finer Shared descendant...
+    v.record(vec![ViewStep::Field(a), ViewStep::Field(b)], ViewPerm::Shared);
+    assert!(!v.entries().iter().any(|(p, _)| p.len() == 2));
+    // ...but an ancestor Shared entry must NOT absorb a stronger Mut
+    // descendant: nested mixed permissions stay exact.
+    let mut nested = ViewType::default();
+    nested.record(vec![ViewStep::Field(a)], ViewPerm::Shared);
+    nested.record(vec![ViewStep::Field(a), ViewStep::Field(b)], ViewPerm::Mut);
+    assert_eq!(
+        nested.entries(),
+        vec![
+            (vec![ViewStep::Field(a)], ViewPerm::Shared),
+            (vec![ViewStep::Field(a), ViewStep::Field(b)], ViewPerm::Mut),
+        ]
+    );
+    // Joining a weaker overlapping descendant does not weaken Mut.
+    nested.record(vec![ViewStep::Field(a), ViewStep::Field(b)], ViewPerm::Shared);
+    assert!(nested
+        .entries()
+        .contains(&(vec![ViewStep::Field(a), ViewStep::Field(b)], ViewPerm::Mut)));
+}
+
+/// Partial Borrows (view types) at method boundaries: an `&mut self`
+/// method that only accesses `self.a` must not conflict with an existing
+/// borrow of the sibling field `s.b`.
+#[test]
+fn test_partial_borrow_method_sibling_field_allowed() {
+    let result = check_source(
+        "type S = struct { a: Int<32>, b: Int<32> }
+         impl for S {
+             def bump_a(&mut self) -> Int<32> {
+                 self.a = self.a + 1;
+                 return self.a;
+             }
+         }
+         def main() -> Int<32> {
+             set mut s = S { a = 1, b = 2 };
+             let r = &mut s.b;
+             s.bump_a();
+             return *r;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "a method touching only self.a must not freeze the sibling field s.b: {:?}",
+        result.err()
+    );
+}
+
+/// Control for the partial-borrow precision: a borrow of the ACTUALLY
+/// accessed field `s.a` still conflicts with the method's receiver loan.
+#[test]
+fn test_partial_borrow_method_overlapping_field_rejected() {
+    let result = check_source(
+        "type S = struct { a: Int<32>, b: Int<32> }
+         impl for S {
+             def bump_a(&mut self) -> Int<32> {
+                 self.a = self.a + 1;
+                 return self.a;
+             }
+         }
+         def main() -> Int<32> {
+             set mut s = S { a = 1, b = 2 };
+             let r = &mut s.a;
+             s.bump_a();
+             return *r;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "the method's self.a write must conflict with a live borrow of s.a: {:?}",
+        result
+    );
+}
+
+/// Partial Borrows per-field permission: a `&mut self` method that writes
+/// `self.a` but only reads `self.b` grants `Mut` on `a` and `Shared` on
+/// `b`.  A live shared borrow of `b` must not conflict with the `ReadOnly`
+/// receiver loan on `b`.
+#[test]
+fn test_partial_borrow_per_field_shared_read_allowed() {
+    let result = check_source(
+        "type S = struct { a: Int<32>, b: Int<32> }
+         impl for S {
+             def mix(&mut self) -> Int<32> {
+                 self.a = 1;
+                 return self.b;
+             }
+         }
+         def main() -> Int<32> {
+             set mut s = S { a = 1, b = 2 };
+             let r = &s.b;
+             let x = s.mix();
+             return *r + x;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "Shared view permission on self.b must allow an existing shared borrow of s.b: {:?}",
+        result.err()
+    );
+}
+
+/// Control: the same method writes `self.a` (`Mut` permission), so a live
+/// shared borrow of `a` must still conflict with the exclusive receiver
+/// loan on `a`.
+#[test]
+fn test_partial_borrow_per_field_shared_read_overlapping_mut_rejected() {
+    let result = check_source(
+        "type S = struct { a: Int<32>, b: Int<32> }
+         impl for S {
+             def mix(&mut self) -> Int<32> {
+                 self.a = 1;
+                 return self.b;
+             }
+         }
+         def main() -> Int<32> {
+             set mut s = S { a = 1, b = 2 };
+             let r = &s.a;
+             let x = s.mix();
+             return *r + x;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "Mut view permission on self.a must conflict with a live borrow of s.a: {:?}",
+        result
+    );
+}
+
+/// Read-only method access inference: `&mut self` method that only reads
+/// `self.a` yields `Shared` permission, so a shared borrow of `a` is
+/// accepted (and the old whole-receiver Exclusive loan is not emitted).
+#[test]
+fn test_partial_borrow_per_field_readonly_shared_borrow_accepted() {
+    let result = check_source(
+        "type S = struct { a: Int<32>, b: Int<32> }
+         impl for S {
+             def peek(&mut self) -> Int<32> {
+                 return self.a;
+             }
+         }
+         def main() -> Int<32> {
+             set mut s = S { a = 1, b = 2 };
+             let r = &s.a;
+             let x = s.peek();
+             return *r + x;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "a read-only view on self.a must permit a shared borrow of s.a: {:?}",
+        result.err()
+    );
+}
+
+/// A whole-receiver use (`self.other()`) must conservatively fall back to a
+/// whole-receiver borrow and still reject the sibling field mutation.
+#[test]
+fn test_partial_borrow_whole_receiver_use_falls_back() {
+    let result = check_source(
+        "type S = struct { a: Int<32>, b: Int<32> }
+         impl for S {
+             def bump_a(&mut self) -> Int<32> {
+                 self.a = self.a + 1;
+                 return self.a;
+             }
+             def both(&mut self) -> Int<32> {
+                 return self.bump_a() + self.b;
+             }
+         }
+         def main() -> Int<32> {
+             set mut s = S { a = 1, b = 2 };
+             let r = &mut s.b;
+             s.both();
+             return *r;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "a method that calls another method on self must use the whole receiver: {:?}",
+        result
+    );
+}
+
+/// Partial Borrows at free-function boundaries: a function taking
+/// `s: &mut S` that only accesses `s.a` must not conflict with an existing
+/// borrow of the sibling field `s.b` at the call site.
+#[test]
+fn test_partial_borrow_free_function_sibling_field_allowed() {
+    let result = check_source(
+        "type S = struct { a: Int<32>, b: Int<32> }
+         def bump(s: &mut S) -> Int<32> {
+             s.a = s.a + 1;
+             return s.a;
+         }
+         def main() -> Int<32> {
+             set mut s = S { a = 1, b = 2 };
+             let r = &mut s.b;
+             let x = bump(&mut s);
+             return *r + x;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "a free function touching only s.a must not freeze sibling s.b: {:?}",
+        result.err()
+    );
+}
+
+/// Control for the free-function partial borrow: the actually accessed
+/// field `s.a` must still conflict with the call argument borrow.
+#[test]
+fn test_partial_borrow_free_function_overlapping_field_rejected() {
+    let result = check_source(
+        "type S = struct { a: Int<32>, b: Int<32> }
+         def bump(s: &mut S) -> Int<32> {
+             s.a = s.a + 1;
+             return s.a;
+         }
+         def main() -> Int<32> {
+             set mut s = S { a = 1, b = 2 };
+             let r = &mut s.a;
+             let x = bump(&mut s);
+             return *r + x;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "the free function's s.a access must conflict with a live borrow of s.a: {:?}",
+        result
+    );
+}
+
+/// View-type multi-level propagation: `Outer::via` only calls
+/// `self.inner.bump_a()`; the fixpoint composes `bump_a`'s receiver view
+/// `[a]` with the field prefix `[inner]` to obtain `[inner, a]`, so a
+/// sibling field borrow `o.inner.b` remains accepted.
+#[test]
+fn test_view_type_cross_method_nested_sibling_allowed() {
+    let result = check_source(
+        "type Inner = struct { a: Int<32>, b: Int<32> }
+         type Outer = struct { inner: Inner, c: Int<32> }
+         impl for Inner {
+             def bump_a(&mut self) -> Int<32> {
+                 self.a = self.a + 1;
+                 return self.a;
+             }
+         }
+         impl for Outer {
+             def via(&mut self) -> Int<32> {
+                 return self.inner.bump_a();
+             }
+         }
+         def main() -> Int<32> {
+             set mut o = Outer { inner = Inner { a = 1, b = 2 }, c = 3 };
+             let r = &mut o.inner.b;
+             let x = o.via();
+             return *r + x;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "cross-method view propagation must allow the disjoint nested field: {:?}",
+        result.err()
+    );
+}
+
+/// Control for the propagated view: the nested field actually touched by
+/// the callee chain (`inner.a`) must conflict with the caller's borrow.
+#[test]
+fn test_view_type_cross_method_nested_overlap_rejected() {
+    let result = check_source(
+        "type Inner = struct { a: Int<32>, b: Int<32> }
+         type Outer = struct { inner: Inner, c: Int<32> }
+         impl for Inner {
+             def bump_a(&mut self) -> Int<32> {
+                 self.a = self.a + 1;
+                 return self.a;
+             }
+         }
+         impl for Outer {
+             def via(&mut self) -> Int<32> {
+                 return self.inner.bump_a();
+             }
+         }
+         def main() -> Int<32> {
+             set mut o = Outer { inner = Inner { a = 1, b = 2 }, c = 3 };
+             let r = &mut o.inner.a;
+             let x = o.via();
+             return *r + x;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "the propagated view must freeze inner.a while `r` borrows it: {:?}",
+        result
+    );
+}
+
+/// Multi-level view-type propagation through method -> method -> free
+/// function -> method: each hop composes the callee input/receiver view
+/// under the caller's field prefix, so only `o.mid.core.a` is frozen.
+#[test]
+fn test_view_type_three_level_method_free_function_propagation() {
+    let source = |borrow_field: &str, expect_ok: bool| {
+        let source = format!(
+            "type Core = struct {{ a: Int<32>, b: Int<32> }}
+             type Mid = struct {{ core: Core, other: Int<32> }}
+             type Outer = struct {{ mid: Mid, c: Int<32> }}
+             impl for Core {{
+                 def bump_a(&mut self) -> Int<32> {{
+                     self.a = self.a + 1;
+                     return self.a;
+                 }}
+             }}
+             impl for Mid {{
+                 def via_core(&mut self) -> Int<32> {{
+                     return self.core.bump_a();
+                 }}
+             }}
+             def hop(m: &mut Mid) -> Int<32> {{
+                 return m.via_core();
+             }}
+             impl for Outer {{
+                 def via(&mut self) -> Int<32> {{
+                     return hop(&mut self.mid);
+                 }}
+             }}
+             def main() -> Int<32> {{
+                 set mut o = Outer {{ mid = Mid {{ core = Core {{ a = 1, b = 2 }}, other = 3 }}, c = 4 }};
+                 let r = &mut o.mid.core.{borrow_field};
+                 let x = o.via();
+                 return *r + x;
+             }}",
+            borrow_field = borrow_field
+        );
+        let result = check_source(Box::leak(source.into_boxed_str()));
+        assert_eq!(
+            result.is_ok(),
+            expect_ok,
+            "three-level propagated view borrow {borrow_field}: {result:?}"
+        );
+    };
+    source("b", true);
+    source("a", false);
+}
+
+/// Same-named same-arity/same-return methods on different receiver types:
+/// unresolved-receiver disambiguation merges candidate receiver views
+/// instead of collapsing to a whole receiver, preserving a sibling view.
+#[test]
+fn test_unresolved_receiver_same_name_same_arity_candidates_merge_views() {
+    let result = check_source(
+        "type A = struct { x: Int<32>, y: Int<32> }
+         type B = struct { x: Int<32>, z: Int<32> }
+         impl for A {
+             def touch(&mut self) -> Int<32> {
+                 self.x = self.x + 1;
+                 return self.x;
+             }
+         }
+         impl for B {
+             def touch(&mut self) -> Int<32> {
+                 self.x = self.x + 1;
+                 return self.x;
+             }
+         }
+         def via(a: &mut A) -> Int<32> {
+             return a.touch();
+         }
+         def main() -> Int<32> {
+             set mut a = A { x = 1, y = 2 };
+             let r = &mut a.y;
+             let z = via(&mut a);
+             return *r + z;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "ambiguous unresolved-receiver candidates should merge partial views, not reject sibling y: {:?}",
+        result.err()
+    );
+}
+
+/// Cross-method view propagation when the caller method appears BEFORE the
+/// callee sibling in the same impl: the ViewSummary worklist must be
+/// order-independent and must not poison the caller's summary as Whole
+/// before the callee is discovered.
+#[test]
+fn test_view_type_cross_method_caller_before_callee_order_independent() {
+    let result = check_source(
+        "type Core = struct { a: Int<32>, b: Int<32> }
+         type Outer = struct { core: Core, c: Int<32> }
+         impl for Outer {
+             def via(&mut self) -> Int<32> {
+                 return self.bump();
+             }
+             def bump(&mut self) -> Int<32> {
+                 self.core.a = self.core.a + 1;
+                 return self.core.a;
+             }
+         }
+         def main() -> Int<32> {
+             set mut o = Outer { core = Core { a = 1, b = 2 }, c = 3 };
+             let r = &mut o.core.b;
+             let x = o.via();
+             return *r + x;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "caller-before-callee sibling order must still propagate [core, a]: {:?}",
+        result.err()
+    );
+}
+
+/// The conflict control for the merged same-name/same-signature candidates:
+/// the merged partial view still freezes `a.x` while `r` borrows it.
+#[test]
+fn test_unresolved_receiver_same_name_same_arity_candidates_merge_views_conflict() {
+    let result = check_source(
+        "type A = struct { x: Int<32>, y: Int<32> }
+         type B = struct { x: Int<32>, z: Int<32> }
+         impl for A {
+             def touch(&mut self) -> Int<32> {
+                 self.x = self.x + 1;
+                 return self.x;
+             }
+         }
+         impl for B {
+             def touch(&mut self) -> Int<32> {
+                 self.x = self.x + 1;
+                 return self.x;
+             }
+         }
+         def via(a: &mut A) -> Int<32> {
+             return a.touch();
+         }
+         def main() -> Int<32> {
+             set mut a = A { x = 1, y = 2 };
+             let r = &mut a.x;
+             let z = via(&mut a);
+             return *r + z;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "merged candidate view [x] must still reject conflict with a live borrow of a.x: {:?}",
+        result
+    );
+}
+
+/// View parameterization through a free function called from a method:
+/// `Outer::via` passes `&mut self.inner` to `bump_inner`; the callee's
+/// input view `[a]` is instantiated under the `[inner]` prefix.
+#[test]
+fn test_view_type_free_function_parameterization_nested_allowed() {
+    let result = check_source(
+        "type Inner = struct { a: Int<32>, b: Int<32> }
+         type Outer = struct { inner: Inner, c: Int<32> }
+         def bump_inner(s: &mut Inner) -> Int<32> {
+             s.a = s.a + 1;
+             return s.a;
+         }
+         impl for Outer {
+             def via(&mut self) -> Int<32> {
+                 return bump_inner(&mut self.inner);
+             }
+         }
+         def main() -> Int<32> {
+             set mut o = Outer { inner = Inner { a = 1, b = 2 }, c = 3 };
+             let r = &mut o.inner.b;
+             let x = o.via();
+             return *r + x;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "free-function view parameterization under a nested prefix must allow sibling field: {:?}",
+        result.err()
+    );
+}
+
+/// Cross-function returned borrow with a callee view type: `borrow_a`
+/// only touches `s.a` and returns a borrow of `s.a`; the returned loan
+/// must be projected onto `s.a`, not the whole `s`, so the caller's
+/// sibling borrow of `s.b` remains accepted.
+#[test]
+fn test_returned_borrow_view_projection_allows_sibling_field() {
+    let result = check_source(
+        "type S = struct { a: Int<32>, b: Int<32> }
+         def borrow_a(s: &mut S) -> &mut Int<32> {
+             s.a = s.a + 1;
+             return &mut s.a;
+         }
+         def main() -> Int<32> {
+             set mut s = S { a = 1, b = 2 };
+             let r = &mut s.b;
+             let q = borrow_a(&mut s);
+             *q = *q + 1;
+             return *r;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "returned borrow view projection must allow sibling s.b borrow: {:?}",
+        result.err()
+    );
+}
+
+/// Same-named methods on different receiver types with unresolved HIR
+/// receiver types: arity/return-based disambiguation must select the
+/// zero-argument `A::touch`, whose partial view `[x]` then conflicts with
+/// the live borrow of `a.x`.
+#[test]
+fn test_method_disambiguation_by_arity_and_return_type() {
+    let result = check_source(
+        "type A = struct { x: Int<32> }
+         type B = struct { y: Int<32> }
+         impl for A {
+             def touch(&mut self) -> Int<32> {
+                 self.x = self.x + 1;
+                 return self.x;
+             }
+         }
+         impl for B {
+             def touch(&mut self, extra: Int<32>) -> Int<32> {
+                 self.y = self.y + extra;
+                 return self.y;
+             }
+         }
+         def main() -> Int<32> {
+             set mut a = A { x = 1 };
+             let r = &mut a.x;
+             let z = a.touch();
+             return *r + z;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "arity disambiguation must select A::touch and reject its conflict with r: {:?}",
+        result
+    );
+}
+
+/// Two shared borrows of the same place are legal in Rust; E112 must
+/// only fire when at least one loan is exclusive.
+#[test]
+fn test_two_shared_borrows_of_same_place_allowed() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set a = 5;
+             let r1 = &a;
+             let r2 = &a;
+             return *r1 + *r2;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "two shared borrows of the same place must be accepted: {:?}",
+        result.err()
+    );
+}
+
+/// TPB receiver collection must recurse through `if`/`while`/tuples:
+/// `b.push(b.data)` inside nested control flow or a tuple is still a valid
+/// reserved-phase read of `b`.
+#[test]
+fn test_two_phase_method_call_nested_in_control_flow_and_tuple_accepted() {
+    let result = check_source(
+        "type B = struct { data: Int<32> }
+         impl for B {
+             def push(&mut self, x: Int<32>) -> Int<32> {
+                 self.data = x;
+                 return x;
+             }
+         }
+         def main() -> Int<32> {
+             set mut b = B { data = 1 };
+             if true {
+                 let n = b.push(b.data);
+                 return n;
+             }
+             set mut i = 0;
+             while i < 2 {
+                 let t = (b.push(b.data), 1);
+                 i = i + 1;
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "TPB must be recognized inside if/while and tuple expressions: {:?}",
+        result.err()
+    );
+}
+
+/// A receiver loan is two-phase by loan identity (exact receiver span),
+/// not by place: an explicit `&mut v` argument on the same variable must
+/// remain active and conflict with a simultaneous read `v.x`.
+#[test]
+fn test_two_phase_marking_only_receiver_span_not_place() {
+    let result = check_source(
+        "type B = struct { x: Int<32> }
+         impl for B {
+             def bump(&mut self) {}
+         }
+         def take(r: &mut B, y: Int<32>) {}
+         def main() -> Int<32> {
+             set mut v = B { x = 1 };
+             v.bump();
+             take(&mut v, v.x);
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "explicit &mut argument must not inherit receiver TPB reservation: {:?}",
+        result
+    );
+}
+
+/// A method returning a borrow of its receiver must keep the receiver
+/// frozen until the return binding's last use; argument indexing must
+/// account for the method `self` slot.
+#[test]
+fn test_method_returned_borrow_registration_uses_self_slot_offset() {
+    let result = check_source(
+        "type S = struct { a: Int<32> }
+         impl for S {
+             def get(&mut self) -> &mut Int<32> { return &mut self.a; }
+         }
+         def main() -> Int<32> {
+             set mut s = S { a = 1 };
+             set r = s.get();
+             s.a = 5;
+             return *r;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "a method-returned borrow must keep the receiver frozen: {:?}",
+        result
+    );
+}
+
+/// A mutation of a source after a cross-function call returning a borrow
+/// must still invalidate the call-site loan while the return binding is
+/// live (the injected loan needs the same mutation-event pass as body
+/// loans; previously only the concrete argument loan existed and was
+/// killed at statement end).
+#[test]
+fn test_cross_function_injected_loan_mutation_rejected() {
+    let result = check_source(
+        "def get(x: &mut Int<32>) -> &mut Int<32> { return x; }
+         def main() -> Int<32> {
+             set mut a = 1;
+             set r = get(&mut a);
+             a = 5;
+             let x = *r;
+             return x;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "mutation of the source while the returned borrow is live must be rejected: {:?}",
+        result
+    );
+}
+
+/// A nested exclusive receiver borrow during an outer method reservation is
+/// still an exclusivity conflict (`b.put(b.bump())` is rejected by Rust);
+/// only shared reads are exempt during the reservation window.
+#[test]
+fn test_two_phase_receiver_nested_exclusive_conflict_rejected() {
+    let result = check_source(
+        "type B = struct { data: Int<32> }
+         impl for B {
+             def put(&mut self, x: Int<32>) -> Int<32> {
+                 self.data = x;
+                 return x;
+             }
+             def bump(&mut self) -> Int<32> {
+                 self.data = self.data + 1;
+                 return self.data;
+             }
+         }
+         def main() -> Int<32> {
+             set mut b = B { data = 1 };
+             let n = b.put(b.bump());
+             return n;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "a nested exclusive borrow during a two-phase reservation must conflict: {:?}",
+        result
+    );
+}
+
+/// Writing through a reborrow child is the child's intended use and must not
+/// invalidate the parent loan while the parent is still used later.
+#[test]
+fn test_reborrow_descendant_write_does_not_invalidate_parent() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut a = 1;
+             let r: &mut Int<32> = &mut a;
+             let r2: &mut Int<32> = &mut *r;
+             *r2 = 5;
+             return *r;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "writing through the reborrow child must not invalidate the parent: {:?}",
+        result.err()
+    );
+}
+
+/// A plain overwrite of a borrowed variable is the mutation-freeze
+    /// (E110) path, not a drop (E116): the old extraction emitted
+    /// `var_dropped_at` on every bare assignment and fabricated a second
+    /// "cannot drop a value while its borrow is still live" diagnostic.
+    #[test]
+    fn test_assignment_while_borrowed_has_no_spurious_drop_error() {
+        let (_, msgs) = check_source_keep_hir(
+            "def main() -> Int<32> {
+                 set mut a = 42;
+                 let r: &mut Int<32> = &mut a;
+                 a = 5;
+                 return *r;
+             }",
+        );
+        assert!(
+            msgs.iter().any(|m| m.contains("borrow") || m.contains("mutat") || m.contains("freez")),
+            "the mutation while borrowed must still be reported: {msgs:?}"
+        );
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| m.contains("cannot drop a value while its borrow is still live")),
+            "a plain assignment must not emit the E116 drop diagnostic: {msgs:?}"
+        );
+    }
+
+    /// Two consuming occurrences of one non-Copy value in the same expression
+/// must be rejected (`f(a, a)`, `(a, a)`, nested calls).
+#[test]
+fn test_double_move_within_one_expression_rejected() {
+    for src in [
+        "type Token = struct { id: Int<32> }
+         impl Drop for Token { def drop(&mut self) {} }
+         def take(x: Token, y: Token) -> Int<32> { return x.id; }
+         def main() -> Int<32> {
+             set a = Token { id = 1 };
+             let t = take(a, a);
+             return t;
+         }",
+        "type Token = struct { id: Int<32> }
+         impl Drop for Token { def drop(&mut self) {} }
+         def main() -> Int<32> {
+             set a = Token { id = 1 };
+             let t = (a, a);
+             return t.0.id;
+         }",
+        "type Token = struct { id: Int<32> }
+         impl Drop for Token { def drop(&mut self) {} }
+         def take(x: Token, y: Token) -> Int<32> { return x.id; }
+         def main() -> Int<32> {
+             set a = Token { id = 1 };
+             let t = take(a, take(a, a));
+             return t;
+         }",
+    ] {
+        let result = check_source(src);
+        assert!(
+            result.is_err(),
+            "a double move inside one expression must be rejected: {:?}",
+            result
+        );
+    }
+}
+
+/// An explicit `move` inside a packed value CONSUMES the place:
     /// `set t = (move a, 1); set u = a;` must reject the reuse of `a`
     /// (the plain-`Ident` arm covers the implicit form; the explicit
     /// `move` must not slip through `_ => {}`).
@@ -7644,6 +8847,56 @@ def main() -> Int<32> { return 0; }",
     // than once); Polonius and LLBC# accept it.  Posita must stand on the
     // Polonius side.  This probe records the CURRENT
     // behavior; if it fails, the loop-precision work is required.
+
+    /// Polonius Alpha: conditional return of either a reborrow or the
+    /// original `&mut` parameter must be accepted (the blog's minimal
+    /// alpha example); output derivation must unify both paths to the same
+    /// param source instead of rejecting the branch join.
+    #[test]
+    fn test_polonius_alpha_conditional_reborrow_return_accepted() {
+        let result = check_source(
+            "def reborrow(a: &mut Int<32>) -> &mut Int<32> {
+                 let b = &mut *a;
+                 return if 1 > 0 { b } else { a };
+             }
+             def main() -> Int<32> {
+                 set mut x = 1;
+                 let r = reborrow(&mut x);
+                 return *r;
+             }",
+        );
+        assert!(
+            result.is_ok(),
+            "conditional reborrow/return must be accepted (Polonius Alpha): {:?}",
+            result.err()
+        );
+    }
+
+    /// Loop-carried reference reassignment with both branches of a
+    /// conditional updating the reference: the old iteration's loan must
+    /// be killed by the reassignment on each path, so the loop is accepted.
+    #[test]
+    fn test_loop_conditional_reborrow_branches_accepted() {
+        let result = check_source(
+            "def main() -> Int<32> {
+                 set mut a = 1;
+                 set mut b = 2;
+                 set mut r: &mut Int<32> = &mut a;
+                 set mut i = 0;
+                 while i < 2 {
+                     if i == 0 { r = &mut b; } else { r = &mut a; }
+                     *r = *r + 1;
+                     i = i + 1;
+                 }
+                 return 0;
+             }",
+        );
+        assert!(
+            result.is_ok(),
+            "loop-carried conditional reborrow reassignment must be accepted: {:?}",
+            result.err()
+        );
+    }
 
     /// E0499 probe: the while-let tail-reborrow loop must be ACCEPTED.
     #[test]
@@ -8207,6 +9460,115 @@ fn test_str_literal_copy_accepted() {
     );
 }
 
+/// A Copy binding that shadows an earlier non-Copy name must not inherit
+/// the non-Copy move classification: identifier uses resolve by BindingId
+/// at their span, not by the shared Symbol text.
+#[test]
+fn test_move_non_copy_binding_shadowed_by_copy_is_not_moved() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut a = 0;
+             set x = &mut a;
+             if 1 > 0 {
+                 set x = 5;
+                 let z = x;
+                 let w = x;
+                 return z + w;
+             }
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "a Copy shadow of a moved non-Copy name must not be treated as moved: {:?}",
+        result.err()
+    );
+}
+
+/// A returned borrow derives from `x` only; mutating the unrelated `y`
+/// argument after the call must not be rejected by output liveness.
+#[test]
+fn test_call_site_injected_loan_only_derived_inputs() {
+    let result = check_source(
+        "def pick(x: &Int<32>, y: &Int<32>) -> &Int<32> { return x; }
+         def main() -> Int<32> {
+             set mut a = 42;
+             set mut b = 7;
+             set r = pick(&a, &b);
+             b = 8;
+             return *r;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "a non-derived argument borrow must end at the call: {:?}",
+        result.err()
+    );
+}
+
+/// A mutation inside `finally` must invalidate a live returned borrow;
+/// finally uses/defs participate in the borrow facts.
+#[test]
+fn test_finally_mutation_invalidates_live_borrow() {
+    let result = check_source(
+        "def f() -> Int<32> {
+             set mut a = 1;
+             set r = &mut a;
+             return 1;
+         } finally {
+             a = 5;
+             set x = *r;
+         }",
+    );
+    assert!(
+        result.is_err(),
+        "a finally mutation of a borrowed source while the borrow is live must reject: {:?}",
+        result
+    );
+}
+
+/// A non-Copy parameter must resolve to its BindingId in binding_defs so
+/// uses resolve as moves even when another non-Copy local exists.
+#[test]
+fn test_non_copy_parameter_is_moved_with_binding_ids() {
+    let result = check_source(
+        "def eat_arr(s: [&mut Int<32>; 3]) -> Int<32> {
+             set mut a = 0;
+             set t = &mut a;
+             let x = s;
+             let y = s;
+             return 0;
+         }",
+    );
+    let errs = result.expect_err("a non-Copy parameter must be consumed on first move");
+    assert!(
+        errs.iter().any(|e| e.contains("use of moved value")),
+        "the second use of the parameter must report use-after-move: {errs:?}"
+    );
+}
+
+/// A method returning a borrow of its receiver must still reserve its
+/// receiver for two-phase evaluation while arguments read the receiver.
+#[test]
+fn test_method_returned_borrow_two_phase_argument_read_accepted() {
+    let result = check_source(
+        "type S = struct { a: Int<32> }
+         impl for S {
+             def get_at(&mut self, i: Int<32>) -> &mut Int<32> { return &mut self.a; }
+         }
+         def main() -> Int<32> {
+             set mut s = S { a = 1 };
+             set r = s.get_at(s.a);
+             return *r;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "receiver-returning method two-phase reservation must allow argument read: {:?}",
+        result
+    );
+}
+
 /// The branch path propagation — `a` is moved on ONE branch; after
 /// the join it is possibly-moved — the later use must be rejected.
 #[test]
@@ -8226,6 +9588,57 @@ fn test_move_branch_path_propagation() {
         result.is_err(),
         "the use of the possibly-moved `a` after the join must be rejected: {:?}",
         result
+    );
+}
+
+/// PCG unpack/pack: moving a nested field leaves a hole at `p.f.g`;
+/// reinitializing the enclosing field `p.f` packs the whole sub-aggregate
+/// and must clear that descendant hole, so `p.f.g` is usable again.
+#[test]
+fn test_move_nested_field_pack_on_parent_field_reinit() {
+    let result = check_source(
+        "type Inner = struct { g: &mut Int<32>, h: &mut Int<32> }
+         type Outer = struct { f: Inner }
+         def main() -> Int<32> {
+             set mut a = 1;
+             set mut b = 2;
+             set mut c = 3;
+             set mut d = 4;
+             set mut p = Outer { f = Inner { g = &mut a, h = &mut b } };
+             let x = move p.f.g;
+             p.f = Inner { g = &mut c, h = &mut d };
+             let y = move p.f.g;
+             return 0;
+         }",
+    );
+    assert!(
+        result.is_ok(),
+        "reinitializing p.f must pack its descendant hole p.f.g: {:?}",
+        result
+    );
+}
+
+/// A dynamic-index reinitialization cannot claim to have packed any
+/// specific constant slot: the `arr[0]` hole must survive `arr[i] = ...`.
+#[test]
+fn test_move_dynamic_index_reinit_keeps_const_slot_hole() {
+    let result = check_source(
+        "def main() -> Int<32> {
+             set mut a = 0;
+             set mut b = 0;
+             set mut c = 0;
+             set mut arr: [&mut Int<32>; 3] = [&mut a, &mut b, &mut c];
+             set mut i: Int<32> = 1;
+             let s = move arr[0];
+             arr[i] = &mut a;
+             let t = move arr[0];
+             return 0;
+         }",
+    );
+    let errs = result.expect_err("dynamic reinit must not clear the arr[0] hole");
+    assert!(
+        errs.iter().any(|e| e.contains("use of moved value")),
+        "the arr[0] hole must still be reported: {errs:?}"
     );
 }
 
@@ -10938,6 +12351,80 @@ fn test_loop_inference_integration() {
     }
 }
 
+#[test]
+fn test_loop_inference_integration_mul_guard_and_assignment() {
+    let (_, msgs) = check_source_keep_hir(
+        "def main() -> Int<32> {
+             set mut i: Int<32> = 0;
+             while i * 2 <= 10 {
+                 set i = i + 1;
+             }
+             return 0;
+         }",
+    );
+    let errors = msgs.iter().filter(|m| m.contains("error")).count();
+    assert_eq!(
+        errors, 0,
+        "the Mul-guard loop program must type-check: {:?}",
+        msgs
+    );
+    if smt_backend_available() {
+        assert!(
+            msgs.iter().any(|m| m.contains("inferred loop invariant")),
+            "the Mul-guard loop must still produce a hint: {:?}",
+            msgs
+        );
+    }
+
+    let (_, msgs) = check_source_keep_hir(
+        "def main() -> Int<32> {
+             set mut x: Int<32> = 1;
+             while x <= 5 {
+                 set x = x * 2;
+             }
+             return 0;
+         }",
+    );
+    let errors = msgs.iter().filter(|m| m.contains("error")).count();
+    assert_eq!(
+        errors, 0,
+        "the Mul-assignment loop program must type-check: {:?}",
+        msgs
+    );
+    if smt_backend_available() {
+        assert!(
+            msgs.iter().any(|m| m.contains("inferred loop invariant")),
+            "the Mul-assignment loop must still produce a hint: {:?}",
+            msgs
+        );
+    }
+
+    // Variable-variable multiplication: the general AssignExpr fallback.
+    let (_, msgs) = check_source_keep_hir(
+        "def main() -> Int<32> {
+             set mut x: Int<32> = 2;
+             set y: Int<32> = 3;
+             while x <= 100 {
+                 set x = x * y;
+             }
+             return 0;
+         }",
+    );
+    let errors = msgs.iter().filter(|m| m.contains("error")).count();
+    assert_eq!(
+        errors, 0,
+        "the variable-variable Mul loop must type-check: {:?}",
+        msgs
+    );
+    if smt_backend_available() {
+        assert!(
+            msgs.iter().any(|m| m.contains("inferred loop invariant")),
+            "the variable-variable Mul loop must produce a hint: {:?}",
+            msgs
+        );
+    }
+}
+
 /// A NON-Ident `&ro` operand (`&ro (h.r)` — a reference-typed
 /// FIELD, valid per E111) must freeze the REFERENT: its loan wraps to
 /// `Deref(Field(h,r))`, so a write through the reference (`*h.r = 5`) is
@@ -10951,7 +12438,7 @@ fn test_m3_ro_field_operand_freezes_referent() {
              set mut h = Holder { r = &mut x };
              let s = &ro (h.r);
              *h.r = 5;
-             return 0;
+             return *s;
          }",
     );
     assert!(
@@ -10982,31 +12469,31 @@ fn test_unused_shared_borrow_of_deref_does_not_freeze() {
     );
 }
 
-/// The unused-`&ro` freeze must span successor blocks, not only the borrow's
-/// own block (the synthetic liveness is anchored at every block terminator).
+/// SYNTAX.md point-level `&ro` semantics: an unused borrow does not freeze
+/// at all (`Unused borrow does not freeze at all`), including in successor
+/// blocks and when the name is shadowed elsewhere.
 #[test]
-fn test_unused_ro_freeze_spans_successor_blocks() {
+fn test_unused_ro_does_not_freeze_successor_blocks() {
     let result = check_source(
         "def main() -> Int<32> {
              set mut a = 0;
-             set r: &mut Int<32> = &mut a;
+             set mut r: &mut Int<32> = &mut a;
              let s = &ro r;
              if 1 > 0 { a = 5; }
              return 0;
          }",
     );
     assert!(
-        result.is_err(),
-        "an unused `&ro` must freeze the referent in successor blocks: {:?}",
+        result.is_ok(),
+        "an unused `&ro` must not freeze the referent in successor blocks: {:?}",
         result
     );
 }
 
-/// Binding identity: an UNUSED `&ro` whose name is reused by a USED binding
-/// in an inner scope must still freeze its referent.  The per-symbol rule
-/// saw the inner use and released it (the documented limitation).
+/// A USED `&ro` whose name is reused by a binding in an inner scope must
+/// still freeze its referent until its last use.
 #[test]
-fn test_unused_ro_with_a_shadowed_same_name_use_still_freezes() {
+fn test_used_ro_with_a_shadowed_same_name_use_still_freezes() {
     let result = check_source(
         "def main() -> Int<32> {
              set mut a = 0;
@@ -11017,12 +12504,12 @@ fn test_unused_ro_with_a_shadowed_same_name_use_still_freezes() {
                  let t = s;
              }
              a = 5;
-             return 0;
+             return *s;
          }",
     );
     assert!(
         result.is_err(),
-        "the outer unused `&ro` must freeze `a` despite the shadowed use: {:?}",
+        "a used `&ro` must freeze `a` until its last use despite the shadowed binding: {:?}",
         result
     );
 }
@@ -14432,6 +15919,52 @@ fn pointer_mutability_subtyping_is_directional() {
 }
 
 #[test]
+fn generic_function_explicit_call_typechecks_and_substitutes() {
+    let source = "def id<T>(x: T) -> T { return x; }
+                  def f() -> Int<32> { return id<Int<32>>(7); }
+                  def g() -> Bool { return id<Bool>(true); }";
+    let result = check_source(source);
+    if let Err(errs) = &result {
+        panic!("explicit generic call must typecheck: {errs:?}");
+    }
+}
+
+#[test]
+fn generic_function_explicit_call_rejects_wrong_argument_type() {
+    let result = check_source(
+        "def id<T>(x: T) -> T { return x; }
+         def f() -> Int<32> { return id<Int<32>>(true); }",
+    );
+    assert!(
+        result.is_err(),
+        "id<Int<32>> must reject a Bool argument"
+    );
+}
+
+#[test]
+fn generic_function_explicit_call_rejects_wrong_arity() {
+    let result = check_source(
+        "def pair<T, U>(x: T, y: U) -> T { return x; }
+         def f() -> Int<32> { return pair<Int<32>>(1, 2); }",
+    );
+    assert!(
+        result.is_err(),
+        "pair<Int<32>> must be rejected for missing the second type argument"
+    );
+}
+
+#[test]
+fn generic_function_explicit_call_accepts_named_type_argument() {
+    let result = check_source(
+        "def id<T>(x: T) -> T { return x; }
+         def f() -> Int<32> { return id<T = Int<32>>(7); }",
+    );
+    if let Err(errs) = &result {
+        panic!("named explicit generic argument must typecheck: {errs:?}");
+    }
+}
+
+#[test]
 fn generic_static_path_call_typechecks() {
     let source = "type Box<T> = struct { value: T }
                   impl<T> Box<T> {
@@ -14480,4 +16013,104 @@ fn generic_static_path_substitutes_impl_type_parameters() {
     if let Err(errs) = &result {
         panic!("generic static path must instantiate T = Bool: {errs:?}");
     }
+}
+
+#[test]
+fn struct_field_default_fills_omitted_field_and_missing_required_field_errors() {
+    let ok = check_source(
+        "type Point = struct { x: Int<32>, y: Int<32> with default = 7 }
+         def main() -> Int<32> {
+             set p = Point { x = 1 };
+             return p.y;
+         }",
+    );
+    assert!(ok.is_ok(), "field default must fill omitted field: {:?}", ok.err());
+
+    let missing = check_source(
+        "type Point = struct { x: Int<32>, y: Int<32> }
+         def main() -> Int<32> {
+             set p = Point { x = 1 };
+             return p.y;
+         }",
+    );
+    assert!(missing.is_err(), "missing required struct field must error");
+}
+
+#[test]
+fn ghost_generic_index_is_accepted_in_contracts() {
+    let result = check_source(
+        "def f<ghost n: usize>(x: Int<32>) -> Int<32> requires n >= 0 { return x; }",
+    );
+    assert!(result.is_ok(), "ghost generic index must typecheck: {:?}", result.err());
+}
+
+#[test]
+fn generic_method_declarations_and_bodies_typecheck() {
+    let result = check_source(
+        "trait Mapper { def map<T>(x: T) -> T; }
+         type Point = struct { x: Int<32> }
+         impl Point {
+             def id<T>(x: T) -> T { return x; }
+         }
+         def main() -> Int<32> { return 0; }",
+    );
+    assert!(
+        result.is_ok(),
+        "generic trait/impl methods must typecheck: {:?}",
+        result.err()
+    );
+
+    let called = check_source(
+        "type Point = struct { x: Int<32> }
+         impl Point {
+             def id<T>(&self, x: T) -> T { return x; }
+         }
+         def main() -> Int<32> {
+             set p = Point { x = 1 };
+             return p.id(5);
+         }",
+    );
+    assert!(
+        called.is_ok(),
+        "generic method call must instantiate T: {:?}",
+        called.err()
+    );
+}
+
+#[test]
+fn callable_struct_field_typechecks_and_invokes() {
+    let result = check_source(
+        "type Holder = struct { f: (Int<32>) -> Int<32> }
+         def main() -> Int<32> {
+             set h = Holder { f = |x: Int<32>| x + 1 };
+             return h.f(41);
+         }",
+    );
+    assert!(result.is_ok(), "callable field call: {:?}", result.err());
+
+    let bad_arity = check_source(
+        "type Holder = struct { f: (Int<32>) -> Int<32> }
+         def main() -> Int<32> {
+             set h = Holder { f = |x: Int<32>| x + 1 };
+             return h.f();
+         }",
+    )
+    .expect_err("callable field arity must be checked");
+    assert!(
+        bad_arity.iter().any(|m| m.contains("wrong number of arguments")),
+        "expected arity diagnostic, got {bad_arity:?}"
+    );
+
+    let non_callable = check_source(
+        "type Holder = struct { x: Int<32> }
+         def main() -> Int<32> {
+             set h = Holder { x = 1 };
+             return h.x(1);
+         }",
+    )
+    .expect_err("non-callable field invocation must be rejected");
+    assert!(
+        non_callable.iter().any(|m| m.contains("not callable")),
+        "expected not-callable diagnostic, got {non_callable:?}"
+    );
 }

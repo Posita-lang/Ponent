@@ -810,6 +810,14 @@ fn c11_arena_invalidation_and_reget_from_two_threads() {
 
     let system = leak_system();
     let provider = leak_provider(system);
+    // Seed the cache before the writer starts: otherwise a schedule that
+    // runs the writer to completion before any reader is scheduled leaves
+    // exactly one compute total, making `RUNS > 1` schedule-dependent.
+    let seed = system
+        .get::<C11CQ>(DKey(7), provider)
+        .expect("seed get must be served");
+    assert_eq!(seed.semantic, 10);
+    assert_eq!(RUNS.load(Ordering::SeqCst), 1);
 
     const ROUNDS: u64 = 20;
     std::thread::scope(|scope| {

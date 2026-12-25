@@ -482,7 +482,8 @@ impl HtmlRenderer {
             // Cross-file diagnostics render one extra section per
             // registered foreign source that has primary spans or labels
             // in it.
-            if let Some(foreign) = diag.foreign_sources.as_deref() {
+            let foreign = diag.foreign_sources();
+            if !foreign.is_empty() {
                 // ── Pre-group foreign-file data ───────────────────────
                 // Partition spans/labels by file once so each foreign file's
                 // section does not re-scan the full `primary_spans` /

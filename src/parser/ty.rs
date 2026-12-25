@@ -9,7 +9,7 @@ use crate::lexer::literal::parse_string_literal;
 use crate::symbol::Symbol;
 use smallvec::smallvec;
 
-impl<'src, 'input> Parser<'src, 'input> {
+impl<'src, 'input, A: ParseArenaSource<'input>> Parser<'src, 'input, A> {
     // -------------------------------------------------------------------------
     // Type entry with recursion guard
     // -------------------------------------------------------------------------
@@ -25,7 +25,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                 .with_code_str(ErrCode::E006)
                 .with_help("the parser reached its recursion limit — the type/structure may be deeply nested or self-referential")
                 .with_suggestion("try breaking up deeply nested structures, or use less complex type expressions")
-                .with_span(self.span()));
+                .with_span(self.current_span()));
         }
         let result = self.parse_type_inner(bump);
         self.recursion_depth -= 1;
@@ -33,6 +33,16 @@ impl<'src, 'input> Parser<'src, 'input> {
     }
 
     pub(super) fn parse_generic_arg_list(
+        &mut self,
+        bump: &'input bumpalo::Bump,
+    ) -> Result<Vec<GenericArg<'input>>, Diagnostic<'src>> {
+        self.generic_depth += 1;
+        let result = self.parse_generic_arg_list_inner(bump);
+        self.generic_depth -= 1;
+        result
+    }
+
+    fn parse_generic_arg_list_inner(
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Vec<GenericArg<'input>>, Diagnostic<'src>> {
@@ -51,11 +61,17 @@ impl<'src, 'input> Parser<'src, 'input> {
                         this.parse_expr(bump)
                     })?;
                     let span = expr.span();
-                    Type::Expr(Self::alloc_shared(bump, expr), span)
+                    GenericArg::NamedConst(
+                        name,
+                        AnonConst {
+                            value: Self::alloc_shared(bump, expr),
+                            span,
+                        },
+                    )
                 } else {
-                    self.parse_type(bump)?
+                    GenericArg::Named(name, self.parse_type(bump)?)
                 };
-                GenericArg::Named(name, value)
+                value
             } else if self.check_const_arg() {
                 let anon = self.parse_const_arg(bump)?;
                 GenericArg::Const(anon)
@@ -63,43 +79,26 @@ impl<'src, 'input> Parser<'src, 'input> {
                 let cp = self.checkpoint();
                 match self.parse_type(bump) {
                     Ok(ty) => {
-                        let next_is_shr = matches!(self.peek(), Some(Token::Shr))
-                            && matches!(
-                                self.peek_next(),
-                                Some(Token::IntLiteral(_))
-                                    | Some(Token::FloatLiteral(_))
-                                    | Some(Token::True)
-                                    | Some(Token::False)
-                                    | Some(Token::CharLiteral(_))
-                                    | Some(Token::ByteCharLiteral(_))
-                                    | Some(Token::StringLiteral(_))
-                                    | Some(Token::ByteStringLiteral(_))
-                                    | Some(Token::Ident(_))
-                                    | Some(Token::LParen)
-                                    | Some(Token::LBracket)
-                                    | Some(Token::Minus)
-                                    | Some(Token::Plus)
-                                    | Some(Token::Bang)
-                                    | Some(Token::Tilde)
-                            );
-                        if next_is_shr
-                            || matches!(
-                                self.peek(),
-                                Some(Token::Plus)
-                                    | Some(Token::Minus)
-                                    | Some(Token::Star)
-                                    | Some(Token::Slash)
-                                    | Some(Token::Percent)
-                                    | Some(Token::Shl)
-                                    | Some(Token::Ampersand)
-                                    | Some(Token::Pipe)
-                                    | Some(Token::Caret)
-                                    | Some(Token::LParen)
-                                    | Some(Token::LBracket)
-                                    | Some(Token::Dot)
-                                    | Some(Token::Apostrophe)
-                                    | Some(Token::Bang)
-                            )
+                        // Unbraced binary const expressions are rejected by the
+                        // braced-const rule; `>>` closing nested generic lists is
+                        // handled by `expect_gt` splitting it into two precise `>`s.
+                        if matches!(
+                            self.peek(),
+                            Some(Token::Plus)
+                                | Some(Token::Minus)
+                                | Some(Token::Star)
+                                | Some(Token::Slash)
+                                | Some(Token::Percent)
+                                | Some(Token::Shl)
+                                | Some(Token::Ampersand)
+                                | Some(Token::Pipe)
+                                | Some(Token::Caret)
+                                | Some(Token::LParen)
+                                | Some(Token::LBracket)
+                                | Some(Token::Dot)
+                                | Some(Token::Apostrophe)
+                                | Some(Token::Bang)
+                        )
                         {
                             self.restore(cp);
                             let expr = self.with_restrictions(
@@ -175,8 +174,35 @@ impl<'src, 'input> Parser<'src, 'input> {
                 }
                 Some(Token::Assign) => {
                     self.advance();
-                    let _eq_ty = self.parse_type(bump)?;
+                    let eq_ty = self.parse_type(bump)?;
                     self.expect_gt()?;
+                    let prev = args.pop().expect("current generic argument was pushed");
+                    let assoc_name = match &prev {
+                        GenericArg::Positional(ty) => {
+                            let mut current: &Type<'input> = ty;
+                            loop {
+                                match current {
+                                    Type::Path(path, _) if path.len() == 1 => {
+                                        break Some(path[0]);
+                                    }
+                                    Type::Generic(base, _, _) => current = base,
+                                    _ => break None,
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
+                    let Some(assoc_name) = assoc_name else {
+                        return Err(Diagnostic::error(
+                            "associated type binding `= Type` requires an associated type name",
+                        )
+                        .with_code_str(ErrCode::E004)
+                        .with_help(
+                            "write an associated type binding as `Item = Type` or `Item<'a> = Type`",
+                        )
+                        .with_span(self.current_span()));
+                    };
+                    args.push(GenericArg::Named(assoc_name, eq_ty));
                     break;
                 }
                 _ => {
@@ -189,7 +215,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                             .with_suggestion(
                                 "add `>` to close the generic type, or `,` to add another type argument",
                             )
-                            .with_span(self.span()),
+                            .with_span(self.current_span()),
                     );
                 }
             }
@@ -205,7 +231,7 @@ impl<'src, 'input> Parser<'src, 'input> {
         &mut self,
         bump: &'input bumpalo::Bump,
     ) -> Result<Type<'input>, Diagnostic<'src>> {
-        let start = self.span().start;
+        let start = self.current_span().start;
         match self.peek() {
             Some(Token::For) => {
                 // Higher-ranked type: `for<'a> T` (SYNTAX.md
@@ -216,17 +242,35 @@ impl<'src, 'input> Parser<'src, 'input> {
                 // site.
                 self.advance();
                 self.expect(Token::Lt)?;
-                self.expect(Token::Apostrophe)?;
-                let lifetime = match self.advance() {
-                    Some(Token::Ident(name)) => name,
-                    _ => return Err(Diagnostic::error("expected a lifetime name after `for<'`")
-                        .with_code_str(ErrCode::E004)
-                        .with_span(self.span())),
-                };
+                let mut lifetimes = Vec::new();
+                loop {
+                    self.expect(Token::Apostrophe)?;
+                    let lifetime = match self.advance() {
+                        Some(Token::Ident(name)) => name,
+                        _ => {
+                            return Err(Diagnostic::error(
+                                "expected a lifetime name after `for<'`",
+                            )
+                            .with_code_str(ErrCode::E004)
+                            .with_span(self.current_span()));
+                        }
+                    };
+                    lifetimes.push(lifetime);
+                    if matches!(self.peek(), Some(Token::Comma)) {
+                        self.advance();
+                        continue;
+                    }
+                    break;
+                }
                 self.expect_gt()?;
-                let body = Self::alloc_shared(bump, self.parse_type(bump)?);
-                let end = self.span().end;
-                Ok(Type::Forall { lifetime, body, span: Span::new(self.file_id, start, end) })
+                let mut ty = self.parse_type(bump)?;
+                let end = self.last_span().end;
+                let span = Span::new(self.file_id, start, end);
+                for lifetime in lifetimes.into_iter().rev() {
+                    let body = Self::alloc_shared(bump, ty);
+                    ty = Type::Forall { lifetime, body, span };
+                }
+                Ok(ty)
             }
             Some(Token::Lt) => {
                 // Qualified path / projection: `<ImplType as TraitPath>::AssocName`
@@ -242,16 +286,23 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_code_str(ErrCode::E004)
                         .with_help("qualified paths use `<Type as Trait>::AssocType` syntax")
                         .with_suggestion("add the associated type name after `::`, e.g. `<T as Display>::Output`")
-                        .with_span(self.span())),
+                        .with_span(self.current_span())),
                 };
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Type::Projection { impl_type, trait_path, assoc_name, span: Span::new(self.file_id, start, end) })
             }
             Some(Token::Shl) => {
                 // Nested projection starts with `<<`: `<<A as Trait1>::X as Trait2>::Y`
                 // The lexer merged `<<` into Shl; push one `Lt` back and treat as `<`.
+                let shl_span = self.current_span();
                 self.advance();
-                self.pending.push(Token::Lt);
+                let first_end = shl_span.start.saturating_add(1).min(shl_span.end);
+                self.last_consumed_span =
+                    Span::new(self.file_id, shl_span.start, first_end);
+                self.pending.push(SpannedToken {
+                    token: Token::Lt,
+                    span: Span::new(self.file_id, first_end, shl_span.end),
+                });
                 let impl_type = Self::alloc_shared(bump, self.parse_type(bump)?);
                 self.expect(Token::As)?;
                 let trait_path = Self::alloc_shared(bump, self.parse_type(bump)?);
@@ -263,9 +314,9 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_code_str(ErrCode::E004)
                         .with_help("qualified paths use `<Type as Trait>::AssocType` syntax")
                         .with_suggestion("add the associated type name after `::`, e.g. `<T as Display>::Output`")
-                        .with_span(self.span())),
+                        .with_span(self.current_span())),
                 };
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Type::Projection { impl_type, trait_path, assoc_name, span: Span::new(self.file_id, start, end) })
             }
             Some(Token::Ampersand) => {
@@ -278,13 +329,13 @@ impl<'src, 'input> Parser<'src, 'input> {
                             .with_code_str(ErrCode::E004)
                             .with_help("lifetimes use `'name` syntax — e.g. `&'a T`")
                             .with_suggestion("add a lifetime name after `'`, e.g. `&'a mut T`")
-                            .with_span(self.span())),
+                            .with_span(self.current_span())),
                     }
                 } else { None };
                 let mutable = matches!(self.peek(), Some(Token::Mut));
                 if mutable { self.advance(); }
                 let ty = self.parse_type(bump)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Type::Reference { inner: Self::alloc_shared(bump, ty), mutable, lifetime, span: Span::new(self.file_id, start, end) })
             }
             Some(Token::Star) => {
@@ -300,9 +351,9 @@ impl<'src, 'input> Parser<'src, 'input> {
                     }
                     _ => (false, false),
                 };
-                let pointer_span = Span::new(self.file_id, start, self.span().end);
+                let pointer_span = Span::new(self.file_id, start, self.last_span().end);
                 let ty = self.parse_type(bump)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 if !explicit {
                     self.warnings.push(
                         Diagnostic::warning(
@@ -327,11 +378,11 @@ impl<'src, 'input> Parser<'src, 'input> {
                     self.advance();
                     let size = self.parse_expr(bump)?;
                     self.expect(Token::RBracket)?;
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     Ok(Type::Array(Self::alloc_shared(bump, ty), Self::alloc_shared(bump, size), Span::new(self.file_id, start, end)))
                 } else {
                     self.expect(Token::RBracket)?;
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     Ok(Type::Slice(Self::alloc_shared(bump, ty), Span::new(self.file_id, start, end)))
                 }
             }
@@ -343,7 +394,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                     if !matches!(self.peek(), Some(Token::Plus)) { break; }
                     self.advance();
                 }
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Type::DynTrait(bump.alloc_slice_clone(&traits), Span::new(self.file_id, start, end)))
             }
             Some(Token::Exists) => {
@@ -354,23 +405,23 @@ impl<'src, 'input> Parser<'src, 'input> {
                         .with_code_str(ErrCode::E004)
                         .with_help("`exists` must be followed by a bound variable name — e.g. `exists n: T invariant ...`")
                         .with_suggestion("add a bound variable name, e.g. `exists n: Int<32> invariant n > 0`")
-                        .with_span(self.span())),
+                        .with_span(self.current_span())),
                 };
                 self.expect(Token::Colon)?;
                 let base = self.parse_type(bump)?;
                 self.expect(Token::Invariant)?;
                 let invariant = Self::alloc_shared(bump, self.parse_expr(bump)?);
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Type::Exists { name, base: Self::alloc_shared(bump, base), invariant, span: Span::new(self.file_id, start, end) })
             }
             Some(Token::IntLiteral(_)) | Some(Token::HexLiteral(_)) | Some(Token::BinLiteral(_)) => {
                 let expr = self.parse_literal(bump)?;
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Type::Literal(Self::alloc_shared(bump, expr), Span::new(self.file_id, start, end)))
             }
             Some(Token::Type) => {
                 self.advance();
-                let end = self.span().end;
+                let end = self.last_span().end;
                 Ok(Type::Path(bump.alloc_slice_clone(&[Symbol::intern("type")]), Span::new(self.file_id, start, end)))
             }
             _ => match self.advance() {
@@ -384,28 +435,28 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 Ok(c) => c.into_owned(),
                                 Err(e) => return Err(Diagnostic::error(format!("invalid string literal in regex pattern: {}", e))
                                     .with_code_str(ErrCode::E004)
-                                    .with_span(self.span())),
+                                    .with_span(self.current_span())),
                             },
                             Some(tok) => return Err(Diagnostic::error(format!("expected string literal as regex pattern, found {:?}", tok))
                                 .with_code_str(ErrCode::E004)
                                 .with_help("`Regex<\"...\">` requires a string literal pattern — e.g. `Regex<\"[0-9]+\">`")
                                 .with_suggestion("use a string literal like `\"[0-9a-fA-F]+\"` as the regex pattern")
-                                .with_span(self.span())),
+                                .with_span(self.current_span())),
                             None => return Err(Diagnostic::error("unexpected end of file in regex pattern")
                                 .with_code_str(ErrCode::E002)
                                 .with_help("expected a string literal pattern after `<` in `Regex<\"...\">`")
                                 .with_suggestion("add a string literal pattern, e.g. `Regex<\"[0-9]+\">`")
-                                .with_span(self.span())),
+                                .with_span(self.current_span())),
                         };
                         if let Err(e) = regex_syntax::parse(&pattern) {
                             return Err(Diagnostic::error(format!("invalid regex pattern: {}", e))
                                 .with_code_str(ErrCode::E004)
                                 .with_help("`Regex<\"...\">` requires a valid regular expression pattern")
                                 .with_suggestion("check the regex syntax — see https://docs.rs/regex/latest/regex/#syntax")
-                                .with_span(self.span()));
+                                .with_span(self.current_span()));
                         }
                         self.expect(Token::Gt)?;
-                        let end = self.span().end;
+                        let end = self.last_span().end;
                         return Ok(Type::Regex(bump.alloc_str(&pattern), Span::new(self.file_id, start, end)));
                     }
 
@@ -424,7 +475,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                     Some(Token::RParen) => { self.advance(); break; }
                                     _ => return Err(Diagnostic::error("expected ',' or ')' in Fn parameter list")
                                         .with_code_str(ErrCode::E004)
-                                        .with_span(self.span())),
+                                        .with_span(self.current_span())),
                                 }
                             }
                         } else {
@@ -432,7 +483,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                         }
                         self.expect(Token::Arrow)?;
                         let ret = Self::alloc_shared(bump, self.parse_type(bump)?);
-                        let end = self.span().end;
+                        let end = self.last_span().end;
                         return Ok(Type::Function { params: bump.alloc_slice_clone(&params), ret, span: Span::new(self.file_id, start, end) });
                     }
 
@@ -446,7 +497,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                 .with_code_str(ErrCode::E004)
                                 .with_help("`::` must be followed by an identifier — e.g. `std::collections::HashMap`")
                                 .with_suggestion("add an identifier after `::`, e.g. `MyModule::MyType`")
-                                .with_span(self.span()));
+                                .with_span(self.current_span()));
                         }
                     }
                     if matches!(self.peek(), Some(Token::Lt)) {
@@ -466,14 +517,14 @@ impl<'src, 'input> Parser<'src, 'input> {
                                     .with_help(
                                         "pointer mutability uses `with mutability = const | mut`",
                                     )
-                                    .with_span(self.span()));
+                                    .with_span(self.current_span()));
                                 }
                                 None => {
                                     return Err(Diagnostic::error(
                                         "expected `mutability` after `with`",
                                     )
                                     .with_code_str(ErrCode::E002)
-                                    .with_span(self.span()));
+                                    .with_span(self.current_span()));
                                 }
                             };
                             self.expect(Token::Assign)?;
@@ -486,31 +537,31 @@ impl<'src, 'input> Parser<'src, 'input> {
                                         tok
                                     ))
                                     .with_code_str(ErrCode::E004)
-                                    .with_span(self.span()));
+                                    .with_span(self.current_span()));
                                 }
                                 None => {
                                     return Err(Diagnostic::error(
                                         "expected `const` or `mut` for pointer mutability",
                                     )
                                     .with_code_str(ErrCode::E002)
-                                    .with_span(self.span()));
+                                    .with_span(self.current_span()));
                                 }
                             };
                             let value_span =
-                                Span::new(self.file_id, start, self.span().end);
+                                Span::new(self.file_id, start, self.last_span().end);
                             args.push(GenericArg::Named(
                                 key,
                                 Type::Path(bump.alloc_slice_clone(&[value]), value_span),
                             ));
                         }
-                        let end = self.span().end;
+                        let end = self.last_span().end;
                         Ok(Type::Generic(
                             Self::alloc_shared(bump, Type::Path(bump.alloc_slice_clone(&path), Span::new(self.file_id, start, end))),
                             bump.alloc_slice_clone(&args),
                             Span::new(self.file_id, start, end),
                         ))
                     } else {
-                        let end = self.span().end;
+                        let end = self.last_span().end;
                         Ok(Type::Path(bump.alloc_slice_clone(&path), Span::new(self.file_id, start, end)))
                     }
                 }
@@ -518,13 +569,41 @@ impl<'src, 'input> Parser<'src, 'input> {
                 // the `self` *parameter* accepted the keyword, so every signature written in terms of
                 // `Self` failed to parse. Identity is resolved later; it has to parse first.
                 Some(Token::SelfKw) => {
-                    // The primary dispatch has already moved past the keyword, exactly as every sibling
-                    // arm assumes — advancing again would swallow the token that follows the type.
-                    let end = self.span().end;
-                    Ok(Type::Path(
-                        bump.alloc_slice_clone(&[Symbol::intern("Self")]),
-                        Span::new(self.file_id, start, end),
-                    ))
+                    let mut path = vec![Symbol::intern("Self")];
+                    while matches!(self.peek(), Some(Token::ColonColon)) {
+                        self.advance();
+                        if let Some(Token::Ident(part)) = self.advance() {
+                            path.push(part);
+                        } else {
+                            return Err(Diagnostic::error("expected identifier after '::'")
+                                .with_code_str(ErrCode::E004)
+                                .with_help("`::` must be followed by an identifier — e.g. `Self::Item`")
+                                .with_suggestion("add an identifier after `::`, e.g. `Self::Item`")
+                                .with_span(self.current_span()));
+                        }
+                    }
+                    if matches!(self.peek(), Some(Token::Lt)) {
+                        self.advance();
+                        let args = self.parse_generic_arg_list(bump)?;
+                        let end = self.last_span().end;
+                        Ok(Type::Generic(
+                            Self::alloc_shared(
+                                bump,
+                                Type::Path(
+                                    bump.alloc_slice_clone(&path),
+                                    Span::new(self.file_id, start, end),
+                                ),
+                            ),
+                            bump.alloc_slice_clone(&args),
+                            Span::new(self.file_id, start, end),
+                        ))
+                    } else {
+                        let end = self.last_span().end;
+                        Ok(Type::Path(
+                            bump.alloc_slice_clone(&path),
+                            Span::new(self.file_id, start, end),
+                        ))
+                    }
                 }
                 Some(Token::LParen) => {
                     let params = if matches!(self.peek(), Some(Token::RParen)) {
@@ -541,7 +620,7 @@ impl<'src, 'input> Parser<'src, 'input> {
                                     .with_code_str(ErrCode::E004)
                                     .with_help("tuple types use `(T, U)` syntax — separate with `,` and close with `)`")
                                     .with_suggestion("add `)` to close the tuple type, or `,` to add another element")
-                                    .with_span(self.span())),
+                                    .with_span(self.current_span())),
                             }
                         }
                         types
@@ -549,37 +628,37 @@ impl<'src, 'input> Parser<'src, 'input> {
                     if matches!(self.peek(), Some(Token::Arrow)) {
                         self.advance();
                         let ret = Self::alloc_shared(bump, self.parse_type(bump)?);
-                        let end = self.span().end;
+                        let end = self.last_span().end;
                         Ok(Type::Function { params: bump.alloc_slice_clone(&params), ret, span: Span::new(self.file_id, start, end) })
                     } else {
-                        let end = self.span().end;
+                        let end = self.last_span().end;
                         Ok(Type::Tuple(bump.alloc_slice_clone(&params), Span::new(self.file_id, start, end)))
                     }
                 }
                 Some(Token::Bang) => {
-                    let end = self.span().end;
+                    let end = self.last_span().end;
                     Ok(Type::Never(Span::new(self.file_id, start, end)))
                 }
                 Some(Token::Apostrophe) => {
                     match self.advance() {
                         Some(Token::Ident(name)) => {
-                            let end = self.span().end;
+                            let end = self.last_span().end;
                             Ok(Type::Path(bump.alloc_slice_clone(&[Symbol::intern_prefixed('\'', name.as_str())]), Span::new(self.file_id, start, end)))
                         }
                         _ => Err(Diagnostic::error("expected lifetime name after `'`")
                             .with_code_str(ErrCode::E004)
-                            .with_span(self.span())),
+                            .with_span(self.current_span())),
                     }
                 }
                 Some(tok) => Err(Diagnostic::error(format!("expected type, found {:?}", tok))
                     .with_code_str(ErrCode::E004)
                     .with_help("expected a valid type expression — try `Int<32>`, `&T`, `[T]`, `(A, B)`, etc.")
-                    .with_span(self.span())),
+                    .with_span(self.current_span())),
                 None => Err(Diagnostic::error("unexpected end of file in type")
                     .with_code_str(ErrCode::E002)
                     .with_help("type expression is incomplete — check for missing type arguments or brackets")
                     .with_suggestion("check for unclosed `<`, `[`, `(`, or `&` in the type expression")
-                    .with_span(self.span())),
+                    .with_span(self.current_span())),
             },
         }
     }

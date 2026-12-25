@@ -28,6 +28,16 @@ pub enum TriviaKind {
     Invalid,
 }
 
+/// One packed skipped-run entry.  Byte offsets use the same `u32` domain as
+/// `Span`; the struct is 12 bytes instead of the 24-byte `(usize, usize, kind)`
+/// tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriviaRun {
+    pub start: u32,
+    pub end: u32,
+    pub kind: TriviaKind,
+}
+
 pub mod display;
 pub mod handrolled;
 pub use handrolled::LexError;

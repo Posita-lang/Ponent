@@ -60,7 +60,7 @@ fn freshen_generics_bound<'input>(
         // `&'a T` / `&'b T` impls stay distinguishable after freshening
         // (unify_internal_impl treats distinct explicit regions as a
         // mismatch), aligning with `TypeContext::subst`.
-        TypeData::Adt { kind, def_id, args } => {
+        TypeData::Adt { kind, def_id, args, lifetimes } => {
             let new_args = args
                 .iter()
                 .map(|a: &TypeId| freshen_generics_bound(*a, ctx, map, bound))
@@ -69,6 +69,7 @@ fn freshen_generics_bound<'input>(
                 kind,
                 def_id,
                 args: new_args,
+                lifetimes: lifetimes.clone(),
             })
         }
         TypeData::Tuple { elems } => {

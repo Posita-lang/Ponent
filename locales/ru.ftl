@@ -16,6 +16,7 @@ comptime-call-stack-header = стек вызовов comptime (сначала п
 comptime-frame = { $reason }
 comptime-frame-offset = { $reason } (смещение { $offset })
 comptime-frame-bullet = ·
+comptime-frames-omitted = { comptime-frame-bullet } …
 trait-solver-error = ошибка решателя трейтов: { $msg }
 type-mismatch = несоответствие типов: ожидался `{ $expected }`, найден `{ $found }`
 type-mismatch-reason = { type-mismatch } — { $reason }

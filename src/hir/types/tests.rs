@@ -1230,6 +1230,7 @@ fn test_normalize_associated_type_concrete_self() {
         kind: AdtKind::Struct,
         def_id,
         args: smallvec![int_ty],
+        lifetimes: Default::default(),
     });
     assert_eq!(
         ctx.try_normalize_associated_type_def_id(adt_ty),
