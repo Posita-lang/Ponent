@@ -34,9 +34,9 @@ main-not-found = crate 中没有找到 `main` 函数
 set-no-destructuring = `set` 不支持解构，请使用 `let`
 let-requires-initializer = `let` 需要显式初始化
 no-default-value = 类型没有默认值且未提供初始化器
-shadowing-definition = `{ $name }` 的阴影定义
+shadowing-definition = 遮蔽了 `{ $name }` 的先前定义
 missing-method = trait `{ $trait }` 的实现缺少方法 `{ $method }`
-impl-trait-methods = 所有 trait 方法都必须实现
+impl-trait-methods = 所有 trait 方法都必须实现 — 请在此 impl 块中添加对应的 `def`
 unknown-error-code = 未知错误码：`{ $code }`
 did-you-mean = 您是不是想找 { $candidates }？
 run-explain-hint = 请使用正确的错误码运行 `ponent explain <CODE>`
@@ -71,8 +71,8 @@ comptime-reason-typeinfo = @typeInfo!()
 comptime-reason-layoutof = layout_of!()
 
 # 错误类别 (P3-23: i18n for ErrorCategory::label)
-category-parse = 解析错误
-category-resolution = 解析错误
+category-parse = 语法解析错误
+category-resolution = 语义解析错误
 category-type = 类型错误
 category-contract = 契约错误
 category-trait = Trait 错误
